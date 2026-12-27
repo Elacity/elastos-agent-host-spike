@@ -1718,7 +1718,10 @@ async fn run_http_artifact_create_worker_inner(
         }
         builder
     };
-    let response = request.send().await.map_err(map_reqwest_failure)?;
+    let limit = Duration::from_millis(offer.policy.runtime_ms_limit);
+    let response = crate::runtime_socket::send(request, hosted_socket, limit)
+        .await
+        .map_err(map_reqwest_failure)?;
     if !response.status().is_success() {
         return Err(map_effect_http_status(&response, hosted_socket));
     }
@@ -1791,7 +1794,10 @@ async fn run_http_artifact_status_worker_inner(
             request = request.header("authorization", format!("Bearer {bearer_token}"));
         }
     }
-    let response = request.send().await.map_err(map_reqwest_failure)?;
+    let limit = Duration::from_millis(offer.policy.runtime_ms_limit);
+    let response = crate::runtime_socket::send(request, hosted_socket, limit)
+        .await
+        .map_err(map_reqwest_failure)?;
     if !response.status().is_success() {
         return Err(map_effect_http_status(&response, hosted_socket));
     }
@@ -2015,7 +2021,7 @@ async fn run_local_text_worker_run(
             _ = critical_pressure(local_run.as_mut().map(LocalRun::pressure)) => {
                 return stop_text_worker_for_memory_pressure(&task.backend).await;
             }
-            response = count_request.send() => response.map_err(|err| map_text_reqwest_failure(err, true))?,
+            response = crate::runtime_socket::send(count_request, local_socket.as_deref(), remaining_run_timeout(task.deadline_ms)?) => response.map_err(|err| map_text_reqwest_failure(err, true))?,
         };
         if !counted.status().is_success() {
             return Err(map_effect_http_status(&counted, None));
@@ -2104,7 +2110,7 @@ async fn run_local_text_worker_run(
         _ = critical_pressure(local_run.as_mut().map(LocalRun::pressure)) => {
             return stop_text_worker_for_memory_pressure(&task.backend).await;
         }
-        response = request.send() => response.map_err(|err| map_text_reqwest_failure(err, private_endpoint))?
+        response = crate::runtime_socket::send(request, local_socket.as_deref().or(runtime_socket), remaining_run_timeout(task.deadline_ms)?) => response.map_err(|err| map_text_reqwest_failure(err, private_endpoint))?
     };
     if !response.status().is_success() {
         return Err(map_effect_http_status(&response, runtime_socket));
@@ -2374,7 +2380,7 @@ async fn run_decision_worker(
     }
     let response = tokio::select! {
         _ = cancel.changed() => return Ok(worker_settlement_unknown_result()),
-        response = request.send() => response.map_err(map_reqwest_failure)?,
+        response = crate::runtime_socket::send(request, hosted_socket, remaining_run_timeout(deadline_ms)?) => response.map_err(map_reqwest_failure)?,
     };
     if !response.status().is_success() {
         return Err(map_effect_http_status(&response, hosted_socket));
@@ -3389,7 +3395,10 @@ async fn run_http_artifact_cancel_worker_inner(
             request = request.header("authorization", format!("Bearer {bearer_token}"));
         }
     }
-    let response = request.send().await.map_err(map_reqwest_failure)?;
+    let limit = Duration::from_millis(offer.policy.runtime_ms_limit);
+    let response = crate::runtime_socket::send(request, hosted_socket, limit)
+        .await
+        .map_err(map_reqwest_failure)?;
     if !response.status().is_success() {
         return Err(map_effect_http_status(&response, hosted_socket));
     }
@@ -7661,6 +7670,141 @@ mod tests {
         assert!(fault.unwrap_err().error.message.contains("paused"));
         TEST_EXTERNAL_HTTP_ALLOWED.with(|allowed| allowed.set(true));
         assert!(sink.requests.lock().unwrap().is_empty());
+    }
+
+    /// The Linux box of this helper refuses `connect`: Runtime opens every
+    /// connection and hands it over. The requests are made in a process of
+    /// their own here, and each connection says which process opened it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_online_request_uses_a_connection_that_runtime_opened() {
+        const SOCKET: &str = "ELASTOS_TEST_RUNTIME_SOCKET";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Ok(socket) = std::env::var(SOCKET) {
+            crate::runtime_socket::take_channel(0);
+            return runtime.block_on(make_every_online_request(&socket));
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("h.sock");
+        let opened = runtime.block_on(async {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let channel = elastos_common::handed_socket::serve(vec![socket.clone()]).unwrap();
+            let mut helper = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("adapters::tests::every_online_request_uses_a_connection_that_runtime_opened")
+                .env(SOCKET, &socket)
+                .stdin(std::process::Stdio::from(channel))
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut opened = Vec::new();
+            loop {
+                let mut stream = tokio::select! {
+                    ended = helper.wait() => {
+                        assert!(ended.unwrap().success());
+                        return opened;
+                    }
+                    accepted = listener.accept() => accepted.unwrap().0,
+                };
+                let opener = stream.peer_cred().unwrap().pid().unwrap() as u32;
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                let effect = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("x-elastos-effect: "));
+                opened.push((effect.unwrap().to_owned(), opener));
+                let answer = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+                stream.write_all(answer).await.unwrap();
+            }
+        });
+        let effects = [
+            "job_create",
+            "job_status",
+            "job_cancel",
+            "text",
+            "responses",
+            "decisions",
+        ];
+        let by_runtime = effects.map(|effect| (effect.to_owned(), std::process::id()));
+        assert_eq!(opened, by_runtime);
+    }
+
+    /// Each kind of request once. All are answered with an error.
+    #[cfg(target_os = "linux")]
+    async fn make_every_online_request(socket: &str) {
+        let url = "https://example.invalid/blocked";
+        let (artifact, text) = (offer(), openai_offer(url));
+        let input = json!({});
+        let state = serialize_http_job_backend_state(&HttpJobBackendState {
+            schema: HTTP_JOB_BACKEND_STATE_SCHEMA.into(),
+            phase: HTTP_JOB_BACKEND_STATE_ACTIVE.into(),
+            job_id: "job-1".into(),
+            next_poll_at_ms: 0,
+            cancel_requested: true,
+            cancel_sent: false,
+            cancel_deadline_ms: Some(now_ms() + 60_000),
+        })
+        .unwrap();
+        let socket = Some(socket);
+        run_http_artifact_create_worker_inner(url, None, 5, &artifact, &binding(), &input, socket)
+            .await
+            .unwrap_err();
+        run_http_artifact_status_worker_inner(url, None, 5, &artifact, &binding(), &state, socket)
+            .await
+            .unwrap_err();
+        run_http_artifact_cancel_worker_inner(url, None, &artifact, &binding(), &state, socket)
+            .await
+            .unwrap_err();
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let (updates, _receiver) = mpsc::channel(1);
+        let (api_url, model) = (url.to_owned(), "test".to_owned());
+        for backend in [
+            LocalTextBackend::OpenAiCompatible {
+                api_url: api_url.clone(),
+                api_key: None,
+                model: model.clone(),
+            },
+            LocalTextBackend::OpenAiResponses {
+                api_url,
+                api_key: None,
+                model,
+            },
+        ] {
+            let mut task = LocalTextWorkerTask {
+                request_id: "fixture-request".into(),
+                hosted_socket: socket.map(str::to_owned),
+                run_id: "run:fixture".into(),
+                generation: 1,
+                backend,
+                offer: text.clone(),
+                deadline_ms: now_ms() + 60_000,
+                messages: vec![json!({"role": "user", "content": "test"})],
+                cancel_rx: cancel.clone(),
+                updates: updates.clone(),
+            };
+            run_local_text_worker_inner(&mut task).await.unwrap_err();
+        }
+        run_decision_worker(
+            url,
+            None,
+            "fixture/jev",
+            &decision_input(),
+            &text,
+            now_ms() + 60_000,
+            &mut cancel,
+            "run:fixture",
+            "fixture-request",
+            socket,
+        )
+        .await
+        .unwrap_err();
     }
 
     #[test]

@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 const baseFixture = JSON.parse(await readFile(new URL('../fixtures/wallet-extension-window-base.json', import.meta.url), 'utf8'));
 for (const file of Object.values(baseFixture.files)) assert.equal(createHash('sha256').update(file.source).digest('hex'), file.sha256);
 import { installScriptedExtension, replayInput } from '../wallet-extension-test/index.mjs';
+import { watchSteps } from './browser-standstill.mjs';
 const root = resolve('.');
 const A = '0x' + '1'.repeat(40), U = 'bc1q' + 'a'.repeat(38);
 // Runtime handoff is one-use: wallet-provider/src/approval.rs:486-490 marks
@@ -66,7 +67,8 @@ function installProvider({ kind, address, dualAlt = false, wallets }) {
 
 export async function fixture(browser, kind, { saved = false, requests = false, recording, mutate, oldHost = false, oldWindow = false, readFailure = null, launch = true, noHomeWallet = false, extraHomeAccount = false, pictures = true, pictureContext = null, dualAlt = false, wallets, hostSource, realExtension = false, stateTimeout = 3000 } = {}) {
   const address = kind === 'metamask' ? A : U;
-  const context = await browser.newContext({ viewport: { width: 480, height: 560 }, colorScheme: 'dark' });
+  const steps = watchSteps(browser);
+  const context = await steps.step('browser.newContext', browser.newContext({ viewport: { width: 480, height: 560 }, colorScheme: 'dark', logger: steps.logger }));
   const replay = recording ? await replayInput(recording) : null;
   const firstCase = replay?.fixture.cases.find(c => c.id === replay.spec.calls[0]?.id);
   const peerElapsed = firstCase?.snapshots.filter(s => s.call).at(-1)?.call.elapsed_ms;

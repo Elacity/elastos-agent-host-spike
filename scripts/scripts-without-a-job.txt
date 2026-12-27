@@ -95,7 +95,6 @@ scripts/chat-room-gateway-camofox-smoke.mjs
 scripts/chat-room-gateway-camofox-smoke.sh
 scripts/chat-room-guest-identity-camofox-smoke.mjs
 scripts/chat-room-guest-identity-camofox-smoke.sh
-scripts/chat-room-layout-smoke.mjs
 scripts/chat-room-live-roster-smoke.sh
 scripts/chat-room-runtime-activity-smoke.sh
 scripts/chat-room-session-reuse-camofox-smoke.mjs
@@ -118,10 +117,8 @@ scripts/gba-live-smoke.mjs
 scripts/gba-opaque-frame-browser-smoke.sh
 scripts/gba-projection-smoke.mjs
 scripts/home-browser-context-opaque-frame-smoke.sh
-scripts/home-browser-context-smoke.mjs
 scripts/home-camofox-smoke.mjs
 scripts/home-camofox-smoke.sh
-scripts/home-clipboard-headless-smoke.mjs
 scripts/home-fresh-passkey-authority-smoke.mjs
 scripts/home-gui-sign-out-opaque-frame-smoke.sh
 scripts/home-gui-sign-out-smoke.mjs
@@ -181,9 +178,7 @@ scripts/source-home-provider-inventory-smoke.py
 scripts/system-camofox-smoke.mjs
 scripts/system-camofox-smoke.sh
 scripts/system-map-check.mjs
-scripts/system-uiux-behavior-smoke.mjs
 scripts/system/elastos-browser-selkies.sh
-scripts/wallet-product-behavior-smoke.mjs
 scripts/wallet-product-safety-smoke.sh
 scripts/wallet-round2-real-smoke.mjs
 scripts/walletconnect-connector-config-smoke.sh

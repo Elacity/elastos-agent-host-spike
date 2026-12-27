@@ -324,7 +324,8 @@ the Linux guest, bound to Runtime signaling, audio/video and input routes.
 Runtime owns Browser helper lifetime through a pipe with one writer. Local Exit,
 guest network proxy and stream bridge helpers receive the reader on stdin with
 `ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF=1`. EOF starts their cleanup after Runtime
-stop or crash. VM launchers forward the verified reader identified by
+stop or crash. Local Exit answers only the process that Runtime names in
+`ELASTOS_BROWSER_LOCAL_EXIT_HOME`. VM launchers forward the verified reader identified by
 `ELASTOS_UPDATE_PARENT_PIPE` across short-lived launch commands. The shared
 `elastos-common::process_lifetime` module verifies that descriptor's identity.
 Helpers remove only the socket inode they bound. Runtime retains Engine and
@@ -931,7 +932,9 @@ or Recovery Kit state.
 For the VM Browser path, the concrete storage boundary is a Runtime-owned
 profile disk. Runtime derives a non-reversible SHA-256 profile key from the
 signed Browser launch principal, attaches
-`Users/<principal>/BrowserProfiles/default/profile.ext4` as the VM data disk,
+`Users/<principal>/BrowserProfiles/default/profile.ext4` as the VM data disk (on
+Linux this path lies below `browser-profiles/`, because the box of the VM covers
+`Users`; a link stays in the old place for an earlier Home),
 and requires the guest to mount it before Chromium starts. The Browser
 capsule does not receive a host path, disk path, cookie jar, or reset handle. It
 can only request the

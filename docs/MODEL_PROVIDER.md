@@ -115,6 +115,9 @@ tries apart from what was seen on the live processes. Something it could not rea
 never counts: it looks again, and in the end the check fails with that reason.
 
 The table describes the engine. The script lists what it asks of each program.
+The model provider cannot connect out either. On macOS its box names Runtime's
+sockets. On Linux it may open no socket and no connection: Runtime opens each
+connection to its own sockets and hands it over.
 
 | | Linux x86_64 and aarch64 | macOS on Apple silicon |
 | --- | --- | --- |
@@ -182,8 +185,8 @@ namespace keeps abstract Unix sockets separate from host sockets. Runtime
 refuses engine start if namespace creation or ID mapping fails.
 
 The model provider gets such namespaces too. If the host refuses them, it starts
-without, so that it can say why the engine does not start. The namespace does not
-keep it from a socket file that the account of Home may write to.
+without, so that it can say why the engine does not start. Its box refuses it every
+connection of its own, with a namespace or without.
 
 Ubuntu 23.10 and later, including stock Ubuntu 24.04, can restrict unprivileged
 user namespaces through AppArmor. After a permission failure, Runtime names this

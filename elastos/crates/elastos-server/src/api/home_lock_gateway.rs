@@ -243,7 +243,7 @@ pub(crate) const FAILED: &str = "Home unlock failed. If the passphrase is lost, 
 const CHECK_FAILED: &str = "Home could not finish the key check";
 const KIT_MADE: &str = "Check that these people have their Recovery Kit file: ";
 const KIT_FIRST: &str = "No current Recovery Kit is saved for: ";
-const KIT_LOSS: &str = ". If the passphrase is lost and somebody has no kit, their private files and built-in Wallet accounts are lost for good.";
+const KIT_LOSS: &str = ". If the passphrase is lost and somebody has no kit, their private files and built-in Wallet accounts are lost for good. A kit does not contain documents and photos, so back them up separately.";
 
 /// The CLI may show these gateway messages. Keep unexpected response data
 /// (including echoed request bodies) out of terminal output.

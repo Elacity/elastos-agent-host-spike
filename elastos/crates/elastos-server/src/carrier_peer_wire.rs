@@ -542,7 +542,8 @@ mod tests {
         let imports = ipfs.imports.lock().unwrap();
         assert_eq!(imports.len(), 2, "oversize must stop before add_path");
         for path in imports.iter() {
-            assert_eq!(path.parent().unwrap(), std::env::temp_dir());
+            let folder = path.parent().unwrap().parent().unwrap();
+            assert_eq!(folder, home.path().join("ipfs-in"));
             assert!(
                 !path.exists(),
                 "remove the staged file after either CID outcome"

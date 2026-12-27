@@ -202,7 +202,9 @@ fn browser_child_exited(pid: u32) -> Result<bool, String> {
             )
         } == 0
         {
-            return Ok(unsafe { info.si_pid() } != 0);
+            // macOS tells of a stopped browser as well. That one still runs.
+            let ended = [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED];
+            return Ok(unsafe { info.si_pid() } != 0 && ended.contains(&info.si_code));
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -531,6 +533,21 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("temp dir");
         dir.join(name)
+    }
+
+    #[test]
+    fn a_stopped_browser_has_not_exited() {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let signal = |signal| unsafe { libc::kill(child.id() as i32, signal) };
+        assert_eq!(signal(libc::SIGSTOP), 0);
+        // Waits for the stop, and leaves the news of it.
+        let mut news: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let options = libc::WSTOPPED | libc::WNOWAIT;
+        let told = unsafe { libc::waitid(libc::P_PID, child.id(), &mut news, options) };
+        let exited = browser_child_exited(child.id());
+        signal(libc::SIGKILL);
+        child.wait().unwrap();
+        assert_eq!((told, exited), (0, Ok(false)));
     }
 
     #[test]

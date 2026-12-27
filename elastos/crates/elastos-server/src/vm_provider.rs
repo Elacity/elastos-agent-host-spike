@@ -28,6 +28,17 @@ const VM_PROVIDER_CONNECT_ATTEMPTS: usize = 3;
 #[cfg(not(test))]
 const VM_PROVIDER_CONNECT_ATTEMPTS: usize = 150;
 
+const AF_VSOCK: i32 = 40;
+
+/// A socket to a machine. No program that Home starts later may find it.
+fn vsock_socket() -> i32 {
+    #[cfg(target_os = "linux")]
+    const STREAM: i32 = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    const STREAM: i32 = libc::SOCK_STREAM;
+    unsafe { libc::socket(AF_VSOCK, STREAM, 0) }
+}
+
 struct VmRawBridge {
     guest_host: String,
     guest_port: u16,
@@ -162,9 +173,6 @@ impl VmRawBridge {
     fn try_vsock_connect(&self, cid: u32, port: u32) -> Result<VmIo, ProviderError> {
         use std::os::unix::io::FromRawFd;
 
-        const AF_VSOCK: i32 = 40;
-        const SOCK_STREAM: i32 = 1;
-
         #[repr(C)]
         struct SockaddrVm {
             svm_family: u16,
@@ -175,7 +183,7 @@ impl VmRawBridge {
         }
 
         unsafe {
-            let fd = libc::socket(AF_VSOCK, SOCK_STREAM, 0);
+            let fd = vsock_socket();
             if fd < 0 {
                 return Err(ProviderError::Provider(format!(
                     "vsock socket() failed: {}",
@@ -640,6 +648,27 @@ impl Provider for VmCapsuleProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_starts_later_finds_no_socket_to_a_machine() {
+        use std::os::{fd::FromRawFd as _, unix::fs::MetadataExt as _};
+        let fd = vsock_socket();
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            let refused = [Some(libc::EAFNOSUPPORT), Some(libc::EPERM)];
+            assert!(refused.contains(&error.raw_os_error()), "{error}");
+            eprintln!("this computer opens no sockets to machines");
+            return;
+        }
+        let socket = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut list = std::process::Command::new("/bin/ls");
+        let list = list.args(["-l", "/proc/self/fd"]).output().unwrap().stdout;
+        let list = String::from_utf8(list).unwrap();
+        assert!(list.contains("pipe:["), "the list names its own output");
+        let inode = socket.metadata().unwrap().ino();
+        assert!(!list.contains(&format!("socket:[{inode}]")));
+    }
 
     #[test]
     fn test_vm_provider_logs_redact_payloads_and_init_errors() {

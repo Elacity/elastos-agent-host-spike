@@ -824,7 +824,7 @@ for size in sizes:
 print(icon)
 PY
         ) || return
-        ensure_rust_target_installed "wasm32-unknown-unknown" || return
+        ensure_rust_target_installed "wasm32-unknown-unknown" >&2 || return
         info "  Building ${capsule_name} Component..." >&2
         scripts/build-component-capsule.sh "$capsule_dir" >&2 || return
     elif [[ "$runtime_abi" == "elastos.runtime-projection/v1" ]]; then
@@ -1097,6 +1097,34 @@ stage_release_artifacts() {
             cp -f "$f" "${artifact_dir}/${base}-${CROSS_PLATFORM}.capsule.tar.gz"
         done
     fi
+}
+
+# Those of them that are compiled. Compilers of two systems make other bytes of one source, and a release has one file for
+# all systems, so scripts/build-release-components.sh compiles them once and every system packs that same file.
+universal_component_apps() {
+    local capsule
+    for capsule in "${UNIVERSAL_APPS[@]}"; do
+        resolve_capsule_dir "$capsule" > /dev/null || continue
+        [[ "$(capsule_manifest_field "$capsule" runtime_abi)" != elastos.component/v1 ]] || printf '%s\n' "$capsule"
+    done
+}
+
+# DIR holds exactly those apps, compiled from this source and for this version.
+check_release_components() {
+    local dir="$1" version="$2" commit="$3" tree="$4" apps
+    apps=$(universal_component_apps) || return
+    python3 - "$dir" "$version" "$commit" "$tree" $apps <<'PY'
+import hashlib, json, pathlib, sys
+root, version, commit, tree, *apps = sys.argv[1:]
+root = pathlib.Path(root)
+try:
+    receipt = json.loads((root / "release-components.json").read_text())
+    files = {name + ".capsule.tar.gz": hashlib.sha256((root / (name + ".capsule.tar.gz")).read_bytes()).hexdigest() for name in apps}
+except (OSError, ValueError) as error:
+    sys.exit(f"Error: the compiled apps in {root} are incomplete: {error}")
+if receipt != {"schema": "elastos.release-components/v1", "version": version, "source": {"commit": commit, "tree": tree}, "files": files}:
+    sys.exit(f"Error: the compiled apps in {root} are of another source, version or set of apps, or were changed")
+PY
 }
 
 build_platform_independent_direct_assets() {

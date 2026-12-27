@@ -5,12 +5,12 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[cfg(unix)]
 const GENERATOR: &str = include_str!("../../../../../scripts/browser-source-home-config.mjs");
 /// Browser and WalletConnect share the short IPC names used by the source-home generator.
-pub(super) fn runtime_socket_path(data: &Path, platform: &str, role: &str) -> PathBuf {
+pub fn runtime_socket_path(data: &Path, platform: &str, role: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
     // Match path.resolve in the generator: normalize lexical components, preserving symlinks.
     let mut absolute = PathBuf::new();
@@ -24,10 +24,80 @@ pub(super) fn runtime_socket_path(data: &Path, platform: &str, role: &str) -> Pa
         }
     }
     let scope = hex::encode(Sha256::digest(absolute.to_string_lossy().as_bytes()));
-    PathBuf::from(format!(
-        "/tmp/elastos-browser-{platform}-{}-{role}.sock",
-        &scope[..16]
-    ))
+    let stem = format!("/tmp/elastos-browser-{platform}-{}-{role}", &scope[..16]);
+    if matches!(role, "exit-relay" | "wc-relay") {
+        PathBuf::from(stem).join("relay.sock")
+    } else if role == "vm-control" {
+        // The Browser engine's box grants this socket's directory, so the
+        // directory is private and holds only this Home's control socket.
+        PathBuf::from(format!(
+            "/tmp/elastos-ipc-{}/elastos-browser-{platform}-{role}.sock",
+            &scope[..16]
+        ))
+    } else {
+        PathBuf::from(format!("{stem}.sock"))
+    }
+}
+
+/// A Home set up earlier names the control socket directly in `/tmp`, which no
+/// box can grant. Move only that generated name, in memory.
+pub fn upgrade_vm_control_paths(data: &Path, config: &mut serde_json::Value) {
+    let path = runtime_socket_path(data, &super::detect_platform(), "vm-control");
+    let relay = runtime_socket_path(data, &super::detect_platform(), "exit-relay");
+    let old = relay
+        .parent()
+        .and_then(Path::to_str)
+        .and_then(|stem| stem.strip_suffix("exit-relay"))
+        .map(|stem| format!("{stem}vm-control.sock"));
+    let Some(adapters) = config.get_mut("adapters").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for adapter in adapters {
+        for pointer in [
+            "/supervisor/control_socket_path",
+            "/supervisor/env/ELASTOS_BROWSER_VM_CONTROL_SOCKET",
+        ] {
+            if let Some(value) = adapter.pointer_mut(pointer) {
+                if value.as_str().is_some() && value.as_str() == old.as_deref() {
+                    *value = serde_json::json!(path);
+                }
+            }
+        }
+    }
+}
+
+/// Upgrade only the generated flat sockets in memory. Owner routes stay intact.
+pub fn upgrade_local_exit_paths(data: &Path, config: &mut serde_json::Value) {
+    upgrade_local_exit_paths_for_platform(data, &super::detect_platform(), config);
+}
+
+pub(crate) fn upgrade_local_exit_paths_for_platform(
+    data: &Path,
+    platform: &str,
+    config: &mut serde_json::Value,
+) {
+    let upgrade = |value: &mut serde_json::Value, role| {
+        let path = runtime_socket_path(data, platform, role);
+        let old = path.parent().unwrap().with_extension("sock");
+        if value.as_str() == old.to_str() {
+            *value = serde_json::json!(path);
+        }
+    };
+    if let Some(path) = config.get_mut("relay_ipc_path") {
+        upgrade(path, "exit-relay");
+    }
+    if let Some(backends) = config.get_mut("backends").and_then(|v| v.as_array_mut()) {
+        for backend in backends {
+            let role = match backend["id"].as_str() {
+                Some("source-home-browser-exit") => "exit-relay",
+                Some("walletconnect-local-exit") => "wc-relay",
+                _ => continue,
+            };
+            if let Some(path) = backend.pointer_mut("/relay_ipc/path") {
+                upgrade(path, role);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -601,6 +671,38 @@ fn require_linux_host_for_catalogue(data: &Path) -> anyhow::Result<()> {
     native_host_available(data, true)
 }
 
+/// The probe answers whether this computer can run the Browser's machine. It
+/// may look at the devices and setup receipts that decide it, and on macOS ask
+/// the system's own tool about its signature. It gets no Home folder.
+#[cfg(unix)]
+fn host_probe_command(
+    prepared: &super::verified_executable::VerifiedExecutable,
+    data: &Path,
+) -> anyhow::Result<std::process::Command> {
+    let mut grants = elastos_runtime::provider::HelperGrants::default();
+    if cfg!(target_os = "macos") {
+        grants.executables.push("/usr/bin/codesign".into());
+    } else {
+        grants.devices = vec!["/dev/kvm".into(), "/dev/vhost-vsock".into()];
+        grants.reads = vec![
+            "/run/elastos-browser".into(),
+            "/var/lib/elastos-browser".into(),
+            "/proc/sys/kernel/random/boot_id".into(),
+        ];
+    }
+    let plan = elastos_runtime::provider::FencePlan::helper(Some(data), grants)
+        .map_err(anyhow::Error::msg)?;
+    prepared.confined_command(plan)
+}
+
+#[cfg(windows)]
+fn host_probe_command(
+    _prepared: &super::verified_executable::VerifiedExecutable,
+    _data: &Path,
+) -> anyhow::Result<std::process::Command> {
+    Err(super::windows_unsupported("Browser host check"))
+}
+
 fn probe_native_host(
     prepared: &super::verified_executable::VerifiedExecutable,
     data: &Path,
@@ -608,15 +710,13 @@ fn probe_native_host(
 ) -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
 
-    let mut command = Command::new(prepared.exec_path());
+    let mut command = host_probe_command(prepared, data)?;
     command
         .arg("--host-capabilities")
-        .env_clear()
         .env("ELASTOS_BROWSER_VM_DATA_DIR", data)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    prepared.attach_std(&mut command, true)?;
     let mut child = command.spawn()?;
     let deadline = Instant::now() + timeout;
     loop {
@@ -1201,9 +1301,31 @@ fn generate_with_migration(
     } else {
         data.join("bin/debugfs")
     };
-    let mut command = tokio::process::Command::new(prepared.exec_path());
+    let mut reads = vec![
+        data.join("config"),
+        data.join("runtime-turn"),
+        data.join("bin"),
+        debugfs.clone(),
+    ];
+    // Node reads the system's OpenSSL settings when it starts, if there are any.
+    let openssl = Path::new("/etc/ssl/openssl.cnf");
+    if cfg!(target_os = "linux") && openssl.is_file() {
+        reads.push(openssl.to_path_buf());
+    }
+    let plan = elastos_runtime::provider::FencePlan::helper(
+        Some(data),
+        elastos_runtime::provider::HelperGrants {
+            reads,
+            write_dirs: vec![staged.path().to_path_buf()],
+            ..Default::default()
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut command = tokio::process::Command::from(
+        plan.command(prepared.exec_path())
+            .map_err(anyhow::Error::msg)?,
+    );
     command
-        .env_clear()
         .env("ELASTOS_BROWSER_VM_TURN_PROGRAM", turn)
         .env("ELASTOS_BROWSER_VM_TURNSERVER_BIN", turn)
         .env("ELASTOS_BROWSER_VM_PYTHON", data.join("bin/python3"))
@@ -1273,6 +1395,7 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use sha2::Digest;
+    use std::process::Command;
 
     #[test]
     fn debugfs_upgrade_persists_fixed_path_and_preserves_owner_selection() {
@@ -1377,6 +1500,141 @@ mod tests {
     }
 
     #[test]
+    fn local_exit_relays_have_separate_short_private_parents() {
+        let data = Path::new("/tmp/Application Support: Home ?#🦊");
+        for platform in ["darwin-arm64", "linux-amd64", "linux-arm64"] {
+            let browser = runtime_socket_path(data, platform, "exit-relay");
+            let wallet = runtime_socket_path(data, platform, "wc-relay");
+            for path in [&browser, &wallet] {
+                assert_eq!(path.parent().unwrap().parent(), Some(Path::new("/tmp")));
+                assert!(path.as_os_str().len() < 104);
+            }
+            assert_ne!(browser.parent(), wallet.parent());
+            let control = runtime_socket_path(data, platform, "vm-control");
+            assert!(control.as_os_str().len() < 104);
+            let directory = control.parent().unwrap();
+            assert_eq!(directory.parent(), Some(Path::new("/tmp")));
+            assert!(directory.to_str().unwrap().starts_with("/tmp/elastos-ipc-"));
+            for role in ["exit-adapter", "wc-adapter"] {
+                assert_eq!(
+                    runtime_socket_path(data, platform, role).parent(),
+                    Some(Path::new("/tmp"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_earlier_homes_control_socket_moves_into_its_private_directory() {
+        let data = Path::new("/tmp/Home");
+        let platform = super::super::detect_platform();
+        let new = runtime_socket_path(data, &platform, "vm-control");
+        let relay = runtime_socket_path(data, &platform, "exit-relay");
+        let stem = relay.parent().unwrap().to_str().unwrap();
+        let old = stem.replace("exit-relay", "vm-control") + ".sock";
+        let config = |path: &str| {
+            serde_json::json!({"adapters": [{"supervisor": {
+                "control_socket_path": path,
+                "env": {"ELASTOS_BROWSER_VM_CONTROL_SOCKET": path, "OWNER_VALUE": path}
+            }}]})
+        };
+        let mut upgraded = config(&old);
+        upgrade_vm_control_paths(data, &mut upgraded);
+        let supervisor = &upgraded["adapters"][0]["supervisor"];
+        assert_eq!(supervisor["control_socket_path"], serde_json::json!(new));
+        assert_eq!(
+            supervisor["env"]["ELASTOS_BROWSER_VM_CONTROL_SOCKET"],
+            serde_json::json!(new)
+        );
+        assert_eq!(supervisor["env"]["OWNER_VALUE"], serde_json::json!(old));
+        let mut owner = config("/owner/private/control.sock");
+        upgrade_vm_control_paths(data, &mut owner);
+        assert_eq!(owner, config("/owner/private/control.sock"));
+    }
+
+    #[test]
+    fn local_exit_upgrade_uses_the_requested_platform() {
+        let data = Path::new("/tmp/Home");
+        for platform in ["darwin-arm64", "linux-arm64"] {
+            let relay = runtime_socket_path(data, platform, "exit-relay");
+            let old = relay.parent().unwrap().with_extension("sock");
+            let mut config = serde_json::json!({"backends":[
+                {"id":"source-home-browser-exit","relay_ipc":{"path":old}}
+            ]});
+            upgrade_local_exit_paths_for_platform(data, platform, &mut config);
+            assert_eq!(
+                config["backends"][0]["relay_ipc"]["path"],
+                serde_json::json!(relay)
+            );
+        }
+    }
+
+    #[test]
+    fn local_exit_upgrade_keeps_owner_routes_and_pairs_legacy_sockets() {
+        let data = Path::new("/tmp/Application Support: Home ?#🦊");
+        let platform = super::super::detect_platform();
+        let relay = runtime_socket_path(data, &platform, "exit-relay");
+        let wallet = runtime_socket_path(data, &platform, "wc-relay");
+        let old = relay.parent().unwrap().with_extension("sock");
+        let custom = "/tmp/Owner:Home/Relay?#.sock";
+        let mut config = serde_json::json!({"relay_ipc_path":old, "backends":[
+            {"id":"source-home-browser-exit","relay_ipc":{"path":old}},
+            {"id":"walletconnect-local-exit","relay_ipc":{"path":wallet.parent().unwrap().with_extension("sock")}},
+            {"id":"owner","relay_ipc":{"path":old}},
+            {"id":"source-home-browser-exit","relay_ipc":{"path":custom}}
+        ]});
+        upgrade_local_exit_paths(data, &mut config);
+        assert_eq!(config["relay_ipc_path"], serde_json::json!(relay));
+        assert_eq!(
+            config["backends"][0]["relay_ipc"]["path"],
+            config["relay_ipc_path"]
+        );
+        assert_eq!(
+            config["backends"][1]["relay_ipc"]["path"],
+            serde_json::json!(wallet)
+        );
+        assert_eq!(
+            config["backends"][2]["relay_ipc"]["path"],
+            serde_json::json!(old)
+        );
+        assert_eq!(config["backends"][3]["relay_ipc"]["path"], custom);
+    }
+
+    #[test]
+    fn local_exit_upgrade_matches_only_exact_generated_values() {
+        let data = Path::new("/tmp/Home");
+        let path = runtime_socket_path(data, &super::super::detect_platform(), "exit-relay");
+        let old = path.parent().unwrap().with_extension("sock");
+        let old = old.to_str().unwrap();
+        for value in [
+            "",
+            ".",
+            "..",
+            "[::1]",
+            "Relay",
+            "RELAYS",
+            "exitRelay",
+            "exit-relay?",
+            "exit-relay#",
+            "/tmp/./relay",
+            "/tmp/../relay",
+            "/tmp//relay",
+            &old.to_uppercase(),
+            &format!("{old}?"),
+            &format!("{old}#"),
+        ] {
+            let mut config = serde_json::json!({
+                "relay_ipc_path": value,
+                "backends": [{"id":"source-home-browser-exit","relay_ipc":{"path":value}}],
+                (old): {"owner": {"label": "Home: 🦊", "value": old}}
+            });
+            let original = config.clone();
+            upgrade_local_exit_paths(data, &mut config);
+            assert_eq!(config, original);
+        }
+    }
+
+    #[test]
     fn walletconnect_and_browser_native_socket_names_match_the_existing_generator() {
         for platform in ["darwin-arm64", "linux-amd64", "linux-arm64"] {
             let data = Path::new("/tmp/Application Support/long folder/../elastos");
@@ -1415,11 +1673,22 @@ mod tests {
     fn native_host_probe_requires_its_contract_and_has_a_deadline() {
         use std::time::Duration;
         let temp = tempfile::tempdir().unwrap();
-        // Keep the executable immutable: a parallel fork can inherit a writable
-        // script descriptor and make exec fail with ETXTBSY on Linux.
-        let program =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-host-probe.sh");
-        let prepare = || {
+        let data = temp.path();
+        fs::create_dir(data.join("identity")).unwrap();
+        fs::write(data.join("identity/device.key"), b"private").unwrap();
+        let program = data.join("probe.sh");
+        // The box gives the probe no Home folder, so the program itself holds
+        // the answer, and it gives none when it can read the device key.
+        let prepare = |answer: &str| {
+            crate::test_support::write_from_child(
+                &program,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --host-capabilities ] || exit 2\n\
+                     if cat \"$ELASTOS_BROWSER_VM_DATA_DIR/identity/device.key\"; then exit 9; fi\n\
+                     {answer}\n"
+                ),
+                0o700,
+            );
             let checksum = format!(
                 "sha256:{}",
                 hex::encode(sha2::Sha256::digest(fs::read(&program).unwrap()))
@@ -1439,20 +1708,19 @@ mod tests {
             (r#"{"schema":"other","available":true}"#, false),
             ("invalid", false),
         ] {
-            fs::write(temp.path().join("probe-output"), output).unwrap();
+            let program = prepare(&format!("printf '%s' '{output}'"));
             // macOS can take several seconds to start a newly created script,
             // including the checked private copy. Give these contract cases
             // time to start; the separate busy-loop case tests the deadline.
-            let result = probe_native_host(&prepare(), temp.path(), Duration::from_secs(10));
+            let result = probe_native_host(&program, data, Duration::from_secs(10));
             assert_eq!(
                 result.is_ok(),
                 accepted,
                 "probe output {output:?}: {result:?}"
             );
         }
-        fs::write(temp.path().join("probe-hang"), b"").unwrap();
-        let error =
-            probe_native_host(&prepare(), temp.path(), Duration::from_millis(20)).unwrap_err();
+        let hang = prepare("while :; do :; done");
+        let error = probe_native_host(&hang, data, Duration::from_millis(20)).unwrap_err();
         assert!(error.to_string().contains("did not complete"), "{error:#}");
         // Admission precedes execution even when the named file is executable.
         fs::create_dir(temp.path().join("bin")).unwrap();

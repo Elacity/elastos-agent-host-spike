@@ -1212,6 +1212,111 @@ async fn recovery_refuses_an_unusable_profile_in_the_kit_beside_a_good_one() {
     }
 }
 
+/// A kit of 2.1 holds the keys of what its owner published. This version cannot
+/// use them, says so every time, and never records that import as a whole one: a
+/// later version then takes them from the same kit.
+#[tokio::test]
+async fn a_kit_of_2_1_is_never_called_complete() {
+    let mut home = HomeWithKit::new(true).await;
+    let whole = home.kit.clone();
+    home.kit["creator_recovery_wraps"] = json!([{ "mint_id": "aa".repeat(32), "wrap": "AAAA" }]);
+    let import = |kit: Value| {
+        let home = &home;
+        async move {
+            let (status, body) = import_raw_full_recovery_bundle(
+                &home.app,
+                home.dir.path(),
+                &home.authority.system_token,
+                &home.authority.principal_id,
+                &home.root,
+                &kit,
+                false,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let outcomes = |kind: &str| {
+        let kind = format!("auth.full_recovery_bundle.{kind}");
+        crate::auth::load_auth_state(home.dir.path())
+            .unwrap()
+            .audit
+            .into_iter()
+            .filter(|event| event.event_type == kind)
+            .count()
+    };
+    for _ in 0..2 {
+        let body = import(home.kit.clone()).await;
+        let left = body["left_in_kit"]
+            .as_str()
+            .expect("what stayed in the kit");
+        assert!(
+            left.starts_with("Not everything in this Recovery Kit came back.")
+                && left.contains("the keys of what you published in Creator. Keep this kit"),
+            "{left}"
+        );
+        assert_eq!(body["wallet_restore"]["status"], "complete", "{body}");
+        assert_eq!(body["runtime_audit"]["status"], "complete", "{body}");
+        assert_eq!(
+            (outcomes("imported"), outcomes("import_incomplete")),
+            (0, 1)
+        );
+    }
+
+    // The empty list that 2.1 writes for everybody else is nothing to tell.
+    let mut empty = whole.clone();
+    empty["creator_recovery_wraps"] = json!([]);
+    for kit in [whole, empty] {
+        let body = import(kit).await;
+        assert!(body.get("left_in_kit").is_none(), "{body}");
+    }
+    assert_eq!(
+        (outcomes("imported"), outcomes("import_incomplete")),
+        (2, 1)
+    );
+
+    // Without the record of this import nothing asks for its end alone: the whole
+    // kit is read again.
+    let mut another = home.kit.clone();
+    another["bundle_id"] = json!("bundle:another");
+    crate::auth::inject_recovery_reassignment_test_fault(
+        home.dir.path(),
+        crate::auth::RecoveryReassignmentTestFault::PostCommitOutcomeAudit,
+    );
+    let body = import(another).await;
+    assert_eq!(body["runtime_audit"]["status"], "incomplete", "{body}");
+    assert!(body["runtime_audit"].get("retry_token").is_none(), "{body}");
+}
+
+/// What did not come back once may come back later from the same kit, also in the
+/// same session.
+#[tokio::test]
+async fn an_unfinished_import_does_not_stand_in_the_way_of_the_next_one() {
+    let home = HomeWithKit::new(true).await;
+    let mut kit = home.kit.clone();
+    *kit.pointer_mut("/people_identity/profile_authority_bundle/signed_profile/signature")
+        .unwrap() = json!("00".repeat(64));
+    for _ in 0..2 {
+        let (status, body) = import_raw_full_recovery_bundle(
+            &home.app,
+            home.dir.path(),
+            &home.authority.system_token,
+            &home.authority.principal_id,
+            &home.root,
+            &kit,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["people_identity_restore"]["status"], "incomplete",
+            "{body}"
+        );
+        assert_eq!(body["runtime_audit"]["status"], "complete", "{body}");
+    }
+}
+
 /// The label of a protected file stays whole; its contents no longer open.
 fn make_unreadable(path: &std::path::Path) {
     let text = std::fs::read_to_string(path).unwrap();

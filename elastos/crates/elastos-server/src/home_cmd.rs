@@ -1786,13 +1786,11 @@ fn run_home_cli_renderer(
     let renderer = resolve_home_cli_renderer_program(data_dir)?;
     let prepared =
         crate::setup::verify_installed_component_start(data_dir, HOME_CLI_CAPSULE_NAME, &renderer)?;
-    let mut command = Command::new(prepared.exec_path());
+    let mut command = confined_home_cli_command(data_dir, &prepared)?;
     command
         .arg(&session.uri_root)
         .env("ELASTOS_API", api_url)
-        .env("ELASTOS_TOKEN", client_token)
-        .env_remove("ELASTOS_CARRIER_PATH");
-    prepared.attach_std(&mut command, false)?;
+        .env("ELASTOS_TOKEN", client_token);
     let status = command
         .status()
         .with_context(|| format!("failed to start Home CLI renderer {}", renderer.display()))?;
@@ -1800,6 +1798,62 @@ fn run_home_cli_renderer(
         anyhow::bail!("Home CLI renderer exited with {}", status);
     }
     Ok(())
+}
+
+/// The renderer reads its session over the local API. It gets that, the
+/// owner's terminal and no Home folder.
+#[cfg(unix)]
+fn confined_home_cli_command(
+    data_dir: &Path,
+    prepared: &crate::setup::verified_executable::VerifiedExecutable,
+) -> anyhow::Result<Command> {
+    use elastos_runtime::provider::{FencePlan, HelperGrants};
+    let plan = FencePlan::helper(
+        Some(data_dir),
+        HelperGrants {
+            loopback: true,
+            terminal: controlling_terminal(),
+            ..HelperGrants::default()
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut command = prepared.confined_command(plan)?;
+    for name in [
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "COLORTERM",
+        "NO_COLOR",
+        "ELASTOS_HOME_TUI",
+        "ELASTOS_TERM_COLS",
+        "ELASTOS_TERM_ROWS",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    Ok(command)
+}
+
+#[cfg(windows)]
+fn confined_home_cli_command(
+    _data_dir: &Path,
+    _prepared: &crate::setup::verified_executable::VerifiedExecutable,
+) -> anyhow::Result<Command> {
+    anyhow::bail!("Home CLI is refused: Windows has no confined helper launcher")
+}
+
+/// The device behind this command's own standard input, when it is a terminal.
+#[cfg(unix)]
+fn controlling_terminal() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut name = [0 as libc::c_char; 1024];
+    if unsafe { libc::ttyname_r(libc::STDIN_FILENO, name.as_mut_ptr(), name.len()) } != 0 {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
 }
 
 fn resolve_home_cli_renderer_program(data_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -3893,6 +3947,80 @@ pub(crate) mod tests {
         );
         assert!(!rendered.contains("Carrier bootstrap ready"), "{rendered}");
         assert!(!rendered.contains("Ticket:"), "{rendered}");
+    }
+
+    /// The renderer reaches the local API and nothing else: no Home file, no
+    /// other computer.
+    #[cfg(unix)]
+    #[test]
+    fn home_cli_renderer_runs_in_a_box_with_only_the_local_api() {
+        use sha2::Digest;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let key = data.join("identity/device.key");
+        fs::create_dir(data.join("identity")).unwrap();
+        fs::write(&key, b"private").unwrap();
+        let source = data.join("probe.c");
+        fs::write(
+            &source,
+            r#"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static int reach(const char *host, int port) {
+  struct sockaddr_in to = {0};
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  to.sin_family = AF_INET;
+  to.sin_port = htons(port);
+  inet_pton(AF_INET, host, &to.sin_addr);
+  if (fd < 0) return errno;
+  fcntl(fd, F_SETFL, O_NONBLOCK);
+  int result = connect(fd, (struct sockaddr *)&to, sizeof to) ? errno : 0;
+  close(fd);
+  return result;
+}
+int main(int argc, char **argv) {
+  if (argc != 3 || getenv("ELASTOS_BOX_TEST_SECRET")) return 2;
+  if (open(argv[1], O_RDONLY) >= 0) return 3;
+  int local = reach("127.0.0.1", atoi(argv[2]));
+  if (local != 0 && local != EINPROGRESS) return 4;
+  int foreign = reach("192.0.2.1", 80);
+  if (foreign != EPERM && foreign != EACCES) return 5;
+  return 0;
+}
+"#,
+        )
+        .unwrap();
+        let program = data.join("home-cli");
+        assert!(Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&program)
+            .status()
+            .unwrap()
+            .success());
+        let checksum = format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(fs::read(&program).unwrap()))
+        );
+        let prepared =
+            crate::setup::verified_executable::VerifiedExecutable::prepare(&program, &checksum)
+                .unwrap();
+        let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = api.local_addr().unwrap().port().to_string();
+        // The same program outside the box reads the key, so the probe is real.
+        let open = Command::new(&program).arg(&key).arg(&port).status();
+        assert_eq!(open.unwrap().code(), Some(3));
+        let boxed = confined_home_cli_command(&data, &prepared)
+            .unwrap()
+            .arg(&key)
+            .arg(&port)
+            .status()
+            .unwrap();
+        assert_eq!(boxed.code(), Some(0));
     }
 
     #[cfg(unix)]

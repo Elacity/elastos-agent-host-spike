@@ -33,17 +33,22 @@ pub(crate) struct HelperConfinement {
 /// SystemServices directory this helper may write. Home creates it before
 /// the helper starts and leaves it owner-only.
 ///
-/// Linux Landlock cannot exclude a child of a granted directory. Localhost
-/// still grants `ElastOS`, so `ElastOS/SystemServices/Wallet` stays inside
-/// that grant on Linux. macOS adds a Seatbelt deny for that wallet directory
-/// after the `ElastOS` allow. The object helper does not grant `ElastOS`.
+/// Neither helper is granted `ElastOS` itself: Linux Landlock cannot exclude a
+/// child of a granted directory, and `ElastOS` holds the wallet and the
+/// sign-in records. See `LOCALHOST_SYSTEM_ROOTS`.
 const OBJECT_ROOTS: &[(&str, &str)] = &[
     ("Users", "Users"),
     ("UsersAI", "UsersAI"),
     ("LibraryIndex", "ElastOS/SystemServices/Library"),
 ];
 
-/// macOS localhost deny. Not a Landlock rule: Linux cannot exclude this child.
+/// What localhost serves of `ElastOS`, each directory by its own name. Home
+/// reads and writes the others itself, or their own helper does, so a
+/// directory that appears later is not granted either.
+const LOCALHOST_SYSTEM_ROOTS: &[(&str, &str)] = &[("ElastOS_Documents", "ElastOS/Documents")];
+
+/// macOS localhost deny. The wallet is outside every localhost root, and this
+/// line keeps it outside whatever a later root covers.
 /// Seatbelt rejects a `subpath` whose directory does not exist, so the macOS
 /// launch creates this directory before `sandbox-exec` when it is missing.
 const LOCALHOST_WALLET_DENY: &str =
@@ -57,14 +62,16 @@ const LOCALHOST_WALLET_RELATIVE: &str = "ElastOS/SystemServices/Wallet";
 const CHAIN_ROOTS: &[&str] = &["chain-provider"];
 
 /// Localhost serves a caller-chosen path under any file-backed root, so it
-/// needs all seven: AppCapsules, ElastOS, Local, MyWebSite, Public, Users,
-/// and UsersAI.
+/// needs AppCapsules, Local, MyWebSite, Public, Users and UsersAI, and of
+/// `ElastOS` only `LOCALHOST_SYSTEM_ROOTS`.
 /// `(seatbelt parameter, directory under the data directory)`.
 fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str)> {
     match provider {
         RuntimeProviderId::Localhost => elastos_common::localhost::FILE_BACKED_ROOTS
             .iter()
+            .filter(|name| **name != "ElastOS")
             .map(|name| (*name, *name))
+            .chain(LOCALHOST_SYSTEM_ROOTS.iter().copied())
             .collect(),
         RuntimeProviderId::Object => OBJECT_ROOTS.to_vec(),
         RuntimeProviderId::Chain => CHAIN_ROOTS.iter().map(|name| (*name, *name)).collect(),
@@ -122,7 +129,7 @@ fn metadata_literals(data_dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// `granted` is a path-beneath rule. `/` and any ancestor of `identity/` or
 /// `identity/device.key` reaches the device key.
-fn reaches_device_key(data_dir: &Path, granted: &Path) -> bool {
+pub(super) fn reaches_device_key(data_dir: &Path, granted: &Path) -> bool {
     if !granted.is_absolute() || granted == Path::new("/") {
         return true;
     }
@@ -296,11 +303,21 @@ pub(super) fn render_with_plan(
     // Chain's measured profile has no ancestor metadata. The data directory
     // stays out of the Seatbelt text, so identity/device.key stays unreadable.
     // A grant without storage has no file roots and no metadata literals.
-    let metadata = if chain || !storage {
+    let mut metadata = if chain || !storage {
         Vec::new()
     } else {
         metadata_literals(data_dir)?
     };
+    if matches!(provider, RuntimeProviderId::Localhost) && storage {
+        // The file helper stats `ElastOS` on the way to its own directory in it.
+        // That directory is not a root. A metadata literal lets the walk reject
+        // a symlink there. It does not grant the other children of `ElastOS`.
+        // Linux Landlock does not mediate stat, so its plan needs no such rule.
+        let elast = data_dir.join("ElastOS");
+        if !metadata.iter().any(|path| path == &elast) {
+            metadata.push(elast);
+        }
+    }
     let mut seatbelt = super::macos_profile::render_path_allow_profile(
         &names,
         metadata.len(),
@@ -317,10 +334,8 @@ pub(super) fn render_with_plan(
         seatbelt.push_str("(allow dynamic-code-generation)\n(deny system-socket)\n");
     }
     if storage && matches!(provider, RuntimeProviderId::Localhost) {
-        // After the ElastOS allow. Last-match Seatbelt denies the wallet
-        // directory. An exec-only grant has no file root, so it does not get
-        // this subpath. Linux Landlock cannot exclude that child; this line is
-        // macOS only and is not a Landlock rule.
+        // Last-match Seatbelt denies the wallet directory after every root. An
+        // exec-only grant has no file root, so it does not get this subpath.
         seatbelt.push_str(LOCALHOST_WALLET_DENY);
     }
     let plan = super::landlock_plan::build_path_allow_plan(
@@ -480,7 +495,15 @@ mod tests {
         let cases: &[(&str, &[&str])] = &[
             (
                 "localhost-provider",
-                elastos_common::localhost::FILE_BACKED_ROOTS,
+                &[
+                    "AppCapsules",
+                    "Local",
+                    "MyWebSite",
+                    "Public",
+                    "Users",
+                    "UsersAI",
+                    "ElastOS_Documents",
+                ],
             ),
             ("object-provider", &["Users", "UsersAI", "LibraryIndex"]),
             ("chain-provider", &["chain-provider"]),
@@ -601,13 +624,22 @@ mod tests {
                     Some(super::LOCALHOST_WALLET_PARAM)
                 );
                 subpaths.pop();
-                assert!(
-                    rendered
-                        .landlock
-                        .iter()
-                        .any(|rule| rule.1.ends_with("ElastOS")),
-                    "Linux still grants ElastOS; Landlock cannot exclude the wallet child"
-                );
+                // A rule on a directory covers all that is ever made below it.
+                for private in [
+                    "ElastOS/SystemServices/Wallet/wallet-key.hex",
+                    "ElastOS/System/Auth/recovery-archive.key",
+                    "ElastOS/made-later/file",
+                ] {
+                    let private = data_dir.join(private);
+                    assert!(
+                        !rendered
+                            .landlock
+                            .iter()
+                            .any(|rule| private.starts_with(&rule.1)),
+                        "localhost reaches {}",
+                        private.display()
+                    );
+                }
                 assert!(
                     !rendered
                         .landlock
@@ -674,6 +706,7 @@ mod tests {
             assert_eq!(roots.len(), expected.len(), "{component_key} root count");
             for (rule, name) in roots.iter().zip(expected.iter()) {
                 let relative = match *name {
+                    "ElastOS_Documents" => "ElastOS/Documents",
                     "LibraryIndex" => "ElastOS/SystemServices/Library",
                     other => other,
                 };
@@ -685,7 +718,12 @@ mod tests {
                     "allow list grew to the whole data directory: {:?}",
                     rule.1
                 );
-                if *name == "LibraryIndex" {
+                if name.starts_with("ElastOS_") {
+                    assert_eq!(
+                        rule.1.parent().and_then(|parent| parent.parent()),
+                        Some(data_dir)
+                    );
+                } else if *name == "LibraryIndex" {
                     assert_eq!(
                         rule.1
                             .parent()
@@ -829,7 +867,9 @@ mod tests {
         names
             .into_iter()
             .map(|name| {
-                let path = if name == "LibraryIndex" {
+                let path = if name == "ElastOS_Documents" {
+                    data.join("ElastOS/Documents")
+                } else if name == "LibraryIndex" {
                     data.join("ElastOS/SystemServices/Library")
                 } else if name == "ELASTOS_WALLET" {
                     wallet.to_path_buf()
@@ -868,7 +908,7 @@ mod tests {
     fn localhost_seatbelt_denies_the_wallet_directory() {
         let held = real_data_dir();
         let data = held.path();
-        let note_dir = data.join("ElastOS/System");
+        let note_dir = data.join("ElastOS/Documents");
         std::fs::create_dir_all(&note_dir).unwrap();
         let note = note_dir.join("note.txt");
         std::fs::write(&note, b"readable").unwrap();
@@ -877,7 +917,7 @@ mod tests {
         let secret = wallet.join("wallet-key.hex");
         std::fs::write(&secret, b"wallet-secret").unwrap();
         let data = std::fs::canonicalize(data).unwrap();
-        let note = data.join("ElastOS/System/note.txt");
+        let note = data.join("ElastOS/Documents/note.txt");
         let wallet = super::localhost_wallet_dir(&data);
         let secret = wallet.join("wallet-key.hex");
         let rendered = render("localhost-provider", &data, Path::new(EXE), 5).unwrap();
@@ -892,7 +932,7 @@ mod tests {
         let allowed = sandboxed_cat(&rendered, &defines, &note);
         assert!(
             allowed.status.success(),
-            "ElastOS/System/note.txt must stay readable: {} {}",
+            "ElastOS/Documents/note.txt must stay readable: {} {}",
             String::from_utf8_lossy(&allowed.stderr),
             String::from_utf8_lossy(&allowed.stdout)
         );
@@ -905,7 +945,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let held = real_data_dir();
         let data = std::fs::canonicalize(held.path()).unwrap();
-        let note_dir = data.join("ElastOS/System");
+        let note_dir = data.join("ElastOS/Documents");
         std::fs::create_dir_all(&note_dir).unwrap();
         let note = note_dir.join("note.txt");
         std::fs::write(&note, b"readable").unwrap();
@@ -928,7 +968,7 @@ mod tests {
         let allowed = sandboxed_cat(&rendered, &defines, &note);
         assert!(
             allowed.status.success(),
-            "ElastOS/System/note.txt must stay readable: {}",
+            "ElastOS/Documents/note.txt must stay readable: {}",
             String::from_utf8_lossy(&allowed.stderr)
         );
         let launcher = include_str!("os_entry.rs");
@@ -973,7 +1013,7 @@ mod tests {
         let data = parent.join("data");
         std::fs::create_dir_all(data.join("ElastOS")).unwrap();
         for relative in [
-            "ElastOS/kept.txt",
+            "ElastOS/Documents/kept.txt",
             "ElastOS/System/kept.txt",
             "Users/kept.txt",
             "chain-provider/kept.txt",
@@ -1006,7 +1046,7 @@ mod tests {
             let file = match key {
                 "chain-provider" => data.join("chain-provider/kept.txt"),
                 "object-provider" => data.join("Users/kept.txt"),
-                _ => data.join("ElastOS/kept.txt"),
+                _ => data.join("ElastOS/Documents/kept.txt"),
             };
             assert!(
                 rendered
@@ -1019,7 +1059,7 @@ mod tests {
             );
         }
         for relative in [
-            "ElastOS/kept.txt",
+            "ElastOS/Documents/kept.txt",
             "ElastOS/System/kept.txt",
             "Users/kept.txt",
             "chain-provider/kept.txt",

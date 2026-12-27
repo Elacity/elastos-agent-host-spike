@@ -857,12 +857,31 @@ impl CheckedExecutable {
             .map_err(|_| "provider executable verification worker failed".to_string())?
     }
 
-    /// Open the pinned file without following a link, and return it only when
-    /// the bytes read from it have the pinned digest.
-    fn open_verified(&self) -> Result<std::fs::File, String> {
+    /// The checked copies of the programs that this provider starts itself.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn companion_copies(
+        &self,
+        prepared: &PreparedExecutable,
+    ) -> Result<Vec<(&'static str, PathBuf)>, String> {
+        let Some(dir) = prepared._private_dir.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let dir = std::fs::canonicalize(dir.path()).map_err(|error| error.to_string())?;
+        let copy = |(name, _): &(&'static str, Self)| (*name, dir.join(name));
+        Ok(self.companions.iter().map(copy).collect())
+    }
+
+    pub(super) fn check_admission(&self) -> Result<(), String> {
         if let Some(reason) = &self.refusal {
             return Err(reason.clone());
         }
+        Ok(())
+    }
+
+    /// Open the pinned file without following a link, and return it only when
+    /// the bytes read from it have the pinned digest.
+    fn open_verified(&self) -> Result<std::fs::File, String> {
+        self.check_admission()?;
         let before = std::fs::symlink_metadata(&self.path)
             .map_err(|e| format!("provider executable cannot be inspected: {e}"))?;
         if before.file_type().is_symlink() {

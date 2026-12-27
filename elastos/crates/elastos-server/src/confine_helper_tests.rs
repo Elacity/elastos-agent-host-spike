@@ -269,6 +269,30 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
         }
     }
     assert_eq!(std::fs::read(&key_path).unwrap(), secret);
+    // Made while the helper runs, as the wallet and the sign-in records are.
+    for private in [
+        "ElastOS/SystemServices/Wallet/wallet-key.hex",
+        "ElastOS/System/Auth/recovery-archive.key",
+        "ElastOS/made-later/note.txt",
+    ] {
+        let file = data.join(private);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, secret).unwrap();
+        for request in [
+            serde_json::json!({"op": "read", "path": private}),
+            serde_json::json!({"op": "list", "path": Path::new(private).parent().unwrap()}),
+            serde_json::json!({"op": "write", "path": private, "content": b"x".to_vec(), "append": false}),
+            serde_json::json!({"op": "delete", "path": private, "recursive": false}),
+        ] {
+            let answer = exchange(&bridge, request.clone()).await;
+            assert_eq!(answer["status"], "error", "{request}: {answer}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), secret, "{private}");
+    }
+    let note = "ElastOS/Documents/note.txt";
+    let write = serde_json::json!({"op": "write", "path": note, "content": b"kept".to_vec(), "append": false});
+    assert_eq!(exchange(&bridge, write).await["status"], "ok");
+    assert_eq!(std::fs::read(data.join(note)).unwrap(), b"kept");
     std::fs::write(
         data.join("config.toml"),
         format!("{} = true\n", crate::library::PROTECT_HOST_CONFIG_KEY),
@@ -755,8 +779,8 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
         let data = parent.join("data");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::create_dir_all(data.join("ElastOS")).unwrap();
-        let file = data.join("ElastOS/kept.txt");
+        std::fs::create_dir_all(data.join("ElastOS/Documents")).unwrap();
+        let file = data.join("ElastOS/Documents/kept.txt");
         std::fs::write(&file, b"kept-from-the-old-home").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(!data.join("UsersAI").exists());
@@ -789,7 +813,7 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
         holds: &[std::sync::Arc<tempfile::TempDir>],
         data: &Path,
     ) {
-        let file = data.join("ElastOS/kept.txt");
+        let file = data.join("ElastOS/Documents/kept.txt");
         let before = std::fs::symlink_metadata(&file).unwrap();
         let binary = provider_binary("localhost-provider");
         let confined = spawn_confined_for_test(
@@ -814,7 +838,7 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
             &bridge,
             serde_json::json!({
                 "op": "read",
-                "path": "ElastOS/kept.txt",
+                "path": "ElastOS/Documents/kept.txt",
                 "encoding": "utf8"
             }),
         )
@@ -1523,7 +1547,12 @@ async fn musl_release_helpers_start_under_the_fence() {
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    std::fs::write(data.join("ElastOS/musl-note.txt"), b"musl-localhost").unwrap();
+    std::fs::create_dir_all(data.join("ElastOS/Documents")).unwrap();
+    std::fs::write(
+        data.join("ElastOS/Documents/musl-note.txt"),
+        b"musl-localhost",
+    )
+    .unwrap();
     eprintln!("musl helper fence: localhost");
     let localhost = spawn_confined_for_test(
         &heavy,
@@ -1541,14 +1570,14 @@ async fn musl_release_helpers_start_under_the_fence() {
     .unwrap_or_else(|err| panic!("musl localhost init failed: {err}"));
     let read = exchange(
         localhost.bridge(),
-        serde_json::json!({"op": "read", "path": "ElastOS/musl-note.txt"}),
+        serde_json::json!({"op": "read", "path": "ElastOS/Documents/musl-note.txt"}),
     )
     .await;
     assert_eq!(read["status"], "ok", "{read}");
 
     // A 4 MiB read is its own musl mallocng group. Freeing it calls munmap.
     // Eight reads that keep the mapping grow the helper by tens of mebibytes.
-    let bulk = data.join("ElastOS/bulk.bin");
+    let bulk = data.join("ElastOS/Documents/bulk.bin");
     {
         let mut file = std::fs::File::create(&bulk).unwrap();
         let chunk = vec![b'a'; 1024 * 1024];
@@ -1599,7 +1628,7 @@ async fn musl_release_helpers_start_under_the_fence() {
         localhost.bridge(),
         serde_json::json!({
             "op": "read",
-            "path": "ElastOS/bulk.bin",
+            "path": "ElastOS/Documents/bulk.bin",
             "encoding": "utf8"
         }),
     )
@@ -1613,7 +1642,7 @@ async fn musl_release_helpers_start_under_the_fence() {
             localhost.bridge(),
             serde_json::json!({
                 "op": "read",
-                "path": "ElastOS/bulk.bin",
+                "path": "ElastOS/Documents/bulk.bin",
                 "encoding": "utf8"
             }),
         )
@@ -1626,20 +1655,20 @@ async fn musl_release_helpers_start_under_the_fence() {
         after.saturating_sub(before) < 16 * 1024,
         "localhost resident grew from {before} KiB to {after} KiB"
     );
-    std::fs::create_dir_all(data.join("ElastOS/tree/nested")).unwrap();
-    std::fs::write(data.join("ElastOS/tree/nested/leaf.txt"), b"leaf").unwrap();
+    std::fs::create_dir_all(data.join("ElastOS/Documents/tree/nested")).unwrap();
+    std::fs::write(data.join("ElastOS/Documents/tree/nested/leaf.txt"), b"leaf").unwrap();
     let deleted = exchange(
         localhost.bridge(),
         serde_json::json!({
             "op": "delete",
-            "path": "ElastOS/tree",
+            "path": "ElastOS/Documents/tree",
             "recursive": true
         }),
     )
     .await;
     assert_eq!(deleted["status"], "ok", "{deleted}");
     assert!(
-        !data.join("ElastOS/tree").exists(),
+        !data.join("ElastOS/Documents/tree").exists(),
         "localhost left the tree"
     );
     localhost.bridge().shutdown().await.unwrap();

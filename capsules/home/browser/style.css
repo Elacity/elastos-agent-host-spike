@@ -1,21 +1,17 @@
 :root {
   color-scheme: dark;
   --bg: #050608;
-  --panel: rgba(22, 24, 29, 0.78);
   --panel-strong: rgba(22, 24, 29, 0.92);
   --panel-soft: rgba(255, 255, 255, 0.06);
   --line: rgba(255, 255, 255, 0.12);
   --line-strong: rgba(255, 255, 255, 0.2);
   --text: #f5f7fa;
   --muted: rgba(245, 247, 250, 0.7);
-  --soft: rgba(245, 247, 250, 0.48);
   --brand: #f6921a;
   --brand-strong: #ffb457;
   --brand-focus: rgba(246, 146, 26, 0.55);
   --brand-border: rgba(246, 146, 26, 0.72);
   --brand-ring: rgba(246, 146, 26, 0.24);
-  --brand-glow: rgba(246, 146, 26, 0.26);
-  --brand-line: rgba(246, 146, 26, 0.45);
   --shadow: 0 24px 80px rgba(0, 0, 0, 0.35);
   --shadow-soft: 0 12px 28px rgba(0, 0, 0, 0.22);
   /* Home's own landscape. The colours stand in until the picture is there. */

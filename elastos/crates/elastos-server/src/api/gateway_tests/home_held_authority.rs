@@ -1528,7 +1528,7 @@ fn rows() -> Vec<HeldRow> {
         "spawn_custody_provider",
         "require_isolated_provider",
         1,
-        mark("dkm", "custody spawn", "custody provider", "The custody provider is spawned through the generic bridge"),
+        mark("dkm", "custody spawn", "custody provider", "The custody provider starts under its pool-root fence"),
     ),
     row(
         "elastos-server/src/protected_content_runtime/custody.rs",
@@ -2622,9 +2622,13 @@ fn localhost_object_and_chain_start_on_the_path_allow_list() {
     let windows = helpers
         .iter()
         .copied()
-        .find(|body| body.contains("ProviderBridge::spawn("))
+        .find(|body| body.contains("ProviderBridge::spawn_stdio("))
         .expect("windows helper");
     assert!(!windows.contains("spawn_path_allow"));
+    assert!(
+        !raw.contains(&["ProviderBridge::", "spawn("].concat()),
+        "every provider start carries a plan"
+    );
     let setup = function_raw_bodies(raw, "setup_server_infrastructure_impl");
     assert_eq!(setup.len(), 1);
     let plane = function_raw_bodies(raw, "register_chain_provider_plane");
@@ -2644,7 +2648,12 @@ fn localhost_object_and_chain_start_on_the_path_allow_list() {
         !plane[0].contains("ProviderBridge::spawn("),
         "the chain plane has an unconfined spawn"
     );
-    assert!(setup[0].contains("ProviderBridge::spawn("));
+    assert!(setup[0].contains("ProviderBridge::spawn_content_block_graph("));
+    assert!(setup[0].contains("ProviderBridge::spawn_media("));
+    assert!(
+        !setup[0].contains("ProviderBridge::spawn("),
+        "setup starts each provider with its plan"
+    );
     let spawn = "ProviderBridge::spawn(";
     let mut from = 0;
     while let Some(at) = raw[from..].find(spawn) {

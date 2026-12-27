@@ -115,6 +115,26 @@ test("the update guide says what to do when a slow line sends Home back to 2.0.2
   assert.match(slow, /in a terminal, which has no such limit: run `elastos update`, then `elastos home --browser`/);
 });
 
+test("who saves a kit or a copy for 3.0 reads what the kit leaves out and what the copy opens", () => {
+  // System shows the bullets of the changelog before the update, and nothing else.
+  const NOTES = "elastos/CHANGELOG.md", INSTALL = "docs/INSTALL.md";
+  assert.match(read(`${server}library.rs`), /A Recovery Kit does not contain your files\./);
+  for (const text of [
+    entry(NOTES, "Nobody can reset a forgotten passphrase."),
+    entry(RELEASE, "**Back up your files.**"),
+    entry(UPGRADE, "**Save a Recovery Kit.**"),
+  ]) {
+    assert.match(text, /(?:does not contain your documents and photos|documents and photos are not in it), so back them up separately[.:]/);
+  }
+  for (const text of [
+    entry(NOTES, "Before you update: you cannot go back to 2.0.2"),
+    entry(INSTALL, "The copy holds your keys, wallets and files"),
+    entry(UPGRADE, "**Make a copy.**"),
+  ]) {
+    assert.match(text, /\bThe copy (?:opens|holds) .*without a passphrase\b.*(?:[Kk]eep it private|Protect it)/);
+  }
+});
+
 test("the old app saves its files again, and nobody is told to move them by hand", () => {
   // The label on a protected file names its place. A moved one stays closed.
   assert.match(line(read(`${server}auth.rs`)), /is labelled for \{label_path\}, so Home will not open it here/);

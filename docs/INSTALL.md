@@ -14,8 +14,8 @@ account. On macOS, and on Linux x86_64 and aarch64, Runtime starts the
 localhost, object, chain, DID, wallet and model providers and the local AI
 engine inside an operating-system box. Each box holds only the rights compiled
 into the signed Runtime. The other native providers, such as IPFS and WebSpace,
-still have the Runtime user's rights. The trusted shell helper
-also runs as a native host process. Terminal in the browser is a
+start in such a box too, or not at all. The Browser's virtual machine has a box
+that hides Home's private folders and does not list every right. Terminal in the browser is a
 sealed app without rights of its own; no page starts a program on this computer.
 
 The [data, keys and backups](#data-keys-and-backups) section explains current
@@ -356,7 +356,7 @@ the download, System shows progress and keeps the signed release notes visible
 under "What's new", above the update button. The Version row shows the installed
 version.
 
-**Local app files.** Home answers HTTP first; the file check runs in the background ("checking local app files"). The first start moves files under AppCapsules, ElastOS, Local, Users, and UsersAI onto a file key. The move is one way. This release opens them. An older release cannot open them afterwards. Copy the data folder before you upgrade if you want to run the older release again. While files still need moving and an update can roll back, nothing moves and local apps stay off with "Local apps come back on when the update finishes." When the update finishes, the next check moves the files and turns local apps on, with no restart. A Home whose files already moved is never held by an update. Until the move is done, Home is up and local apps are off with a sentence that says the files are moving. A crash in the middle of that move is finished by the next start. An old file that is cut off or damaged turns local apps off, and the sentence names it and says to move it aside, then restart. Home stops when identity/device.key beside credentials.json cannot be read, with that plain sentence.
+**Local app files.** Home answers HTTP first; the file check runs in the background ("checking local app files"). The first start moves files under AppCapsules, ElastOS, Local, Users, and UsersAI onto a file key. The move is one way. This release opens them. An older release cannot open them afterwards. Copy the data folder before you upgrade if you want to run the older release again. Files that an app you wrote or fetched yourself saved in `ElastOS` outside `Documents` stay on disk and encrypted, and v3.0 opens them for no program: before you upgrade, let that app copy them to another folder it may use. While files still need moving and an update can roll back, nothing moves and local apps stay off with "Local apps come back on when the update finishes." When the update finishes, the next check moves the files and turns local apps on, with no restart. A Home whose files already moved is never held by an update. Until the move is done, Home is up and local apps are off with a sentence that says the files are moving. A crash in the middle of that move is finished by the next start. An old file that is cut off or damaged turns local apps off, and the sentence names it and says to move it aside, then restart. Home stops when identity/device.key beside credentials.json cannot be read, with that plain sentence.
 
 **Approve and restart.** You approve the update with your passkey for that
 exact release. The Runtime always downloads the new Runtime binary and
@@ -426,7 +426,8 @@ may want to run your present release again:
    says where they are.
 4. Start Home and update.
 
-The copy holds your keys, wallets and files. Protect it as you protect Home.
+The copy holds your keys, wallets and files, and opens them without a passphrase,
+also after you set one in 3.0. Protect it as you protect Home.
 
 To run the earlier release again, stop Home, move the present data directory and
 binary aside, and put both copies back in the same places. That Home is as it was
@@ -435,6 +436,25 @@ you moved aside, so keep that one. Never run both at the same time.
 
 If 3.0 works badly for you, you can also leave your data in place and wait for
 the next 3.0 release. It installs as a normal update.
+
+### A Home that ran 2.1
+
+2.1 is a test version made beside 3.0. It saves some things in files that 3.0 cannot
+read yet: payments, what you publish in Creator, what Custody keeps for others,
+and a No to the public list of channels. The update, the installer and every start
+of 3.0 look for these files before they change anything. If your Home has any, 3.0
+stops and names them. Every file stays as it is, and 2.1 goes on running.
+
+- **What you see.** System of 2.1 only says that the update could not be completed
+  and that your current version is unchanged. To see why, run
+  `elastos update` in a terminal.
+- **What to do.** Keep using 2.1. Update when the notes of a later version say that it
+  reads the files of 2.1.
+- **Recovery Kits of 2.1** can also hold the keys of what you published in Creator.
+  3.0 restores the rest of such a kit and says that these keys did not come back. Keep
+  the kit, and import it again when a later version can use them.
+
+A Home that never ran 2.1 has none of these files.
 
 ### Undo an update
 
@@ -743,7 +763,9 @@ With a Recovery Kit and a saved copy of the `Users` folder, keep this order:
    cp -Rpn "$HOME/saved/Users/." "$HOME/Library/Application Support/elastos/Users/"
    ```
 
-   On Linux, the last part is `"$HOME/.local/share/elastos/Users/"`.
+   On Linux, the last part is `"$HOME/.local/share/elastos/Users/"`. There, also
+   save and copy back the folder `browser-profiles` beside it: it holds your
+   sign-ins to websites in Browser.
 4. Start Home.
 
 Use hosted accounts only for public demos. Keep wallets, private data and

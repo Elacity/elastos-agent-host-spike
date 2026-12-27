@@ -2743,35 +2743,18 @@ async fn settle_ended_launch(
 /// Ends the TURN process that was started with exactly this launch's
 /// configuration file. True only when the process list shows none.
 async fn end_left_turn(config: &Path, deadline: Instant) -> bool {
-    let argument = format!(" -c {}", config.display());
     loop {
-        let mut list = process::Command::new("/bin/ps");
-        list.args(["-axww", "-o", "pid=,pgid=,command="]);
-        let Ok(output) = system_tool_answer(&mut list, deadline) else {
+        let Some(left) = processes_with_config(config, deadline) else {
             return false;
         };
-        if !output.status.success() {
-            return false;
-        }
-        let mut found = false;
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let mut fields = line.split_whitespace();
-            let pid = fields.next().and_then(|value| value.parse::<i32>().ok());
-            let group = fields.next().and_then(|value| value.parse::<i32>().ok());
-            let (Some(pid), Some(group)) = (pid, group) else {
-                continue;
-            };
-            if !line.trim_end().ends_with(&argument) || pid <= 1 {
-                continue;
-            }
-            found = true;
-            if group == pid {
-                signal_owned_turn_process_group(pid, libc::SIGKILL);
+        for pid in &left {
+            if unsafe { libc::getpgid(*pid) } == *pid {
+                signal_owned_turn_process_group(*pid, libc::SIGKILL);
             } else {
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+                unsafe { libc::kill(*pid, libc::SIGKILL) };
             }
         }
-        if !found {
+        if left.is_empty() {
             return true;
         }
         if Instant::now() >= deadline {
@@ -2779,6 +2762,101 @@ async fn end_left_turn(config: &Path, deadline: Instant) -> bool {
         }
         tokio::time::sleep(TURN_PORT_ABSENCE_POLL).await;
     }
+}
+
+/// The processes whose command ends with `-c` and this file. `None` when that
+/// cannot be told.
+#[cfg(not(target_os = "macos"))]
+fn processes_with_config(config: &Path, deadline: Instant) -> Option<Vec<i32>> {
+    let argument = format!(" -c {}", config.display());
+    let mut list = process::Command::new("/bin/ps");
+    list.args(["-axww", "-o", "pid=,command="]);
+    let output = system_tool_answer(&mut list, deadline).ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let pid = |line: &str| line.split_whitespace().next()?.parse::<i32>().ok();
+    let ours = |line: &&str| line.trim_end().ends_with(&argument);
+    let found = text.lines().filter(ours).filter_map(pid);
+    output
+        .status
+        .success()
+        .then(|| found.filter(|pid| *pid > 1).collect())
+}
+
+/// This program runs in a box, and in a box macOS starts no `ps`, so the system
+/// is asked itself, about the processes of this user.
+#[cfg(target_os = "macos")]
+fn processes_with_config(config: &Path, _deadline: Instant) -> Option<Vec<i32>> {
+    use std::os::unix::ffi::OsStrExt;
+    // PROC_UID_ONLY from the SDK's sys/proc_info.h; libc exports the API.
+    const PROC_UID_ONLY: u32 = 4;
+    let last: [&[u8]; 2] = [b"-c", config.as_os_str().as_bytes()];
+    // SAFETY: a buffer of `size` bytes, or none when only the size is asked for.
+    let list = |pids: *mut libc::pid_t, size: usize| unsafe {
+        let user = libc::geteuid();
+        libc::proc_listpids(PROC_UID_ONLY, user, pids.cast(), size as libc::c_int).max(0) as usize
+    };
+    // Room for processes that start between the two questions.
+    let mut pids = vec![0; list(std::ptr::null_mut(), 0) / size_of::<libc::pid_t>() + 1024];
+    let size = std::mem::size_of_val(pids.as_slice());
+    let count = list(pids.as_mut_ptr(), size) / size_of::<libc::pid_t>();
+    if count == 0 || count == pids.len() {
+        return None;
+    }
+    let mut text = vec![0; 1 << 20]; // the longest command that macOS starts
+    let mut found = Vec::new();
+    for pid in pids[..count].iter().copied().filter(|pid| *pid > 1) {
+        let mut tries = 0;
+        let length = loop {
+            if let Some(length) = command_text(pid, &mut text) {
+                break length;
+            }
+            if elastos_common::process_identity::is_ending(pid as u32) {
+                break 0;
+            }
+            tries += 1;
+            if tries == 5 {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10)); // it is just starting a program
+        };
+        if command_words(&text[..length]).ends_with(&last) {
+            found.push(pid);
+        }
+    }
+    Some(found)
+}
+
+/// What macOS keeps of a running command: the number of its words, its file,
+/// and the words. The length of that, or `None` when it cannot be read.
+#[cfg(target_os = "macos")]
+fn command_text(pid: i32, text: &mut [u8]) -> Option<usize> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut length = text.len();
+    // SAFETY: `name` holds three numbers and `text` is writable for `length` bytes.
+    let answer = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            name.len() as u32,
+            text.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (answer == 0).then_some(length)
+}
+
+#[cfg(target_os = "macos")]
+fn command_words(text: &[u8]) -> Vec<&[u8]> {
+    let Some((count, rest)) = text.split_first_chunk::<4>() else {
+        return Vec::new();
+    };
+    let file = rest.iter().position(|byte| *byte == 0);
+    let rest = &rest[file.unwrap_or(rest.len())..];
+    let padding = rest.iter().position(|byte| *byte != 0);
+    let rest = &rest[padding.unwrap_or(rest.len())..];
+    let count = i32::from_ne_bytes(*count).max(0) as usize;
+    rest.split(|byte| *byte == 0).take(count).collect()
 }
 
 /// What a system tool answers. When it does not end in time, says too much or
@@ -5584,19 +5662,26 @@ impl DuplexStream {
 
     fn set_read_timeout(&self, timeout: Duration) -> Result<(), String> {
         match self {
-            Self::Unix(stream) => stream
-                .set_read_timeout(Some(timeout))
-                .map_err(|err| err.to_string()),
+            Self::Unix(stream) => unless_peer_closed(stream.set_read_timeout(Some(timeout))),
             Self::File(file) => set_file_read_timeout(file, timeout),
         }
     }
     fn set_write_timeout(&self, timeout: Duration) -> Result<(), String> {
         match self {
-            Self::Unix(stream) => stream
-                .set_write_timeout(Some(timeout))
-                .map_err(|error| error.to_string()),
+            Self::Unix(stream) => unless_peer_closed(stream.set_write_timeout(Some(timeout))),
             Self::File(file) => set_file_write_timeout(file, timeout),
         }
+    }
+}
+
+/// A Mac takes no time limit for a socket whose other end has closed. Nothing waits
+/// there any more, and what was sent before the end can still be read.
+fn unless_peer_closed(limit: std::io::Result<()>) -> Result<(), String> {
+    match limit {
+        Err(error) if cfg!(target_os = "macos") && error.kind() == ErrorKind::InvalidInput => {
+            Ok(())
+        }
+        limit => limit.map_err(|error| error.to_string()),
     }
 }
 
@@ -5639,7 +5724,7 @@ fn set_file_socket_timeout(
         )
     };
     if result < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return unless_peer_closed(Err(std::io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -5941,6 +6026,21 @@ fn parse_delivered_shutdown_signal(buf: [u8; 12]) -> ShutdownWaitReason {
     }
 }
 
+/// The box starts no `ps`, so macOS is asked itself.
+#[cfg(target_os = "macos")]
+fn shutdown_signal_sender_comm(sender_pid: u32) -> String {
+    let mut name = [0u8; 256];
+    // SAFETY: `name` is writable and exactly as long as stated.
+    let length = unsafe {
+        libc::proc_name(sender_pid as i32, name.as_mut_ptr().cast(), name.len() as u32)
+    };
+    match length {
+        1.. if sender_pid != 0 => String::from_utf8_lossy(&name[..length as usize]).into_owned(),
+        _ => "unknown".to_string(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn shutdown_signal_sender_comm(sender_pid: u32) -> String {
     if sender_pid == 0 {
         return "unknown".to_string();
@@ -7634,6 +7734,14 @@ mod tests {
             })
         };
         let mut turn = turn.spawn_gated().unwrap();
+        // Another program of this person never asks about its ended child.
+        let mut careless = Command::new("/usr/bin/perl");
+        let script = "$| = 1; my $child = fork // die; exit if !$child; print $child; sleep 60";
+        careless.args(["-e", script]).stdout(Stdio::piped());
+        let mut careless = careless.spawn_gated().unwrap();
+        let mut said = [0; 16];
+        let length = careless.stdout.as_mut().unwrap().read(&mut said).unwrap();
+        let unasked: u32 = std::str::from_utf8(&said[..length]).unwrap().parse().unwrap();
         let writer = LifetimeFileLock::acquire_disk_sidecar(&disk, "a writer").unwrap();
 
         let settle = |budget| {
@@ -7665,6 +7773,31 @@ mod tests {
         assert!(!session.exists() && !socket.exists());
         assert_eq!(fs::read(&disk).unwrap(), b"kept profile");
         assert_eq!(ended["binding_hash"], transport.authority["binding_hash"]);
+        use elastos_common::process_identity::{has_ended, process_is_absent};
+        assert!(has_ended(unasked) && !process_is_absent(unasked));
+        careless.kill().unwrap();
+        careless.wait().unwrap();
+    }
+
+    /// Home starts this program in the machine's box, so the proofs of a settled
+    /// launch have to be found from in there too.
+    #[test]
+    fn an_ended_launch_is_settled_in_the_machines_box_too() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let plan = elastos_runtime::provider::FencePlan::vm_host(home.path(), vec![], vec![]);
+        let mut command = plan
+            .unwrap()
+            .command(&std::env::current_exe().unwrap())
+            .unwrap();
+        let (_, here) = module_path!().split_once("::").unwrap();
+        let test = format!("{here}::an_ended_launch_is_settled_only_after_its_last_writer");
+        command.args(["--exact", &test, "--nocapture"]);
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        let output = command.stderr(Stdio::piped()).spawn_gated();
+        let output = output.unwrap().wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("1 passed"), "{said}");
     }
 
     /// Asks a stand-in for a system tool about a file that does not exist, and
@@ -8323,10 +8456,33 @@ mod tests {
 
     #[test]
     fn principal_profile_disk_rejects_a_second_vm_owner() {
+        // Once more in the machine's box, with the disk where Home puts it.
+        const IN_THE_BOX: &str = "ELASTOS_TEST_HOME_OF_THE_BOX";
+        let boxed = std::env::var_os(IN_THE_BOX);
+        if boxed.is_none() {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            fs::create_dir(home.path().join("Users")).unwrap();
+            let plan = elastos_runtime::provider::FencePlan::vm_host(home.path(), vec![], vec![]);
+            let program = std::env::current_exe().unwrap();
+            let mut command = plan.unwrap().command(&program).unwrap();
+            fs::create_dir_all(
+                elastos_runtime::provider::browser_disks(home.path()).join("0123456789ab"),
+            )
+            .unwrap();
+            let (_, here) = module_path!().split_once("::").unwrap();
+            let test = format!("{here}::principal_profile_disk_rejects_a_second_vm_owner");
+            command.args(["--exact", &test, "--nocapture"]);
+            let output = command.env(IN_THE_BOX, home.path()).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(said.contains("1 passed"), "{said}");
+        }
         let tmp = tempfile::tempdir().unwrap();
-        let disk_path = tmp
-            .path()
-            .join("Users/0123456789ab/BrowserProfiles/default/profile.ext4");
+        let people = match &boxed {
+            Some(home) => elastos_runtime::provider::browser_disks(Path::new(home)),
+            None => tmp.path().join("Users"),
+        };
+        let disk_path = people.join("0123456789ab/BrowserProfiles/default/profile.ext4");
         let request = json!({
             "profile": {
                 "schema": "elastos.browser.profile/v1",
@@ -8712,14 +8868,16 @@ mod tests {
             .read_exact(&mut response)
             .expect("VZ egress bridge should forward pong within 60s after Runtime EOF");
         assert_eq!(&response, b"pong");
-        guest_client
-            .set_read_timeout(Some(
+        // The bridge may have closed this end already. Then the read below ends at once.
+        unless_peer_closed(
+            guest_client.set_read_timeout(Some(
                 close_deadline
                     .checked_duration_since(Instant::now())
                     .filter(|remaining| !remaining.is_zero())
                     .expect("VZ egress bridge exhausted its 60s close bound while forwarding pong"),
-            ))
-            .unwrap();
+            )),
+        )
+        .unwrap();
         let mut eof = [0_u8; 1];
         assert_eq!(
             guest_client
@@ -8738,6 +8896,32 @@ mod tests {
         let (guest_to_runtime, runtime_to_guest) = bridge.join().unwrap().unwrap();
         assert_eq!(guest_to_runtime, 0);
         assert_eq!(runtime_to_guest, 4);
+    }
+
+    /// Whoever sends and closes before the bridge begins is still heard.
+    #[test]
+    fn bridge_forwards_what_a_closed_peer_had_sent() {
+        for as_file in [false, true] {
+            let (mut guest_client, guest_bridge) = UnixStream::pair().unwrap();
+            let (runtime_bridge, mut runtime_client) = UnixStream::pair().unwrap();
+            runtime_client.write_all(b"pong").unwrap();
+            drop(runtime_client);
+            let runtime_bridge = if as_file {
+                DuplexStream::File(File::from(OwnedFd::from(runtime_bridge)))
+            } else {
+                DuplexStream::Unix(runtime_bridge)
+            };
+            let copied = forward_pair(
+                DuplexStream::Unix(guest_bridge),
+                runtime_bridge,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            );
+            assert_eq!(copied, Ok((0, 4)));
+            let mut response = Vec::new();
+            guest_client.read_to_end(&mut response).unwrap();
+            assert_eq!(response, b"pong");
+        }
     }
 
     #[test]

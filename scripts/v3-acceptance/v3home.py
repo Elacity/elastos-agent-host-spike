@@ -43,6 +43,40 @@ PERSON = os.environ.get("V3_START", "gateway") == "home"
 PERSON_PORT = 8090  # fixed by the program for this start
 PASSPHRASE = "the passphrase of a test Home"
 HOMES = []  # every Home of this test
+# A stand-in for kubo, compiled, because the box of ipfs-provider starts no script. It writes each call into its storage
+# folder, the one place where that box lets it write.
+KUBO = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(int count, char **words) {
+  const char *folder = getenv("IPFS_PATH");
+  char path[4096];
+  if (!folder || count < 2) return 2;
+  mkdir(folder, 0700);
+  snprintf(path, sizeof path, "%s/kubo-ran", folder);
+  FILE *notes = fopen(path, "a");
+  if (!notes) return 3;
+  fprintf(notes, LABEL " kubo");
+  for (int n = 1; n < count; n++) fprintf(notes, " %s", words[n]);
+  fprintf(notes, "\n");
+  fclose(notes);
+  if (!strcmp(words[1], "init")) {
+    snprintf(path, sizeof path, "%s/config", folder);
+    FILE *config = fopen(path, "w");
+    return config && fputs("{}\n", config) >= 0 && !fclose(config) ? 0 : 3;
+  }
+  if (strcmp(words[1], "daemon")) return 0;
+  if (*SAYS) {
+    fprintf(stderr, "%s\n", SAYS);
+    return 1;
+  }
+  sleep(86400);
+  return 0;
+}
+"""
 CURRENT = ["-"]  # the check that runs now
 
 
@@ -65,6 +99,14 @@ def let_macos_check(program):
     if sys.platform == "darwin":
         with open(program, "rb") as file, contextlib.suppress(OSError):  # it is checked, not loaded
             mmap.mmap(file.fileno(), 1, mmap.MAP_PRIVATE, mmap.PROT_READ | mmap.PROT_EXEC).close()
+
+
+def stand_in_kubo(program, label="stand-in", says=""):
+    """Put that stand-in there. As a daemon it only runs, or says these words and ends."""
+    subprocess.run(["cc", "-x", "c", "-o", str(program), f'-DLABEL="{label}"', f'-DSAYS="{says}"', "-"], input=KUBO,
+                   text=True, check=True)
+    program.chmod(0o755)
+    let_macos_check(program)
 
 
 def sha(path):
@@ -274,7 +316,7 @@ class Home:
         self.jar = http.cookiejar.CookieJar()
         self.missing, self.approved, self.trusted, self.opened = [], [], set(), set()
         self.log, self.way, self.opener, self.told = folder / "home.log", None, None, set()
-        self.kubo = "exec sleep 86400"  # what the stand-in for kubo does when it should serve; see complete()
+        self.kubo = ""  # what the stand-in for kubo says and ends with when it should serve; see complete()
         self.faults = []  # what went wrong when this Home stopped: (state, words)
         HOMES.append(self)
 
@@ -320,17 +362,14 @@ class Home:
 
     def complete(self):
         """A person's start refuses a release in which a part is missing. These tests build no kubo, so
-        ipfs-provider gets a stand-in that starts and does nothing, unless the test sets `kubo` before. The model
-        catalogue would have to be fetched, so it is left out."""
+        ipfs-provider gets a stand-in that starts and does nothing, or ends at once when the test sets `kubo` before.
+        The model catalogue would have to be fetched, so it is left out."""
         place = self.data / "components.json"
         manifest = json.loads(place.read_text())
         manifest.pop("model_catalog", None)
         if "ipfs-provider" in manifest["external"] and "kubo" not in manifest["external"]:
             program, folder = self.data / "bin/kubo", self.data / "capsules/kubo"
-            program.write_text('#!/bin/sh\ncase "$1" in\n'
-                               'init) mkdir -p "$IPFS_PATH" && echo "{}" > "$IPFS_PATH/config" ;;\n'
-                               f'daemon) {self.kubo} ;;\nesac\n')
-            program.chmod(0o755)
+            stand_in_kubo(program, says=self.kubo)
             folder.mkdir(parents=True)
             shutil.copy(program, folder / "ipfs")
             (folder / "capsule.json").write_text(json.dumps({

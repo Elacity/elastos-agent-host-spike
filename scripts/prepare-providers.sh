@@ -64,3 +64,10 @@ for name in did-provider wallet-provider ipfs-provider media-provider browser-en
       --bin "$name" \
       --target-dir "$helpers"
 done
+# Home's local exit, in the box that Home starts it in (server_infra.rs).
+CARGO_TARGET_DIR="$helpers" \
+  CARGO_BUILD_BUILD_DIR="$helpers/build" \
+  cargo build --locked \
+    --manifest-path elastos/tools/browser-local-exit/Cargo.toml \
+    --bin browser-local-exit \
+    --target-dir "$helpers"

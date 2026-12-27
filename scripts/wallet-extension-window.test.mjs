@@ -513,6 +513,40 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
   }finally{await browser.close();}
 });
 
+// The person answers in the wallet long after the window's own reads. Then the only read is the one that follows Home's answer, and an
+// event of the wallet that comes before its answer must not leave the window with what it knew before the link.
+for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) test(`${engine} ${kind}: a wallet event during the read after a link does not hide the connected wallet`, { timeout: 50000, skip: engineSkip(engine) }, async () => {
+  const browser = await playwright[engine].launch({ headless: true });
+  try {
+    for (const [name, value] of [['accountsChanged', [kind === 'metamask' ? A : U]], [kind === 'metamask' ? 'chainChanged' : 'networkChanged', kind === 'metamask' ? '0x1' : 'livenet']]) {
+      const f = await fixture(browser, kind);
+      try {
+        await f.state('ready');
+        const before = await f.frame.evaluate(() => __windowReadsFinished);
+        await f.top.evaluate(() => { testState.mode = 'pending'; });
+        await f.action('connect').click(); await f.state('extension-wait');
+        await f.top.waitForFunction(() => testState.pending.length > 0);
+        // The press gives the window the focus, and the focus starts a read of its own.
+        await f.frame.waitForFunction(count => __windowReadsFinished > count, before);
+        const asked = Promise.withResolvers(), answer = Promise.withResolvers();
+        await f.context.route('**/wallet/accounts', async route => {
+          if (route.request().method() === 'GET') { asked.resolve(); await answer.promise; }
+          return route.fallback();
+        });
+        try {
+          await f.top.evaluate(() => { testState.mode = 'approve'; const wallet = testState.pending.shift(); wallet.resolve(wallet.result); });
+          await asked.promise;
+          assert.equal(await f.top.evaluate(() => testState.receipts.length), 1, 'Home has linked the wallet before the window reads');
+          await peerEvent(f, name, value);
+        } finally { answer.resolve(); }
+        await f.state('linked');
+        assert.equal(await f.action('connect').count(), 0, `${name}: a connected wallet is not asked to connect`);
+        assert.deepEqual(f.errors, []);
+      } finally { await f.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
 for (const engine of ['chromium','webkit']) for (const kind of ['metamask','unisat']) test(`${engine} ${kind}: local picker, stopped link, missing launch and no Home wallet`, {timeout:40000,skip:engineSkip(engine)}, async()=>{
   const browser=await playwright[engine].launch({headless:true});
   try{

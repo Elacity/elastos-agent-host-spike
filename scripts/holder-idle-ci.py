@@ -234,7 +234,7 @@ def main():
         assert "Runtime host role Gateway; idle stop disabled" in processes.text("always-on-holder", "stderr")
         holder_identity, consumer_identity = identity(holder.pid), identity(consumer.pid)
         native_identity = provider_identity(observer, holder_fixture, holder, data / "bin/ipfs-provider")
-        coord_path = data / "ipfs-coords.json"
+        coord_path = data / "ipfs-coord/coords.json"
         before = json.loads(coord_path.read_bytes())
         kubo_identity = identity(before["kubo_pid"])
         assert holder_fixture.runs_installed(kubo_identity["exe"], data / "bin/kubo")

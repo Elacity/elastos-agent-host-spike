@@ -82,7 +82,11 @@ def package(image, platform, archive, manifest_output, release_path):
     env["ELASTOS_BROWSER_VM_INITRAMFS" if platform == "darwin-arm64" else "ELASTOS_BROWSER_VM_INITRD"] = str(files["initrd"])
     verified = subprocess.run([str(Path(__file__).resolve().parent / "browser-vm-artifact-preflight.sh"),
                                "--verify-image-set"], env=env, capture_output=True, text=True, timeout=600)
-    proof = json.loads(verified.stdout)
+    try:
+        proof = json.loads(verified.stdout)
+    except ValueError as error:
+        said = verified.stderr.strip().splitlines() or ["it gave no answer"]
+        raise ValueError("Browser image set was not checked: " + said[-1]) from error
     if verified.returncode or proof.get("schema") != "elastos.browser.vm-image-set/v1" or proof.get("ok") is not True:
         raise ValueError("Browser image set failed verification; source and existing package preserved")
     receipt = json.loads(files["browser-vm-rootfs-manifest.json"].read_bytes())

@@ -20,7 +20,7 @@ pub mod home_lock_gateway;
 #[cfg(unix)]
 pub use capsule_inventory::preparation::{
     append_admitted_model_startup_offers, complete_admitted_model_startup,
-    settle_pending_model_startup,
+    ensure_model_preparation_inventory, settle_pending_model_startup,
 };
 pub mod gateway;
 #[cfg(unix)]

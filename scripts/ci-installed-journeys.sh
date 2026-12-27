@@ -41,6 +41,8 @@ PY
         fi
         ;;
     documents)
+        # The installed program and its installed helpers, on a fresh Home.
+        python3 -I scripts/helper-box-acceptance.py "$DATA/bin/elastos" "$DATA/bin"
         python3 -I - "$CI_HOME" "$DATA" "$EVIDENCE/documents" <<'PYDOCS'
 import json, os, subprocess, sys
 from pathlib import Path

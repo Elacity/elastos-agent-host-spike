@@ -29,6 +29,11 @@ pub fn ipfs_provider_config(role: IpfsHostRole) -> provider::BridgeProviderConfi
     }
 }
 
+/// Removes files that a stopped Home left between itself and the provider.
+pub fn clear_exchange(home: &std::path::Path) -> std::io::Result<()> {
+    crate::ipfs_exchange::clear(home)
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct IpfsStatus {
     #[serde(default)]
@@ -42,12 +47,15 @@ pub struct IpfsStatus {
 /// Thin wrapper that converts typed Rust calls to ipfs-provider wire protocol JSON.
 pub struct IpfsBridge {
     bridge: Arc<provider::ProviderBridge>,
+    home: std::path::PathBuf,
 }
 
 impl IpfsBridge {
     /// Create an IpfsBridge from an already-spawned provider bridge.
-    pub fn new(bridge: Arc<provider::ProviderBridge>) -> Self {
-        Self { bridge }
+    /// `home` is the Home that bridge was started for: files reach the
+    /// provider and come back through its exchange folders.
+    pub fn new(bridge: Arc<provider::ProviderBridge>, home: std::path::PathBuf) -> Self {
+        Self { bridge, home }
     }
 
     // ── Write ops ───────────────────────────────────────────────
@@ -69,9 +77,17 @@ impl IpfsBridge {
     }
 
     pub async fn add_path(&self, path: &std::path::Path) -> anyhow::Result<String> {
+        // The caller may name a link of its own; its target is handed over.
+        let path = path.canonicalize()?;
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            anyhow::bail!("{} is not a file", path.display());
+        };
+        let name = name.to_string_lossy().into_owned();
+        let files = [name.clone()];
+        let handed = crate::ipfs_exchange::hand_over(&self.home, folder, &files)?;
         let req = serde_json::json!({
             "op": "add_path",
-            "path": path.to_string_lossy(),
+            "path": handed.path.join(name).to_string_lossy(),
             "pin": true,
         });
         let resp = self
@@ -158,10 +174,11 @@ impl IpfsBridge {
     /// Stream CID content directly to a file path (avoids buffering in memory).
     /// Use this for large files like MicroVM rootfs images.
     pub async fn cat_to_path(&self, cid: &str, dest: &std::path::Path) -> anyhow::Result<()> {
+        let out = crate::ipfs_exchange::collect(&self.home)?;
         let req = serde_json::json!({
             "op": "cat_to_path",
             "cid": cid,
-            "dest": dest.to_string_lossy(),
+            "dest": out.path.join("content").to_string_lossy(),
         });
         let resp = self
             .bridge
@@ -178,7 +195,7 @@ impl IpfsBridge {
                 anyhow::bail!("ipfs cat_to_path failed: {}", msg);
             }
         }
-        Ok(())
+        out.take_file("content", cid, dest)
     }
 
     pub async fn download_directory(
@@ -186,10 +203,11 @@ impl IpfsBridge {
         cid: &str,
         dest: &std::path::Path,
     ) -> anyhow::Result<Vec<String>> {
+        let out = crate::ipfs_exchange::collect(&self.home)?;
         let req = serde_json::json!({
             "op": "download_directory",
             "cid": cid,
-            "dest": dest.to_string_lossy(),
+            "dest": out.path.to_string_lossy(),
         });
         let resp = self
             .bridge
@@ -217,6 +235,7 @@ impl IpfsBridge {
                     .collect()
             })
             .unwrap_or_default();
+        out.take_folder(&files, cid, dest)?;
 
         Ok(files)
     }
@@ -919,7 +938,7 @@ mod tests {
         let publish = || async {
             let (writer, mut asked) = tokio::io::duplex(4096);
             let bridge = provider::ProviderBridge::from_io(tokio::io::empty(), writer);
-            let ipfs = IpfsBridge::new(Arc::new(bridge));
+            let ipfs = IpfsBridge::new(Arc::new(bridge), folder.path().to_path_buf());
             let mut manifest = manifest.clone();
             let refused = publish_microvm_capsule(folder.path(), &mut manifest, &ipfs).await;
             drop(ipfs);

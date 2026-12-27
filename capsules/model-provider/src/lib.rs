@@ -7,6 +7,7 @@ mod local_llama;
 mod local_memory;
 mod outbound_tls;
 mod process;
+mod runtime_socket;
 mod state;
 #[cfg(test)]
 mod test_support;

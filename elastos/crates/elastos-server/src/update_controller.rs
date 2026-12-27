@@ -380,7 +380,7 @@ pub fn resume_restart_recovery() -> Result<()> {
 
 /// A request that a controller took and did not finish. An unreadable folder
 /// counts: only the controller may then say what happened to it.
-pub(crate) fn has_active_request(data: &Path) -> bool {
+pub fn has_active_request(data: &Path) -> bool {
     path_present(&data.join(DIRECTORY).join(ACTIVE_REQUEST)).unwrap_or(true)
 }
 

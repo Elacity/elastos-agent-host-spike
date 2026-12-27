@@ -319,9 +319,8 @@ impl LocalLlamaEngines {
         drop(engines);
         let client = client(&socket)?;
         let ensure = async {
-            let response = client
-                .get("http://localhost/v1/models")
-                .send()
+            let request = client.get("http://localhost/v1/models");
+            let response = crate::runtime_socket::send(request, Some(&socket), REQUEST_LIMIT)
                 .await
                 .map_err(ensure_transport_fault)?;
             if !response.status().is_success() {
@@ -420,10 +419,11 @@ fn ensure_transport_fault(err: reqwest::Error) -> LocalLlamaFault {
         LocalLlamaFault::StartFailed
     }
 }
+const REQUEST_LIMIT: Duration = Duration::from_secs(125);
 fn client(socket: &str) -> Result<reqwest::Client, LocalLlamaFault> {
     let builder = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(125))
+        .timeout(REQUEST_LIMIT)
         .use_preconfigured_tls(crate::outbound_tls::outbound_https_config());
     #[cfg(unix)]
     let builder = builder.unix_socket(socket);
@@ -441,10 +441,10 @@ async fn release(
     reason: &str,
 ) -> Result<(), LocalLlamaFault> {
     if let Some(socket) = engines.get(id) {
-        let response = client(socket)?
+        let request = client(socket)?
             .post("http://localhost/release")
-            .json(&serde_json::json!({"reason": reason}))
-            .send()
+            .json(&serde_json::json!({"reason": reason}));
+        let response = crate::runtime_socket::send(request, Some(socket), REQUEST_LIMIT)
             .await
             .map_err(|_| LocalLlamaFault::Failed)?;
         if response.status() != reqwest::StatusCode::NO_CONTENT {

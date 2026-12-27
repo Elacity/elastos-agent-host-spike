@@ -18,7 +18,9 @@ on your computer.
 
 1. **Install it, or update.** For a new Home, follow the [install guide](INSTALL.md).
    If you use 2.0.2, read [Update from 2.0.2](UPGRADE_FROM_2.0.2.md) first. Without the
-   copy that it describes you cannot go back.
+   copy that it describes you cannot go back. If you use the test version 2.1, 3.0
+   may not be able to read your Home yet. It then says so, changes nothing, and you
+   [stay on 2.1](INSTALL.md#a-home-that-ran-21) for now.
 2. **Set a passphrase** of 12 to 128 characters when Home asks. It protects your
    private files and your Wallet. Nobody can reset it, and you cannot change it yet.
    In an updated Home you can choose **Later**: Home then works as before.

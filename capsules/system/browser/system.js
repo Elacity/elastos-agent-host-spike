@@ -105,7 +105,6 @@ const models = window.ElastosModelManagement.create({
 });
 const homeParentOrigin = readQueryParam("home_origin");
 const HOME_HOST_ID = "home";
-const HOME_GUI_SHELL_ID = "home-gui";
 const HOME_APPEARANCE_SCHEMA = "elastos.home.appearance/v1";
 const HOME_APPEARANCE_REVISION_MAX = 9_007_199_254_740_991;
 const HOME_APPEARANCE_RESPONSE_KEYS = [
@@ -3817,19 +3816,23 @@ async function submitRecoveryImport(body, terminalRetryToken = "") {
   } else if (readText(response.home_token)) {
     apiHomeToken = readText(response.home_token);
   }
+  // The kit is in. A look that fails now, or one from before it, does not take away what is said of it.
   const status = await refreshRecoveryStatus();
-  await refreshSystemSummary();
-  await refreshAccountList();
+  await systemSummaryInFlight?.catch(() => {});
+  await refreshSystemSummary().catch(() => {});
+  await refreshAccountList().catch(() => {});
   notifyHomeSummaryChanged();
   if (recoveryImportIsComplete(response)) {
     clearRecoveryPassword();
     const agentsBuilt = Boolean(status && status.agents_built === true);
-    showRecoveryStatus("", "success");
+    const left = readText(response.left_in_kit);
+    const tone = left ? "muted" : "success";
+    showRecoveryStatus(left && "Account recovered", tone);
     showRecoveryNote(
       response.status === "reassigned"
         ? `Recovered root attached. ${recoveryImportSuccessMessage(response, agentsBuilt)}`
         : recoveryImportSuccessMessage(response, agentsBuilt),
-      "success",
+      tone,
     );
   } else {
     showRecoveryStatus("Account recovered", "muted");
@@ -4003,8 +4006,10 @@ function recoveryImportSuccessMessage(response, agentsBuilt) {
       parts.push("This Home is now authorized for your Profile; contacts learn it automatically.");
     }
   }
-  const base = parts.length > 0 ? `Recovery Kit imported. ${parts.join(" ")}` : "Recovery Kit imported.";
-  return agentsBuilt ? `${base} ${AGENTS_STAY_ON_THIS_HOME}` : base;
+  // Home's own words for a kit of a newer version: then this import is not all of it.
+  const lead = readText(response && response.left_in_kit) || "Recovery Kit imported.";
+  if (agentsBuilt) parts.push(AGENTS_STAY_ON_THIS_HOME);
+  return [lead, ...parts].join(" ");
 }
 
 function recoveryImportIsComplete(response) {
@@ -4015,7 +4020,12 @@ function recoveryImportIsComplete(response) {
     && (!people || readText(people.status) !== "incomplete");
 }
 
+// What is not back yet, and what this version could not take from the kit.
 function recoveryImportIncompleteMessage(response) {
+  return [recoveryImportMissing(response), readText(response && response.left_in_kit)].filter(Boolean).join(" ");
+}
+
+function recoveryImportMissing(response) {
   const walletComplete = readText(
     response && response.wallet_restore && response.wallet_restore.status,
   ) === "complete";
@@ -4028,7 +4038,8 @@ function recoveryImportIncompleteMessage(response) {
     return `Your account was recovered, but your Profile and contacts are not back yet${detail ? ` (${detail})` : ""}. This is not a complete account restore.`;
   }
   if (walletComplete && !auditComplete) {
-    return "Your account and Wallet were recovered. Only this Home's recovery record did not save. Choose Retry Recovery completion below to finish it.";
+    const only = readText(response.left_in_kit) ? "This" : "Only this";
+    return `Your account and Wallet were recovered. ${only} Home's recovery record did not save. Choose Retry Recovery completion below to finish it.`;
   }
   const expected = Number(response && response.wallet_restore && response.wallet_restore.expected_count
     ? response.wallet_restore.expected_count

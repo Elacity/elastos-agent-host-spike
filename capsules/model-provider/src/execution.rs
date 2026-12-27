@@ -247,6 +247,10 @@ impl ProviderCoordinator {
                         .map_err(|_| {
                             ProviderFault::invalid_request("invalid model provider init config")
                         })?;
+                #[cfg(target_os = "linux")]
+                if let Some(descriptor) = runtime_sockets.runtime_connections {
+                    crate::runtime_socket::take_channel(descriptor);
+                }
                 let adapter = LiveAdapterExecutor::new_with_runtime_sockets(
                     self.handle.clone(),
                     self.update_tx.clone(),

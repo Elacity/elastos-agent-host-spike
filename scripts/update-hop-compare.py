@@ -1037,7 +1037,8 @@ def cli_admit(config, local_rehearsal=None):
         for target, relative in mapping.items():
             cli_path(root, target)
             need(relative in manifest["files"] and "identity" not in Path(target).parts
-                 and Path(target).name not in ("sources.json", "runtime-coords.json", "host-process.lock", "ipfs-coords.json"),
+                 and Path(target).name not in ("sources.json", "runtime-coords.json", "host-process.lock", "ipfs-coords.json")
+                 and "ipfs-coord" not in Path(target).parts,
                  "fixture mapping contains private identity or live state")
             need("ipfs-repo" not in Path(target).parts or Path(target).parts[Path(target).parts.index("ipfs-repo") + 1:] and
                  Path(target).parts[Path(target).parts.index("ipfs-repo") + 1] in ("blocks", "datastore"), "holder repository mapping must contain public CID storage only")
@@ -2041,7 +2042,7 @@ class BrokenDownload(ValueError):
     """A download whose connection ended before its last byte."""
 
 
-def cli_again(read):
+def cli_again(read, address):
     """Read again after a broken connection or a busy server, at most five times in all. The caller
     compares the bytes with their pin after this, once: other bytes are not read again."""
     for number in range(1, 6):
@@ -2050,9 +2051,9 @@ def cli_again(read):
         except (OSError, BrokenDownload) as error:  # OSError: also urllib's errors and every timeout
             refused = error.code not in (408, 429, 500, 502, 503, 504) if isinstance(error, urllib.error.HTTPError) \
                 else "CERTIFICATE_VERIFY_FAILED" in str(error)
+            print(f"previous release download of {address}: try {number} of 5 failed: {error}", file=sys.stderr, flush=True)
             if refused or number == 5:
                 raise
-            print(f"previous release download: try {number} of 5 failed: {error}", file=sys.stderr, flush=True)
         time.sleep(5)
     raise AssertionError("unreachable")
 
@@ -2109,7 +2110,7 @@ def cli_url_bytes(url, limit, item=None):
 
 
 def cli_origin_bytes(path, limit):
-    return cli_again(lambda: cli_url_bytes(CLI_PREVIOUS_ORIGIN + path, limit, item=path))
+    return cli_again(lambda: cli_url_bytes(CLI_PREVIOUS_ORIGIN + path, limit, item=path), CLI_PREVIOUS_ORIGIN + path)
 
 
 def cli_pin_previous_release(path=None):
@@ -2386,9 +2387,8 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
                 if error.code != 404 or not asset_name:
                     raise
                 try:
-                    raw = cli_again(lambda: cli_url_bytes(
-                        f"{CLI_PREVIOUS_ASSETS_ORIGIN}/v{release['version']}/{asset_name}",
-                        size or 1024 * 1024, item=asset_name))
+                    address = f"{CLI_PREVIOUS_ASSETS_ORIGIN}/v{release['version']}/{asset_name}"
+                    raw = cli_again(lambda: cli_url_bytes(address, size or 1024 * 1024, item=asset_name), address)
                 except urllib.error.HTTPError as asset_error:
                     asset_error.close()
                     # Canary releases can lack a GitHub tag. The seed bytes still need the signed size and hash.

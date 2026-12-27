@@ -116,6 +116,8 @@ const MAX_LOCAL_OBJECT_WALK_DEPTH: usize = 8;
 pub(crate) const MAX_LOCAL_OBJECT_MANIFEST_BYTES: u64 = 1024 * 1024;
 const LOCAL_OBJECT_WALK_SKIP: &[&str] = &[
     "ipfs-repo",
+    "ipfs-in",
+    "ipfs-out",
     "logs",
     "bin",
     "managed-runtimes",
@@ -3380,6 +3382,29 @@ tokio::task_local! {
     pub(crate) static LIBRARY_REPAIR_ROOT: Option<String>;
 }
 
+/// Imports what a contact sent: the file, or the bytes in the request.
+pub(crate) async fn import_received(
+    registry: &ProviderRegistry,
+    file: Option<tokio::fs::File>,
+    request: Value,
+) -> Result<Value, ProviderError> {
+    IMPORT_FILE
+        .scope(
+            file.into(),
+            registry.invoke_provider(ProviderInvocation {
+                source: HOME_SHARED_CONTENT_SOURCE.to_string(),
+                target: "content".to_string(),
+                op: "import_exact".to_string(),
+                request,
+                transfer: ProviderTransfer::Json,
+                range: None,
+                progress: None,
+                transport: ProviderInvocationTransport::Local,
+            }),
+        )
+        .await
+}
+
 /// Gets `cid` from the Home at `peer_did` with its existing local-only
 /// `content/fetch`, waiting at most `reply_wait` for the answer, then imports
 /// it with `import_exact`: added unpinned, compared with `cid`, pinned only on
@@ -3461,22 +3486,7 @@ pub(crate) async fn get_shared_content_from_peer(
         }
     }
     drop(response);
-    let imported = IMPORT_FILE
-        .scope(
-            staged.into(),
-            registry.invoke_provider(ProviderInvocation {
-                source: HOME_SHARED_CONTENT_SOURCE.to_string(),
-                target: "content".to_string(),
-                op: "import_exact".to_string(),
-                request: import,
-                transfer: ProviderTransfer::Json,
-                range: None,
-                progress: None,
-                transport: ProviderInvocationTransport::Local,
-            }),
-        )
-        .await;
-    match imported {
+    match import_received(registry, staged, import).await {
         Ok(response) if response.get("status").and_then(Value::as_str) == Some("ok") => {
             Ok(SharedContentGet::Local)
         }
@@ -4549,8 +4559,9 @@ impl ContentProvider {
                     .await
                     .map_err(|error| ProviderError::Provider(error.to_string()))?;
             }
+            let handed = hand_over_object(&self.data_dir, &staged.root, &staged.files).await?;
             let (cid, file_cids) = registry
-                .add_local_ipfs_object_with_file_cids(&staged.root, &staged.files)
+                .add_local_ipfs_object_with_file_cids(&handed.path, &staged.files)
                 .await?;
             if seal_spool {
                 settle_spool_import(&self.data_dir, &staged.root)
@@ -4915,10 +4926,14 @@ impl ContentProvider {
             .unwrap_or("content.bin");
         let registry = self.registry()?;
         let matches = if let Some(mut file) = staged {
-            // IPFS accepts the system temp directory even when its data root
-            // differs from Content's. Keep the private file until add_path ends.
-            let named = tempfile::NamedTempFile::new().map_err(ProviderError::Io)?;
-            let mut dest = tokio::fs::File::from_std(named.reopen().map_err(ProviderError::Io)?);
+            // The storage provider reads it from this operation's own folder,
+            // which stays until add_path ends.
+            let handed =
+                crate::ipfs_exchange::receive(&self.data_dir, size).map_err(ProviderError::Io)?;
+            let path = handed.path.join("content");
+            let mut dest = tokio::fs::File::create_new(&path)
+                .await
+                .map_err(ProviderError::Io)?;
             tokio::io::copy(&mut file, &mut dest)
                 .await
                 .map_err(ProviderError::Io)?;
@@ -4930,7 +4945,7 @@ impl ContentProvider {
                     &registry,
                     "ipfs",
                     "add_path",
-                    json!({"op":"add_path","path":named.path(),"pin":false}),
+                    json!({"op":"add_path","path":path,"pin":false}),
                     ProviderTransfer::Json,
                 )
                 .await?;
@@ -5375,7 +5390,7 @@ impl ContentProvider {
         registry: &ProviderRegistry,
         dir: &Path,
     ) -> Result<String, ProviderError> {
-        import_local_object_dir(registry, dir).await
+        import_local_object_dir(registry, &self.data_dir, dir).await
     }
 
     /// Restores the replicas this Content plane recorded: a complete local
@@ -10240,6 +10255,11 @@ pub(crate) async fn verified_peer_file(
     .await?
 }
 
+/// Whether these bytes are the file `cid` names.
+pub(crate) fn verify_content_cid(cid: &str, reader: impl Read) -> Result<bool, ProviderError> {
+    verify_carrier_content_cid_reader(cid, reader)
+}
+
 fn verify_carrier_content_cid_reader(
     cid: &str,
     mut reader: impl Read,
@@ -10752,11 +10772,41 @@ fn walk_local_object_dirs(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
 /// recorded sizes, whatever the object's size.
 async fn import_local_object_dir(
     registry: &ProviderRegistry,
+    data_dir: &Path,
     dir: &Path,
 ) -> Result<String, ProviderError> {
-    registry
-        .add_local_ipfs_object(dir, &local_object_dir_files(dir)?)
-        .await
+    let files = local_object_dir_files(dir)?;
+    let handed = hand_over_object(data_dir, dir, &files).await?;
+    registry.add_local_ipfs_object(&handed.path, &files).await
+}
+
+/// Writes one complete local object holding a single file.
+#[cfg(test)]
+pub(crate) fn write_object_for_test(dir: &Path, name: &str, bytes: &[u8]) {
+    std::fs::write(dir.join(name), bytes).unwrap();
+    let file = ContentObjectFile {
+        path: name.into(),
+        sha256: hex::encode(sha2::Sha256::digest(bytes)),
+        size: bytes.len() as u64,
+    };
+    let manifest = manifest_from_files(vec![file], "document".into(), None, None, Vec::new());
+    let manifest = serde_json::to_vec(&manifest).unwrap();
+    std::fs::write(dir.join(OBJECT_MANIFEST_PATH), manifest).unwrap();
+}
+
+/// Puts copies of an object's files where ipfs-provider may read them.
+async fn hand_over_object(
+    data_dir: &Path,
+    dir: &Path,
+    files: &[(String, u64)],
+) -> Result<crate::ipfs_exchange::Exchange, ProviderError> {
+    let names: Vec<String> = files.iter().map(|(name, _)| name.clone()).collect();
+    let (data_dir, dir) = (data_dir.to_owned(), dir.to_owned());
+    tokio::task::spawn_blocking(move || {
+        crate::ipfs_exchange::hand_over(&data_dir, &dir, &names).map_err(ProviderError::Io)
+    })
+    .await
+    .map_err(|_| ProviderError::Provider("content hand-over failed".into()))?
 }
 
 /// MEMBER-COPIES: imports the object a member staged in `dir` from its pool's
@@ -10764,12 +10814,15 @@ async fn import_local_object_dir(
 /// differs from the folder's manifest. The caller compares the CID.
 pub(crate) async fn import_complete_local_object(
     registry: &ProviderRegistry,
+    data_dir: &Path,
     dir: &Path,
 ) -> Result<Option<String>, ProviderError> {
     if !local_object_dir_is_complete(dir) {
         return Ok(None);
     }
-    import_local_object_dir(registry, dir).await.map(Some)
+    import_local_object_dir(registry, data_dir, dir)
+        .await
+        .map(Some)
 }
 
 fn local_object_dir_is_complete(dir: &Path) -> bool {

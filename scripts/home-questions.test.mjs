@@ -100,6 +100,25 @@ test("the keyboard and a press stay on their row when Chat draws its list anew",
   home.friends = [friend("Nora Berg", "Bye", { unread: true }), friend("Ana Duarte", "Good night")];
   await row("Nora Berg").getByText("Bye").waitFor();
   assert.equal(await chat.evaluate(() => document.activeElement.id), "chat-invite");
+  // Nor whoever pressed where nothing takes the keyboard.
+  const heading = chat.locator(".conversation-list-head h2");
+  await row("Ana Duarte").focus();
+  await heading.click();
+  home.friends = [friend("Nora Berg", "Later", { unread: true }), friend("Ana Duarte", "Good night")];
+  await row("Nora Berg").getByText("Later").waitFor();
+  assert.equal(await chat.evaluate(() => document.activeElement === document.body), true);
+  // A press that ended elsewhere is over. The next one, which only ends on the row, opens nothing.
+  await row("Nora Berg").hover();
+  await view.page.mouse.down();
+  await heading.hover();
+  await view.page.mouse.up();
+  home.friends = [friend("Nora Berg", "Soon", { unread: true }), friend("Ana Duarte", "Good night")];
+  await row("Nora Berg").getByText("Soon").waitFor();
+  await chat.evaluate(() => { window.clicks = 0; document.addEventListener("click", () => { window.clicks += 1; }, true); });
+  await view.page.mouse.down();
+  await row("Nora Berg").hover();
+  await view.page.mouse.up();
+  assert.equal(await chat.evaluate(() => window.clicks), 1, "only the browser's own click on what holds both");
   // The list changes between pressing and letting go.
   await row("Nora Berg").hover();
   await view.page.mouse.down();

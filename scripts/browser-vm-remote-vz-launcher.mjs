@@ -2212,6 +2212,41 @@ function launchPlaces(authority) {
   };
 }
 
+// The user, number and command of each process. This program runs in a box, and in a box macOS starts no `ps`. There
+// perl asks the system itself: the processes of this user (sysctl KERN_PROC_UID), and the words of each command
+// (KERN_PROCARGS2). One that lives and cannot be read makes the whole list unavailable.
+const PROCESS_LIST = process.platform === "darwin" ? ["/usr/bin/perl", ["-e", String.raw`
+  my ($who, $size) = (pack("i4", 1, 14, 5, $<), pack("L!", 0));
+  syscall(202, $who, 4, 0, $size, 0, 0) == 0 or exit 1;
+  my $all = "\0" x (unpack("L!", $size) + 65536);
+  $size = pack("L!", length $all);
+  syscall(202, $who, 4, $all, $size, 0, 0) == 0 or exit 1;
+  exit 1 if unpack("L!", $size) % 648; # the size of one record
+  my $ended = sub { # also one that nobody has asked about yet (KERN_PROC_PID)
+    my ($one, $room) = ("\0" x 648, pack("L!", 648));
+    syscall(202, pack("i4", 1, 14, 1, $_[0]), 4, $one, $room, 0, 0) == 0
+      && (!unpack("L!", $room) || unpack("x36 C", $one) == 5);
+  };
+  for (my $at = 0; $at < unpack("L!", $size); $at += 648) {
+    my ($state, $pid) = unpack("C x3 i", substr($all, $at + 36, 8));
+    next if $state == 5 || $pid <= 0; # it has ended
+    my ($text, $length, $tries) = ("\0" x 1048576, pack("L!", 1048576), 0);
+    while (syscall(202, pack("i3", 1, 49, $pid), 3, $text, $length, 0, 0) != 0) {
+      last if $ended->($pid);
+      exit 1 if ++$tries == 100;
+      select(undef, undef, undef, 0.01); # it is just starting a program
+      $length = pack("L!", 1048576);
+    }
+    next if $ended->($pid);
+    my ($count, $rest) = unpack("i a*", substr($text, 0, unpack("L!", $length)));
+    $rest =~ s/^[^\0]*\0+//;
+    my @words = split /\0/, $rest, $count + 1;
+    $#words = $count - 1 if @words > $count;
+    (my $command = join " ", @words) =~ tr/\n/ /;
+    print "$< $pid $command\n";
+  }
+`]] : ["/bin/ps", ["-axww", "-o", "uid=,pid=,command="]];
+
 // The connections of an ended launcher live on without it. Each one names its
 // launch by its binding or a file of the launch; a port alone could be another
 // launch's by now.
@@ -2223,7 +2258,7 @@ async function endLeftConnections(authority, places) {
     places.socketPaths.remote_control,
   ];
   const left = () => {
-    const list = spawnSync("/bin/ps", ["-axww", "-o", "uid=,pid=,command="], {
+    const list = spawnSync(...PROCESS_LIST, {
       encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
     });
     if (list.status !== 0) throw new Error("the process list is unavailable");

@@ -21,6 +21,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Before you send a contact request, People says who the ID belongs to, as far as your Home knows, and how it ends.
 - People has an invite for somebody you know: let them scan the picture, or send the message. They paste it into their People, or scan it with their phone, and you both say yes as before.
 - Chat shows the last line of every conversation and when it was written, and two ticks when your message has arrived.
+- A Home that ran the test version 2.1 is safe: if it has payments or other things that this version cannot read yet, the update stops before it changes anything and names them. A Recovery Kit of 2.1 says which part did not come back.
 
 ### Changed
 
@@ -176,6 +177,33 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
   and stalled files. Its completion supervisor reports the file and first
   unfinished test, ends with one PASS or FAIL verdict, and stops its workers
   when the gate exits. Plain smoke scripts finish naturally with process.exitCode.
+
+## [3.0.0] - 2026-12-31
+
+### Added
+
+- You can protect your Home with a passphrase of 12 to 128 characters. It protects your private files and your Wallet. After this update Home asks its owner once, and you can choose Later. A Home with a passphrase is locked after every start until you unlock it.
+- To lock Home yourself, open your account menu and choose Home keys. When Home locks, all running apps end.
+- Marketplace can show apps that other people published. The owner can install, update and remove them there. Before the first app of a publisher is installed, Home asks you to approve that publisher. Home refuses an app that was changed after signing.
+- You can share an AI model on this computer with your contacts in System > Sharing, and stop sharing it there.
+- AI models on this computer work on Mac and on Linux. What you write to them stays on this computer.
+- Online AI models work on Linux too, as on a Mac. You connect one in System > Models with a key of your own. Home asks its service only after you approve the connection in Inbox and allow its address in System > Models > Web access.
+- System > Security shows what each running app may do, and takes one right back. The app keeps the others.
+- Home comes with Helper, an app for agents. Agents are off until the owner turns them on in System > Agents, and an agent does nothing before you allow it in Inbox.
+
+### Changed
+
+- Before you sign with an account that Home made for you, Wallet shows who gets the money, the exact amount, the highest fee, or the whole message. If Wallet cannot show all of a request, you can only reject it.
+- Wallet and Marketplace name the web address they need and say what for. The owner allows it with a passkey, and can change it later in System > Models > Web access.
+- Each app runs in its own closed-off space and has its own folder. If a new version of an app asks for more rights, you decide in Inbox, and until then you keep the version you have.
+- Terminal is for everybody. Choose it in System to see your apps, news and contacts by typing or with buttons.
+- Documents shows text files of up to 16 KB and does not change them.
+
+### Security
+
+- Nobody can reset a forgotten passphrase. Save your Recovery Kit in System > Security, give it a password and keep it away from this computer. Without a kit, your private files and the Wallet accounts that Home made are lost for good. The kit does not contain your documents and photos, so back them up separately.
+- Before you update: you cannot go back to 2.0.2 with one command. Make a copy of your Home first if you may want to go back. The copy opens your private files and your Wallet accounts without a passphrase, so keep it private. If you wrote an app for 2.0.2, let it save its files in Documents before the update, because files in its own folder are not opened afterwards.
+- Known issue: you cannot change the passphrase yet, and the lock does not hide everything. Somebody who can read your disk can copy your sign-ins to websites in Browser and your keys for online AI. Turn on the disk encryption of your computer as well.
 
 ## [2.0.2] - 2026-11-29
 

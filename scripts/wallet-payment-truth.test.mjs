@@ -45,8 +45,10 @@ async function approve(t, answer, after = {}) {
 test("an approved payment is called signed, and the next request shows", async t => {
   const view = await approve(t, { body: {} });
   await view.frame.locator('[data-wallet-request-id="request:first"]').waitFor({ state: "detached" });
-  assert.deepEqual((await view.said()).filter(text => text !== "Request signed."), ["Confirm with your passkey to sign."]);
-  assert.equal(await view.frame.locator("#wallet-status").textContent(), "Request signed.");
+  // The line itself is empty again after some seconds, so what it said counts.
+  const said = await view.said();
+  assert.deepEqual(said.filter(text => text !== "Request signed."), ["Confirm with your passkey to sign."]);
+  assert.equal(said.at(-1), "Request signed.");
   await view.frame.locator('[data-wallet-request-id="request:second"]').waitFor();
 });
 
@@ -439,4 +441,172 @@ test("Wallet says that sites in Browser need a built-in address", async t => {
   const both = await row([linked, { ...linked, account_id: "base", chain_namespace: "eip155:8453" }]);
   assert.equal(both.text, "Choose the exact network. Sites in Browser need a built-in address");
   assert.equal((await row([account])).text, "transactions");
+});
+
+// What stands on the page until the person closes it. Other work in Wallet that
+// ends later, or was begun before, does not take it away and loses nothing.
+const MAY_BE_SENT = "This payment may have been sent. Check Activity before you send again.";
+const held = () => { let go; const answer = new Promise(resolve => { go = resolve; }); return { answer, go }; };
+async function sendAside(t, more = {}, answers = {}) {
+  const payment = held(), asked = held();
+  const state = { accounts: [account], balance: true, ...more, answer: path => {
+    if (path === "POST /api/apps/wallet/wallet/send/review") return { body: { address, review_hash: HASH, review: { kind: "payment", transaction } } };
+    if (path === "POST /api/apps/wallet/wallet/send") { asked.go(); return payment.answer; }
+    return Object.entries(answers).find(([end]) => path.endsWith(end))?.[1].answer;
+  } };
+  const view = await runtimeView(t, "wallet", state), flow = await reviewSend(view);
+  await flow.getByRole("button", { name: "Send 1 ELA", exact: true }).click();
+  await asked.answer;
+  // The person does something else while Home sends.
+  await flow.getByText("Sending. Do not send again.", { exact: true }).waitFor();
+  await view.frame.locator("body").press("Escape");
+  await flow.waitFor({ state: "hidden" });
+  const note = view.frame.locator("#wallet-modal");
+  return { ...view, note, sentence: note.getByText(MAY_BE_SENT, { exact: true }), lose: () => payment.go("lost"),
+    menu: async row => {
+      await view.frame.locator("[data-wallet-account-menu]").first().click();
+      await view.frame.locator("#wallet-accounts-back").getByRole("button", { name: row }).click();
+    } };
+}
+
+for (const [name, route, row, done] of [["a new name", "/accounts/managed", /^Rename/, "Main renamed."],
+  ["a new default", "/wallet/default", /^Use by default/, "Main is now the default for transactions."]]) {
+  test(`a payment that may have been sent keeps its sentence when ${name} is saved after it`, async t => {
+    const saved = held(), view = await sendAside(t, {}, { [route]: saved });
+    await view.menu(row);
+    if (route !== "/wallet/default") await view.frame.getByRole("button", { name: "Save", exact: true }).click();
+    while (!view.calls.some(call => call.path.endsWith(route))) await view.page.waitForTimeout(10);
+    view.lose();
+    await view.sentence.waitFor();
+    saved.go({ body: {} });
+    await view.frame.locator("#wallet-status").getByText(done, { exact: true }).waitFor();
+    assert(await view.sentence.isVisible(), "the sentence went although nobody closed it");
+    await view.note.getByRole("button", { name: "Done", exact: true }).click();
+    await view.note.waitFor({ state: "hidden" });
+  });
+}
+
+test("a payment and a request that both lost their answer keep both sentences", async t => {
+  const approval = held(), view = await sendAside(t, { approvals: [payment("request:first")] }, { "/request%3Afirst/approve": approval });
+  await view.frame.getByRole("button", { name: "Approve", exact: true }).click();
+  while (!view.calls.some(call => call.path.endsWith("/approve"))) await view.page.waitForTimeout(10);
+  view.lose();
+  await view.sentence.waitFor();
+  approval.go("lost");
+  await view.note.getByText("This request may have been signed. Check Activity before you start a new one.", { exact: true }).waitFor();
+  assert(await view.sentence.isVisible(), "the second sentence took the place of the first");
+  await view.frame.locator("body").press("Escape");
+  await view.note.waitFor({ state: "hidden" });
+});
+
+test("what the person typed meanwhile is still there after the sentence", async t => {
+  const view = await sendAside(t);
+  await view.frame.getByRole("button", { name: "Import Wallet key", exact: true }).click();
+  const key = view.frame.getByLabel("Wallet recovery key");
+  await key.fill("half a key");
+  view.lose();
+  await view.sentence.waitFor();
+  // The first Escape closes the sentence, not the form below it.
+  await view.frame.locator("body").press("Escape");
+  await view.note.waitFor({ state: "hidden" });
+  assert.equal(await key.inputValue(), "half a key");
+  await view.frame.getByRole("button", { name: "Cancel", exact: true }).click();
+  await key.waitFor({ state: "detached" });
+});
+
+test("the advice about a new Recovery Kit is still there after the sentence", async t => {
+  const made = held(), view = await sendAside(t, {}, { "/wallet/managed": made });
+  await view.frame.locator("[data-wallet-create-account]").first().click();
+  await view.frame.getByRole("button", { name: /^EVM/ }).click();
+  await view.frame.getByRole("button", { name: "Create", exact: true }).click();
+  while (!view.calls.some(call => call.path.endsWith("/wallet/managed"))) await view.page.waitForTimeout(10);
+  view.lose();
+  await view.sentence.waitFor();
+  made.go({ body: {} });
+  const advice = view.frame.getByRole("heading", { name: "Save a new Recovery Kit", exact: true });
+  await advice.waitFor();
+  assert(await view.sentence.isVisible());
+  await view.note.getByRole("button", { name: "Done", exact: true }).click();
+  await view.note.waitFor({ state: "hidden" });
+  await view.page.waitForTimeout(600); // A page that goes needs less than this.
+  assert(await advice.isVisible(), "the advice went together with the sentence");
+});
+
+test("an answer that comes late closes no page that was opened after it", async t => {
+  const saved = held(), view = await sendAside(t, {}, { "/accounts/managed": saved });
+  await view.menu(/^Rename/);
+  await view.frame.getByRole("button", { name: "Save", exact: true }).click();
+  while (!view.calls.some(call => call.path.endsWith("/accounts/managed"))) await view.page.waitForTimeout(10);
+  await view.frame.locator("body").press("Escape");
+  await view.frame.getByRole("button", { name: "Import Wallet key", exact: true }).click();
+  const key = view.frame.getByLabel("Wallet recovery key");
+  await key.fill("half a key");
+  saved.go({ body: {} });
+  await view.frame.locator("#wallet-status").getByText("Main renamed.", { exact: true }).waitFor();
+  await view.page.waitForTimeout(600); // A page that goes needs less than this.
+  assert.equal(await key.inputValue(), "half a key");
+  // The person changes: the sentence was for the one who left.
+  view.lose();
+  await view.sentence.waitFor();
+  await view.frame.locator("html").evaluate(() => globalThis.elastosSheet.retireAll());
+  await view.note.waitFor({ state: "hidden" });
+  await key.waitFor({ state: "detached" });
+});
+
+// A page of Wallet grows into its place. What lay there slides away meanwhile, and
+// a press that began on a button must not end on the section below it.
+for (const presentation of ["window", "rail"]) test(`every button of a page is free from the first moment, in the ${presentation}`, async t => {
+  const view = await runtimeView(t, "wallet", { presentation, accounts: [account], balance: true, answer: path =>
+    path === "POST /api/apps/wallet/wallet/send/review" ? { body: { address, review_hash: HASH, review: { kind: "payment", transaction } } } : undefined });
+  const html = view.frame.locator("html");
+  await html.evaluate(() => {
+    globalThis.pages = {};
+    const look = () => {
+      for (const button of document.querySelectorAll(".is-morph-back .wallet-modal-actions button")) {
+        const box = button.getBoundingClientRect(), x = box.x + box.width / 2, y = box.y + box.height / 2;
+        if (globalThis.turning || y < 0 || y >= innerHeight) continue;
+        const page = globalThis.pages[button.textContent] ||= { looks: 0, covered: [] }, hit = document.elementFromPoint(x, y);
+        page.looks += 1;
+        if (hit !== button) page.covered.push(`${hit?.tagName}#${hit?.id}.${hit?.className}`);
+      }
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  // The page has been looked at from its first frame until nothing moves.
+  const still = () => html.evaluate(async () => {
+    const frames = async count => { while (count--) await new Promise(requestAnimationFrame); };
+    await frames(5);
+    await Promise.all(document.getAnimations().filter(one => one.effect.getTiming().iterations !== Infinity).map(one => one.finished.catch(() => {})));
+    await frames(2);
+  });
+  // In the rail the card turns round first, and a button on its edge is no button yet.
+  const turn = async (press, end) => {
+    await html.evaluate((_, rail) => { globalThis.turning = rail; }, presentation === "rail");
+    await press();
+    await view.frame.locator(end).waitFor();
+    await still();
+    await html.evaluate(() => { globalThis.turning = false; });
+  };
+  const open = ".is-flipped.is-morph-back", closed = "main:not(:has(.is-flipped, [role=dialog]:not(#wallet-modal)))";
+  await turn(() => view.frame.locator("[data-wallet-create-account]").first().click(), open);
+  await view.frame.getByRole("button", { name: /^EVM/ }).click();
+  await still();
+  await turn(() => view.frame.locator("body").press("Escape"), closed);
+  await turn(() => view.frame.getByRole("button", { name: "Import Wallet key", exact: true }).click(), open);
+  await turn(() => view.frame.locator("body").press("Escape"), closed);
+  await view.frame.locator(".wallet-account .wallet-chip").first().waitFor();
+  await turn(() => view.frame.getByRole("button", { name: "↗ Send", exact: true }).click(), open);
+  const flow = view.frame.locator("#wallet-hero-back");
+  await flow.getByRole("button", { name: /1 ELA/ }).click();
+  await still();
+  await flow.getByLabel("Amount").fill("1");
+  await flow.getByLabel("To address").fill(to);
+  await flow.getByRole("button", { name: "Review", exact: true }).click();
+  await flow.getByRole("button", { name: "Send 1 ELA", exact: true }).waitFor();
+  await still();
+  const pages = await html.evaluate(() => globalThis.pages);
+  for (const name of ["Create", "Review", "Send 1 ELA", ...(presentation === "window" ? ["Import"] : [])]) assert(pages[name]?.looks > 3, `${name} was never looked at`);
+  assert.deepEqual(Object.fromEntries(Object.entries(pages).map(([name, page]) => [name, [...new Set(page.covered)]])),
+    Object.fromEntries(Object.keys(pages).map(name => [name, []])), "something lay over a button");
 });

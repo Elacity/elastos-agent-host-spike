@@ -29,17 +29,19 @@ Native providers run as host processes. Runtime limits their rights according
 to the launch path. The following launch sites are in
 `elastos/crates/elastos-server/src/`.
 
-- Wallet and DID use confined starts (`server_infra.rs:525,1542`). macOS uses
+- Wallet and DID use confined starts (`server_infra.rs:540,1588`). macOS uses
   Seatbelt. Linux x86-64 and ARM64 apply the admitted rights before execution
-  (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1523`).
+  (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1998`).
 - The localhost, object and chain providers use path allow-lists
-  (`server_infra.rs:584,916,1409,1848,2180`), enforced by the same kind of box.
-- Runtime confines the model provider (`server_infra.rs:2017,2031`) and starts
-  `llama-server` separately (`elastos/crates/elastos-runtime/src/provider/engine_owner.rs:585`).
+  (`server_infra.rs:601,1437`), enforced by the same kind of box.
+- Runtime confines the model provider (`server_infra.rs:2078,2092`) and starts
+  `llama-server` separately (`elastos/crates/elastos-runtime/src/provider/engine_owner.rs:611`).
   Both use Seatbelt on macOS and Landlock and seccomp on Linux.
-- Other paths, including the block graph, IPFS and WebSpace providers
-  (`server_infra.rs:1806,1897`), still use ordinary host processes with the
-  Runtime user's rights. So does the trusted shell helper. See the
+- The block graph, IPFS, WebSpace and other providers start through a
+  `FencePlan` (`elastos/crates/elastos-provider-fence`). The Browser's virtual
+  machine has a box that hides Home's private folders.
+- The commands of a developer still use ordinary host processes with the
+  Runtime user's rights. See the
   [isolation boundary](../SECURITY.md#current-isolation-and-target-boundary).
 
 Each box holds only the rights compiled into the signed Runtime. Boxes exist on
@@ -149,7 +151,7 @@ A Component names in its manifest the interfaces it uses to request effects, eac
 by its own version and digest (`wit_interfaces`). Runtime also supports an app
 that names one whole contract: `elastos:bus@v1` during migration, and
 `elastos:bus@2.0.0`. The common manifest parser checks modular interface pins, and admission checks
-the imports against them (`elastos/crates/elastos-common/src/manifest.rs:1312`
+the imports against them (`elastos/crates/elastos-common/src/manifest.rs:1327`
 and `elastos/crates/elastos-server/src/component.rs:190`). The app's worker links
 the named interfaces and no other
 (`elastos/crates/elastos-compute/src/providers/component/worker.rs:327`).

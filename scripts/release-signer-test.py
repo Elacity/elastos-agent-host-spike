@@ -1374,9 +1374,17 @@ class SignerTests(unittest.TestCase):
         publication = dict(S.sign_publication(self.prepare(), FakeBackend()))
         signed = S.parse_json(publication["components-x86_64-linux.json"].read_bytes())
         self.assertEqual(signed["external"]["localhost-provider"]["platforms"]["linux-amd64"]["vm_image"], row["vm_image"])
+        # Every Runtime before 3.0, also the seed's, takes each `cid` in the components for a file of the release.
+        def cids(value):
+            for child in value.values() if isinstance(value, dict) else value if isinstance(value, list) else ():
+                yield from cids(child)
+            if isinstance(value, dict) and "cid" in value:
+                yield value["cid"]
+        self.assertLessEqual(set(cids(signed["external"])), {record["cid"] for record in self.manifest["files"].values()})
         for change in (lambda r: r.pop("vm_image"),
                        lambda r: r["vm_image"].update(image_cid=S.raw_cid(b"changed")),
                        lambda r: r["vm_image"].update(cid=S.raw_cid(image)),
+                       lambda r: r["vm_image"].update(cid=r["vm_image"].pop("image_cid")),
                        lambda r: r["vm_image"].pop("kernel"),
                        lambda r: r["vm_image"]["initrd"].update(path="wrong")):
             invalid = copy.deepcopy(components)

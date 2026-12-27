@@ -12,7 +12,8 @@ itself. After `elastos update` in a terminal nothing comes back by itself: files
 Wallet and apps stay closed until this computer has a newer Linux.
 
 1. **Save a Recovery Kit.** Open **System > Security** and choose **Download
-   Recovery Kit**. Each person with an account on this Home does this.
+   Recovery Kit**. Each person with an account on this Home does this. Your
+   documents and photos are not in it, so back them up separately.
 2. **Let your own apps save their files again.** Did you write an app for 2.0.2?
    Files it saved in its own folder, outside Documents, stay on the disk, but 3.0
    does not open them. Open the app in 2.0.2 now and let it save a copy in

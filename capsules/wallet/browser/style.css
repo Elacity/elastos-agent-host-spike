@@ -283,6 +283,13 @@ html[data-wallet-presentation="rail"] .wallet-hero {
   text-transform: uppercase;
 }
 
+/* An open page grows into its place. Until it has it, it lies over what is
+   below, so a press on its buttons is never a press on the section there. */
+.wallet-hero.is-flipped,
+.wallet-accounts-section.is-flipped {
+  z-index: 1;
+}
+
 .wallet-hero-scene {
   border: 1px solid var(--line);
   background: var(--surface);

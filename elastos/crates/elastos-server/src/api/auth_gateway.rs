@@ -37,11 +37,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::gateway::{
-    consume_passkey_step_up_token, home_session_cookie_header, is_wallet_connector_capsule_id,
+    consume_passkey_step_up_token, give_home_session_cookies, is_wallet_connector_capsule_id,
     issue_home_launch_token_for_auth_grant, issue_home_launch_token_for_verified_grant,
     require_home_launch_token_binding, require_runtime_wallet_authority, runtime_wallet_authority,
-    GatewayState, RuntimeWalletAdapter, RuntimeWalletAuthority, HOME_CAPSULE_ID, HOME_ROUTE,
-    WALLET_WALLETCONNECT_CAPSULE_ID,
+    take_back_home_session_cookies, GatewayState, RuntimeWalletAdapter, RuntimeWalletAuthority,
+    HOME_CAPSULE_ID, HOME_ROUTE, WALLET_WALLETCONNECT_CAPSULE_ID,
 };
 
 use crate::auth::{reads::PrincipalView, AUTH_SESSION_TTL_SECS};
@@ -437,6 +437,9 @@ struct FullRecoveryBundleImportResponseV2 {
     #[serde(skip_serializing_if = "Option::is_none")]
     people_identity_restore: Option<FullRecoveryPeopleIdentityOutcomeV1>,
     runtime_audit: FullRecoveryRuntimeAuditOutcomeV2,
+    /// What this version could not take from the kit, in Home's words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_in_kit: Option<String>,
 }
 
 /// What happened to the People identity carried by a Full Recovery Bundle.
@@ -687,11 +690,8 @@ pub async fn full_recovery_bundle_import(
             let mut http_response = Json(response).into_response();
             if let Some(home_token) = home_token {
                 let secure = super::gateway::request_uses_tls(&headers);
-                if let Ok(cookie) =
-                    home_session_cookie_header(&state.data_dir, &headers, &home_token, secure)
-                {
-                    http_response.headers_mut().append(SET_COOKIE, cookie);
-                }
+                let answer = http_response.headers_mut();
+                give_home_session_cookies(&state.data_dir, &headers, &home_token, secure, answer);
             }
             http_response
         }
@@ -777,11 +777,8 @@ pub async fn passkey_revoke(
             let mut http_response = Json(response).into_response();
             if clear_current_cookie {
                 let secure = super::gateway::request_uses_tls(&headers);
-                if let Ok(cookie) =
-                    super::gateway::home_session_clear_cookie_header(&headers, secure)
-                {
-                    http_response.headers_mut().append(SET_COOKIE, cookie);
-                }
+                let answer = http_response.headers_mut();
+                take_back_home_session_cookies(&headers, secure, answer);
             }
             http_response
         }
@@ -815,12 +812,10 @@ pub async fn refresh_session(State(state): State<GatewayState>, headers: HeaderM
     match refresh_session_inner(&state, &headers) {
         Ok(response) => {
             let secure = super::gateway::request_uses_tls(&headers);
-            let cookie =
-                home_session_cookie_header(&state.data_dir, &headers, &response.home_token, secure);
+            let token = response.home_token.clone();
             let mut http_response = Json(response).into_response();
-            if let Ok(cookie) = cookie {
-                http_response.headers_mut().append(SET_COOKIE, cookie);
-            }
+            let answer = http_response.headers_mut();
+            give_home_session_cookies(&state.data_dir, &headers, &token, secure, answer);
             http_response
         }
         Err(err) => auth_error_response(err),
@@ -1405,9 +1400,7 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
         }
     };
     if ended {
-        if let Ok(cookie) = super::gateway::home_session_clear_cookie_header(&headers, secure) {
-            http_response.headers_mut().append(SET_COOKIE, cookie);
-        }
+        take_back_home_session_cookies(&headers, secure, http_response.headers_mut());
     }
     http_response
 }
@@ -3346,6 +3339,7 @@ async fn full_recovery_bundle_import_inner(
     let data_kit = bundle_kit(&bundle)?;
     crate::auth::require_person_recovery_kit(&data_kit)?;
     crate::auth::verify_recovery_kit_material(&data_kit)?;
+    let left_in_kit = crate::newer_formats::left_in_kit(&bundle);
     let bundle_sha256 = full_recovery_bundle_semantic_digest(&bundle)?;
     let bundle_id = bundle
         .get("bundle_id")
@@ -3439,19 +3433,23 @@ async fn full_recovery_bundle_import_inner(
                 bundle_root,
             )),
             runtime_audit,
+            left_in_kit,
         })?);
     }
     let mut completed_before = None;
     if !input.reassign_to_current_principal {
         if let Some(completed_event) =
             crate::auth::find_signed_full_recovery_outcome_audit_event(&state.data_dir, |event| {
+                // 2.0.2 gave an unfinished import the id of a finished one.
+                let finished = event.event_type == "auth.full_recovery_bundle.imported";
                 // Outcomes recorded before ids bound the attempt keep their v1 id.
-                event.event_id == completed_audit_id(None)
-                    || event.event_id
-                        == completed_audit_id(Some((
-                            event.proof_binding_id.as_deref(),
-                            event.session_id.as_deref().unwrap_or_default(),
-                        )))
+                finished
+                    && (event.event_id == completed_audit_id(None)
+                        || event.event_id
+                            == completed_audit_id(Some((
+                                event.proof_binding_id.as_deref(),
+                                event.session_id.as_deref().unwrap_or_default(),
+                            ))))
             })?
         {
             let principal = require_active_passkey_principal_for_context(state, &context)?;
@@ -3513,6 +3511,7 @@ async fn full_recovery_bundle_import_inner(
                         reason_code: RUNTIME_AUDIT_REASON_NONE,
                         retry_token: None,
                     },
+                    left_in_kit,
                 })?);
             }
             completed_before = Some(completed_event.event_id);
@@ -3648,6 +3647,7 @@ async fn full_recovery_bundle_import_inner(
     }
     let (event_type, result) = if wallet_restore.status == WALLET_RESTORE_COMPLETE
         && people_identity_restore.status != "incomplete"
+        && left_in_kit.is_none()
     {
         ("auth.full_recovery_bundle.imported", "ok")
     } else {
@@ -3671,10 +3671,15 @@ async fn full_recovery_bundle_import_inner(
         occurred_at: crate::auth::now_ts(),
         ..AuditEventInput::default()
     });
+    // A later import of the same kit can finish what this one left out.
+    let finished = result == "ok";
     outcome_event.event_id = full_recovery_outcome_audit_id(
         bundle_id,
         &recovery_response.principal_id,
-        wallet_restore.status,
+        match wallet_restore.status {
+            WALLET_RESTORE_COMPLETE if !finished => "complete, account incomplete",
+            status => status,
+        },
         wallet_restore.reason_code,
         wallet_restore.expected_count,
         wallet_restore.imported_count,
@@ -3716,7 +3721,7 @@ async fn full_recovery_bundle_import_inner(
         Err(_) => FullRecoveryRuntimeAuditOutcomeV2 {
             status: RUNTIME_AUDIT_INCOMPLETE,
             reason_code: RUNTIME_AUDIT_REASON_UNAVAILABLE,
-            retry_token: (wallet_restore.status == WALLET_RESTORE_COMPLETE)
+            retry_token: finished
                 .then(|| encode_recovery_terminal_retry_event(&signed_outcome_event))
                 .transpose()?,
         },
@@ -3733,6 +3738,7 @@ async fn full_recovery_bundle_import_inner(
         wallet_restore,
         people_identity_restore: Some(people_identity_restore),
         runtime_audit,
+        left_in_kit,
     })?)
 }
 
@@ -7213,11 +7219,15 @@ fn passkey_verified_response(
     response: PasskeyVerifyResponse,
 ) -> Response {
     let secure = super::gateway::request_uses_tls(headers);
-    let cookie = home_session_cookie_header(data_dir, headers, &response.home_token, secure);
+    let token = response.home_token.clone();
     let mut http_response = Json(response).into_response();
-    if let Ok(cookie) = cookie {
-        http_response.headers_mut().append(SET_COOKIE, cookie);
-    }
+    give_home_session_cookies(
+        data_dir,
+        headers,
+        &token,
+        secure,
+        http_response.headers_mut(),
+    );
     http_response
 }
 
@@ -8861,10 +8871,21 @@ mod tests {
         let status = response.status();
         let expired = b"elastos-owner-claim=; Max-Age=0;";
         let cookies = response.headers().get_all(SET_COOKIE);
-        let active = cookies
+        let mut active = cookies
             .iter()
-            .filter(|c| !c.as_bytes().starts_with(expired));
-        assert!(active.count() <= 1);
+            .filter(|c| !c.as_bytes().starts_with(expired))
+            .map(|c| c.to_str().unwrap().split_once('=').unwrap());
+        // A Home session comes with a second cookie that has its own name.
+        if let Some((name, value)) = active.next() {
+            let own = active.next();
+            assert!(own.is_none_or(|(own, same)| {
+                name.starts_with("home-session-")
+                    && own.starts_with(&format!("{name}-"))
+                    && same == value
+            }));
+            assert_eq!(own.is_some(), name.starts_with("home-session-"));
+        }
+        assert!(active.next().is_none());
         let cookie = response
             .headers()
             .get(axum::http::header::SET_COOKIE)

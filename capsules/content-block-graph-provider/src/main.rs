@@ -354,7 +354,6 @@ impl ContentBlockGraphProvider {
             .take((self.max_graph_bytes as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|err| format!("kubo dag export read failed: {err}"))?;
-        update_coord_last_used(&self.data_dir);
         Ok(bytes)
     }
 
@@ -399,7 +398,6 @@ impl ContentBlockGraphProvider {
                 pin_response.status()
             ));
         }
-        update_coord_last_used(&self.data_dir);
         Ok(())
     }
 }
@@ -446,34 +444,27 @@ fn default_data_dir() -> PathBuf {
 }
 
 fn coord_file_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("ipfs-coords.json")
+    let current = data_dir.join("ipfs-coord/coords.json");
+    if current.is_file() {
+        current
+    } else {
+        data_dir.join("ipfs-coords.json")
+    }
 }
 
 fn read_coord_file(data_dir: &Path) -> Option<CoordFile> {
-    let path = coord_file_path(data_dir);
-    let content = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
-}
-
-/// Refreshes `last_used` and keeps every other field ipfs-provider wrote,
-/// such as `offline`, which marks a daemon it may keep borrowing.
-fn update_coord_last_used(data_dir: &Path) {
-    let path = coord_file_path(data_dir);
-    let Some(mut coord) = fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(Value::is_object)
-    else {
-        return;
-    };
-    coord["last_used"] = json!(now_unix_secs());
-    let Ok(json) = serde_json::to_string_pretty(&coord) else {
-        return;
-    };
-    let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, json).is_ok() {
-        let _ = fs::rename(tmp, path);
+    for path in [
+        data_dir.join("ipfs-coord/coords.json"),
+        data_dir.join("ipfs-coords.json"),
+    ] {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(coord) = serde_json::from_str(&content) {
+            return Some(coord);
+        }
     }
+    None
 }
 
 fn now_unix_secs() -> u64 {
@@ -633,19 +624,66 @@ mod tests {
         assert_eq!(response["code"], "cid_mismatch");
     }
 
+    /// The address file belongs to the storage helper, which also keeps the time
+    /// of the last use and the offline mark in it. Home asks that helper for a
+    /// ready engine before each operation.
     #[test]
-    fn last_used_refresh_keeps_the_offline_mark() {
-        let data_dir = temp_dir("coord-offline");
-        fs::write(
-            coord_file_path(&data_dir),
-            r#"{"kubo_pid":1,"api_port":2,"gateway_port":3,"started_at":4,"last_used":5,"offline":true}"#,
-        )
-        .unwrap();
-        update_coord_last_used(&data_dir);
-        let coord: Value =
-            serde_json::from_slice(&fs::read(coord_file_path(&data_dir)).unwrap()).unwrap();
-        assert_eq!(coord["offline"], true);
-        assert_eq!(coord["api_port"], 2);
-        assert!(coord["last_used"].as_u64().unwrap() > 5);
+    fn an_operation_leaves_the_address_file_as_it_is() {
+        let data_dir = temp_dir("coord-kept");
+        let engine = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = engine.local_addr().unwrap().port();
+        let folder = data_dir.join("ipfs-coord");
+        fs::create_dir(&folder).unwrap();
+        let kept = format!(
+            r#"{{"kubo_pid":1,"api_port":{port},"gateway_port":3,"started_at":4,"last_used":5,"offline":true}}"#
+        );
+        fs::write(folder.join("coords.json"), &kept).unwrap();
+        let answers = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for _ in 0..3 {
+                let mut request = io::BufReader::new(engine.accept().unwrap().0);
+                let (mut line, mut length) = (String::new(), 0);
+                request.read_line(&mut line).unwrap();
+                asked.push(line.split(['?', ' ']).nth(1).unwrap().to_string());
+                loop {
+                    let mut header = String::new();
+                    request.read_line(&mut header).unwrap();
+                    let header = header.trim().to_ascii_lowercase();
+                    if let Some(value) = header.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if header.is_empty() {
+                        break;
+                    }
+                }
+                io::copy(&mut request.by_ref().take(length), &mut io::sink()).unwrap();
+                request
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ncar",
+                    )
+                    .unwrap();
+            }
+            asked
+        });
+        let mut provider = ContentBlockGraphProvider {
+            data_dir: data_dir.clone(),
+            ..Default::default()
+        };
+        let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        let mut ask = |request| provider.handle(serde_json::from_value(request).unwrap());
+        let exported = ask(json!({"op": "export_graph", "cid": cid}));
+        assert_eq!(exported["status"], "ok", "{exported}");
+        let graph = &exported["data"]["graph"];
+        let imported = ask(json!({"op": "import_graph", "cid": cid, "graph": graph}));
+        assert_eq!(imported["status"], "ok", "{imported}");
+        let asked = answers.join().unwrap();
+        let api = ["dag/export", "dag/import", "pin/add"].map(|call| format!("/api/v0/{call}"));
+        assert_eq!(asked, api);
+        assert_eq!(
+            fs::read_to_string(folder.join("coords.json")).unwrap(),
+            kept
+        );
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
     }
 }

@@ -232,6 +232,14 @@ class BrowserImagePackageTest(unittest.TestCase):
             self.package()
         self.assertEqual(self.outputs(), before)
 
+    def test_a_check_that_could_not_run_says_why(self):
+        # The real check script, beside an image set without the Node that it runs with.
+        self.preflight.stop()
+        with self.assertRaisesRegex(ValueError, "was not checked: Browser needs its managed Node component"):
+            self.package()
+        self.assertEqual(self.outputs(), {})
+        self.preflight.start()
+
     def test_source_substitution_during_archive_read_is_refused(self):
         original_addfile = tarfile.TarFile.addfile
         for name, expected in self.payloads.items():

@@ -155,7 +155,12 @@ impl Provider for Ipfs {
         match request["op"].as_str().unwrap() {
             "runtime_add_local_object" => {
                 let root = Path::new(request["object"]["root"].as_str().unwrap());
-                let name = root.file_name().unwrap().to_str().unwrap().to_owned();
+                // Home hands over copies under a name of its own.
+                let name = if root.join("media.bin").is_file() {
+                    "media-object".to_owned()
+                } else {
+                    "held-object".to_owned()
+                };
                 let files = request["object"]["files"].as_array().unwrap().iter();
                 let files = files
                     .map(|f| {

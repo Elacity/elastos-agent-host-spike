@@ -153,7 +153,9 @@ export async function runtimeView(t, app, state = {}) {
   page.setDefaultTimeout(5000);
   page.on("pageerror", e => errors.push(e.message));
   t.after(async () => {
-    if (errors.length) t.diagnostic(JSON.stringify({ errors, calls: calls.map(c => `${c.method} ${c.path}`) }));
+    // A red run says what Home was asked and what stood there, so that a press nobody heard is not taken for an answer nobody showed.
+    const shown = t.passed === false ? await page.frameLocator("#app").locator("body").innerText({ timeout: 1000 }).catch(() => "no answer") : undefined;
+    if (errors.length || shown !== undefined) t.diagnostic(JSON.stringify({ errors, calls: calls.map(c => `${c.method} ${c.path}`), shown }));
     await browser.close();
     if (errors.length) throw new Error(`Unexpected Runtime fixture calls: ${errors.join("; ")}`);
   });

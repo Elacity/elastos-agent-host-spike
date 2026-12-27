@@ -116,6 +116,9 @@ pub struct ProviderInitExtra {
     /// Runtime-owned hosted HTTPS effect socket. It carries no provider key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_hosted_socket: Option<String>,
+    /// Linux: the descriptor on which Runtime hands over its connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_connections: Option<i32>,
 }
 
 /// Private Init provenance projected by Runtime from its verified inventory.
@@ -925,6 +928,7 @@ mod tests {
             owner_reclaim: false,
             runtime_local_sockets: BTreeMap::new(),
             runtime_hosted_socket: None,
+            runtime_connections: None,
             provider_id: Some("model-provider".to_string()),
             journal_dir: Some(root.join("journal").to_string_lossy().into_owned()),
             offers: vec![local_llama_offer(&engine, &model)],
@@ -1048,6 +1052,7 @@ mod tests {
             owner_reclaim: false,
             runtime_local_sockets: BTreeMap::new(),
             runtime_hosted_socket: None,
+            runtime_connections: None,
             provider_id: None,
             journal_dir: Some("/tmp/model-provider".to_string()),
             offers: vec![ConfiguredOffer {

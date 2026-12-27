@@ -799,7 +799,11 @@ withdrawal record. The Runtime then disables the consent, stops the public
 Kubo and removes the record. A withdrawal continues after a restart, and Stop
 works whether or not sharing is offered. New mints wait until the admin agrees
 again. Stop ends this Home's sharing. Copies that other IPFS nodes keep stay
-public.
+public. On Linux the Runtime also looks for a running public Kubo by the
+repository it was started with, and Stop stays pending while one runs. It does
+not look for one with another repository. On macOS it relies on the coordination
+file and the lock: without both, Stop can report that sharing stopped while a
+Kubo still runs, until the computer restarts.
 
 **Boundaries.** The Runtime is the only client of the public store. The store
 is the Runtime-only provider target `public-ipfs`, which capsules and Carrier

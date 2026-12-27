@@ -3946,8 +3946,10 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertEqual((build.return_value.open.call_count, sleep.call_args_list), (2, [call(5)]))
         with patch.object(observer.urllib.request, "build_opener") as build, patch.object(observer.time, "sleep") as sleep:
             build.return_value.open.side_effect = ConnectionResetError("reset by peer")
-            with self.assertRaises(ConnectionResetError):
+            with contextlib.redirect_stderr(io.StringIO()) as log, self.assertRaises(ConnectionResetError):
                 observer.cli_origin_bytes("/asset", 6)
+            # Every failure names its address, the last one too.
+            self.assertEqual(log.getvalue().count(observer.CLI_PREVIOUS_ORIGIN + "/asset: try "), 5)
             self.assertEqual((build.return_value.open.call_count, sleep.call_count), (5, 4))
         for name, refused in (("missing", status(404)), ("forbidden", status(403)), ("too long", answer(b"too long")),
                               ("certificate", urllib.error.URLError("[SSL: CERTIFICATE_VERIFY_FAILED]"))):

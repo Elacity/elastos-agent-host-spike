@@ -179,9 +179,12 @@ Revoking a managed account while unlocked also saves a missing tag.
 
 ### Access to wallet files
 
-On macOS the localhost helper's Seatbelt allows `ElastOS` and then denies
-`ElastOS/SystemServices/Wallet`. macOS localhost start creates that directory when it is missing, at mode 0700, so the deny has a directory to name. Linux Landlock cannot exclude a child of a granted directory. The Linux localhost fence still includes that wallet
-directory because it grants `ElastOS`. The object helper's root is
+Of the
+`ElastOS` folder, the localhost helper is granted `Documents` only, on macOS and
+on Linux, so it reaches neither the wallet directory nor its key. On macOS its
+Seatbelt profile also denies `ElastOS/SystemServices/Wallet` by name; the start
+creates that directory when it is missing, at mode 0700, so that the deny has a
+directory to name. The object helper's root is
 `ElastOS/System`, which does not include the wallet directory. On macOS the
 object profile also has a `file-read-metadata` literal for the `ElastOS`
 directory itself, so the auth-state walk can reject a symlink there. That

@@ -331,7 +331,7 @@ export function createWalletSendFlow({
           step_up_token: stepUpToken,
         }),
       });
-      const open = endSending();
+      if (endSending()) closeModal();
       const hash = readText(payload.transaction_hash);
       const confirmed = payload.completion_status !== "unknown";
       notifyHomeSummaryChanged();
@@ -341,7 +341,6 @@ export function createWalletSendFlow({
         showMayHaveBeenSent(hash);
         return;
       }
-      if (open) closeModal();
       const sent = hash ? `Transaction sent: ${shortAddress(hash)}` : "Transaction sent";
       showStatus(hash ? sent : `${sent}.`, "success");
       try {
@@ -352,6 +351,7 @@ export function createWalletSendFlow({
     } catch (error) {
       const open = endSending();
       if (asked && !homeAnswered(error)) {
+        if (open) closeModal();
         showMayHaveBeenSent();
         return;
       }

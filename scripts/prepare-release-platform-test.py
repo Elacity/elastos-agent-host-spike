@@ -195,7 +195,7 @@ class PrepareWorkerTest(unittest.TestCase):
             "components-release-integrity-check.py", "release-platforms.json", "release-signer.py", "check-versioning.sh", "build-media-tools.sh",
             "release-upstream-assets.py", "release-upstream-input.py", "browser-host-release.py",
             "verify-linux-engine.py", "stage-walletconnect-release.mjs",
-            "browser-vm-image-inputs.py", "browser-image-cid-input.py",
+            "browser-vm-image-inputs.py", "browser-image-cid-input.py", "build-release-components.sh",
         ):
             (scripts / name).write_bytes((SOURCE / "scripts" / name).read_bytes())
             (scripts / name).chmod(0o755)
@@ -1300,6 +1300,70 @@ class PrepareWorkerTest(unittest.TestCase):
         packed = re.search(r"^UNIVERSAL_APPS=\((.*?)\n\)", publisher, re.S | re.M).group(1).split()
         self.assertEqual(sorted(packed), sorted(universal))
         self.assertLess({"documents", "helper"}, universal)
+
+    def test_a_compiled_app_is_built_once_for_all_systems(self):
+        """Compilers of two systems make other bytes of one source; a release has one file of each app."""
+        for name in LINUX_ONLY:
+            (self.repo / "capsules" / name / "Cargo.lock").write_text("version = 4\n")
+        app = self.repo / "capsules/documents"
+        (app / "capsule.json").write_text(json.dumps({
+            "name": "documents", "type": "wasm", "runtime_abi": "elastos.component/v1", "execution": "component",
+            "entrypoint": "documents.component.wasm"}))
+        compiler = self.repo / "scripts/build-component-capsule.sh"
+        compiler.write_text('#!/bin/sh\nprintf "%s-%s" "$MOCK_OS" "$MOCK_ARCH" > "$1/documents.component.wasm"\n')
+        compiler.chmod(0o755)
+        with (self.repo / ".gitignore").open("a") as ignored:
+            ignored.write("*.component.wasm\n")
+        self.commit("a compiled app")
+
+        output, result = self.prepare("alone")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Fresh support requires --components, made once for all systems by scripts/build-release-components.sh", result.stderr)
+        self.assertTrue(result.stderr.rstrip().endswith("the release would be refused: documents"), result.stderr)
+        self.assertFalse((self.root / "cargo.log").exists())
+        self.assertFalse(output.exists())
+
+        linux = {**self.env, "MOCK_OS": "Linux", "MOCK_ARCH": "x86_64"}
+        apps = self.root / "compiled"
+        result = self.command("/bin/bash", "scripts/build-release-components.sh", "0.7.1", str(apps), env=linux)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(path.name for path in apps.iterdir()), ["documents.capsule.tar.gz", "release-components.json"])
+
+        def with_apps(name, version="0.7.1", env=None, *more):
+            output = self.root / name
+            return output, self.command("/bin/bash", "scripts/prepare-release-platform.sh", "--version", version,
+                                        "--output", str(output), "--components", str(apps), *more, env=env)
+
+        inputs = []
+        for platform, host_os, host_arch in (("aarch64-darwin", "Darwin", "arm64"), ("x86_64-linux", "Linux", "x86_64"),
+                                             ("aarch64-linux", "Linux", "aarch64")):
+            output, result = with_apps(platform, env={**self.env, "MOCK_OS": host_os, "MOCK_ARCH": host_arch})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((output / "artifacts/documents.tar.gz").read_bytes(), (apps / "documents.capsule.tar.gz").read_bytes())
+            with tarfile.open(output / "artifacts/documents.tar.gz") as archive:
+                self.assertEqual(archive.extractfile("documents/documents.component.wasm").read(), b"Linux-x86_64")
+            inputs.extend(["--input", f"{platform}={output}"])
+        result = self.command("python3", "scripts/release-platform-input.py", "validate-inputs", *inputs)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        self.clear_build_logs()
+        for case, version, more, words in (
+                ("another version", "0.7.2", (), "are of another source, version or set of apps, or were changed"),
+                ("reused support", "0.7.2", ("--reuse-support", str(self.root / "aarch64-darwin")), "--reuse-support keeps its apps")):
+            with self.subTest(case=case):
+                output, result = with_apps("refused", version, None, *more)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(words, result.stderr)
+                self.assertFalse(output.exists())
+        with (apps / "documents.capsule.tar.gz").open("ab") as changed:
+            changed.write(b"more")
+        output, result = with_apps("refused")
+        self.assertIn("or were changed", result.stderr)
+        (apps / "documents.capsule.tar.gz").unlink()
+        output, result = with_apps("refused")
+        self.assertIn("are incomplete", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse((self.root / "cargo.log").exists())
 
     def test_three_platform_inputs_admit_with_resolved_cache_and_linux_audit(self):
         for name in LINUX_ONLY:

@@ -29,9 +29,11 @@ child installs the admitted rights rows between fork and exec. Every other
 operating system refuses that start. The model provider and the local AI engine
 start in boxes of their own: on macOS under Seatbelt profiles that begin with
 `(deny default)` and `(deny network*)`, on Linux x86_64 and aarch64 with Landlock
-and seccomp. [SECURITY.md](SECURITY.md#current-isolation-and-target-boundary) says
-more. The trusted shell helper
-also runs as a native host process. Terminal in the browser is a
+and seccomp. The other native providers start in a box too, or not at all.
+The Browser's virtual machine has a box that hides Home's private folders and
+does not list every right.
+[SECURITY.md](SECURITY.md#current-isolation-and-target-boundary) says more.
+Terminal in the browser is a
 sealed app without rights of its own; no page starts a program on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.

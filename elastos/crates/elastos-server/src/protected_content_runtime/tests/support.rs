@@ -3166,6 +3166,15 @@ pub(super) fn owner_only_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// Side files for a confined script. The directory is not an ancestor of the
+/// Home, so the fence can grant it without covering the device key.
+#[cfg(unix)]
+pub(super) fn provider_script_dir(root: &Path) -> PathBuf {
+    let side = root.join("script-side");
+    owner_only_dir(&side);
+    side
+}
+
 #[cfg(unix)]
 pub(super) fn test_rendition_name(kind: CencDashRenditionKindV2) -> &'static str {
     match kind {
@@ -3536,6 +3545,7 @@ pub(super) fn write_mock_custody_provider_with_status(
     root: &Path,
     status: &Value,
 ) -> (PathBuf, PathBuf, PathBuf) {
+    let root = provider_script_dir(root);
     let binary = root.join("mock-custody-provider.sh");
     let request_log = root.join("mock-custody-provider.requests");
     let pid_file = root.join("mock-custody-provider.pid");
@@ -3570,6 +3580,7 @@ pub(super) fn write_mock_protected_startup_provider_with_shutdown(
     status_response: &str,
     shutdown_response: &str,
 ) -> (PathBuf, PathBuf, PathBuf) {
+    let root = provider_script_dir(root);
     let binary = root.join(format!("mock-{provider_name}.sh"));
     let request_log = root.join(format!("mock-{provider_name}.requests"));
     let pid_file = root.join(format!("mock-{provider_name}.pid"));
@@ -3595,6 +3606,7 @@ pub(super) fn write_blocking_protected_status_provider(
     root: &Path,
     provider: ProtectedStartupProvider,
 ) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let root = provider_script_dir(root);
     let binary = root.join(format!("mock-{}-timeout.sh", provider.name()));
     let request_log = root.join(format!("mock-{}-timeout.requests", provider.name()));
     let pid_file = root.join(format!("mock-{}-timeout.pid", provider.name()));
@@ -3710,6 +3722,7 @@ pub(super) fn write_mock_protected_content_decrypt_provider(
     expected_issuer: RuntimeOperationIssuerKeyV1,
     status: &Value,
 ) -> (PathBuf, PathBuf, PathBuf) {
+    let root = provider_script_dir(root);
     let binary = root.join("mock-protected-content-decrypt-provider.sh");
     let request_log = root.join("mock-protected-content-decrypt-provider.requests");
     let pid_file = root.join("mock-protected-content-decrypt-provider.pid");
@@ -3923,7 +3936,7 @@ pub(super) async fn spawn_custody_wrapper_for_test(
     let _permit = crate::test_support::enter_heavy_test().await;
     _permit.keep_until_released(Arc::clone(temp));
     let state_root = inactive_custody_state_root(data_dir);
-    let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+    let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(
         &crate::test_support::fixture_executable(binary),
         ProviderConfig {
             base_path: state_root.to_str().unwrap().to_owned(),
@@ -3949,6 +3962,7 @@ pub(super) async fn spawn_custody_wrapper_for_test(
 
 #[cfg(unix)]
 pub(super) fn write_scripted_custody_provider(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let root = provider_script_dir(root);
     let binary = root.join("scripted-custody-provider.sh");
     let request_log = root.join("scripted-custody-provider.requests");
     let prepare_refusal = root.join("scripted-custody-provider.prepare-refusal");
@@ -4006,8 +4020,9 @@ impl PoolShareWrapperForTest {
         _permit.keep_until_released(Arc::clone(&temp));
         let state_root = temp.path().join("state");
         owner_only_dir(&state_root);
-        let binary = temp.path().join("pool-share-provider.sh");
-        let answer_path = temp.path().join("pool-share-answer.json");
+        let side = provider_script_dir(temp.path());
+        let binary = side.join("pool-share-provider.sh");
+        let answer_path = side.join("pool-share-answer.json");
         fs::write(
             &answer_path,
             format!("{}\n", json!({ "status": "ok", "data": answer })),
@@ -4034,7 +4049,7 @@ done
         );
         crate::test_support::write_from_child(&binary, &script, 0o700);
         let registry = Arc::new(ProviderRegistry::new());
-        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(
             &crate::test_support::fixture_executable(&binary),
             ProviderConfig {
                 base_path: state_root.to_str().unwrap().to_owned(),
@@ -4141,7 +4156,7 @@ impl ScriptedCustodyWrapper {
             .register_sub_provider(CHAIN_PROVIDER_ID, chain.clone())
             .await
             .unwrap();
-        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(
             &crate::test_support::fixture_executable(&binary),
             ProviderConfig {
                 base_path: state_root.to_str().unwrap().to_owned(),
@@ -4293,7 +4308,10 @@ pub(super) struct HostShareWriteFixture {
 impl HostShareWriteFixture {
     pub(super) async fn start(max_storage_bytes: Option<u64>) -> Self {
         let _permit = crate::test_support::enter_heavy_test().await;
-        let binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
+        // The wrapper must exec the same literal path that Seatbelt resolves.
+        let binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV)
+            .canonicalize()
+            .unwrap();
         let temp = Arc::new(tempfile::tempdir().unwrap());
         _permit.keep_until_released(Arc::clone(&temp));
         let temp_root = fs::canonicalize(temp.path()).unwrap();
@@ -4308,8 +4326,9 @@ impl HostShareWriteFixture {
         let state_root = inactive_custody_state_root(&data_dir);
         owner_only_dir(state_root.parent().unwrap());
         let provisioned = provision_custody_node_public_receipt(&binary, &state_root, 0x21);
-        let wrapper = temp_root.join("custody-provider.sh");
-        let pid_file = temp_root.join("custody-provider.pid");
+        let side = provider_script_dir(&temp_root);
+        let wrapper = side.join("custody-provider.sh");
+        let pid_file = side.join("custody-provider.pid");
         crate::test_support::write_from_child(
             &wrapper,
             format!(
@@ -4319,9 +4338,10 @@ impl HostShareWriteFixture {
             ),
             0o700,
         );
-        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+        let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn_custody(
             &crate::test_support::fixture_executable(&wrapper),
             super::super::custody_provider_roots_config(&data_dir).unwrap(),
+            &data_dir,
         ))
         .await
         .unwrap();
@@ -8050,6 +8070,7 @@ pub(super) fn custody_status_with_roots(node_public_key_hex: &str) -> Value {
 /// sent, and logs every frame.
 #[cfg(unix)]
 pub(super) fn write_mock_root_set_custody_provider(root: &Path) -> (PathBuf, PathBuf) {
+    let root = provider_script_dir(root);
     let binary = root.join("mock-root-set-custody-provider.sh");
     let request_log = root.join("mock-root-set-custody-provider.requests");
     let base = ProtectedStartupProvider::Custody.status();
@@ -8071,11 +8092,15 @@ pub(super) fn write_mock_root_set_custody_provider(root: &Path) -> (PathBuf, Pat
 /// `refuse_init` exists, and `shutdown` exits with `shutdown_exit`.
 #[cfg(unix)]
 pub(super) fn write_failing_root_set_custody_provider(
-    root: &Path,
-    refuse_init: &Path,
+    heavy: &crate::test_support::HeavyTestPermit,
     shutdown_exit: u8,
-) -> PathBuf {
-    let (plain, _) = write_mock_root_set_custody_provider(root);
+) -> (PathBuf, PathBuf) {
+    // Some Homes live under the source tree for ancestor validation. Keep
+    // the log and the refresh switch in separate scratch until shutdown.
+    let scratch = tempfile::tempdir().unwrap();
+    let (plain, _) = write_mock_root_set_custody_provider(scratch.path());
+    let refuse_init = plain.with_file_name("refuse-init");
+    heavy.keep_until_released(scratch);
     let script = fs::read_to_string(&plain).unwrap();
     let log_line_end = script.find("\n  case ").unwrap();
     let mut script = format!(
@@ -8085,9 +8110,9 @@ pub(super) fn write_failing_root_set_custody_provider(
         &script[log_line_end..],
     );
     script = script.replacen("exit 0 ;;", &format!("exit {shutdown_exit} ;;"), 1);
-    let binary = root.join("failing-root-set-custody-provider.sh");
+    let binary = plain.with_file_name("failing-root-set-custody-provider.sh");
     crate::test_support::write_from_child(&binary, &script, 0o700);
-    binary
+    (binary, refuse_init)
 }
 
 #[cfg(unix)]
@@ -8158,7 +8183,7 @@ pub(super) fn interrupted_removal_home(
     with_served_root: bool,
 ) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let temp = safe_ancestor_tempdir();
-    let data_dir = temp.path().join("data");
+    let data_dir = temp.path().canonicalize().unwrap().join("data");
     owner_only_dir(&data_dir);
     crate::host_trust::seed_for_test(&data_dir, true);
     elastos_identity::load_or_create_device_key(&data_dir).unwrap();

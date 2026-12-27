@@ -130,6 +130,7 @@ const webAccess = bindWebAccess({
 });
 const {
   closeModal,
+  closeNote,
   currentSheet,
   flowHost,
   flowRow,
@@ -307,10 +308,10 @@ function boot() {
   receiveButton?.addEventListener("click", openReceiveFlow);
   connectCtaButton?.addEventListener("click", focusSignersSection);
   document.querySelector("#wallet-create-cta")?.addEventListener("click", openCreateAccountFlow);
-  modalBackdropNode?.addEventListener("click", closeModal);
+  modalBackdropNode?.addEventListener("click", () => closeNote() || closeModal());
   document.addEventListener("click", onDocumentClick);
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") {
+    if (event.key !== "Escape" || closeNote()) {
       return;
     }
     const settingsDrawer = document.querySelector("#wallet-settings-drawer");
@@ -507,6 +508,7 @@ function onWalletChromeCommand(event) {
       togglePrivacy();
       return;
     case "close-overlays":
+      closeNote();
       closeModal();
       closeDrawers();
       return;
@@ -727,16 +729,15 @@ function renderAll() {
 // Something may have left without an answer. This stays until the person
 // closes it, and leads to Activity also while other requests wait.
 function showMayHaveLeft(title, message, hash = "") {
-  closeModal();
   openFlowModal(title, message, hash ? [textNode("div", `Transaction hash\n${hash}`, "wallet-transaction")] : [], [
-    modalButton("Done", closeModal, true),
+    modalButton("Done", closeNote, true),
     modalButton("Open Activity", () => {
-      closeModal();
+      closeNote();
       openDrawer("activity");
       refreshWalletState().then(() => { askAboutPayments().catch(() => {}); }, () =>
         showStatus("Wallet could not load Activity. Try again before you send or approve anything.", "error"));
     }),
-  ], { surface: "modal" });
+  ], { surface: "note" });
   refreshWalletState().catch(() => {});
 }
 

@@ -1,7 +1,7 @@
 //! Runtime owns each engine generation from admission through the single reap.
 use super::{
-    bridge::ProviderConfig, child, engine_graphics, engine_plan, local_model_broker, os_entry,
-    rights, rights_table::RuntimeProviderId, CheckedExecutable,
+    bridge::ProviderConfig, child, engine_graphics, engine_plan, helper_plan::pipe,
+    local_model_broker, os_entry, rights, rights_table::RuntimeProviderId, CheckedExecutable,
 };
 use elastos_common::{
     local_engine::{EngineHost, LocalLlamaFault, Offer, StartRefusal},
@@ -11,7 +11,7 @@ use std::{
     collections::BTreeMap,
     fs,
     os::{
-        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::fs::{MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
@@ -448,19 +448,6 @@ impl EngineOwner {
     }
 }
 
-fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
-    let mut fds = [-1; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let ends = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    for fd in fds {
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-    }
-    Ok(ends)
-}
 fn engine_args(offer: &Offer, socket: &Path, virtual_mac: bool) -> Result<Vec<CString>, String> {
     offer
         .settings
@@ -566,11 +553,11 @@ pub(super) fn start_engine(
     let spec = child::ChildSpec {
         model: None,
         engine: Some((authority, inputs, staged, weight.as_fd())),
-        root: os_entry::CheckedDirectory {
+        root: Some(os_entry::CheckedDirectory {
             path: &inputs.bind_dir,
             dev: meta.dev(),
             ino: meta.ino(),
-        },
+        }),
         provider: RuntimeProviderId::Model,
         admitted: rights::admit_engine(authority)?,
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)?
@@ -582,6 +569,7 @@ pub(super) fn start_engine(
             to_child,
             from_child,
         },
+        helper: None,
     };
     let child = child::start(spec).map_err(classify_start_refusal)?;
     let from_child = child

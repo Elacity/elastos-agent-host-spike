@@ -525,10 +525,15 @@ export function refreshHomeSession({ signal, fresh } = {}) {
   return sessionRefreshInFlight;
 }
 
+// True until Home has answered this page's sign-out. Another press on Lock Screen or Sign Out then
+// changes nothing: its own answer would come first, and the late one would end the next sign-in.
+export let homeSignsOut = false;
+
 // Resolves once the sign-in has ended, with Home's sentence when it is locked
 // and still stops an app.
 export async function signOutHome() {
   elastosSheet.retireAll();
+  homeSignsOut = true;
   try {
     const response = await fetch("/api/auth/sessions/sign-out", {
       method: "POST",
@@ -547,6 +552,7 @@ export async function signOutHome() {
     const detail = await response.text().catch(() => "");
     throw new Error(`request failed: ${response.status} ${response.statusText}${detail ? ` ${detail}` : ""}`);
   } finally {
+    homeSignsOut = false;
     clearHomeAuthorityToken();
   }
 }
@@ -1479,9 +1485,8 @@ async function completeEnrollmentRecovery() {
   const status = await fetchJson("/api/auth/recovery/status", { headers });
   const importBody = recovery.recoveryImportBody(status, selectedKit, password);
   setUnlockStatus("Confirm with your passkey to bring in this Recovery Kit.", "muted");
-  let stepUpToken;
   try {
-    stepUpToken = await requestPasskeyStepUp(
+    headers["x-elastos-step-up-token"] = await requestPasskeyStepUp(
       recoverySession.home_token,
       "auth.full-recovery-bundle.import",
       await recovery.recoveryImportApproval(importBody),
@@ -1493,7 +1498,6 @@ async function completeEnrollmentRecovery() {
   }
   setUnlockStatus("Restoring your account and signed Profile.", "muted");
   headers["content-type"] = "application/json";
-  headers["x-elastos-step-up-token"] = stepUpToken;
   if (recoveryTerminalToken) headers["x-elastos-recovery-terminal"] = recoveryTerminalToken;
   let response;
   try {
@@ -1505,6 +1509,12 @@ async function completeEnrollmentRecovery() {
   } finally {
     clearRecoverySelection();
   }
+  await openRecoveredHome(response).catch((error) => {
+    throw recovery.withWhatStayed(response, error, waitError);
+  });
+}
+
+async function openRecoveredHome(response) {
   if (readText(response.home_token)) {
     recoverySession = { ...recoverySession, home_token: response.home_token };
     setHomeAuthorityToken(response.home_token, response);
@@ -1520,19 +1530,14 @@ async function completeEnrollmentRecovery() {
   const summary = await fetchJson("/api/apps/home/summary", {
     headers: { "x-elastos-home-token": refreshed.home_token },
   });
-  const profile = summary?.identity?.profile;
-  if (summary?.authority?.signed_in !== true
-    || !ownProfile && !readText(response.people_identity_restore?.profile_did)
-    || summary?.identity?.profile_readiness?.status !== "ready"
-    || !readText(profile?.display_name)) {
-    throw new Error(recovery.recoveryUnconfirmedMessage(ownProfile));
-  }
+  const unconfirmed = recovery.recoveryUnconfirmedMessage(summary, response, ownProfile);
+  if (unconfirmed) throw new Error(unconfirmed);
   recoverySession = null;
   recoveryTerminalToken = "";
   const kept = recovery.recoveryKeptMessage(response);
   if (kept && unlockPrimary) {
     // The person reads this before Home opens. While busy, the button starts nothing else.
-    setUnlockStatus(kept, "success");
+    setUnlockStatus(kept, readText(response.left_in_kit) ? "muted" : "success");
     unlockPrimary.textContent = "Open Home";
     unlockPrimary.disabled = false;
     await new Promise((resolve) => { unlockPrimary.onclick = resolve; });

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """FFmpeg source fetch retry and digest checks."""
-import hashlib, importlib.util, tempfile, unittest, urllib.error
+import contextlib, hashlib, importlib.util, io, tempfile, unittest, urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -53,6 +53,10 @@ class RetryTest(unittest.TestCase):
         network = FakeNetwork(0, BODY[:1])  # short body: every attempt writes then removes a side file
         with self.assertRaisesRegex(OSError, "short source download"): self.fetch(network)
         self.assertEqual((len(network.calls), self.sleeps, self.leftovers(), self.archive.exists()), (3, [5, 15], [], False))
+
+    def test_every_failure_names_the_address(self):
+        with contextlib.redirect_stderr(io.StringIO()) as log, self.assertRaises(urllib.error.URLError): self.fetch(FakeNetwork(-1))
+        self.assertEqual([URL in line and "timed out" in line for line in log.getvalue().splitlines()], [True] * 3)
 
     def test_fresh_wrong_hash_download_is_not_promoted(self):
         with self.assertRaisesRegex(ValueError, "Source checksum mismatch"): self.fetch(FakeNetwork(0), "0" * 64)

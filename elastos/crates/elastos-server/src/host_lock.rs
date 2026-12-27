@@ -310,6 +310,7 @@ fn write_host_process_meta(mut file: &fs::File, meta: &HostProcessMeta) -> anyho
 }
 
 pub fn authorize_host_process_start(data_dir: &Path) -> anyhow::Result<()> {
+    crate::newer_formats::refuse(data_dir)?;
     #[cfg(unix)]
     crate::update_controller::leave_old_place(data_dir)?;
     crate::install_transaction::authorize_running_host_start(data_dir)

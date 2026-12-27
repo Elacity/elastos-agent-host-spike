@@ -44,9 +44,9 @@ WORK_ROOT="${RELEASE_WORK:-$HOME/.local/share/elastos-release}"
 SOURCE_ROOT=/opt/elastos/release-source
 PUBLISH_TOOL=/opt/elastos/release-tools/elastos
 # CI jobs a release needs, whatever branch protection names. `required` passes only when every other
-# job passed or was skipped by its own guard; the other two run after the merge, so a merge queue
+# job passed or was skipped by its own guard; the other three run after the merge, so a merge queue
 # run skips them and still succeeds.
-RELEASE_CI_JOBS='["required", "source-home-macos", "engine-box-static"]'
+RELEASE_CI_JOBS='["required", "source-home-macos", "engine-box-static", "release-upstream-inputs"]'
 
 die() { echo "release-publish: $*" >&2; exit 1; }
 need_env() { local name; for name; do [[ -n "${!name:-}" ]] || die "set $name"; done; }
@@ -257,11 +257,13 @@ publication_record() {
 seed_preamble() {
     cat <<EOF
 # On the seed as the service user, with GH_TOKEN allowed to read Actions artifacts:
-set -euo pipefail; umask 077; install -d -m 700 $(q "$1"); cd $(q "$1")
+set -euo pipefail; umask 077
+for tool in curl jq unzip sha256sum; do command -v "\$tool" > /dev/null || { echo "install \$tool on the seed first" >&2; exit 1; }; done
+install -d -m 700 $(q "$1"); cd $(q "$1")
 # printf is a shell builtin and curl reads the header from stdin, so the token stays out of every argv.
 get() { printf 'header = "Authorization: Bearer %s"\n' "\$GH_TOKEN" |
         curl -fsSL -K - -o "\$1.zip" "https://api.github.com/repos/$REPO/actions/artifacts/\$2/zip"
-        echo "\$3  \$1.zip" | sha256sum -c --quiet; unzip -q "\$1.zip" -d "\$1"; (cd "\$1" && sha256sum -c --quiet SHA256SUMS); }
+        echo "\$3  \$1.zip" | sha256sum -c --quiet; unzip -qo "\$1.zip" -d "\$1"; (cd "\$1" && sha256sum -c --quiet SHA256SUMS); }
 EOF
 }
 

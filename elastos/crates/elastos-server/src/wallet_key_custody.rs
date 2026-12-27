@@ -96,7 +96,7 @@ pub async fn lock_home_wallet(dir: &Path, registry: Option<&ProviderRegistry>) -
 }
 
 pub(crate) const UNCONFIRMED: &str = "The wallet provider did not confirm the lock.";
-const NO_OWNER: &str = "no active owner session";
+pub(crate) const NO_OWNER: &str = "no active owner session";
 pub(crate) const AUDIT_FAILED: &str = "Home locked, but its audit record could not be saved";
 const DAMAGED: &str =
     "Wallet did not open, because its key or its data cannot be used. Your other files are open.";
@@ -1197,7 +1197,10 @@ mod tests {
 
     /// A real process that answers a stop with an error and goes on.
     async fn stubborn_wallet(dir: &Path) -> (Arc<ProviderBridge>, i32) {
-        let (program, pid) = (dir.join("stubborn.sh"), dir.join("stubborn.pid"));
+        // Its box lets it write in a folder of its own, not beside Home's keys.
+        let own = dir.join("stubborn");
+        std::fs::create_dir(&own).unwrap();
+        let (program, pid) = (own.join("stubborn.sh"), own.join("stubborn.pid"));
         let script = format!(
             "#!/bin/sh\necho $$ > '{}'\nread -r _\necho '{{\"status\":\"ok\"}}'\nread -r _\n\
              echo '{{\"status\":\"error\",\"code\":\"busy\",\"message\":\"busy\"}}'\n\
@@ -1206,7 +1209,7 @@ mod tests {
         );
         crate::test_support::write_from_child(&program, script, 0o700);
         let checked = crate::test_support::fixture_executable(&program);
-        let bridge = ProviderBridge::spawn(&checked, Default::default())
+        let bridge = ProviderBridge::spawn_stdio(&checked, Default::default())
             .await
             .unwrap();
         let pid = std::fs::read_to_string(pid).unwrap();

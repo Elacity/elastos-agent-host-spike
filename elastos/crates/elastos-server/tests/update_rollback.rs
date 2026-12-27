@@ -693,6 +693,45 @@ async fn update_to(start: &str, interrupt: bool, copy: bool) -> Duration {
     elapsed
 }
 
+/// Before anything is installed, the updater asks the new release for its version from inside a box with no rights at
+/// all. This program must be able to answer there, or no Home could ever be updated to it.
+#[test]
+fn the_built_program_tells_its_version_inside_the_updaters_box() {
+    // The updater runs in a Home, whose limit on crash files everything that it starts has inherited.
+    let most = libc::rlim_t::from(cfg!(target_os = "linux"));
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only read and write the struct that this test owns.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_CORE, &mut limit), 0);
+        limit.rlim_max = limit.rlim_max.min(most);
+        limit.rlim_cur = limit.rlim_max;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_CORE, &limit), 0);
+    }
+    let program = fs::canonicalize(env!("CARGO_BIN_EXE_elastos")).unwrap();
+    let answer = elastos_runtime::provider::FencePlan::helper(None, Default::default())
+        .and_then(|plan| plan.command(&program))
+        .unwrap()
+        .arg("--version")
+        .output()
+        .unwrap();
+    let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    assert_eq!(
+        (
+            answer.status.code(),
+            said(&answer.stdout),
+            said(&answer.stderr)
+        ),
+        (
+            Some(0),
+            format!("elastos {}\n", env!("ELASTOS_VERSION")),
+            String::new()
+        )
+    );
+}
+
 /// One test, because all cases use the Home port.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_built_program_rolls_back_a_release_that_dies_or_never_becomes_healthy() {

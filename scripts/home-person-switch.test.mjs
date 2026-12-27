@@ -185,7 +185,7 @@ async function fixture(overrides = {}) {
     handleWalletAppUse: () => false,
     retireWalletAppUse() {},
     isHomeAuthError: () => false,
-    homeSignInRanOut: () => false,
+    homeSignInRanOut: () => false, homeSignsOut: false,
     refreshHomeSession: overrides.refreshHomeSession || (async () => {
       token = `token:${person}`;
       return {

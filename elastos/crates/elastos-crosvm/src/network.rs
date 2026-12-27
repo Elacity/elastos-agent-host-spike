@@ -197,17 +197,10 @@ impl NetworkConfig {
     pub fn teardown(&self) -> Result<()> {
         // Open the persistent TAP to clear TUNSETPERSIST, then close.
         // This destroys the device.
-        let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR) };
-        if fd >= 0 {
-            let mut ifr = Ifreq::new(&self.tap_name);
-            ifr.set_flags(IFF_TAP | IFF_NO_PI);
-            if unsafe { ioctl_raw(fd, TUNSETIFF, &mut ifr as *mut Ifreq as *mut _) } == 0 {
-                const TUNSETPERSIST: u32 = 0x400454cb;
-                unsafe {
-                    ioctl_raw(fd, TUNSETPERSIST, std::ptr::null_mut());
-                }
-            }
+        if let Ok(fd) = self.create_tap() {
+            const TUNSETPERSIST: u32 = 0x400454cb;
             unsafe {
+                ioctl_raw(fd, TUNSETPERSIST, std::ptr::null_mut());
                 libc::close(fd);
             }
             tracing::info!("Guest-network TAP torn down: tap={}", self.tap_name);
@@ -386,6 +379,30 @@ mod tests {
         let mac = generate_mac("test");
         assert!(mac.starts_with("AA:FC:"));
         assert_eq!(mac.len(), 17);
+    }
+
+    /// Runs as a normal user too: the device opens and refuses the next call.
+    #[test]
+    fn no_program_that_starts_meanwhile_finds_the_network_device() {
+        if std::fs::File::open("/dev/net/tun").is_err() {
+            eprintln!("this machine has no network device to open");
+            return;
+        }
+        let config = NetworkConfig::new("test");
+        let mut list = std::process::Command::new("/bin/ls");
+        list.args(["-l", "/proc/self/fd"]);
+        std::thread::scope(|scope| {
+            let lists = scope.spawn(move || {
+                let lists = (0..200).map(|_| list.output().unwrap().stdout);
+                lists.collect::<Vec<_>>().concat()
+            });
+            while !lists.is_finished() {
+                config.teardown().unwrap();
+            }
+            let found = String::from_utf8(lists.join().unwrap()).unwrap();
+            assert!(found.contains("pipe:["), "each list names its own output");
+            assert!(!found.contains("/dev/net/tun"));
+        });
     }
 
     #[test]

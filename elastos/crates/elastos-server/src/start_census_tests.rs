@@ -24,13 +24,16 @@
 //!   including command builders for host process starts;
 //! - `.register_capsule`.
 //!
-//! Each row names the gate that applies at that start. The P2-2 phrase
-//! marks starts that still await that authority check.
+//! Each row names the gate that applies at that start and, for a native
+//! program, its box. `boxed_starts` goes further: it checks that each of them
+//! starts through a confinement plan. The P2-2 phrase marks starts that still
+//! await that authority check.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod boxed_starts;
 pub(super) mod vm_host_tools;
 
 /// A listed caller: the file, the function that makes the call, the call as a
@@ -63,9 +66,6 @@ const COMMAND_SPAWN: &[&str] = &[".", "spa", "wn()"];
 const CONFINED_EXEC: &[&str] = &["libc::f", "execve("];
 const PATH_EXEC: &[&str] = &["libc::", "execve("];
 
-/// The gate of the paths that B1-R does not cover yet.
-const P2_2: &str = "P2-2 (not gated by B1-R yet)";
-
 fn joined(parts: &[&str]) -> String {
     parts.concat()
 }
@@ -88,6 +88,18 @@ fn place(file: &str, function: &str, label: String, calls: usize, gate: &str) ->
 /// gate that holds it. A row is stale the moment its call moves or the
 /// function it names goes away.
 fn places() -> Vec<Place> {
+    let stdio_spawn = [joined(SPAWN).as_str(), "_stdio"].concat();
+    let webspace_spawn = [joined(SPAWN).as_str(), "_webspace"].concat();
+    let exit_spawn = [joined(SPAWN).as_str(), "_exit"].concat();
+    let ipfs_spawn = [joined(SPAWN).as_str(), "_ipfs"].concat();
+    let browser_spawn = [joined(SPAWN).as_str(), "_browser_engine"].concat();
+    let graph_spawn = [joined(SPAWN).as_str(), "_content_block_graph"].concat();
+    let media_spawn = [joined(SPAWN).as_str(), "_media"].concat();
+    let availability_spawn = [joined(SPAWN).as_str(), "_availability"].concat();
+    let custody_spawn = [joined(SPAWN).as_str(), "_custody"].concat();
+    let protect_spawn = [joined(SPAWN).as_str(), "_protect"].concat();
+    let tunnel_spawn = [joined(SPAWN).as_str(), "_tunnel"].concat();
+    let site_spawn = [joined(SPAWN).as_str(), "_site"].concat();
     let load = joined(LOAD);
     let start = joined(START);
     let resident = joined(START_RESIDENT);
@@ -172,7 +184,7 @@ fn places() -> Vec<Place> {
             "spawn",
             "spawn()".to_string(),
             1,
-            "signed release closure and installed executable digest",
+            "tunnel service only: signed capsule, tunnel box",
         ),
         place(
             "elastos-server/src/carrier_service.rs",
@@ -186,7 +198,7 @@ fn places() -> Vec<Place> {
             "spawn_command",
             "spawn()".to_string(),
             1,
-            P2_2,
+            "checked executable and required OS confinement plan",
         ),
         place(
             "elastos-runtime/src/provider/os_entry.rs",
@@ -273,14 +285,14 @@ fn places() -> Vec<Place> {
             "provision_custody_node_with_installed_provider",
             "spawn()".to_string(),
             1,
-            "CID+DID for the signed custody executable",
+            "CID+DID for the signed custody program; its state folder only",
         ),
         place(
             "elastos-server/src/publish.rs",
             "start",
             "spawn()".to_string(),
             1,
-            "publication model import provider; outside capsule start",
+            "publication import: private store and one snapshot folder",
         ),
         place(
             "elastos-server/src/runtime_control.rs",
@@ -290,39 +302,32 @@ fn places() -> Vec<Place> {
             "signed release binary held at start; source Home dev_mode = true",
         ),
         place(
-            "elastos-server/src/server_infra.rs",
-            "spawn_browser_local_exit",
-            "spawn()".to_string(),
-            1,
-            "Browser local Exit helper; outside capsule start",
-        ),
-        place(
             "elastos-server/src/setup.rs",
             "probe_arm64_model_engine",
             "spawn()".to_string(),
             1,
-            "setup compatibility probe; outside capsule start",
+            "setup compatibility probe: engine folder read, no network",
         ),
         place(
             "elastos-server/src/setup/browser_config.rs",
             "generate_with_migration",
             "spawn()".to_string(),
             1,
-            "Browser config generator; outside capsule start",
+            "Browser config generator: setup folders read, staging write",
         ),
         place(
             "elastos-server/src/setup/browser_config.rs",
             "probe_native_host",
             "spawn()".to_string(),
             1,
-            "Browser host capability probe; outside capsule start",
+            "Browser host probe: devices or signature tool, no Home folder",
         ),
         place(
             "elastos-server/src/update.rs",
             "verify_installed_binary_version",
             "spawn()".to_string(),
             1,
-            "update version probe; outside capsule start",
+            "update version probe: no Home folder, no network",
         ),
         // The load moved into load_serve_microvm (upstream 2.0.2's name), which
         // checks the entrypoint first.
@@ -345,7 +350,7 @@ fn places() -> Vec<Place> {
             "run_serve",
             register.clone(),
             1,
-            P2_2,
+            "records the admitted MicroVM its start loaded",
         ),
         place(
             "elastos-server/src/supervisor.rs",
@@ -365,17 +370,66 @@ fn places() -> Vec<Place> {
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
             spawn.clone(),
-            // Upstream 2.0.2 removed the four legacy drm, rights, key and
-            // decrypt starts here.
-            8,
-            "native resolver: CID+DID, plus closure for capsule members",
+            // The two model starts use spawn_confined_model. The scanner
+            // still labels that prefix as the plain spawn.
+            2,
+            "CID+DID+closure; model: confined macOS and Linux starts",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            graph_spawn,
+            1,
+            "CID+DID+closure; block graph: coord file read, loopback HTTP",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            media_spawn,
+            1,
+            "CID+DID+closure; media: staging root, ffprobe, ffmpeg, no network",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            exit_spawn,
+            1,
+            "CID+DID+closure; Exit: named unix sockets, TCP, UDP and DNS out",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            browser_spawn,
+            1,
+            "CID+DID+closure; Browser engine: helper tree, VM roots and IPC sockets",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            webspace_spawn.clone(),
+            1,
+            "CID+DID+closure; WebSpace: prepare guard, own state folder, pipes",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            stdio_spawn.clone(),
+            1,
+            "CID+DID+closure; net provider: stdio-only OS confinement plan",
         ),
         place(
             "elastos-server/src/server_infra.rs",
             "spawn_allow_listed_provider",
             spawn.clone(),
-            2,
-            "CID+DID+closure and storage allow-list on Unix; Windows refuses",
+            1,
+            "CID+DID+closure; localhost, object, chain path allow-list",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "spawn_allow_listed_provider",
+            [spawn.as_str(), "_stdio"].concat(),
+            1,
+            "Windows arm: the bridge refuses before a process",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -387,23 +441,23 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/server_infra.rs",
             "register_ipfs_provider_plane_with_role",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            "CID+DID+closure via checked_native_provider_with_data_dir",
+            "CID+DID+closure; IPFS: repos, kubo exec, loopback, swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/server_infra.rs",
             "register_availability_provider_plane",
-            spawn.clone(),
+            availability_spawn,
             1,
-            "CID+DID for the signed host executable",
+            "CID+DID; availability: outbound HTTP/HTTPS and DNS, no Home writes",
         ),
         place(
             "elastos-server/src/server_infra.rs",
             "register_chain_provider_plane",
             spawn.clone(),
             1,
-            "CID+DID+closure via AdmittedProvider::admit_path",
+            "CID+DID+closure via AdmittedProvider::admit_path; chain: path allow-list",
         ),
         place(
             "elastos-server/src/provider_install.rs",
@@ -423,79 +477,79 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "spawn_custody_provider",
-            spawn.clone(),
+            custody_spawn,
             1,
-            "CID+DID for the signed host executable",
+            "CID+DID; custody: named pool roots, no network",
         ),
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protect_provider",
-            spawn.clone(),
+            protect_spawn,
             1,
-            "CID+DID for the signed host executable",
+            "CID+DID; protect: protocol pipes, no path and no network",
         ),
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protected_content_decrypt_provider",
-            spawn.clone(),
+            stdio_spawn,
             1,
-            "CID+DID for the signed host executable",
+            "CID+DID; decrypt provider: stdio-only OS confinement plan",
         ),
         place(
             "elastos-server/src/public_ipfs_store.rs",
             "launch_public_provider",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            "CID+DID+closure",
+            "CID+DID+closure; IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/main.rs",
             "get_operator_ipfs_bridge",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            "CID+DID+closure",
+            "CID+DID+closure; IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/main.rs",
             "get_content_registry_with_local_ipfs_backend",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            "CID+DID+closure",
+            "CID+DID+closure; IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/main.rs",
             "get_tunnel_bridge",
-            spawn.clone(),
+            tunnel_spawn.clone(),
             1,
-            "CID+DID for the signed host executable",
+            "CID+DID; tunnel: cloudflared exec, outbound TCP/UDP/QUIC and DNS",
         ),
         place(
             "elastos-server/src/gateway_cmd.rs",
             "register_installed_ipfs_provider",
-            spawn.clone(),
+            ipfs_spawn,
             1,
-            "CID+DID+closure",
+            "CID+DID+closure; IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/site_cmd.rs",
             "get_site_bridge",
-            spawn.clone(),
+            site_spawn,
             1,
-            "CID+DID for the signed host executable",
+            "CID+DID; site: read-only site root and loopback TCP bind",
         ),
         place(
             "elastos-server/src/site_cmd.rs",
             "get_tunnel_bridge",
-            spawn.clone(),
+            tunnel_spawn,
             1,
-            "CID+DID for the signed host executable",
+            "CID+DID; tunnel: cloudflared exec, outbound TCP/UDP/QUIC and DNS",
         ),
         place(
             "elastos-server/src/webspace_cmd.rs",
             "spawn_webspace_bridge",
-            spawn.clone(),
+            webspace_spawn,
             1,
-            "CID+DID+closure",
+            "CID+DID+closure; WebSpace: private state directory and protocol pipes",
         ),
     ];
     for command in vm_host_tools::COMMANDS {
@@ -505,7 +559,7 @@ fn places() -> Vec<Place> {
             command.label.into(),
             1,
             if command.function == "backend_command" {
-                "unchecked vhost-device-vsock payload inside fixed /usr/bin/bwrap"
+                "signed vhost-device-vsock payload inside fixed /usr/bin/bwrap"
             } else if command.os_path.is_empty() {
                 "publisher-signed release executable checksum at spawn"
             } else {
@@ -518,7 +572,7 @@ fn places() -> Vec<Place> {
         "start",
         "vm.start".into(),
         1,
-        "P2-2",
+        "capsule machine start; the machine is the capsule's isolation",
     ));
     listed.push(place(
         "elastos-crosvm/src/vm.rs",
@@ -539,20 +593,20 @@ fn places() -> Vec<Place> {
         "run",
         "start_provider.start".into(),
         1,
-        "P2-2",
+        "capsule machine start; the machine is the capsule's isolation",
     ));
     listed.push(place(
         "elastos-vz/src/provider.rs",
         "start",
         "vm.start".into(),
         1,
-        "P2-2",
+        "capsule machine start; the machine is the capsule's isolation",
     ));
     listed
 }
 
 #[test]
-fn backend_command_names_its_unchecked_payload_gate() {
+fn backend_command_names_its_signed_payload_gate() {
     let rows = places();
     let row = rows
         .iter()
@@ -560,7 +614,7 @@ fn backend_command_names_its_unchecked_payload_gate() {
         .unwrap();
     assert_eq!(
         row.gate,
-        "unchecked vhost-device-vsock payload inside fixed /usr/bin/bwrap"
+        "signed vhost-device-vsock payload inside fixed /usr/bin/bwrap"
     );
 }
 
@@ -681,6 +735,20 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "prepare",
         1,
         "no app: the helper that names chain addresses",
+    ),
+    (
+        "elastos-runtime/src/provider/bridge.rs",
+        "spawn_command",
+        "prepare",
+        1,
+        "no app: the command line of a provider's box",
+    ),
+    (
+        "elastos-server/src/protected_content_config.rs",
+        "provision_custody_node_with_installed_provider",
+        "prepare",
+        1,
+        "no app: the custody program's own state folder",
     ),
     (
         "elastos-component-worker/src/main.rs",
@@ -1772,17 +1840,31 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
         }
     }
     let spawn = joined(SPAWN);
-    let confined_spawn = [spawn.as_str(), "_confined"].concat();
     for (at, _) in code.match_indices(&spawn) {
         let suffix = &code[at + spawn.len()..];
-        let label = if suffix
-            .strip_prefix("_confined")
-            .is_some_and(|tail| tail.trim_start().starts_with('('))
-        {
-            confined_spawn.clone()
-        } else {
-            spawn.clone()
-        };
+        let label = [
+            "_content_block_graph",
+            "_browser_engine",
+            "_availability",
+            "_webspace",
+            "_custody",
+            "_protect",
+            "_tunnel",
+            "_stdio",
+            "_confined",
+            "_media",
+            "_ipfs",
+            "_exit",
+            "_site",
+        ]
+        .iter()
+        .find_map(|name| {
+            suffix
+                .strip_prefix(name)
+                .filter(|tail| tail.trim_start().starts_with('('))
+                .map(|_| [spawn.as_str(), name].concat())
+        })
+        .unwrap_or_else(|| spawn.clone());
         sites.push(Site {
             file: file.to_string(),
             function: enclosing_fn(&code, at),
@@ -2002,6 +2084,7 @@ pub(super) fn sources_with(more: &[&str]) -> BTreeMap<String, String> {
         // Count the staged Runtime composition even before the installer can select it.
         crates.join("elastos-server/src/server_infra/managed.rs"),
         crates.join("elastos-runtime/src/lib.rs"),
+        crates.join("elastos-provider-fence/src/lib.rs"),
         crates.join("elastos-vz/src/lib.rs"),
         crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
         crates.join("elastos-crosvm/src/lib.rs"),

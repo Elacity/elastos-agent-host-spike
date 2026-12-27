@@ -1318,7 +1318,7 @@ async fn a_request_over_carrier_comes_back_approved_with_the_node_card() {
         "0x{}",
         hex::encode(pair.identity_a.device_key.verifying_key().to_bytes())
     );
-    install_successful_provision_script(dir.path(), &node_root, &owner_issuer, 0x48);
+    install_successful_provision_script(&node_root, &owner_issuer, 0x48);
     let node_host = NodeHost {
         data_dir: &node_root,
         registry: None,

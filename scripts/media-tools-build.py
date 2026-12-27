@@ -11,6 +11,7 @@ import platform
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -68,7 +69,8 @@ def fetch_source(archive, url, digest, env=None):
                     subprocess.run([*git, "fetch", "--quiet", "--depth=1", url, X264_COMMIT], check=True, timeout=60,
                                    env=env)
                     break
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                    print(f"source fetch of {url}: attempt {attempt} failed: {error}", file=sys.stderr, flush=True)
                     if attempt > len(FETCH_BACKOFF):
                         raise
                     time.sleep(FETCH_BACKOFF[attempt - 1])
@@ -98,7 +100,8 @@ def fetch_source(archive, url, digest, env=None):
                 verify_digest(partial, digest, archive.name)  # before promotion
                 os.replace(partial, archive)
                 break
-            except (urllib.error.URLError, TimeoutError, OSError, http.client.IncompleteRead):
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.IncompleteRead) as error:
+                print(f"source fetch of {url}: attempt {attempt} failed: {error}", file=sys.stderr, flush=True)
                 partial.unlink(missing_ok=True)
                 if attempt > len(FETCH_BACKOFF):
                     raise

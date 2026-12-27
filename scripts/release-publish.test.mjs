@@ -18,7 +18,7 @@ const queueRun = { ...ciRun, event: 'merge_group', head_branch: `gh-readonly-que
 const requiredJobs = ['test-elastos', 'source-home-macos'];
 // What a develop push runs of the jobs that every release needs; branch protection may name fewer.
 const releaseJobs = ['required', 'source-home-macos', 'engine-box-static (x86_64-unknown-linux-musl)',
-  'engine-box-static (aarch64-unknown-linux-musl)'];
+  'engine-box-static (aarch64-unknown-linux-musl)', 'release-upstream-inputs'];
 const passed = names => [...new Set(names)].map(name => ({ name, status: 'completed', conclusion: 'success' }));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const workflowCommit = 'b'.repeat(40);
@@ -558,6 +558,18 @@ test('seed-upgrade verifies an attested receipt and prints pinned payload hashes
   assert.equal(readFileSync(join(installed, 'release-tools/elastos'), 'utf8'), 'approved CI publication tool');
 });
 
+test('the printed seed commands name a missing tool before they download or write anything', async t => {
+  const f = fixture(t, { ciOnly: true, seedFixture: true });
+  const result = await f.seedUpgrade();
+  assert.equal(result.status, 0, result.stderr);
+  const tools = join(f.root, 'seed-tools');
+  mkdirSync(tools);
+  for (const tool of ['curl', 'jq', 'sha256sum', 'install']) writeFileSync(join(tools, tool), `#!/bin/sh\necho ${tool} ran >&2\n`, { mode: 0o755 });
+  const printed = await runCommand('/bin/bash', ['-c', result.stdout], { env: { ...f.env, PATH: tools, GH_TOKEN: 'fixture' } });
+  assert.equal(printed.status, 1);
+  assert.equal(printed.stderr, 'install unzip on the seed first\n');
+});
+
 test('seed-upgrade refuses an unapproved attestation before printing service mutation', async t => {
   const f = fixture(t, { ciOnly: true, seedFixture: true, certificate: { buildSignerDigest: 'd'.repeat(40) } });
   const result = await f.seedUpgrade();
@@ -597,9 +609,9 @@ for (const [label, changes, error] of [
     ciJobs: [...passed(releaseJobs).filter(job => job.name !== 'source-home-macos'),
       { name: 'source-home-macos', status: 'completed', conclusion: 'skipped' }] }, /refused: source-home-macos: skipped/],
   ['merge queue run without the static box', { ciRuns: [queueRun], requiredJobs: ['required'],
-    ciJobs: [...passed(releaseJobs.slice(0, 2)), { name: 'engine-box-static (${{ matrix.target }})', status: 'completed', conclusion: 'skipped' }] },
+    ciJobs: [...passed([...releaseJobs.slice(0, 2), releaseJobs[4]]), { name: 'engine-box-static (${{ matrix.target }})', status: 'completed', conclusion: 'skipped' }] },
     /refused: engine-box-static \(\$\{\{ matrix\.target \}\}\): skipped/],
-  ['run without one static box', { requiredJobs: ['required'], ciJobs: [...passed(releaseJobs.slice(0, 3)),
+  ['run without one static box', { requiredJobs: ['required'], ciJobs: [...passed([...releaseJobs.slice(0, 3), releaseJobs[4]]),
     { name: releaseJobs[3], status: 'completed', conclusion: 'failure' }] }, /engine-box-static \(aarch64-unknown-linux-musl\): failure/],
   ['run without its sum', { requiredJobs: ['test-elastos'], ciJobs: passed(['test-elastos', ...releaseJobs.slice(1)]) }, /refused: required: missing/],
   ['empty required jobs', { requiredJobs: [] }, /cannot read develop required jobs/],

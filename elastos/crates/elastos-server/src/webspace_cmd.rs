@@ -1109,7 +1109,7 @@ async fn spawn_webspace_bridge() -> anyhow::Result<WebSpaceBridge> {
         read_only: false,
         ..BridgeProviderConfig::default()
     };
-    let bridge = ProviderBridge::spawn(&binary, config)
+    let bridge = ProviderBridge::spawn_webspace(&binary, config)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn webspace-provider: {}", e))?;
     Ok(WebSpaceBridge { bridge })

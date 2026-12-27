@@ -17,6 +17,9 @@ pub(super) struct ModelInputs {
     pub sockets: Vec<PathBuf>,
     /// Linux: the helper starts in a network space of its own.
     pub own_network: bool,
+    /// The helper's end of the channel that brings it Runtime's connections.
+    #[cfg(target_os = "linux")]
+    pub connections: std::os::fd::OwnedFd,
 }
 /// Starts the model provider, on a host that gives no private namespace without
 /// one. Such a host refuses the engine as well, and this provider is the one that
@@ -78,6 +81,9 @@ impl ModelInputs {
             roots: roots
                 .try_into()
                 .map_err(|_| "model start refused: roots unavailable")?,
+            #[cfg(target_os = "linux")]
+            connections: elastos_common::handed_socket::serve(sockets.clone())
+                .map_err(|error| error.to_string())?,
             sockets,
             own_network: true,
         })
@@ -326,6 +332,8 @@ mod start_tests {
                     roots: [(PathBuf::new(), 0, 0), (PathBuf::new(), 0, 0)],
                     sockets: Vec::new(),
                     own_network: true,
+                    #[cfg(target_os = "linux")]
+                    connections: std::fs::File::open("/dev/null").unwrap().into(),
                 };
                 let mut seen = Vec::new();
                 let answer = start_where_possible(&mut plan, |plan| {

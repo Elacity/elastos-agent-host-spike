@@ -41,8 +41,8 @@ account. On macOS, and on Linux x86_64 and aarch64, Runtime starts the
 localhost, object, chain, DID, wallet and model providers and the local AI
 engine inside an operating-system box. Each box holds only the rights compiled
 into the signed Runtime. The other native providers, such as IPFS and WebSpace,
-still have the Runtime user's rights. The trusted shell helper
-also runs as a native host process. Terminal in the browser is a
+start in such a box too, or not at all. The Browser's virtual machine has a box
+that hides Home's private folders and does not list every right. Terminal in the browser is a
 sealed app without rights of its own; no page starts a program on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.

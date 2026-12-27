@@ -41,10 +41,17 @@ const toInvite = async (who) => {
 const whoIs = (id) => new RegExp("^(This is Maya\\.|Your Home does not know this person yet\\.) "
   + `Their ID ends in ${id.slice(-6)}\\. If that is right, send the request\\.$`);
 
+// The friend is a contact and no request waits any more: the last that People has to draw anew after the yes.
+async function befriended(people, friend) {
+  await button(people, friend).waitFor({ timeout: 120000 });
+  await people.getByText(/waiting in Inbox/).waitFor({ state: "hidden", timeout: 120000 });
+}
+
 // The conversation with this friend, opened as a person does it: Message, beside the friend's name in People.
 async function write(who, friend) {
   const people = await who.people();
-  await button(people, new RegExp(`^${friend}`)).click({ timeout: 120000 });
+  await befriended(people, friend);
+  await who.pressInPeople(button(people, friend));
   await button(people, "Message").click({ timeout: 120000 });
   const chat = await who.window("chat-room");
   await chat.locator("#message-input:enabled").waitFor({ timeout: 120000 });
@@ -87,6 +94,8 @@ await journey(screens, async ({ person, step }) => {
     await (await camera).setFiles({ name: "photo.png", mimeType: "image/png", buffer: screen });
     await people.getByText("Scanned. Press Send to see who it is.").waitFor(WAIT);
     assert.equal(await people.getByLabel("Did you get an invite?").inputValue(), hers.id, "the photo gave another ID");
+    // Back to her contacts before Sam asks: from then on her People draws its page anew by itself.
+    await maya.people();
   });
 
   await step("a request goes out by that ID", async () => {
@@ -106,7 +115,7 @@ await journey(screens, async ({ person, step }) => {
     await inbox.getByText(/^Sam wants to/).first().waitFor({ timeout: 120000 });
     await inbox.getByRole("button", { name: "Add Sam" }).first().click(WAIT);
     const people = await maya.people();
-    await button(people, /^Sam/).waitFor({ timeout: 120000 });
+    await befriended(people, "Sam");
   });
 
   await step("a message arrives, and its writer sees when", async () => {

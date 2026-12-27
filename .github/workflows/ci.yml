@@ -1053,7 +1053,8 @@ jobs:
           # A broken connection is fetched again. The checks below run once, after every fetch.
           get() {
             curl --fail --silent --show-error --location --proto '=https' --connect-timeout 20 --max-time 600 \
-              --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 1200 --output "$1" "$2"
+              --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 1200 --output "$1" "$2" \
+              || { echo "::error::could not fetch $2" >&2; return 1; }
           }
           get colima https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64
           get lima.tar.gz https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-x86_64.tar.gz
@@ -1249,6 +1250,10 @@ jobs:
           # Ubuntu's documented per-boot setting enables the full confined suite.
           # https://documentation.ubuntu.com/release-notes/24.04/
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: exercise plain provider confinement
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/plain-provider-fence-tests.sh
       # In the merge queue scripts/repeat-failed-test.py runs a failed test once more, alone, and
       # names it in the job summary. For every other event it only starts the command.
       # The skipped names are the half of the elastos-server suite that test-elastos-agents runs
@@ -1908,6 +1913,37 @@ jobs:
               - 'scripts/build/crosvm-lifecycle-fds.patch'
               - 'scripts/build/licenses/libcap-LICENSE.txt'
 
+  # Stores what release-upstream-assets compiles, for both of its platforms, after a merge and
+  # every night. That job itself runs in the queue and in pull requests, which write no cache.
+  # Exact key only: an entry holds the inputs of its recipe file and no older ones.
+  release-upstream-inputs:
+    name: release-upstream-inputs
+    runs-on: ubuntu-24.04
+    if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: restore pinned upstream inputs
+        id: upstream-cache
+        if: env.CI_USE_CACHE == 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/release-upstream-inputs
+          key: release-upstream-inputs-${{ hashFiles('scripts/release-upstream-recipes.json') }}
+      - name: verify or download the upstream inputs
+        run: |
+          python3 scripts/release-upstream-assets.py --fetch-only --platform linux-arm64 --cache "$HOME/release-upstream-inputs"
+          python3 scripts/release-upstream-assets.py --fetch-only --platform darwin-arm64 --cache "$HOME/release-upstream-inputs"
+      - name: save pinned upstream inputs
+        if: ((github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host')) && steps.upstream-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/release-upstream-inputs
+          key: release-upstream-inputs-${{ hashFiles('scripts/release-upstream-recipes.json') }}
+
   # The release command for each platform with Browser helper source builds,
   # with release-package.yml's toolchain, targets and host packages. Linux ARM64
   # packages the pinned engine this run's engine-llama-arm64 job provides.
@@ -1936,6 +1972,18 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           persist-credentials: false
+      # The files are the same on every system, and `~` keeps the entry's path the same. An older
+      # recipe file's entry serves too: a file is found by its checksum, and the next step reads
+      # every one against it and downloads what is missing, before anything is compiled.
+      - name: restore pinned upstream inputs
+        if: env.CI_USE_CACHE == 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/release-upstream-inputs
+          key: release-upstream-inputs-${{ hashFiles('scripts/release-upstream-recipes.json') }}
+          restore-keys: release-upstream-inputs-
+      - name: verify or download the upstream inputs
+        run: python3 scripts/release-upstream-assets.py --fetch-only --platform "$UPSTREAM_PLATFORM" --cache "$HOME/release-upstream-inputs"
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
           targets: wasm32-unknown-unknown,${{ matrix.target }}
@@ -1961,8 +2009,9 @@ jobs:
           bundle=()
           [[ "$UPSTREAM_PLATFORM" != linux-arm64 ]] \
             || bundle=(--llama-arm64-bundle "$RUNNER_TEMP/llama-arm64-bundle/llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz")
+          inputs="$HOME/release-upstream-inputs"
           HOME="$RUNNER_TEMP/upstream-home" python3 scripts/release-upstream-assets.py --platform "$UPSTREAM_PLATFORM" \
-            --cache "$RUNNER_TEMP/upstream-cache" --output "$RUNNER_TEMP/upstream-assets" ${bundle[@]+"${bundle[@]}"} \
+            --cache "$inputs" --output "$RUNNER_TEMP/upstream-assets" ${bundle[@]+"${bundle[@]}"} \
             > "$RUNNER_TEMP/upstream-assets.json"
           # prepare-release-platform.sh merges this stdout with jq; it must be one JSON document.
           jq -e '.external | length > 0' "$RUNNER_TEMP/upstream-assets.json" > /dev/null
@@ -2673,6 +2722,11 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "3"
         run: bash scripts/helper-fence-rows.sh
+      - name: exercise plain provider confinement
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/fence-localhost-provider
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target/fence-localhost-provider/build
+        run: bash scripts/plain-provider-fence-tests.sh
       - name: reserve hosted Mac build and fixture capacity
         timeout-minutes: 10
         run: python3 scripts/update-hop-compare.py prepare-ci-disk
@@ -3623,6 +3677,10 @@ jobs:
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl
+      - name: exercise plain provider confinement with musl binaries
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/plain-provider-fence-tests.sh x86_64-unknown-linux-musl
       - name: report Rust compile memory after every compile
         if: always() && env.CI_COMPILE_CGROUP != ''
         run: |
@@ -3742,6 +3800,10 @@ jobs:
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/musl-helper-fence.sh aarch64-unknown-linux-musl
+      - name: exercise plain provider confinement with musl binaries
+        run: |
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          bash scripts/plain-provider-fence-tests.sh aarch64-unknown-linux-musl
       - name: report Rust compile memory after every compile
         if: always() && env.CI_COMPILE_CGROUP != ''
         run: |
@@ -3794,7 +3856,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, test-behaviour-both, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, page-layouts, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]
+    needs: [source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, test-behaviour-both, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, page-layouts, custody-harness-smoke, release-upstream-paths, release-upstream-inputs, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]
     steps:
       - name: every job passed or was skipped by its own guard
         env:
@@ -3817,7 +3879,7 @@ jobs:
           if os.environ["PULL_REQUEST"] != "true":
               may_skip.add("pr-substance")
           if os.environ["POST_MERGE"] != "true":
-              may_skip.add("source-home-macos")
+              may_skip.update(("source-home-macos", "release-upstream-inputs"))
           if os.environ["STATIC_BOX_EVENT"] != "true":
               may_skip.add("engine-box-static")
           if os.environ["CUSTODY_EVENT"] != "true":

@@ -156,7 +156,7 @@ const {
   stopHomeCliMintWatch,
   terminalRequestCode,
 } = await import("./shell-auth.js");
-const { recoveryImportIncompleteMessage, recoveryRefusedMessage } = await import("./home-recovery-kit.js");
+const { recoveryImportIncompleteMessage, recoveryKeptMessage, recoveryRefusedMessage } = await import("./home-recovery-kit.js");
 const { getHomeAuthorityToken } = await import("./shell-core.js?v=home-wallpaper-20261030b");
 
 routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
@@ -300,6 +300,14 @@ test("recovery says it worked when only the Home's recovery record is missing", 
   }
   assert.match(recoveryImportIncompleteMessage(imported("complete", "absent", "complete")),
     /has no signed Profile or name/);
+});
+
+test("a person reads what this Home could not take from the kit before it opens", () => {
+  const left = "Not everything in this Recovery Kit came back.";
+  assert.equal(recoveryKeptMessage({ people_identity_restore: { status: "restored" } }), "");
+  assert.equal(recoveryKeptMessage({ left_in_kit: left }), left);
+  assert.equal(recoveryKeptMessage({ left_in_kit: left, people_identity_restore: { profile_kept: true } }),
+    `Recovery finished. Home kept the Profile already on it. Only what was missing came from the kit. ${left}`);
 });
 
 const CLI_REQUEST = "ab".repeat(16);
@@ -681,8 +689,7 @@ test("a Recovery Kit that has to wait is told so, on a new Home and as a guest",
       }
       routes["/api/auth/passkey/register/begin"] = () => ({ status: 429, retryAfter, body: "" });
       requests.length = 0;
-      element("#home-unlock-primary").click();
-      await settle();
+      await pressAndWait();
       assert.deepEqual(requests.map(({ url, body }) => [url, body?.intent.purpose]).filter(([, sent]) => sent),
         [["/api/auth/passkey/register/begin", purpose]]);
       assert.equal(faceStatus.textContent, `This Home cannot ${action} yet. Try again ${wait}.`, `guest=${guest}`);
@@ -996,8 +1003,7 @@ test("recovery that has to wait does not call the code or the kit wrong", async 
     routes["/api/auth/owner-recovery/begin"] = begin;
     routes["/api/auth/owner-recovery/complete"] = complete;
     credentials = { create: async () => fakeCredential() };
-    element("#home-unlock-primary").click();
-    await settle();
+    await pressAndWait();
     assert.equal(faceStatus.textContent, said);
   }
 });
@@ -1016,8 +1022,7 @@ test("a recovery that Home did not look at does not blame the code or the kit", 
     routes[`${recovery}begin`] = setupBegin;
     delete routes[`${recovery}complete`];
     if (answer) routes[recovery + step] = () => answer; else delete routes[recovery + step];
-    element("#home-unlock-primary").click();
-    await settle();
+    await pressAndWait();
     return card();
   };
   for (const step of ["begin", "complete"]) {
@@ -1215,6 +1220,53 @@ test("a guest is not offered to bring another account here", async () => {
   assert.equal(recoveryRefusedMessage(Object.assign(new Error("request failed"), {
     status: 403, detail: "admin passkey required for full recovery bundle reassignment" }), true),
   "Only an admin of this Home can bring another account here. Ask an admin to make this account an admin too. Then import your kit in System.");
+});
+
+test("whatever stops Home after an import, a person reads what stayed in the kit", async () => {
+  const left = "Not everything in this Recovery Kit came back. This version of Home cannot use the keys of what you published in Creator. Keep this kit, and import it again when a later version can.";
+  const grant = { schema: "elastos.auth.passkey.verify/v2", principal_id: "owner", session_id: "session", home_token: "grant" };
+  const text = JSON.stringify({ schema: "elastos.full-recovery-bundle/v1", people_identity: { profile_authority_bundle: {} } });
+  const recoverWith = async (owner, { left_in_kit = left, wallet = "complete", people = "restored", audit = "complete",
+    refresh = { body: grant }, readiness = "ready" }) => {
+    routes["/api/auth/passkey/status"] = () => ({ body: { registered: owner, guest_registration_enabled: false } });
+    routes["/api/auth/home/lock-status"] = () => ({ body: { locked: false, kek_backend: "passphrase-argon2id" } });
+    for (const begin of ["owner-recovery/begin", "passkey/register/begin"]) routes[`/api/auth/${begin}`] = setupBegin;
+    for (const complete of ["owner-recovery/complete", "passkey/register/complete"]) routes[`/api/auth/${complete}`] = () => ({ body: grant });
+    routes["/api/auth/recovery/status"] = () => ({ body: { principal_id: "owner", localhost_root: "root" } });
+    routes["/api/auth/recovery/full-import"] = () => ({ body: { schema: "elastos.full-recovery-bundle.import.response/v2", home_token: "grant",
+      people_identity_restore: { status: people, profile_did: "did:key:owner" }, wallet_restore: { status: wallet }, runtime_audit: { status: audit }, left_in_kit } });
+    routes["/api/auth/sessions/refresh"] = () => refresh;
+    routes["/api/apps/home/summary"] = () => ({ body: { authority: { signed_in: true },
+      identity: { profile_readiness: { status: readiness }, profile: { display_name: "Owner" } } } });
+    importApproval();
+    credentials = { create: async () => fakeCredential(), get: async () => fakeCredential() };
+    await showHomeUnlock(() => {});
+    if (owner) {
+      element("#home-recover-owner").click();
+      element("#home-owner-recovery-code").value = "fixture-code";
+    } else if (element("#home-enrollment-switch").textContent !== "Back") {
+      element("#home-enrollment-switch").click();
+    }
+    element("#home-recovery-file").files = [{ size: text.length, text: async () => text }];
+    await element("#home-recovery-file").listeners.get("change")();
+    await pressAndWait();
+    const said = card();
+    await hideHomeUnlock();
+    return said;
+  };
+  const record = "Your account, Profile and Wallet were recovered. This Home's recovery record did not save. Choose the same kit again to finish it.";
+  const missing = "Your account was recovered, but your Profile or Wallet is not back yet. Choose the same kit again to finish.";
+  for (const owner of [true, false]) {
+    assert.equal(await recoverWith(owner, { audit: "incomplete" }), `${record} ${left}`);
+    assert.equal(await recoverWith(owner, { wallet: "incomplete" }), `${missing} ${left}`);
+    assert.equal(await recoverWith(owner, { people: "incomplete" }), `${missing} ${left}`);
+    assert.equal(await recoverWith(owner, { readiness: "setup_required" }),
+      `Recovery finished, but Home could not confirm your signed Profile and name. Choose the same kit again to retry. ${left}`);
+    assert.equal(await recoverWith(owner, { refresh: { status: 429, retryAfter: "41", body: "Busy" } }),
+      `This Home cannot recover an account yet. Try again in 41 seconds. ${left}`);
+    // A whole kit leaves nothing to add.
+    assert.equal(await recoverWith(owner, { audit: "incomplete", left_in_kit: null }), record.replace("This Home's", "Only this Home's"));
+  }
 });
 
 test("a refused kit is told with Home's reason, and with the password only when it can be the password", () => {

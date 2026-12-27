@@ -63,7 +63,8 @@ pub(super) struct VmImageEntry {
     path: String,
     size: u64,
     sha256: String,
-    // Not "cid": released Runtimes look for a release file behind every "cid".
+    /// Not named `cid`: every Runtime before 3.0, also a publisher's, takes each `cid` in the components for a file of
+    /// the release, and this file lies inside one.
     image_cid: String,
     kernel: VmImageFile,
     initrd: VmImageFile,

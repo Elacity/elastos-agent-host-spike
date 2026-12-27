@@ -13,6 +13,7 @@ import io
 import itertools
 import json
 import os
+import re
 import runpy
 import shutil
 import socket
@@ -2479,6 +2480,20 @@ with Case(""" + checks
         _, rows, _ = self.table({"path-04-a.py": RAN + 'proven("ok")\n'}, "--path", "4")
         self.assertEqual(rows["CORE-1"]["state"], "NOT CONNECTED")
         self.assertFalse(rows["CORE-1"]["ran"])
+
+    def test_the_box_checks_want_browsers_helper_where_home_has_browser(self):
+        """Both checks of the helpers' boxes name the systems with Browser, and Home does: the same ones."""
+        config = (HERE.parent / "elastos/crates/elastos-server/src/setup/browser_config.rs").read_text()
+        named = re.search(r"fn browser_available\(platform: &str\) -> bool \{\s*matches!\(platform, ([^)]+)\)", config)[1]
+        boxes, v3home = self.helper("helper_boxes"), self.helper("v3home")
+        for system, own in (("linux", "aarch64"), ("darwin", "arm64"), ("linux", "x86_64"), ("darwin", "x86_64")):
+            key = f"{system}-{'amd64' if own == 'x86_64' else 'arm64'}"
+            home = mock.Mock(**{"platform_key.return_value": key})
+            with self.subTest(key), mock.patch.object(sys, "platform", system), \
+                    mock.patch("platform.machine", return_value=own):
+                required = v3home.script("helper-box-acceptance").REQUIRED
+                self.assertEqual([boxes.BROWSER in names for names in (required, boxes.always(home))],
+                                 [f'"{key}"' in named] * 2)
 
     def helper(self, name):
         """A shared helper of the path files, loaded as they load it."""

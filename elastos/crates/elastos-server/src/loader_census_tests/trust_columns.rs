@@ -124,6 +124,50 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
+            file: "elastos-provider-fence/src/stdio/linux.rs",
+            function: "build",
+            call: "command",
+            class: "n/a",
+            checks: "admitted rights+checked directory+bound executable",
+            trust_root: "bridge-prepared-executable",
+            verified_when: "at-every-start",
+            evidence: ["Command", "::new(executable)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-provider-fence/src/stdio/linux.rs",
+            function: "build_vm_host",
+            call: "command",
+            class: "n/a",
+            checks: "admitted rights+checked directory+bound executable",
+            trust_root: "bridge-prepared-executable",
+            verified_when: "at-every-start",
+            evidence: ["Command", "::new(executable)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-provider-fence/src/stdio/macos.rs",
+            function: "build",
+            call: "command",
+            class: "os-tool",
+            checks: "fixed OS-tool: absolute path, no search",
+            trust_root: "fixed-os-tool",
+            verified_when: "fixed-absolute-path",
+            evidence: r#"Path::new("/usr/bin/sandbox-exec")"#.into(),
+            os_path: "/usr/bin/sandbox-exec",
+        },
+        TrustColumn {
+            file: "elastos-provider-fence/src/stdio/macos.rs",
+            function: "build_vm_host",
+            call: "command",
+            class: "os-tool",
+            checks: "fixed OS-tool: absolute path, no search",
+            trust_root: "fixed-os-tool",
+            verified_when: "fixed-absolute-path",
+            evidence: r#"Path::new("/usr/bin/sandbox-exec")"#.into(),
+            os_path: "/usr/bin/sandbox-exec",
+        },
+        TrustColumn {
             file: "elastos-server/src/provider_install.rs",
             function: "start_approved_provider_bundle_within",
             call: concat!("ProviderBridge::spawn", "_confined"),
@@ -210,28 +254,6 @@ fn columns() -> Vec<TrustColumn> {
             verified_when: "at-every-start",
             evidence: "retired direct /usr/bin/sandbox-exec route".into(),
             os_path: "/usr/bin/sandbox-exec",
-        },
-        TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_with_owned_helpers",
-            call: "command",
-            class: "other",
-            checks: "CID+DID",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_with_timeouts",
-            call: "command",
-            class: "other",
-            checks: "CID+DID",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
         },
         // S1 accepts a CheckedExecutable supplied by Home. Its digest can be
         // caller-pinned; S1 has no installed release registration yet.
@@ -474,23 +496,12 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/carrier_service.rs",
             function: "spawn",
-            call: "command",
-            class: "release-component",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new(prepared", ".exec_path())"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/carrier_service.rs",
-            function: "spawn",
             call: "spawn()",
             class: "release-component",
             checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new(prepared", ".exec_path())"].concat(),
+            evidence: ["self.confined_command(", "&prepared)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -529,12 +540,12 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/gateway_cmd.rs",
             function: "register_installed_ipfs_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -560,47 +571,36 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
-            file: "elastos-server/src/home_cmd.rs",
-            function: "run_home_cli_renderer",
-            call: "command",
-            class: "release-component",
-            checks: "CID+DID+closure",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: "verify_installed_component_start(".into(),
-            os_path: "",
-        },
-        TrustColumn {
             file: "elastos-server/src/main.rs",
             function: "get_content_registry_with_local_ipfs_backend",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/main.rs",
             function: "get_operator_ipfs_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/main.rs",
             function: "get_tunnel_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_tunnel",
             class: "n/a",
             checks: "CID+DID",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_tunnel"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -630,23 +630,12 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/protected_content_config.rs",
             function: "provision_custody_node_with_installed_provider",
-            call: "command",
-            class: "release-component",
-            checks: "CID+DID",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/protected_content_config.rs",
-            function: "provision_custody_node_with_installed_provider",
             call: "spawn()",
             class: "release-component",
             checks: "CID+DID",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
+            evidence: ["provision_command(&prep", "ared, data_dir, granted)"].concat(),
             os_path: "",
         },
         // Upstream 2.0.2 moved these starts to protected_content_runtime/custody.rs.
@@ -656,7 +645,7 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "spawn_custody_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_custody",
             class: "n/a",
             checks: "CID+DID",
             trust_root: "release-signature",
@@ -667,23 +656,23 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "register_protect_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_protect",
             class: "n/a",
             checks: "CID+DID",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_protect"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "register_protected_content_decrypt_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_stdio",
             class: "n/a",
             checks: "CID+DID",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_stdio"].concat(),
             os_path: "",
         },
         // The public metadata store resolves the verified ipfs-provider for
@@ -691,12 +680,12 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/public_ipfs_store.rs",
             function: "launch_public_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["provider::ProviderBr", "idge::spawn"].concat(),
+            evidence: ["provider::ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -724,23 +713,12 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/publish.rs",
             function: "start",
-            call: "command",
-            class: "release-component",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/publish.rs",
-            function: "start",
             call: "spawn()",
             class: "release-component",
             checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["prepared.attach_tokio", "(&mut command, false)?"].concat(),
+            evidence: ["prepared.confined_com", "mand(plan)?"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1032,7 +1010,7 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/server_infra.rs",
             function: "register_availability_provider_plane",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_availability",
             class: "n/a",
             checks: "CID+DID",
             trust_root: "release-signature",
@@ -1053,6 +1031,17 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "spawn_allow_listed_provider",
+            call: "ProviderBridge::spawn_stdio",
+            class: "n/a",
+            checks: "CID+DID+closure",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_stdio"].concat(),
             os_path: "",
         },
         // Chain restart calls spawn_path_allow again. The scanner's label is
@@ -1084,7 +1073,7 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/server_infra.rs",
             function: "register_ipfs_provider_plane_with_role",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             checks: "CID+DID+closure",
             trust_root: "release-signature",
@@ -1101,6 +1090,72 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: "resolve_verified_native_provider_binary(".into(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_exit",
+            class: "n/a",
+            checks: "CID+DID",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_exit"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_browser_engine",
+            class: "n/a",
+            checks: "CID+DID",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_browser_engine"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_stdio",
+            class: "n/a",
+            checks: "CID+DID",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_stdio"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_webspace",
+            class: "n/a",
+            checks: "CID+DID",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_webspace"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_content_block_graph",
+            class: "n/a",
+            checks: "CID+DID",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_content_block_graph"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_media",
+            class: "n/a",
+            checks: "CID+DID",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_media"].concat(),
             os_path: "",
         },
         // start_did_provider admits the exact binary through
@@ -1128,31 +1183,8 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["ProviderBridge::", "spawn_confined("].concat(),
             os_path: "",
         },
-        // The local Exit helpers (provider read 2): spawn_browser_local_exit
-        // re-checks the signed digest at every start and runs the checked,
-        // held bytes; the command is built from that prepared executable.
-        TrustColumn {
-            file: "elastos-server/src/server_infra.rs",
-            function: "spawn_browser_local_exit",
-            call: "command",
-            class: "other",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/server_infra.rs",
-            function: "spawn_browser_local_exit",
-            call: "spawn()",
-            class: "other",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
+        // The local Exit helper starts through helper_plan. That path is not a
+        // Command site, so it has no command or spawn() census row.
         TrustColumn {
             file: "elastos-server/src/setup.rs",
             function: "ensure_browser_vm_image_in_context_for_platform",
@@ -1200,23 +1232,12 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/setup.rs",
             function: "probe_arm64_model_engine",
-            call: "command",
-            class: "other",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/setup.rs",
-            function: "probe_arm64_model_engine",
             call: "spawn()",
             class: "other",
             checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
+            evidence: ["plan.command(prep", "ared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1255,34 +1276,12 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/setup/browser_config.rs",
             function: "generate_with_migration",
-            call: "command",
-            class: "other",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/setup/browser_config.rs",
-            function: "generate_with_migration",
             call: "spawn()",
             class: "other",
             checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/setup/browser_config.rs",
-            function: "probe_native_host",
-            call: "command",
-            class: "other",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
+            evidence: ["plan.command(prep", "ared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1293,7 +1292,7 @@ fn columns() -> Vec<TrustColumn> {
             checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
+            evidence: ["host_probe_command(prep", "ared, data)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1343,23 +1342,23 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/site_cmd.rs",
             function: "get_site_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_site",
             class: "n/a",
             checks: "CID+DID",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_site"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/site_cmd.rs",
             function: "get_tunnel_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_tunnel",
             class: "n/a",
             checks: "CID+DID",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_tunnel"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1409,23 +1408,12 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/update.rs",
             function: "verify_installed_binary_version",
-            call: "command",
-            class: "other",
-            checks: "checksum",
-            trust_root: own_command_trust_root(),
-            verified_when: update_runtime_verified_when(),
-            evidence: ["Command::new(", "prepared.exec_path())"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/update.rs",
-            function: "verify_installed_binary_version",
             call: "spawn()",
             class: "other",
             checks: "checksum",
             trust_root: own_command_trust_root(),
             verified_when: update_runtime_verified_when(),
-            evidence: ["Command::new(", "prepared.exec_path())"].concat(),
+            evidence: ["prepared.confined_com", "mand(plan)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1475,12 +1463,12 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/webspace_cmd.rs",
             function: "spawn_webspace_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_webspace",
             class: "n/a",
             checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_webspace"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1723,38 +1711,6 @@ fn retired_shell_handoffs_stay_absent() {
 fn handoffs() -> Vec<Handoff> {
     vec![
         Handoff {
-            file: "elastos-server/src/server_infra.rs",
-            function: "spawn_browser_local_exit",
-            call: "command",
-            caller_file: "elastos-server/src/server_infra.rs",
-            caller_function: "setup_server_infrastructure_impl",
-            check: [
-                "checked_native_provider_",
-                "with_data_dir(&data_dir, &path)",
-            ]
-            .concat(),
-        },
-        Handoff {
-            file: "elastos-server/src/server_infra.rs",
-            function: "spawn_browser_local_exit",
-            call: "spawn()",
-            caller_file: "elastos-server/src/server_infra.rs",
-            caller_function: "setup_server_infrastructure_impl",
-            check: [
-                "checked_native_provider_",
-                "with_data_dir(&data_dir, &path)",
-            ]
-            .concat(),
-        },
-        Handoff {
-            file: "elastos-server/src/setup.rs",
-            function: "probe_arm64_model_engine",
-            call: "command",
-            caller_file: "elastos-server/src/setup.rs",
-            caller_function: "write_cache_metadata",
-            check: ["CheckedExecutable::", "pinned("].concat(),
-        },
-        Handoff {
             file: "elastos-server/src/setup.rs",
             function: "probe_arm64_model_engine",
             call: "spawn()",
@@ -1765,26 +1721,10 @@ fn handoffs() -> Vec<Handoff> {
         Handoff {
             file: "elastos-server/src/setup/browser_config.rs",
             function: "generate_with_migration",
-            call: "command",
-            caller_file: "elastos-server/src/setup/browser_config.rs",
-            caller_function: "configure",
-            check: ["checked_", "node(data, &node.unwrap())?"].concat(),
-        },
-        Handoff {
-            file: "elastos-server/src/setup/browser_config.rs",
-            function: "generate_with_migration",
             call: "spawn()",
             caller_file: "elastos-server/src/setup/browser_config.rs",
             caller_function: "configure",
             check: ["checked_", "node(data, &node.unwrap())?"].concat(),
-        },
-        Handoff {
-            file: "elastos-server/src/setup/browser_config.rs",
-            function: "probe_native_host",
-            call: "command",
-            caller_file: "elastos-server/src/setup/browser_config.rs",
-            caller_function: "native_host_available",
-            check: ["verify_installed_", "component_start("].concat(),
         },
         Handoff {
             file: "elastos-server/src/setup/browser_config.rs",
@@ -2041,14 +1981,12 @@ fn census_checks_match_every_trust_column() {
             // Shell and custody starts check signed host executables.
             // VM helper executables and crosvm's spawn pin a publisher DID
             // signature. Every other release component pins the release signature.
-            let (checks, trust_root) = if (column.file, column.function)
-                == ("elastos-server/src/home_cmd.rs", "run_home_cli_renderer")
-                || (column.file, column.function, column.call)
-                    == (
-                        "elastos-server/src/carrier_service.rs",
-                        "spawn",
-                        "release capsule",
-                    ) {
+            let (checks, trust_root) = if (column.file, column.function, column.call)
+                == (
+                    "elastos-server/src/carrier_service.rs",
+                    "spawn",
+                    "release capsule",
+                ) {
                 ("CID+DID+closure", "release-signature")
             } else if matches!(
                 (column.file, column.function),
@@ -2172,7 +2110,7 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         );
         if matches!(
             column.function,
-            "spawn_browser_local_exit" | "probe_arm64_model_engine" | "generate_with_migration"
+            "probe_arm64_model_engine" | "generate_with_migration"
         ) {
             let expression = "prepared.configure_command(&mut command)";
             assert!(
@@ -2328,7 +2266,11 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, block_graph_config)"].concat(),
+            [
+                "ProviderBridge::",
+                "spawn_content_block_graph(&path, block_graph_config)",
+            ]
+            .concat(),
             1,
         ),
         (
@@ -2347,13 +2289,13 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, webspace_config)"].concat(),
+            ["ProviderBridge::", "spawn_webspace(&path, webspace_config)"].concat(),
             1,
         ),
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, media_config)"].concat(),
+            ["ProviderBridge::", "spawn_media(&path, media_config)"].concat(),
             1,
         ),
         (
@@ -2369,7 +2311,7 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, Default::default())"].concat(),
+            ["ProviderBridge::", "spawn_stdio(&path, Default::default())"].concat(),
             1,
         ),
         (
@@ -2383,7 +2325,17 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, exit_config)"].concat(),
+            ["ProviderBridge::", "spawn_exit(&path, exit_config)"].concat(),
+            1,
+        ),
+        (
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            [
+                "ProviderBridge::",
+                "spawn_browser_engine(&path, browser_engine_config)",
+            ]
+            .concat(),
             1,
         ),
         (
@@ -2543,7 +2495,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     // managed_runtime_command now builds the command for ensure_managed_runtime.
     // The base has 141 columns after retiring shell_capsule_command and the
     // two shell starts in serve_web_capsule and run_serve. Separate zero-call
-    // rows guard those sites. The four S7 additions are verify_installed_component_start,
+    // rows guard those sites. The S7 additions are verify_installed_component_start,
     // checked_installed_component_start, admit_with_bin_dir and
     // restart_home_host_after_archive_repair.
     // Viewer storage admits a bound content capsule with the same closure
@@ -2552,6 +2504,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     // against the signed release before the app load is accepted.
     // CORE-1 adds checked_host_tool, the pin of a program a provider starts,
     // and installed_component_digest, the pin of the app worker.
+    // spawn_browser_local_exit delegates to confined_browser_local_exit and
+    // helper_plan::start, and other helper commands are built by the same
+    // launchers, so they have no command row of their own. SEC-CON-2 lists the
+    // four confinement launchers and one row for each provider plan.
     // Hermetic builds add two unchecked PATH commands in build_cmd/hermetic.rs.
     // inspect checks the image and run_hermetic_cargo runs Docker or Podman.
     // Both add to other, none, never, and to_gate on each platform.
@@ -2563,19 +2519,19 @@ fn trust_column_counts_and_chokepoint_queue() {
     // hostname, ps and the three page openers are named by their full path:
     // five rows go from other/none/never to os-tool/fixed-os-tool.
     // Home waits for a page opener to end, so its one row is the command.
-    assert_eq!(columns.len(), 149);
+    assert_eq!(columns.len(), 148);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&4)
     );
     assert_eq!(times.get("at-every-read"), Some(&3));
-    assert_eq!(roots.get("fixed-os-tool"), Some(&12));
-    assert_eq!(times.get("fixed-absolute-path"), Some(&12));
-    assert_eq!(classes.get("n/a"), Some(&79));
-    assert_eq!(classes.get("os-tool"), Some(&15));
-    assert_eq!(classes.get("other"), Some(&31));
+    assert_eq!(roots.get("fixed-os-tool"), Some(&14));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&14));
+    assert_eq!(classes.get("n/a"), Some(&88));
+    assert_eq!(classes.get("os-tool"), Some(&17));
+    assert_eq!(classes.get("other"), Some(&23));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&19));
+    assert_eq!(classes.get("release-component"), Some(&15));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&13));
@@ -2586,12 +2542,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&22));
-        assert_eq!(roots.get("release-signature"), Some(&69));
+        assert_eq!(roots.get("release-signature"), Some(&64));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&37));
-        assert_eq!(roots.get("release-signature"), Some(&53));
+        assert_eq!(roots.get("none"), Some(&36));
+        assert_eq!(roots.get("release-signature"), Some(&49));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2602,17 +2558,17 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("OS-owned /etc/shells class"), None);
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&92));
+    assert_eq!(times.get("at-every-start"), Some(&89));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&76));
+        assert_eq!(times.get("at-every-start"), Some(&74));
         assert_eq!(
             times.get("signed capsule launch verification is unavailable"),
             Some(&5)
         );
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
-        assert_eq!(times.get(update_runtime_verified_when()), Some(&6));
+        assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
@@ -2620,7 +2576,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     assert_eq!(to_gate, 12);
     #[cfg(windows)]
-    assert_eq!(to_gate, 18);
+    assert_eq!(to_gate, 17);
 }
 
 #[test]

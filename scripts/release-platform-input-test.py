@@ -325,6 +325,13 @@ class PlatformInputTest(unittest.TestCase):
         self.assertEqual(info["strategy"], "browser-vm-image")
         self.assertEqual(info["install_path"], "browser-vm/image-set")
         self.assertEqual(info["checksum"], "sha256:" + inputs.digest(package))
+        # The signer and Runtime know the image by its files.
+        record = lambda data: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        with tarfile.open(package) as archive:
+            files = {name: archive.extractfile(inputs.BROWSER_IMAGE + "/" + name).read() for name in ("rootfs.ext4", "vmlinux", "initrd")}
+        self.assertEqual(info["vm_image"], {"path": "rootfs.ext4", **record(files["rootfs.ext4"]), "image_cid": inputs.signer.raw_cid(files["rootfs.ext4"]),
+                                            "kernel": {"path": "vmlinux", **record(files["vmlinux"])},
+                                            "initrd": {"path": "initrd", **record(files["initrd"])}})
         staged = stage / "artifacts" / info["release_path"]
         self.assertEqual(staged.read_bytes(), package.read_bytes())
         # A repeated stage preserves its immutable artifact.
@@ -408,6 +415,16 @@ class PlatformInputTest(unittest.TestCase):
             descriptor.update(checksum="sha256:" + inputs.digest(package), size=package.stat().st_size,
                               vm_image=inputs.check_browser_image_archive(package, setup_platform))
             data["external"][inputs.BROWSER_IMAGE] = component
+            named = inputs.check_browser_image_archive(package, setup_platform)
+            changed = copy.deepcopy(named)
+            changed["kernel"]["sha256"] = "0" * 64
+            for files in (None, changed):  # the signer refuses the first, and Runtime could not compare the second
+                descriptor["vm_image"] = files
+                self.write_json(root / "components.json", data)
+                self.refresh(root)
+                with self.assertRaisesRegex(ValueError, "differs from the files in its archive"):
+                    inputs.verify(root)
+            descriptor["vm_image"] = named
             self.write_json(root / "components.json", data)
             self.refresh(root)
             inputs.verify(root)
@@ -417,7 +434,7 @@ class PlatformInputTest(unittest.TestCase):
                 descriptor["vm_image"] = other
                 self.write_json(root / "components.json", data)
                 self.refresh(root)
-                with self.assertRaisesRegex(ValueError, "name the files in its archive"):
+                with self.assertRaisesRegex(ValueError, "differs from the files in its archive"):
                     inputs.verify(root)
             descriptor["vm_image"] = named
             descriptor["strategy"] = "other-installer"

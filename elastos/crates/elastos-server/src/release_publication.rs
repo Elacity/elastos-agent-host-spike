@@ -1398,6 +1398,57 @@ mod tests {
     }
 
     #[test]
+    fn a_release_with_a_browser_image_is_published() {
+        let mut fixture = PublicPublicationFixture::new();
+        let mut components: Value = serde_json::from_slice(
+            &std::fs::read(fixture.input.join("components-aarch64-darwin.json")).unwrap(),
+        )
+        .unwrap();
+        let image = b"the archive of the image";
+        std::fs::write(fixture.input.join("browser-vm-image.tar.gz"), image).unwrap();
+        let record = crate::capsule_record::signed_record_v2(
+            &fixture.key,
+            json!({
+                "schema":"elastos.capsule.record/v2", "name":"browser-vm-image", "platform":"darwin-arm64",
+                "capsule_version":null, "sha256":digest(image), "size":image.len(), "cid":raw_cid(image),
+                "bundle_cid":raw_cid(b"image folder"), "release_path":"browser-vm-image.tar.gz",
+                "signer_did":fixture.did
+            }),
+        );
+        let home = fixture.release["capsule_records_v2"][0].clone();
+        fixture.release = crate::capsule_record::with_record_fields(
+            fixture.release.clone(),
+            crate::capsule_record::record_release_fields(&fixture.key, vec![record, home]),
+        );
+        let entry = |name: &str| {
+            json!({"path":"rootfs.ext4","size":4,"sha256":digest(b"disk"),name:raw_cid(b"disk"),
+                "kernel":{"path":"vmlinux","size":6,"sha256":digest(b"kernel")},
+                "initrd":{"path":"initrd","size":6,"sha256":digest(b"initrd")}})
+        };
+        let mut publish = |vm_image: Value| {
+            components["external"]["browser-vm-image"] = json!({"platforms":{"darwin-arm64":{
+                "strategy":"browser-vm-image","install_path":"browser-vm/image-set",
+                "extract_path":"browser-vm-image","release_path":"browser-vm-image.tar.gz","cid":raw_cid(image),
+                "checksum":format!("sha256:{}", digest(image)),"size":image.len(),
+                "bundle_cid":raw_cid(b"image folder"),"vm_image":vm_image}}});
+            fixture.write_components(&components);
+            fixture.open()
+        };
+        // The disk lies inside the archive. Its name is no file of the release.
+        let publication = publish(entry("image_cid")).unwrap();
+        assert!(publication
+            .artifacts()
+            .iter()
+            .any(|artifact| artifact.name == "browser-vm-image.tar.gz"));
+        // Runtimes before 3.0 read each `cid` as a file of the release, so the entry may not use that name.
+        assert!(publish(entry("cid"))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("unknown field `cid`"));
+    }
+
+    #[test]
     fn published_cache_check_hashes_each_admitted_file_once_per_check() {
         let mut fixture = PublicPublicationFixture::new();
         // Include an artifact that crosses stream-buffer boundaries.

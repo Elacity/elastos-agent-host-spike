@@ -3,12 +3,14 @@
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import ssl
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -73,6 +75,23 @@ class KuboCacheTests(unittest.TestCase):
                 kubo.fetch(self.source, self.cache)
             self.assertEqual(child.call_count, 1)
         self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_licences_in_the_archive_are_not_asked_for(self):
+        text = b'inert licence text'
+        with tarfile.open(self.archive, 'w:gz') as bundle:
+            member = tarfile.TarInfo('kubo/LICENSE')
+            member.size = len(text)
+            bundle.addfile(member, io.BytesIO(text))
+        self.source['checksum'] = 'sha512:' + hashlib.sha512(self.archive.read_bytes()).hexdigest()
+        licence = {'url': 'https://raw.example.test/LICENSE', 'max_bytes': 1024,
+                   'checksum': 'sha256:' + hashlib.sha256(text).hexdigest()}
+        with mock.patch.object(sys, 'argv', ['ci-kubo-cache.py', 'fetch', 'linux-arm64', str(self.cache)]), \
+             mock.patch.object(kubo, 'inputs', return_value=('1', [self.source, licence])), \
+             mock.patch('builtins.print'), \
+             mock.patch.object(kubo.subprocess, 'run', wraps=subprocess.run) as child:
+            self.assertEqual(kubo.main(), 0)
+            self.assertEqual(child.call_count, 1)
+        self.assertEqual((self.cache / kubo.filename(licence)).read_bytes(), text)
 
     def test_transport_errors_are_retryable_and_integrity_errors_are_terminal(self):
         for error, expected in ((urllib.error.URLError('mirror stalled'), 75),

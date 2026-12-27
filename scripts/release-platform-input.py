@@ -769,7 +769,7 @@ def check_contents(root, platform, omissions):
                 if not image_strategy or info.get("extract_path") != BROWSER_IMAGE or expected_install != BROWSER_IMAGE_INSTALL:
                     raise ValueError("Browser image descriptor requires its atomic image-set contract")
                 if info.get("vm_image") != check_browser_image_archive(path, setup_platform):
-                    raise ValueError("Browser image row must name the files in its archive (vm_image)")
+                    raise ValueError("Browser image descriptor differs from the files in its archive")
                 streamed.add(relative)
                 continue
             if name in upstream_recipes:
@@ -1518,6 +1518,8 @@ def main():
     check.add_argument("root", type=Path)
     wallet = commands.add_parser("walletconnect", help="refuse release artifacts without a WalletConnect project number")
     wallet.add_argument("artifacts", type=Path)
+    notes = commands.add_parser("changes", help="refuse a source whose changelog says nothing to people about this version")
+    notes.add_argument("version")
     floor = commands.add_parser("macos-floor", help="refuse Mach-O files whose minimum macOS exceeds the floor")
     floor.add_argument("--floor", required=True)
     floor.add_argument("files", nargs="+", type=Path)
@@ -1561,6 +1563,10 @@ def main():
             print(json.dumps(verify(args.root), sort_keys=True))
         elif args.command == "walletconnect":
             check_walletconnect(args.artifacts)
+        elif args.command == "changes":
+            changes = changelog_changes(args.version)
+            signer.check_release_changes(changes)
+            print(f"The changelog tells people {len(changes)} changes of {args.version}.")
         elif args.command == "macos-floor":
             for path in args.files:
                 check_macos_floor(run("otool", "-l", str(path)), args.floor, path.name)

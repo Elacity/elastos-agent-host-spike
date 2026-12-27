@@ -729,7 +729,7 @@ const section = (text, start, end) => {
   let unlock, currentAccount = "different-signed-in-account";
   const context = vm.createContext({
     document: { body: { dataset: {} } }, console,
-    activeShellBootHintTarget: () => "", isHomeAuthError: () => false, homeSignInRanOut: () => false,
+    activeShellBootHintTarget: () => "", isHomeAuthError: () => false, homeSignInRanOut: () => false, homeSignsOut: false,
     async refreshHomeSession() { calls.push("refresh:" + currentAccount); return { principal_id: currentAccount }; },
     async refreshShellSummary() { return { signed_in: true }; }, homeSummarySignedIn: () => true,
     shellState: {}, activeShellFrame: null,

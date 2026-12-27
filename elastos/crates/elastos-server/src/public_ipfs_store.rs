@@ -58,6 +58,47 @@ const MAX_PUBLIC_IPFS_ADDRESS_LEN: usize = 512;
 const PUBLIC_REPO_DIR: &str = "ipfs-public-repo";
 const PUBLIC_REPO_LOCK: &str = "repo.lock";
 const PUBLIC_COORD_FILE: &str = "ipfs-public-coords.json";
+const CURRENT_PUBLIC_REPO_DIR: &str = "ipfs-public/repo";
+const CURRENT_PUBLIC_COORD_FILE: &str = "ipfs-public/coords.json";
+#[cfg(unix)]
+const CURRENT_PUBLIC_STARTUP_LOCK: &str = "ipfs-public/startup.lock";
+
+fn public_repo_path(data_dir: &Path) -> PathBuf {
+    let legacy = data_dir.join(PUBLIC_REPO_DIR);
+    let current = data_dir.join(CURRENT_PUBLIC_REPO_DIR);
+    if legacy.exists() {
+        legacy
+    } else if current.exists() {
+        current
+    } else {
+        legacy
+    }
+}
+
+fn public_coord_path(data_dir: &Path) -> PathBuf {
+    let legacy = data_dir.join(PUBLIC_COORD_FILE);
+    let current = data_dir.join(CURRENT_PUBLIC_COORD_FILE);
+    if legacy.exists() {
+        legacy
+    } else if current.exists() || data_dir.join(CURRENT_PUBLIC_REPO_DIR).exists() {
+        current
+    } else {
+        legacy
+    }
+}
+
+#[cfg(unix)]
+fn public_startup_lock_path(data_dir: &Path) -> PathBuf {
+    let legacy = data_dir.join(PUBLIC_STARTUP_LOCK);
+    let current = data_dir.join(CURRENT_PUBLIC_STARTUP_LOCK);
+    if legacy.exists() {
+        legacy
+    } else if current.exists() || data_dir.join(CURRENT_PUBLIC_REPO_DIR).exists() {
+        current
+    } else {
+        legacy
+    }
+}
 #[cfg(unix)]
 const PUBLIC_STARTUP_LOCK: &str = "ipfs-public-startup.lock";
 #[cfg(unix)]
@@ -639,9 +680,10 @@ async fn launch_public_provider(
         let config = public_provider_config(data_dir, settings)?;
         // P2-8: the provider starts only from the checked, held executable the
         // signed release admits, never from the bare path.
-        let bridge = provider::ProviderBridge::spawn(
+        let bridge = provider::ProviderBridge::spawn_ipfs(
             &crate::binaries::checked_native_provider_with_data_dir(data_dir, &binary),
             config,
+            data_dir,
         )
         .await
         .map_err(|error| format!("the public ipfs-provider did not start: {error}"))?;
@@ -787,9 +829,13 @@ async fn store_may_run(registry: &ProviderRegistry, data_dir: &Path) -> bool {
 }
 
 /// Whether any public store state exists, whatever its liveness: a
-/// `public-ipfs` registration in any state, the public coord, or a held
-/// public repo lock. Read without the guard and without creating anything.
+/// `public-ipfs` registration in any state, the public coord, a held public
+/// repo lock, or on Linux an engine that runs without either. Read without the guard and without creating anything.
 async fn public_state_exists(registry: &ProviderRegistry, data_dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    if !matches!(public_engines(data_dir), Ok(engines) if engines.is_empty()) {
+        return true;
+    }
     registry
         .has_runtime_provider_target_registration(PUBLIC_IPFS_TARGET)
         .await
@@ -910,7 +956,7 @@ struct PublicCoord {
 pub(crate) fn public_repo_lock_holder(data_dir: &Path) -> io::Result<Option<i32>> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let path = data_dir.join(PUBLIC_REPO_DIR).join(PUBLIC_REPO_LOCK);
+    let path = public_repo_path(data_dir).join(PUBLIC_REPO_LOCK);
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -933,7 +979,7 @@ pub(crate) fn public_repo_lock_holder(data_dir: &Path) -> io::Result<Option<i32>
 /// any other answer is refused with the evidence kept.
 #[cfg(windows)]
 pub(crate) fn public_repo_lock_holder(data_dir: &Path) -> io::Result<Option<i32>> {
-    match std::fs::symlink_metadata(data_dir.join(PUBLIC_REPO_DIR).join(PUBLIC_REPO_LOCK)) {
+    match std::fs::symlink_metadata(public_repo_path(data_dir).join(PUBLIC_REPO_LOCK)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -959,7 +1005,7 @@ fn read_public_coord(data_dir: &Path) -> Result<Option<PublicCoord>, String> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let path = data_dir.join(PUBLIC_COORD_FILE);
+    let path = public_coord_path(data_dir);
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -973,6 +1019,16 @@ fn read_public_coord(data_dir: &Path) -> Result<Option<PublicCoord>, String> {
     file.take(MAX_COORD_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("the public Kubo coord is unreadable: {error}"))?;
+    // The legacy coord is one inode in the Home root. Shutdown truncates it:
+    // unlink needs a directory write, and that write would cover the device
+    // key. A zero-length file there names no Kubo. An empty file on any other
+    // layout is corruption. A current coord beside this inode is still
+    // evidence, so that pair stays malformed.
+    let current_absent = std::fs::symlink_metadata(data_dir.join(CURRENT_PUBLIC_COORD_FILE))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+    if bytes.is_empty() && path.parent() == Some(data_dir) && current_absent {
+        return Ok(None);
+    }
     let coord: PublicCoord = serde_json::from_slice(&bytes)
         .ok()
         .filter(|_| bytes.len() as u64 <= MAX_COORD_BYTES)
@@ -986,7 +1042,7 @@ fn read_public_coord(data_dir: &Path) -> Result<Option<PublicCoord>, String> {
 /// Windows writes no coord; an absent one is none, anything else is refused.
 #[cfg(windows)]
 fn read_public_coord(data_dir: &Path) -> Result<Option<std::convert::Infallible>, String> {
-    match std::fs::symlink_metadata(data_dir.join(PUBLIC_COORD_FILE)) {
+    match std::fs::symlink_metadata(public_coord_path(data_dir)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         _ => Err(WINDOWS_PUBLIC_STORE_REFUSAL.to_string()),
     }
@@ -999,10 +1055,10 @@ fn read_public_coord(data_dir: &Path) -> Result<Option<std::convert::Infallible>
 fn require_public_mode_markers(data_dir: &Path) -> Result<(), String> {
     for (path, what) in [
         (
-            data_dir.join(PUBLIC_REPO_DIR).join(PUBLIC_REPO_MODE_MARKER),
+            public_repo_path(data_dir).join(PUBLIC_REPO_MODE_MARKER),
             "repo store-mode marker",
         ),
-        (data_dir.join(PUBLIC_STARTUP_LOCK), "startup lock marker"),
+        (public_startup_lock_path(data_dir), "startup lock marker"),
     ] {
         match read_public_marker(&path) {
             Ok(true) => {}
@@ -1045,13 +1101,21 @@ fn read_public_marker(path: &Path) -> io::Result<bool> {
 
 #[cfg(unix)]
 fn remove_public_coord(data_dir: &Path) -> Result<(), String> {
-    match std::fs::remove_file(data_dir.join(PUBLIC_COORD_FILE)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "the public Kubo coord could not be removed: {error}"
-        )),
+    for path in [
+        data_dir.join(PUBLIC_COORD_FILE),
+        data_dir.join(CURRENT_PUBLIC_COORD_FILE),
+    ] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "the public Kubo coord could not be removed: {error}"
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1090,6 +1154,79 @@ pub(crate) fn send_signal(_pid: i32, _signal: i32) -> io::Result<()> {
     ))
 }
 
+/// The engines that run on this Home's public repo, by the repo each was
+/// started with. A process whose environment this user may not read is not one:
+/// it belongs to another user or has rights beyond this user's, and an engine's
+/// plan lets it neither gain a right nor hide itself.
+/// This needs neither the coord nor the lock file, which the provider can
+/// remove, and in which its Linux plan lets it name no exact process. Nor does
+/// it need the repo, which the provider can rename under a running engine.
+#[cfg(target_os = "linux")]
+fn public_engines(data_dir: &Path) -> io::Result<Vec<u32>> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let home = match std::fs::canonicalize(data_dir) {
+        // On a Home that is not there nothing runs.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        home => home?,
+    };
+    let no_engine = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+        ) || error.raw_os_error() == Some(libc::ESRCH)
+    };
+    let mut engines = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        let environment = match std::fs::read(entry.path().join("environ")) {
+            Ok(environment) => environment,
+            Err(error) if no_engine(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let on_repo = environment
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| entry.strip_prefix(b"IPFS_PATH="))
+            .any(|path| is_public_repo(&home, Path::new(std::ffi::OsStr::from_bytes(path))));
+        if on_repo {
+            engines.push(pid);
+        }
+    }
+    Ok(engines)
+}
+
+/// Whether `path` names one of the two places of `home`'s public repo. Only the
+/// Home part is resolved: what lies below it may be gone, renamed or replaced
+/// by a link since the engine started.
+#[cfg(target_os = "linux")]
+fn is_public_repo(home: &Path, path: &Path) -> bool {
+    [PUBLIC_REPO_DIR, CURRENT_PUBLIC_REPO_DIR]
+        .into_iter()
+        .any(|place| {
+            path.ends_with(place)
+                && path
+                    .ancestors()
+                    .nth(Path::new(place).components().count())
+                    .and_then(|above| std::fs::canonicalize(above).ok())
+                    .is_some_and(|above| above == home)
+        })
+}
+
+/// "Stopped" is said only of a process that is known to be gone.
+#[cfg(unix)]
+fn stop_not_known(what: &str, error: &io::Error) -> String {
+    format!(
+        "it is not known whether public storage has stopped, because {what} cannot be checked ({error}). Restart this computer, then try again"
+    )
+}
+
 /// The public Kubo cleanup rule, Runtime-side only, run under the state lock.
 ///
 /// Nothing is signalled unless the repo and startup-lock markers both say
@@ -1098,8 +1235,13 @@ pub(crate) fn send_signal(_pid: i32, _signal: i32) -> io::Result<()> {
 /// it takes the lock. Each is sent SIGTERM, then SIGKILL after 10 s, and the
 /// rule succeeds only once every candidate's generation is gone and the lock
 /// is free. A coord pid alive with another identity is pid reuse: never
-/// signalled, and its stale coord is removed. Anything unproven fails closed
-/// with the evidence kept. The private repo is never inspected.
+/// signalled, and its stale coord is removed. On Linux an engine on the public
+/// repo is a candidate too without coord and lock, and the rule looks for one
+/// again at its end. A zero-length legacy coord
+/// names no Kubo and stays on its inode: the provider cannot unlink a file
+/// in the Home root without a directory write, and that write would cover
+/// the device key. Anything unproven fails closed with the evidence kept.
+/// The private repo is never inspected.
 ///
 /// Async, so its waits never block a Tokio worker.
 #[cfg(unix)]
@@ -1119,11 +1261,18 @@ pub(crate) async fn clear_public_kubo(data_dir: &Path, signal: &KuboSignal) -> R
             }
             Ok(None) => {}
             Err(error) => {
-                return Err(format!(
-                    "the public Kubo coord pid {} cannot be checked ({error}); evidence kept",
-                    coord.pid
-                ));
+                return Err(stop_not_known(&format!("process {}", coord.pid), &error));
             }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    for pid in
+        public_engines(data_dir).map_err(|error| stop_not_known("which programs run", &error))?
+    {
+        if candidates.iter().all(|(candidate, _)| *candidate != pid) {
+            let identity = process_identity_for(data_dir, pid)
+                .map_err(|error| stop_not_known(&format!("process {pid}"), &error))?;
+            candidates.extend(identity.map(|identity| (pid, identity)));
         }
     }
     let holder = public_repo_lock_holder(data_dir)
@@ -1175,6 +1324,14 @@ pub(crate) async fn clear_public_kubo(data_dir: &Path, signal: &KuboSignal) -> R
             ));
         }
     }
+    // One that started since the first look, or that nothing named then.
+    #[cfg(target_os = "linux")]
+    if !public_engines(data_dir)
+        .map_err(|error| stop_not_known("which programs run", &error))?
+        .is_empty()
+    {
+        return Err("public storage still runs; Home tries again to stop it".into());
+    }
     if coord.is_some() {
         remove_public_coord(data_dir)?;
     }
@@ -1194,13 +1351,15 @@ pub(crate) async fn clear_public_kubo(data_dir: &Path, _signal: &KuboSignal) -> 
     }
 }
 
-/// Whether a captured candidate is still the generation it was captured as.
+/// Whether a captured candidate still runs as the generation it was captured as.
 /// A PID that now names another process was reused: that generation is gone,
 /// and the PID is never signalled again.
 #[cfg(unix)]
 fn candidate_alive(data_dir: &Path, pid: u32, identity: &str) -> io::Result<bool> {
     match process_identity_for(data_dir, pid)? {
-        Some(current) => Ok(current == identity),
+        Some(current) => {
+            Ok(current == identity && !elastos_common::process_identity::has_ended(pid))
+        }
         None => elastos_common::process_identity::generation_gone(pid, identity).map(|gone| !gone),
     }
 }

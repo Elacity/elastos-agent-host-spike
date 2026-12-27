@@ -488,26 +488,6 @@ code {
   margin-top: 0;
 }
 
-.shell-picker {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: min(260px, 48%);
-}
-
-.shell-picker-select {
-  min-width: 0;
-  flex: 1 1 150px;
-  height: 30px;
-  padding: 4px 8px;
-  border: 1px solid #d0d0d0;
-  border-radius: 4px;
-  background: #fff;
-  color: #333;
-  font: inherit;
-  font-size: 12px;
-}
-
 .pc2-btn,
 .system-button {
   font-size: 12px;
@@ -617,8 +597,7 @@ code {
   .model-controls { flex-direction: column; align-items: stretch; }
 }
 
-.pc2-input,
-.system-input {
+.pc2-input {
   font-size: 11px;
   padding: 4px 8px;
   border: 1px solid var(--el-hairline);
@@ -630,8 +609,7 @@ code {
   color: var(--el-text);
 }
 
-.pc2-input:focus-visible,
-.system-input:focus-visible {
+.pc2-input:focus-visible {
   border-color: var(--el-brand);
   outline: 2px solid var(--el-focus);
   outline-offset: 0;
@@ -1921,10 +1899,6 @@ input[type="file"].visually-hidden {
 .system-locked-brand {
   font-weight: 700;
   text-transform: uppercase;
-}
-
-.settings-sidebar-burger {
-  display: none;
 }
 
 .settings-sidebar-icon-account::before {

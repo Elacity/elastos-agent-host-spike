@@ -30,6 +30,11 @@ mod engine_graphics;
 mod engine_owner;
 #[cfg(unix)]
 pub mod engine_plan;
+#[cfg(unix)]
+pub mod helper_plan;
+#[cfg(windows)]
+#[path = "helper_plan_windows.rs"]
+pub mod helper_plan;
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(
@@ -94,7 +99,7 @@ pub use checked_executable::recover_verified_copies;
 pub use checked_executable::CheckedCopy;
 pub use checked_executable::{CheckedExecutable, PreparedExecutable};
 #[cfg(unix)]
-pub use elastos_provider_fence::ProcessEnd;
+pub use elastos_provider_fence::{browser_disks, FencePlan, HelperGrants, ProcessEnd};
 pub use registry::{
     decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,
     ModelRefreshError, Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute,

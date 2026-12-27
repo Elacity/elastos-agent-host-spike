@@ -86,23 +86,44 @@ export function shortTemporaryFolder(browserType, options, platform) {
   return { ...options, env: { ...env, TMPDIR: shortNameFor(resolve(env.TMPDIR)) } };
 }
 
+// A browser does not close while one of its helper processes, or the disk, stands still. Playwright gives it 30 s and then kills it.
+// After a step's own 30 s that is more than most tests have, and the test ends without the step's error. A close takes some hundredths
+// of a second, so a test waits 5 s for it. Playwright goes on, and this process stays until the browser is gone.
+export const CLOSE_WAIT_MS = 5_000;
+
+export function closeWithoutStandstill(browser, label, { wait = CLOSE_WAIT_MS, say = console.error } = {}) {
+  if (typeof browser?.close !== "function") return browser;
+  const close = browser.close;
+  browser.close = async function (...args) {
+    const closing = close.apply(this, args);
+    let timer;
+    const late = new Promise(resolve => { timer = setTimeout(resolve, wait, true); });
+    try {
+      if (await Promise.race([closing, late]) !== true) return;
+    } finally { clearTimeout(timer); }
+    closing.catch(() => {});
+    say(`Browser standstill: ${label}: the browser has not closed for ${wait / 1000} s; the test goes on, Playwright kills the browser after 30 s`);
+  };
+  return browser;
+}
+
 async function launch(browserType, options, site) {
   trackStandalone();
+  const { name, file } = currentTest.getStore() ?? {};
+  const label = String(name ? `${file}: ${name}` : site).replace(/\s+/g, " ").slice(0, 600);
   try {
     // Only this promise is retried. All context, page and product work belongs
     // to the caller, after the returned browser has escaped this boundary.
-    return await browserType.launch(options);
+    return closeWithoutStandstill(await browserType.launch(options), label);
   } catch (first) {
     const signal = startupCrashSignal(first);
     if (!signal) throw first;
-    const { name, file } = currentTest.getStore() ?? {};
-    const label = String(name ? `${file}: ${name}` : site).replace(/\s+/g, " ").slice(0, 600);
     const event = `Browser launch relaunch: ${label}; engine=${browserType.name()}; signal=${signal}; attempt=2/2`;
     console.log(event);
     const ledger = process.env.ELASTOS_BROWSER_LAUNCH_LEDGER;
     if (ledger) appendFileSync(ledger, event + "\n"); // One O_APPEND write per event across processes.
     else localRelaunches++;
-    try { return await browserType.launch(options); }
+    try { return closeWithoutStandstill(await browserType.launch(options), label); }
     catch (second) {
       throw new AggregateError([first, second], `Browser launch failed twice for ${label} (${browserType.name()}).\nAttempt 1:\n${first.stack ?? first}\nAttempt 2:\n${second.stack ?? second}`);
     }

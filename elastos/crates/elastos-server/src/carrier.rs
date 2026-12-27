@@ -4439,7 +4439,9 @@ pub(crate) async fn keep_member_copies(
         ));
     };
     // The package is trusted only once its folder imports as `cid`.
-    match crate::content::import_complete_local_object(registry, listing.staging.path()).await {
+    match crate::content::import_complete_local_object(registry, data_dir, listing.staging.path())
+        .await
+    {
         Ok(Some(imported)) if imported == cid => {}
         Ok(Some(_)) => return Err(member_copy_cid_mismatch()),
         Ok(None) | Err(_) => {
@@ -4837,6 +4839,7 @@ async fn commit_member_copy(
                 if let (false, Some(staged)) = (present, staged) {
                     match crate::content::import_complete_local_object(
                         &registry,
+                        &record_dir,
                         staged.staging.path(),
                     )
                     .await?

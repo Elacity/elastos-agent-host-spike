@@ -99,7 +99,7 @@ INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-ho
                       "musl-check-linux", "musl-check-linux-arm64"}
 SPARK_SKIP = "!(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))"
 # Jobs that run only after merge (pushes and the nightly schedule), never on a PR, batch or baseline run.
-POST_MERGE_JOBS = {"source-home-macos"}
+POST_MERGE_JOBS = {"source-home-macos", "release-upstream-inputs"}
 # The static engine box also runs on a manual run, so a branch can be proved before it merges.
 STATIC_BOX_JOBS = {"engine-box-static"}
 STATIC_BOX_GUARD = ("${{ github.event_name == 'push' || github.event_name == 'schedule' || "
@@ -113,7 +113,7 @@ GATES = ("source-gate", "release-proofs", "production-callers")
 REQUIRED_NEEDS = ("source-gate", "release-proofs", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "test-behaviour-both", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
                   "lint", "windows-check", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-elastos-agents", "test-capsules", "page-layouts", "custody-harness-smoke", "release-upstream-paths",
-                  "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
+                  "release-upstream-inputs", "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
                   "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux",
                   "cc2-macos-paths", "cc2-repro-macos",
                   "engine-box-static")
@@ -202,6 +202,8 @@ def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
         "needs.archive-viewer-paths.outputs.run": "true",
         # cc2-macos-paths answers run unless its rule said run=false, or after a merge.
         "needs.cc2-macos-paths.outputs.run": "true",
+        # release-upstream-paths answers run on a merge queue, a manual run and changed inputs.
+        "needs.release-upstream-paths.outputs.run": "true",
     }
     context.update(extra)
     return context
@@ -340,11 +342,13 @@ RESTORE_VERIFIERS = {
     "restore engine build-tool archives": "bash scripts/ci-apt-prerequisites.sh",
     "restore Ubuntu prerequisite archives": "bash scripts/ci-apt-prerequisites.sh",
     "restore verified Kubo inputs": "python3 scripts/ci-kubo-cache.py fetch ",
+    "restore pinned upstream inputs": "python3 scripts/release-upstream-assets.py --fetch-only --platform ",
     "restore the pinned published release": "python3 scripts/update-hop-compare.py fetch-previous-release",
 }
 NO_CACHE_HIT = {"steps.engine-cache.outputs.cache-hit": "false",
                 "steps.previous-release-cache.outputs.cache-hit": "false",
                 "steps.kubo-cache.outputs.cache-hit": "false",
+                "steps.upstream-cache.outputs.cache-hit": "false",
                 "steps.apt-prerequisites.outputs.changed": "true"}
 
 
@@ -2064,13 +2068,17 @@ class ReleasePolicyTests(unittest.TestCase):
                          "        # 65: the script's own 64-minute clock fires first and names the command.\n"
                          "        timeout-minutes: 65\n        run: |\n"
                          + join + "          bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl\n")
+        self.assertEqual(named("musl-check-linux", "exercise plain provider confinement with musl binaries"),
+                         "name: exercise plain provider confinement with musl binaries\n        run: |\n"
+                         + join + "          bash scripts/plain-provider-fence-tests.sh x86_64-unknown-linux-musl\n")
         # The cap goes on after the toolchain install and before the first compile; the job
         # ends with the report and then the swap removal.
         order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("musl-check-linux")
                  if step.startswith("name: ")]
         self.assertEqual(order[order.index("install the musl toolchain"):],
                          ["install the musl toolchain", cap, "check native musl release crates",
-                          "start musl helpers under the fence", report, remove])
+                          "start musl helpers under the fence",
+                          "exercise plain provider confinement with musl binaries", report, remove])
         # Run 51154903221 lost the same size of runner in lint, which compiles the lib-test for its refusal rows.
         for name in (cap, report, remove):
             self.assertEqual(named("lint", name), named("test-elastos", name), name)
@@ -2118,7 +2126,8 @@ class ReleasePolicyTests(unittest.TestCase):
                      if step.startswith("name: ")]
         self.assertEqual(arm_order[arm_order.index("install the musl toolchain"):],
                          ["install the musl toolchain", cap, "check native musl release crates",
-                          "start musl helpers under the fence", report, remove, stats,
+                          "start musl helpers under the fence",
+                          "exercise plain provider confinement with musl binaries", report, remove, stats,
                           CREDENTIAL_CHECK.removeprefix("name: ").strip()])
         script = (WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh").read_text()
         self.assertIn('cargo test --locked -p elastos-server --lib "$@" -- --exact --nocapture '
@@ -2617,11 +2626,23 @@ class ReleasePolicyTests(unittest.TestCase):
                                   '--browser-vm-image-size', env['BROWSER_IMAGE_SIZE']] if platform != "x86_64-linux" else [])
                         self.assertEqual({item['target'] for item in built}, {str(target)})
                         self.assertEqual({item['build'] for item in built}, {str(build_dir)})
-                        self.assertEqual(built[0]['args'], ['--version', '1.2.3', '--output', str(release / 'inputs/N'), *image])
+                        self.assertEqual(built[0]['args'], ['--version', '1.2.3', '--output', str(release / 'inputs/N'),
+                                                            '--components', str(root / 'release-components'), *image])
                         self.assertEqual(built[1]['args'], ['--version', '1.2.4', '--output', str(release / 'inputs/N1'),
                                                           '--reuse-support', str(release / 'inputs/N')])
                         self.assertFalse(target.exists() or target.is_symlink())
                         self.assertFalse(build_dir.exists() or build_dir.is_symlink())
+
+    def test_a_release_build_does_not_begin_without_words_for_people(self):
+        # prepare reads them from the changelog after all builds and downloads.
+        step, = [step for step in steps("admit", jobs((WORKFLOW.parent / "release-package.yml").read_text()))
+                 if step.startswith("name: require this version's words for people in the changelog\n")]
+        command = step.split("        run: ", 1)[1].strip()
+        for version, code, words in (("2.0.2", 0, ""), ("999.0.0", 1, "elastos/CHANGELOG.md has no [999.0.0] section")):
+            result = subprocess.run(["bash", "-c", command], cwd=WORKFLOW.parents[2], env={**os.environ, "INSTALL_VERSION": version},
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertIn(words, result.stderr)
 
     def test_release_policy_rejects_compiler_cache_profile_changes_and_target_reuse(self):
         source = (WORKFLOW.parent / "release-package.yml").read_text()
@@ -3060,7 +3081,7 @@ class ReleasePolicyTests(unittest.TestCase):
         validate_cache_guards(SOURCE)
         caches = [(job, step) for job in JOBS for step in steps(job)
                   if CACHE_RE.search(step)]
-        self.assertEqual(sum(job not in ("update-hop-linux-arm64", ARM_FENCE) for job, _ in caches), 39)
+        self.assertEqual(sum(job not in ("update-hop-linux-arm64", ARM_FENCE) for job, _ in caches), 42)
         self.assertEqual(sum(job == ARM_FENCE for job, _ in caches), 2)
         self.assertEqual(sum(job == "update-hop-linux-arm64" for job, _ in caches), 4)
         for event, ref, ref_type, override, cached in CASES:
@@ -3090,6 +3111,28 @@ class ReleasePolicyTests(unittest.TestCase):
                                         expected = expected and apt_changed == "true"
                                 self.assertEqual(allowed and evaluate(field(step, "if"), context), expected,
                                                  f"cache guard in {job} (Kubo hit={kubo_hit}, apt changed={apt_changed})")
+
+    def test_the_queue_restores_the_upstream_inputs_that_a_merge_stores(self):
+        writer, reader = (steps(job) for job in ("release-upstream-inputs", "release-upstream-assets"))
+        save, = [step for step in writer if "actions/cache/save@" in step]
+        restores = [step for step in (*writer, *reader) if "actions/cache/restore@" in step]
+        self.assertEqual(len(restores), 2)
+        for step in (save, *restores):
+            # One path text on Linux and macOS: GitHub finds an entry by its key and its path as written.
+            self.assertEqual(field(step, "path"), "~/release-upstream-inputs")
+            self.assertEqual(field(step, "key"),
+                             "release-upstream-inputs-${{ hashFiles('scripts/release-upstream-recipes.json') }}")
+        self.assertEqual(["restore-keys: release-upstream-inputs-\n" in step for step in restores], [False, True])
+        # Both platforms' inputs are stored, and the build reads the folder that was checked.
+        stored, = [step for step in writer if "--fetch-only" in step]
+        rows = matrix_rows(JOBS["release-upstream-assets"])
+        self.assertEqual(set(re.findall(r"--platform (\S+) --cache \"\$HOME/release-upstream-inputs\"", stored)),
+                         {row["platform"] for row in rows})
+        checked, = [step for step in reader if "--fetch-only" in step]
+        build, = [step for step in reader if "--output" in step]
+        self.assertIn('--cache "$HOME/release-upstream-inputs"', checked)
+        self.assertIn('inputs="$HOME/release-upstream-inputs"\n', build)
+        self.assertIn('--cache "$inputs" --output', build)
 
     def test_custody_smoke_always_runs_on_develop_and_filters_only_prs(self):
         self.assertNotIn("changes", list(JOBS))
@@ -3203,6 +3246,40 @@ class ReleasePolicyTests(unittest.TestCase):
         # Both may fail without failing the job. "conclusion" would say success all the same; "outcome" tells the truth.
         self.assertIn("        continue-on-error: true\n", libraries)
         self.assertIn("        if: steps.playwright-libraries.outcome == 'success'\n", browser)
+
+    def test_a_part_of_the_installed_paths_is_red_when_a_check_fails_or_has_no_result(self):
+        source = WORKFLOW.with_name("v3-installed-paths.yml").read_text()
+        *_, upload, last = steps("v3-installed-paths", jobs(source))
+        # After the table is safe, in every part, and nothing passes over it.
+        self.assertIn("actions/upload-artifact@", upload)
+        self.assertNotRegex(last, r"(?m)^        (if|continue-on-error):")
+        kinds = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/v3-acceptance/run.py"))["OUTSIDE"]
+        self.assertLess({"kvm", "builder"}, set(kinds))
+
+        def row(check, state, ran=True, **more):
+            return {"check": check, "state": state, "ran": ran, "reason": "why", **more}
+        good = [row("CORE-2", "PASS"), row("APP-1", "NOT CONNECTED"), row("UPG-1", "NO RESULT", ran=False)]
+        never = [row("CORE-1", "NO RESULT", outside=["kvm"]), row("KIT-1", "NO RESULT", outside=["builder"])]
+        arm, intel = "Linux-aarch64", "Linux-x86_64"
+        for platform, rows, red, said in (
+                (arm, good, False, "Nothing is open here."), (intel, good, False, "Nothing is open here."),
+                (arm, good + never, False, "Not possible on this machine: CORE-1, KIT-1"),
+                # An Intel machine has KVM and fetches the builder.
+                (intel, good + never, True, "CORE-1 NO RESULT: why\nKIT-1 NO RESULT: why"),
+                (arm, good + [row("E2E-1", "FAIL")], True, "E2E-1 FAIL: why"),
+                (arm, good + [row("CORE-1", "FAIL", outside=["kvm"])], True, "CORE-1 FAIL: why"),
+                (arm, good + [row("SEC-CON-2", "NO RESULT")], True, "SEC-CON-2 NO RESULT: why"),
+                (arm, good + [row("WEB-1", "NO RESULT", outside=["service"])], True, "WEB-1 NO RESULT: why"),
+                (arm, good + [row("CC-2", "NO RESULT", outside=["builder", "tool"])], True, "CC-2 NO RESULT: why"),
+                (arm, [row("CORE-2", "PASS", ran=False)], True, "No check was tried.")):
+            with self.subTest(platform=platform, said=said), tempfile.TemporaryDirectory() as directory:
+                table = Path(directory) / "v3-acceptance/v3-acceptance.json"
+                table.parent.mkdir()
+                table.write_text(json.dumps({"platform": platform, "rows": rows}))
+                done = subprocess.run(["bash", "-e", "-c", run_script(last)], env={**os.environ, "RUNNER_TEMP": directory},
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(done.returncode != 0, red, done.stdout + done.stderr)
+                self.assertIn(said, done.stderr if red else done.stdout)
 
     def test_a_run_of_the_installed_paths_on_the_branch_always_finishes(self):
         source = WORKFLOW.with_name("v3-installed-paths.yml").read_text()
@@ -3885,6 +3962,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "page-layouts": ("page-layouts (${{ matrix.part }})", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
             "release-upstream-paths": ("release-upstream-paths", "ubuntu-24.04"),
+            "release-upstream-inputs": ("release-upstream-inputs", "ubuntu-24.04"),
             "release-upstream-assets": ("release-upstream-assets (${{ matrix.platform }})", "${{ matrix.os }}"),
             "installed-app-paths": ("installed-app-paths", "ubuntu-24.04"),
             "archive-viewer-paths": ("archive-viewer-paths", "ubuntu-24.04"),
@@ -3966,7 +4044,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-elastos-agents": "fork-gate", "test-capsules": "fork-gate", "page-layouts": "fork-gate",
             "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
             "cc2-macos-paths": None, "cc2-repro-macos": "[cc2-macos-paths, fork-gate]",
-            "release-upstream-paths": None, "release-upstream-assets": "[release-upstream-paths, engine-llama-arm64]",
+            "release-upstream-paths": None, "release-upstream-inputs": None, "release-upstream-assets": "[release-upstream-paths, engine-llama-arm64]",
             "installed-app-paths": None, "archive-viewer-paths": None,
             "archive-viewer-parser": "[archive-viewer-paths, fork-gate]",
             "source-home-linux": "[installed-app-paths, engine-llama-amd64]",
@@ -3978,7 +4056,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "cancel-on-failure": None,
             "required": "[source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, test-behaviour-both, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, page-layouts, custody-harness-smoke, release-upstream-paths, "
-                        "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
+                        "release-upstream-inputs, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
                         "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
@@ -4307,7 +4385,7 @@ class ReleasePolicyTests(unittest.TestCase):
         merge = event_context("merge_group", "refs/heads/gh-readonly-queue/develop/pr-1")
         push = event_context("push", "refs/heads/spike/agent-host")
         nightly = event_context("schedule", "refs/heads/spike/agent-host")
-        base = {"source-home-macos": "skipped", "release-upstream-assets": "skipped"}
+        base = {"source-home-macos": "skipped", "release-upstream-inputs": "skipped", "release-upstream-assets": "skipped"}
         after = {"release-upstream-assets": "skipped", "pr-substance": "skipped"}
         for context, results in ((pr, base), (merge, {**base, "pr-substance": "skipped"}), (nightly, after)):
             with self.subTest(event=context["github.event_name"]):
@@ -4395,7 +4473,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(field(JOBS["required"], "needs"), "[" + ", ".join(REQUIRED_NEEDS) + "]")
         pr, spark = event_context("pull_request", "refs/pull/9/merge"), event_context("pull_request", "refs/pull/9/merge", head_ref="spark/lane")
         push, nightly = event_context("push", "refs/heads/spike/agent-host"), event_context("schedule", "refs/heads/spike/agent-host")
-        mac, assets = {"source-home-macos": "skipped"}, {"release-upstream-assets": "skipped"}
+        mac, assets = {job: "skipped" for job in POST_MERGE_JOBS}, {"release-upstream-assets": "skipped"}
         skipped_full = {job: "skipped" for job in FULL_PROOF_JOBS}
         cases = [
             ("ordinary PR", pr, {**mac, **assets}, "false", 0),
@@ -4470,7 +4548,7 @@ class ReleasePolicyTests(unittest.TestCase):
         push = event_context("push", "refs/heads/spike/agent-host")
         merge = event_context("merge_group", "refs/heads/gh-readonly-queue/develop/pr-1")
         manual = event_context("workflow_dispatch", "refs/heads/main")
-        mac, assets = {"source-home-macos": "skipped"}, {"release-upstream-assets": "skipped"}
+        mac, assets = {job: "skipped" for job in POST_MERGE_JOBS}, {"release-upstream-assets": "skipped"}
         skipped = {"archive-viewer-parser": "skipped"}
         after = {**assets, "pr-substance": "skipped"}
         # The exact answer run=false may skip on a pull request and after the merge.
@@ -4718,7 +4796,35 @@ class ReleasePolicyTests(unittest.TestCase):
                          "run_with_budget 39m \"host test compile and run for $target\" "
                          "bash -c \"$start_under\" 600 "
                          'cargo test --locked -p elastos-server --lib "$@" -- --exact --nocapture '
-                         "confine_helper_tests::musl_release_helpers_start_under_the_fence")}
+                         "confine_helper_tests::musl_release_helpers_start_under_the_fence"),
+                        ("scripts/plain-provider-fence-tests.sh",
+                         "cargo test --locked -p elastos-provider-fence --features test-hooks webspace_"),
+                        ("scripts/plain-provider-fence-tests.sh",
+                         "cargo test --locked -p elastos-runtime --lib -- "
+                         "stdio_provider_plans_confine_the_native_child "
+                         "webspace_provider_plan_confines_the_native_child "
+                         "exit_plan_refusal_creates_no_child "
+                         "ipfs_plan_refusal_creates_no_child "
+                         "browser_engine_plan_refusal_creates_no_child "
+                         "exit_provider_plan_confines_the_native_child "
+                         "ipfs_provider_plan_confines_the_native_child "
+                         "browser_engine_plan_confines_the_native_child "
+                         "content_block_graph_plan_refusal_creates_no_child "
+                         "media_plan_refusal_creates_no_child "
+                         "availability_plan_refusal_creates_no_child "
+                         "custody_plan_refusal_creates_no_child "
+                         "protect_plan_refusal_creates_no_child "
+                         "tunnel_plan_refusal_creates_no_child "
+                         "site_plan_refusal_creates_no_child "
+                         "content_block_graph_plan_confines_the_native_child "
+                         "media_plan_confines_the_native_child "
+                         "availability_plan_confines_the_native_child "
+                         "custody_plan_confines_the_native_child "
+                         "protect_plan_confines_the_native_child "
+                         "tunnel_plan_confines_the_native_child "
+                         "site_plan_confines_the_native_child "
+                         "a_tunnel_stops_in_its_box "
+                         "real_stdio_and_webspace_provider_journeys | tee \"$fixture/journeys.log\"")}
 
         def seen(source=SOURCE, texts=None):
             lines = installed_app_lines(source, texts)
@@ -5714,11 +5820,18 @@ class InstalledJourneyTests(unittest.TestCase):
                 "home_screenshots": "passed", "model_package_admission": "passed",
                 "installed_runtime_reply": "passed"}}))
 
+        node, self.helper_check = mock.Mock(side_effect=node_journey), mock.Mock()
+
+        def started(command, **options):
+            """The check of the running helpers is a program of its own, not the Node journey."""
+            helpers = "scripts/helper-box-acceptance.py" in command
+            return (self.helper_check if helpers else node)(command, **options)
+
         with mock.patch.dict(os.environ, {"PATH": "/fixture-tools"}, clear=True), \
                 mock.patch.object(subprocess, "check_output", side_effect=lambda args, **_: (
                     ("c" if args[-1] == "HEAD" else "d") * 40 + "\n" if args[0] == "git" else "")), \
                 mock.patch.object(subprocess, "Popen", return_value=child) as gateway, \
-                mock.patch.object(subprocess, "run", side_effect=node_journey) as node, \
+                mock.patch.object(subprocess, "run", side_effect=started), \
                 mock.patch("urllib.request.urlopen", return_value=response), \
                 mock.patch.object(os, "killpg") as stop, \
                 mock.patch.dict(journey["run"].__globals__, {"disk_observation": lambda _: {
@@ -5820,6 +5933,9 @@ class InstalledJourneyTests(unittest.TestCase):
                     self.assertEqual(Path(env["XDG_DATA_HOME"]) / "elastos", data)
                     self.assertEqual(env["PATH"], "/fixture-tools")
                     self.assertEqual(env["ELASTOS_MODEL_TIMING_DIAGNOSTICS"], "1")
+                self.helper_check.assert_called_once_with(
+                    [sys.executable, "-I", "scripts/helper-box-acceptance.py", "--running", str(child.pid), str(data)],
+                    check=True)
                 self.assertEqual(self.node.call_count, 2)
                 package = self.node.call_args_list[0].args[0]
                 self.assertEqual(package[1], "scripts/ci-model-package.mjs")
@@ -6020,6 +6136,8 @@ class InstalledJourneyTests(unittest.TestCase):
                 def node_journey(command, **_):
                     if command[1] == "scripts/ci-model-package.mjs":
                         (evidence / "package.json").write_text(json.dumps({"cid": self.PACKAGE_CID}))
+                        return
+                    if "scripts/helper-box-acceptance.py" in command:
                         return
                     self.assertEqual(command[-1], "--home-only")
                     if appeared == "ui_missing":

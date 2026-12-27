@@ -112,22 +112,38 @@ export function recoveryImportIncompleteMessage(response) {
     && response.wallet_restore?.status === "complete"
     && people === "restored") {
     return response.runtime_audit?.status === "complete" ? ""
-      : "Your account, Profile and Wallet were recovered. Only this Home's recovery record did not save. Choose the same kit again to finish it.";
+      : `Your account, Profile and Wallet were recovered. ${readText(response.left_in_kit) ? "This" : "Only this"} Home's recovery record did not save. Choose the same kit again to finish it.`;
   }
   return people === "absent"
     ? "Your account was recovered. This kit has no signed Profile or name. Choose a newer kit that includes your Profile."
     : "Your account was recovered, but your Profile or Wallet is not back yet. Choose the same kit again to finish.";
 }
 
-// What this Home already had, so the kit did not replace it, or "".
+// What this Home already had, so the kit did not replace it, and what this version
+// could not take from the kit, or "".
 export function recoveryKeptMessage(response) {
   const people = response?.people_identity_restore;
   const kept = [people?.profile_kept && "Profile", people?.contact_store_kept && "contacts"].filter(Boolean);
-  return kept.length ? `Recovery finished. Home kept the ${kept.join(" and ")} already on it. Only what was missing came from the kit.` : "";
+  return [
+    kept.length ? `Recovery finished. Home kept the ${kept.join(" and ")} already on it. Only what was missing came from the kit.` : "",
+    readText(response?.left_in_kit),
+  ].filter(Boolean).join(" ");
 }
 
-// What to do when the kit is in and Home does not name the person yet.
-export function recoveryUnconfirmedMessage(ownProfile) {
+// Whatever stops Home after the import, the person also reads what stayed in the kit.
+export function withWhatStayed(response, error, whenToTryAgain) {
+  const left = readText(response?.left_in_kit);
+  if (!left) return error;
+  const said = error?.status === 429 ? whenToTryAgain("recover an account", error) : error;
+  return new Error(`${said?.message || said} ${left}`);
+}
+
+// What to do when the kit is in and Home does not name the person yet, or "".
+export function recoveryUnconfirmedMessage(summary, response, ownProfile) {
+  if (summary?.authority?.signed_in === true
+    && (ownProfile || readText(response.people_identity_restore?.profile_did))
+    && summary?.identity?.profile_readiness?.status === "ready"
+    && readText(summary?.identity?.profile?.display_name)) return "";
   return ownProfile
     ? "Your new passkey opens this Home. Home could not confirm your Profile, and this kit holds none. Reload this page and sign in; System then shows the next step for your Profile."
     : "Recovery finished, but Home could not confirm your signed Profile and name. Choose the same kit again to retry.";

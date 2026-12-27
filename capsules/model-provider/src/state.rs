@@ -238,6 +238,7 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
             let _ = value.remove("owner_reclaim");
             let _ = value.remove("runtime_local_sockets");
             let _ = value.remove("runtime_local_aliases");
+            let _ = value.remove("runtime_connections");
         }
         if let Some(value) = new_identity.as_object_mut() {
             let _ = value.remove("offers");
@@ -246,6 +247,7 @@ impl<A: AdapterExecutor> ModelProviderState<A> {
             let _ = value.remove("owner_reclaim");
             let _ = value.remove("runtime_local_sockets");
             let _ = value.remove("runtime_local_aliases");
+            let _ = value.remove("runtime_connections");
         }
         if old_identity != new_identity {
             return Err(ProviderFault::invalid_request(

@@ -27,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 
 
 SCHEMA = "elastos.release-upstream-input/v1"
@@ -193,8 +194,17 @@ def fetch_deadline(source, deadline, clock):
                              max(0.000001, delay - (time.monotonic() - started)), interval)
 
 
-def response(source, deadline=None, clock=None):
+def asked_address(source, asked):
+    """The recorded address and, after a redirect, the one that failed. A redirect's query is a
+    signed ticket of the server and stays out of the log."""
+    parts = urllib.parse.urlsplit(asked[-1])
+    there = f"{parts.scheme}://{parts.netloc}{parts.path}"
+    return source["url"] if asked[-1] == source["url"] else f"{source['url']} (redirected to {there})"
+
+
+def response(source, deadline=None, clock=None, asked=None):
     """Only HTTPS redirects to recipe-owned hosts; each response has a bound.
+    `asked` gets every address in the order of asking.
 
     One attempt can open several requests through redirects, so with `deadline`
     each request is bounded by the time left as well as by OPENER_TIMEOUT_SECONDS."""
@@ -205,6 +215,8 @@ def response(source, deadline=None, clock=None):
     for hop in range(6):
         if validate_url(url) not in allowed:
             raise ValueError("upstream redirect host is outside the recorded allowlist")
+        if asked is not None:
+            asked.append(url)
         timeout = OPENER_TIMEOUT_SECONDS
         if deadline is not None:
             timeout = min(timeout, deadline - clock())
@@ -286,16 +298,20 @@ def fetch(source, output, algorithm, delays=RETRY_DELAYS, clock=None):
 
 def fetch_attempts(source, output, algorithm, delays, clock, started):
     for attempt in range(len(delays) + 1):
+        asked = [source["url"]]
         elapsed = clock() - started
         if elapsed >= TOTAL_DEADLINE_SECONDS:
             raise ValueError(f"upstream fetch of {source['url']} gave up after {elapsed:.0f} s")
         try:
-            return copy_into(response(source, started + TOTAL_DEADLINE_SECONDS, clock),
+            return copy_into(response(source, started + TOTAL_DEADLINE_SECONDS, clock, asked),
                              output, algorithm, source["max_bytes"], source,
                              started + TOTAL_DEADLINE_SECONDS, clock)
         except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             time_left(source, started + TOTAL_DEADLINE_SECONDS, clock)
             if not transient(error) or attempt == len(delays):
+                # The error itself names no address, and callers tell errors apart by their type.
+                print(f"upstream fetch of {asked_address(source, asked)} failed for good after "
+                      f"{attempt + 1} of {len(delays) + 1} attempts ({error})", file=sys.stderr, flush=True)
                 raise
             if isinstance(error, urllib.error.HTTPError):
                 error.close()
@@ -304,8 +320,12 @@ def fetch_attempts(source, output, algorithm, delays, clock, started):
             elapsed = clock() - started
             if elapsed + delays[attempt] >= TOTAL_DEADLINE_SECONDS:
                 raise ValueError(f"upstream fetch of {source['url']} gave up after {elapsed:.0f} s: a {delays[attempt]} s wait would pass the {TOTAL_DEADLINE_SECONDS} s deadline")
-            print(f"upstream fetch attempt {attempt + 1} failed ({error}); retrying in {delays[attempt]} s",
-                  file=sys.stderr, flush=True)
+            print(f"upstream fetch of {asked_address(source, asked)}: attempt {attempt + 1} failed ({error}); "
+                  f"retrying in {delays[attempt]} s", file=sys.stderr, flush=True)
+        except ValueError as error:
+            if source["url"] in str(error):
+                raise
+            raise ValueError(f"{error}: {asked_address(source, asked)}") from error
         time.sleep(delays[attempt])
     raise AssertionError("unreachable")
 
@@ -317,7 +337,7 @@ def cached_input(source, cache, limit=MAX_BYTES):
     destination = cache / f"{algorithm}-{expected}"
     if destination.exists() or destination.is_symlink():
         if not 0 < regular(destination).stat().st_size <= source["max_bytes"] or digest(destination, algorithm) != expected:
-            raise ValueError("cached upstream input failed its recorded checksum or bound")
+            raise ValueError(f"cached upstream input failed its recorded checksum or bound: {destination}")
         return destination
     disk_gate(cache, source["max_bytes"])
     fd, temporary = tempfile.mkstemp(prefix=".upstream-", dir=cache)
@@ -326,7 +346,7 @@ def cached_input(source, cache, limit=MAX_BYTES):
         with os.fdopen(fd, "wb") as output:
             value, size = fetch(source, output, algorithm)
         if size == 0 or value.hexdigest() != expected:
-            raise ValueError("upstream input checksum mismatch")
+            raise ValueError(f"upstream input checksum mismatch: {source.get('url') or source['path']}")
         if destination.exists() or destination.is_symlink():
             raise ValueError("upstream cache destination changed during download")
         os.link(temporary, destination)
@@ -334,6 +354,56 @@ def cached_input(source, cache, limit=MAX_BYTES):
         return destination
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def take_from_archives(sources, archives, cache):
+    """Take pinned licence texts out of archives that are already here and checked.
+
+    A project's licence stands in its own source archive, so a second server need not be asked
+    for it: on 27 Dec 2026 a busy server refused one such text and a merge run was lost. The
+    recorded checksum alone decides, in cached_input() as for a download. What no archive
+    holds is left for the network."""
+    cache = directory(cache)
+    wanted = {}
+    for source in sources:
+        source_spec(source, METADATA_BYTES)
+        algorithm, expected = checksum_parts(source["checksum"])
+        if not (cache / f"{algorithm}-{expected}").exists():
+            wanted[algorithm, expected] = source
+    for path in archives:
+        if not wanted:
+            return
+        try:
+            with tarfile.open(path, "r|gz") as archive:
+                for member in archive:
+                    if not member.isreg() or not 0 < member.size <= METADATA_BYTES:
+                        continue
+                    data = archive.extractfile(member).read()
+                    for pin in [pin for pin in wanted if hashlib.new(pin[0], data).hexdigest() == pin[1]]:
+                        with tempfile.TemporaryDirectory(prefix=".member-", dir=cache) as folder:
+                            copy = Path(folder) / "member"
+                            copy.write_bytes(data)
+                            local = {"path": str(copy), "checksum": wanted[pin]["checksum"], "max_bytes": wanted[pin]["max_bytes"]}
+                            cached_input(local, cache, METADATA_BYTES)
+                        del wanted[pin]
+                    if not wanted:
+                        return
+        except (tarfile.TarError, EOFError, zlib.error):
+            continue  # not a gzip archive, for example a single program
+
+
+def fetch_inputs(recipe, cache):
+    """Bring everything that packaging this recipe asks a server for into the cache."""
+    if "published" in recipe:
+        sources, notices = [recipe["published"]], []
+    else:
+        sources = [recipe["source"], *[item["source"] for item in recipe.get("build", {}).get("dependencies", [])]]
+        notices = [item["source"] for item in [*recipe["license"]["files"], *recipe.get("notices", [])]
+                   if "url" in item.get("source", {})]
+    archives = [cached_input(source, cache) for source in sources if "url" in source]
+    take_from_archives(notices, archives, cache)
+    for source in notices:
+        cached_input(source, cache, METADATA_BYTES)
 
 
 def link_target(name, target, root, symbolic, *, source_archive=False):
@@ -588,6 +658,8 @@ def builder_module():
 def package(recipe, cache, output):
     validate_recipe(recipe)
     cache, output = directory(cache), directory(output)
+    # `published` names an earlier package; this call builds from `source`.
+    fetch_inputs({key: value for key, value in recipe.items() if key != "published"}, cache)
     payload = cached_input(recipe["source"], cache)
     payload_checksum = recipe["source"]["checksum"]
     if "build" in recipe:

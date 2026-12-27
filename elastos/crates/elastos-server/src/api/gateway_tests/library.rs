@@ -17697,6 +17697,8 @@ async fn test_runtime_custody_two_runtime_portable_listing_gateway_journey() {
 /// and the package the creator recorded -- which the buyer never receives.
 struct TwoRuntimeMarketAsset {
     _runtime_a: tempfile::TempDir,
+    _app_a: axum::Router,
+    _creator: TestPasskeyAuthority,
     registry_a: std::sync::Arc<ProviderRegistry>,
     shared_content: TwoRuntimeContentStore,
     process_fixture: crate::protected_content_runtime::tests::RuntimeCustodyProcessProviderFixture,
@@ -17787,7 +17789,7 @@ async fn publish_two_runtime_market_asset() -> TwoRuntimeMarketAsset {
         .provider
         .complete_latest_transaction_approval()
         .await;
-    let (_, published) = post_library(app_a, &creator_token, "publish", publish_body).await;
+    let (_, published) = post_library(app_a.clone(), &creator_token, "publish", publish_body).await;
     assert_eq!(published["status"], "ok", "{published}");
     let mint_id = elastos_protected_content_contracts::Digest32::new(
         hex::decode(
@@ -17806,6 +17808,8 @@ async fn publish_two_runtime_market_asset() -> TwoRuntimeMarketAsset {
             .package;
     TwoRuntimeMarketAsset {
         _runtime_a: runtime_a,
+        _app_a: app_a,
+        _creator: creator,
         registry_a,
         shared_content,
         process_fixture,
@@ -24634,6 +24638,9 @@ async fn creator_listing_is_served_to_peers_when_its_members_are_asked_to_copy_i
 
 #[cfg(unix)]
 mod public_metadata;
+
+#[cfg(all(unix, feature = "product-bundle"))]
+mod used_home_starts_again;
 
 // AUDIT-REPRO J2 (red tests, no fix).
 #[cfg(unix)]

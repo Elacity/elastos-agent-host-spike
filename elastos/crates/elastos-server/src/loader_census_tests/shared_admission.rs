@@ -36,13 +36,14 @@ enum Why {
 fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
     use Why::*;
     let bridge = "elastos-runtime/src/provider/bridge.rs";
+    let fence_linux = "elastos-provider-fence/src/stdio/linux.rs";
+    let fence_macos = "elastos-provider-fence/src/stdio/macos.rs";
     let watcher = "elastos-runtime/src/provider/child_macos.rs";
     let front = "elastos-server/src/api/browser_front.rs";
     let os_entry = "elastos-runtime/src/provider/os_entry.rs";
     let carrier_service = "elastos-server/src/carrier_service.rs";
     let publish = "elastos-server/src/publish.rs";
     let control = "elastos-server/src/runtime_control.rs";
-    let infra = "elastos-server/src/server_infra.rs";
     let setup = "elastos-server/src/setup.rs";
     let browser = "elastos-server/src/setup/browser_config.rs";
     let browser_linux = "elastos-server/src/setup/browser_linux.rs";
@@ -80,6 +81,11 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
         (os_entry, "macos_launch", "spawn()", CallerAdmitted),
         (front, "start", "command", CallerAdmitted),
         (front, "start", "spawn()", CallerAdmitted),
+        // The boxes: each starts the checked copy that the bridge prepared.
+        (fence_linux, "build", "command", CallerAdmitted),
+        (fence_linux, "build_vm_host", "command", CallerAdmitted),
+        (fence_macos, "build", "command", OperatingSystem),
+        (fence_macos, "build_vm_host", "command", OperatingSystem),
         (watcher, "macos_start", "command", CallerAdmitted),
         (watcher, "macos_start", "spawn()", CallerAdmitted),
         (watcher, "watch", "command", CallerAdmitted),
@@ -223,7 +229,6 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
             "spawn()",
             SignedProgram,
         ),
-        (carrier_service, "spawn", "command", SignedProgram),
         (carrier_service, "spawn", "spawn()", SignedProgram),
         (
             "elastos-server/src/chat_cmd.rs",
@@ -243,24 +248,12 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
             "command",
             SignedProgram,
         ),
-        (publish, "start", "command", SignedProgram),
         (publish, "start", "spawn()", SignedProgram),
         (control, "managed_runtime_command", "command", SignedProgram),
         (control, "ensure_managed_runtime", "spawn()", SignedProgram),
-        (infra, "spawn_browser_local_exit", "command", SignedProgram),
-        (infra, "spawn_browser_local_exit", "spawn()", SignedProgram),
-        (setup, "probe_arm64_model_engine", "command", SignedProgram),
         (setup, "probe_arm64_model_engine", "spawn()", SignedProgram),
-        (browser, "generate_with_migration", "command", SignedProgram),
         (browser, "generate_with_migration", "spawn()", SignedProgram),
-        (browser, "probe_native_host", "command", SignedProgram),
         (browser, "probe_native_host", "spawn()", SignedProgram),
-        (
-            update,
-            "verify_installed_binary_version",
-            "command",
-            SignedProgram,
-        ),
         (
             update,
             "verify_installed_binary_version",
@@ -367,20 +360,6 @@ fn every_row_that_names_the_publisher_is_bound_to_a_call() {
         ),
         (
             (
-                "elastos-runtime/src/provider/bridge.rs",
-                "spawn_with_owned_helpers",
-            ),
-            "CheckedExecutable",
-        ),
-        (
-            (
-                "elastos-runtime/src/provider/bridge.rs",
-                "spawn_with_timeouts",
-            ),
-            "CheckedExecutable",
-        ),
-        (
-            (
                 "elastos-server/src/setup.rs",
                 "ensure_browser_vm_image_in_context_for_platform",
             ),
@@ -434,17 +413,10 @@ fn provider_program_starts() -> Vec<(&'static str, &'static str, usize, &'static
             3,
             system,
         ),
-        (
-            "browser-engine-adapter/src/supervisor.rs",
-            "cleanup_processes_are_absent",
-            1,
-            system,
-        ),
         ("ipfs-provider/src/main.rs", "start_kubo", 1, companion),
         ("ipfs-provider/src/main.rs", "set_up_repo", 1, companion),
         ("ipfs-provider/src/main.rs", "is_pid_alive", 1, system),
-        ("ipfs-provider/src/main.rs", "find_kubo_binary", 1, system),
-        ("ipfs-provider/src/main.rs", "signal_kubo_stop", 1, system),
+        ("ipfs-provider/src/main.rs", "ask_kubo_to_stop", 1, system),
         (
             "ipfs-provider/src/public_store.rs",
             "public_start",

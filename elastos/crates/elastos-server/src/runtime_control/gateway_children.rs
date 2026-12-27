@@ -2,7 +2,9 @@
 use super::*;
 use crate::update_controller::child as process_ownership;
 use anyhow::Context;
-use elastos_common::process_identity::same_kernel_birth_format;
+use elastos_common::process_identity::{
+    children_with_a_group, has_ended, same_kernel_birth_format,
+};
 use std::process::{Child, Command};
 
 const OWNER_ENV: &str = "ELASTOS_MANAGED_GATEWAY_OWNER";
@@ -85,6 +87,7 @@ impl Owner {
             return false;
         };
         coords.pid == self.pid
+            && pid_is_alive(self.pid)
             && !coords.generation.is_empty()
             && !coords.process_start.is_empty()
             && process_start(coords.pid).as_deref() == Some(coords.process_start.as_str())
@@ -144,11 +147,11 @@ fn in_real_folder(file: &Path) -> PathBuf {
 pub(super) fn process_ended(pid: u32, recorded: &str) -> anyhow::Result<bool> {
     Ok(match process_ownership::process_identity(pid)? {
         None => true,
-        Some(start) => !recorded.is_empty() && start != recorded,
+        Some(start) => !pid_is_alive(pid) || (!recorded.is_empty() && start != recorded),
     })
 }
 
-fn process_start(pid: u32) -> Option<String> {
+pub(super) fn process_start(pid: u32) -> Option<String> {
     process_ownership::process_start(pid)
 }
 
@@ -156,6 +159,78 @@ fn signal_group(pid: u32, signal: i32) {
     #[cfg(unix)]
     unsafe {
         libc::kill(-(pid as i32), signal);
+    }
+}
+
+/// The helper programs of a Runtime that was killed. Each leads a process group
+/// of its own, so the kill of the Runtime's group misses them. Most end when the
+/// Runtime is gone, but the file store's helper does not listen while it starts
+/// Kubo, and both would run on without a Home. What is left when this value goes
+/// is killed.
+#[derive(Default)]
+pub(super) struct HelperGroups {
+    leaders: Vec<(u32, String)>,
+    killed: Option<std::time::Instant>,
+}
+
+/// How long a helper may take to end in order when its Runtime was killed.
+pub(super) const HELPER_GRACE: Duration = Duration::from_secs(1);
+
+impl HelperGroups {
+    /// Notes the helpers of `runtime` and calls `kill`. The Runtime is stopped
+    /// before that, so that it starts no more of them. If it may not be killed, it
+    /// goes on, and so do its helpers.
+    pub(super) fn of_killed(
+        runtime: u32,
+        kill: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let signal = |signal| unsafe { libc::kill(runtime as libc::pid_t, signal) };
+        signal(libc::SIGSTOP);
+        let noted = children_with_a_group(runtime);
+        let noted = noted.unwrap_or_else(|error| {
+            tracing::warn!(runtime, %error, "the helpers of a Runtime that is ended are not known");
+            Vec::new()
+        });
+        let named = |pid| Some((pid, process_start(pid)?));
+        let leaders = noted.into_iter().filter_map(named).collect();
+        kill().inspect_err(|_| {
+            signal(libc::SIGCONT);
+        })?;
+        Ok(Self {
+            leaders,
+            killed: Some(std::time::Instant::now()),
+        })
+    }
+
+    /// Whether no helper is left. One that has not ended in `grace` is killed.
+    pub(super) fn gone(&self, grace: Duration) -> bool {
+        let late = self.killed.is_none_or(|killed| killed.elapsed() >= grace);
+        let mut gone = true;
+        for (leader, start) in &self.leaders {
+            // A group keeps its number for as long as it has a program, also when
+            // its leader has ended. What cannot be read is not gone.
+            let now = process_ownership::process_identity(*leader);
+            let another = matches!(&now, Ok(Some(now)) if now != start);
+            let ended = || {
+                has_ended(*leader)
+                    && process_ownership::group_descendants(*leader)
+                        .is_ok_and(|left| left.into_iter().all(has_ended))
+            };
+            if another || ended() {
+                continue;
+            }
+            gone = false;
+            if late && now.is_ok() {
+                signal_group(*leader, libc::SIGKILL);
+            }
+        }
+        gone
+    }
+}
+
+impl Drop for HelperGroups {
+    fn drop(&mut self) {
+        self.gone(Duration::ZERO);
     }
 }
 
@@ -232,24 +307,37 @@ impl Drop for StartingChild {
     fn drop(&mut self) {
         if !self.ready {
             let pid = self.child.id();
+            let mut helpers = HelperGroups::default();
             if process_ownership::observe_exit(pid).is_ok() {
-                signal_group(pid, libc::SIGKILL);
+                let kill = || {
+                    signal_group(pid, libc::SIGKILL);
+                    Ok(())
+                };
+                helpers = HelperGroups::of_killed(pid, kill).unwrap_or_default();
             }
             let deadline = self.cleanup_now() + Duration::from_millis(200);
-            while self.cleanup_now() < deadline {
+            let mut ended = false;
+            while !ended && self.cleanup_now() < deadline {
                 match process_ownership::group_descendants(pid) {
-                    Ok(members) if members.is_empty() => {
-                        if matches!(self.child.try_wait(), Ok(Some(_))) {
-                            if let Some(path) = &self.record {
-                                let _ = std::fs::remove_file(path);
-                            }
-                            break;
-                        }
+                    Ok(members) => {
+                        ended = members.is_empty() && matches!(self.child.try_wait(), Ok(Some(_)));
                     }
                     Err(_) => break,
-                    _ => {}
+                }
+                if !ended {
+                    self.cleanup_wait(Duration::from_millis(5));
+                }
+            }
+            // Most helpers have ended by now. One that is at work may finish it.
+            let deadline = self.cleanup_now() + HELPER_GRACE + Duration::from_millis(200);
+            while !helpers.gone(HELPER_GRACE) {
+                if self.cleanup_now() >= deadline {
+                    return;
                 }
                 self.cleanup_wait(Duration::from_millis(5));
+            }
+            if let (true, Some(path)) = (ended, &self.record) {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
@@ -277,6 +365,7 @@ pub(super) async fn end_own_child(pid: u32) -> anyhow::Result<()> {
         record,
         anchored: true,
         killed: false,
+        helpers: HelperGroups::default(),
     };
     let force = tokio::time::Instant::now() + Duration::from_secs(17);
     loop {
@@ -400,6 +489,7 @@ async fn shutdown_with_limits(
                 record,
                 anchored,
                 killed: false,
+                helpers: HelperGroups::default(),
             }))
         })();
         match result {
@@ -457,6 +547,7 @@ struct Pending {
     record: Record,
     anchored: bool,
     killed: bool,
+    helpers: HelperGroups,
 }
 
 /// The processes that this gateway's records name for `coords_path`, which says
@@ -742,8 +833,10 @@ fn settle_record_with_observer(
             AnchoredExit::AwaitingExit(_) => return Ok(None),
         };
         if force && !entry.killed {
-            checked_signal(&entry.record, libc::SIGKILL)
-                .context("send managed runtime group KILL during settlement")?;
+            entry.helpers = HelperGroups::of_killed(entry.record.pid, || {
+                checked_signal(&entry.record, libc::SIGKILL)
+                    .context("send managed runtime group KILL during settlement")
+            })?;
             entry.killed = true;
         }
         if exited.is_some()
@@ -769,6 +862,10 @@ fn settle_record_with_observer(
         } else {
             return Ok(None);
         }
+    }
+    // The store is free, and the record may go, only when no helper is left.
+    if !entry.helpers.gone(HELPER_GRACE) {
+        return Ok(None);
     }
     let reason = classify_stale_record(
         &entry.record,
@@ -2112,6 +2209,7 @@ mod tests {
             record,
             anchored: true,
             killed: false,
+            helpers: HelperGroups::default(),
         };
         for force in [false, true, true] {
             assert!(settle_record_with_observer(&mut entry, force, |_| {
@@ -2156,6 +2254,7 @@ mod tests {
             record,
             anchored: true,
             killed: false,
+            helpers: HelperGroups::default(),
         };
         let unrelated = Command::new("sleep")
             .arg("60")
@@ -2207,6 +2306,7 @@ mod tests {
             record,
             anchored: false,
             killed: false,
+            helpers: HelperGroups::default(),
         };
         assert_eq!(
             settle_record_with_observer(&mut entry, true, |_| panic!(
@@ -2405,14 +2505,12 @@ mod tests {
             let record_bytes = std::fs::read(&record).unwrap();
             let mut helper = crate::api::server::HostHelperProcess {
                 name: "failed-start group helper",
-                child: held_child(pid as i32),
-                executable: None,
+                child: held_child(pid as i32).into(),
             };
             let helper_pid = helper.child.id();
             let mut unrelated = crate::api::server::HostHelperProcess {
                 name: "unrelated failed-start fixture",
-                child: held_child(0),
-                executable: None,
+                child: held_child(0).into(),
             };
             leader.child.kill().unwrap();
             let status = wait_for_exit(&leader);
@@ -2474,6 +2572,198 @@ mod tests {
             );
             assert!(unrelated.child.try_wait().unwrap().is_none());
         }
+    }
+
+    /// A Runtime that does not end when asked, and its helper with a program of
+    /// the helper. The helper leads a group of its own. It does what `on_end` says
+    /// when the Runtime has gone, and does not listen before that.
+    fn runtime_with_a_helper(on_end: &str) -> (Child, impl std::io::BufRead + Send, [u32; 2]) {
+        const RUNTIME: &str = r#"
+            $| = 1; $SIG{TERM} = 'IGNORE'; pipe(my $runs, my $held);
+            my $helper = fork // die;
+            if ($helper) { close $runs; while (<STDIN>) { print } sleep 60; exit }
+            setpgrp(0, 0); close $held; close STDIN;
+            my $program = fork // die;
+            exec 'sleep', '60' if !$program;
+            print "$$ $program\n"; <$runs>;
+        "#;
+        let mut runtime = Command::new("perl")
+            .args(["-e", &format!("{RUNTIME} {on_end}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut said = std::io::BufReader::new(runtime.stdout.take().unwrap());
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut said, &mut line).unwrap();
+        let programs: Vec<u32> = line.split(' ').map(|n| n.trim().parse().unwrap()).collect();
+        let [helper, program] = programs[..] else {
+            panic!("the helper names itself and its program: {line}")
+        };
+        assert_eq!(
+            process_ownership::process_group(program).unwrap(),
+            Some(helper)
+        );
+        (runtime, said, [helper, program])
+    }
+
+    fn all_ended(programs: [u32; 2]) -> bool {
+        let ended = programs.map(has_ended);
+        if ended != [true; 2] {
+            signal_group(programs[0], libc::SIGKILL);
+        }
+        ended == [true; 2]
+    }
+
+    /// Home closes while the Runtime of its apps still starts, or that Runtime
+    /// does not end when asked, or an earlier Home left it. Its helper that is
+    /// starting Kubo does not listen. When Home has ended the Runtime, neither
+    /// runs any more, and only then is the record gone.
+    #[tokio::test]
+    async fn a_killed_runtime_leaves_no_helper_and_no_program_of_a_helper() {
+        for way in ["cancelled", "closed", "earlier"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
+            let (mut runtime, _said, programs) = runtime_with_a_helper("sleep 60;");
+            let mut unrelated = held_child(0);
+            let coords = temp.path().join("c.json");
+            if way == "earlier" {
+                let named = write_child_coords(temp.path(), &coords, runtime.id());
+                let named = serde_json::from_slice(&named).unwrap();
+                end_named_runtime(&named, &coords).await;
+                runtime.wait().unwrap();
+            } else {
+                let started = StartingChild::new(runtime, Some(&owner), &coords);
+                let mut started = started.unwrap();
+                let record = started.record.clone().unwrap();
+                assert!(record.exists());
+                if way == "cancelled" {
+                    drop(started);
+                } else {
+                    started.ready();
+                    let grace = Duration::from_millis(20);
+                    shutdown_with_limits(Some(owner), grace, Duration::from_secs(10))
+                        .await
+                        .unwrap();
+                }
+                assert!(!record.exists(), "{way}");
+            }
+            assert!(all_ended(programs), "{way}: a program goes on");
+            assert!(unrelated.try_wait().unwrap().is_none());
+            unrelated.kill().unwrap();
+            unrelated.wait().unwrap();
+        }
+    }
+
+    /// A helper that has seen the end of its Runtime brings its work to an end.
+    /// Home waits for that and takes nothing away from it.
+    #[tokio::test]
+    async fn a_helper_ends_in_order_when_its_runtime_was_killed() {
+        for way in ["cancelled", "closed"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
+            let written = temp.path().join("written");
+            let work = format!(
+                "select(undef, undef, undef, 0.3); kill 'KILL', $program; waitpid $program, 0; open(my $f, '>', '{}');",
+                written.display()
+            );
+            let (runtime, _said, programs) = runtime_with_a_helper(&work);
+            let started = StartingChild::new(runtime, Some(&owner), &temp.path().join("c.json"));
+            let mut started = started.unwrap();
+            let record = started.record.clone().unwrap();
+            let closed = if way == "cancelled" {
+                drop(started);
+                Ok(())
+            } else {
+                started.ready();
+                let grace = Duration::from_millis(20);
+                shutdown_with_limits(Some(owner), grace, Duration::from_secs(10)).await
+            };
+            assert!(all_ended(programs), "{way}");
+            closed.unwrap();
+            assert!(written.exists(), "{way}: the helper was cut off");
+            assert!(!record.exists(), "{way}");
+        }
+    }
+
+    /// A Runtime that may not be killed goes on, and so do its helpers.
+    #[test]
+    fn a_runtime_that_may_not_be_killed_keeps_its_helpers() {
+        use std::io::{BufRead, Write};
+        let (mut runtime, mut said, programs) = runtime_with_a_helper("sleep 60;");
+        let mut entry = Pending {
+            path: PathBuf::new(),
+            record: Record {
+                pid: runtime.id(),
+                process_start: "another program".into(),
+                coords_path: PathBuf::new(),
+            },
+            anchored: true,
+            killed: false,
+            helpers: HelperGroups::default(),
+        };
+        let settled =
+            settle_record_with_observer(&mut entry, true, |_| Ok(AnchoredExit::Observed(None)));
+        assert!(settled.is_err());
+        drop(entry);
+        runtime.stdin.as_mut().unwrap().write_all(b"on\n").unwrap();
+        let (send, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            said.read_line(&mut line).unwrap();
+            send.send(line)
+        });
+        let answer = answer.recv_timeout(Duration::from_secs(10));
+        let running = programs.map(|pid| !has_ended(pid));
+        signal_group(programs[0], libc::SIGKILL);
+        runtime.kill().unwrap();
+        runtime.wait().unwrap();
+        assert_eq!((answer.as_deref(), running), (Ok("on\n"), [true; 2]));
+    }
+
+    /// Where nobody asks how a helper ended, its number stays taken.
+    #[test]
+    fn a_helper_that_nobody_asks_about_has_gone() {
+        let mut helper = held_child(0);
+        let helpers = HelperGroups {
+            leaders: vec![(helper.id(), process_start(helper.id()).unwrap())],
+            killed: Some(std::time::Instant::now()),
+        };
+        assert!(!helpers.gone(Duration::from_secs(60)));
+        drop(helper.stdin.take());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !helpers.gone(Duration::from_secs(60)) {
+            assert!(std::time::Instant::now() < deadline, "it has ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        helper.wait().unwrap();
+    }
+
+    /// A Home that has ended is no other Home at work, also while the program
+    /// that started it has not asked about its end.
+    #[test]
+    fn an_ended_gateway_that_nobody_asked_about_is_not_another_live_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut gateway = Command::new("sleep").arg("60").spawn().unwrap();
+        let coords: RuntimeCoords = serde_json::from_value(serde_json::json!({
+            "api_url": "http://127.0.0.1:1", "attach_secret": "test",
+            "pid": gateway.id(), "runtime_kind": RUNTIME_KIND_GATEWAY,
+            "generation": "an earlier Home",
+            "process_start": process_start(gateway.id()).unwrap(),
+        }))
+        .unwrap();
+        let path = gateway_runtime_coord_path(temp.path());
+        write_private_runtime_coords_atomically(&path, &coords).unwrap();
+        let owner = Owner::read(temp.path()).unwrap();
+        assert!(owner.names_another_live_process());
+        gateway.kill().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while owner.names_another_live_process() {
+            assert!(std::time::Instant::now() < deadline, "it has ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        gateway.wait().unwrap();
     }
 
     #[tokio::test]

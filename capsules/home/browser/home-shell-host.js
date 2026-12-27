@@ -52,6 +52,7 @@ import {
   homeLockSignal,
   homeSignInIsIdle,
   homeSignInRanOut,
+  homeSignsOut,
   isHomeAuthError,
   refreshHomeSession,
   renewHomeLockAbort,
@@ -895,6 +896,8 @@ function appWindowOpen() {
 }
 
 async function showHostAuthGate(options = {}) {
+  // Home ends the session first and answers later. That answer would end the next sign-in too.
+  if (homeSignsOut) return;
   const personName = options?.preserveSignedProfileLabel ? currentSignedProfileDisplayName() : "";
   // The first of the checks that find the sign-in over closes the windows.
   if (!homeHostLocked) {
@@ -950,13 +953,13 @@ async function homeUnlocked(response, flow) {
 // or a new tab asks for the passkey too. Open windows close with the session.
 async function lockScreen() {
   const question = document.querySelector("#home-lock");
-  if (question.open) return;
+  if (question.open || homeSignsOut) return;
   if (appWindowOpen()) {
     question.returnValue = "";
     const answered = new Promise((resolve) => question.addEventListener("close", resolve, { once: true }));
     question.showModal();
     await answered;
-    if (question.returnValue !== "lock") return;
+    if (question.returnValue !== "lock" || homeSignsOut) return;
   }
   let notice = "";
   try {
@@ -969,13 +972,6 @@ async function lockScreen() {
     return;
   }
   await showHostAuthGate({ presentation: "prompt", preserveSignedProfileLabel: true, notice });
-}
-
-// A reload clears the page of the person who left. What Home still has to say
-// about its lock would go with it, so then the sign-in picture shows that.
-async function leaveSignedOutHome(notice) {
-  if (!notice) return reloadHomeShellHost();
-  await showHostAuthGate({ presentation: "prompt", notice });
 }
 
 async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}) {
@@ -1987,30 +1983,21 @@ async function settleRootShellClose(context, data) {
 }
 
 async function signOutFromShellHostRecovery() {
-  if (shellHostRecoverySignOutButton) {
-    shellHostRecoverySignOutButton.disabled = true;
-  }
-  try {
-    clearLaunchedAppContexts();
-    await leaveSignedOutHome(await signOutHome());
-  } catch (error) {
-    console.error("shell host sign out failed", error);
-    showShellHostRecovery(shellState.activeShellRootTarget, error, {
-      title: "Could not sign out",
-      copy: `Try reloading Home, then sign out from ${HOME_GUI_SHELL_ID}.`,
-    });
-  } finally {
-    if (shellHostRecoverySignOutButton) {
-      shellHostRecoverySignOutButton.disabled = false;
-    }
-  }
+  shellHostRecoverySignOutButton.disabled = true;
+  await signOutFromRootShell();
+  shellHostRecoverySignOutButton.disabled = false;
 }
 
 async function signOutFromRootShell() {
+  if (homeSignsOut) return;
   document.body.dataset.homeStatus = "booting";
   try {
     clearLaunchedAppContexts();
-    await leaveSignedOutHome(await signOutHome());
+    const notice = await signOutHome();
+    // A reload clears the page of the person who left. What Home still has to say
+    // about its lock would go with it, so then the sign-in picture shows that.
+    if (!notice) return reloadHomeShellHost();
+    await showHostAuthGate({ presentation: "prompt", notice });
   } catch (error) {
     console.error("home shell sign out failed", error);
     showShellHostRecovery(shellState.activeShellRootTarget, error, {
@@ -3425,7 +3412,7 @@ async function bootShell() {
   let sessionRefused = false;
   // Both are asked at once. The summary counts only after the session, and only
   // when it is that session's own.
-  const ask = async () => fetchJson("/api/apps/home/summary");
+  const ask = async () => fetchJson("/api/apps/home/summary", { signal: homeLockSignal() });
   const renewing = refreshHomeSession({ signal: homeLockSignal() });
   let asked = ask();
   asked.catch(() => {});
@@ -3745,10 +3732,14 @@ async function refreshShellSummaryNow({
   if (homeHostLocked && !homeSummarySignedIn(summaryBeforeLock)) {
     return shellState.currentSummary;
   }
-  const lockedBefore = homeHostLocked;
+  const lockedBefore = homeHostLocked, lock = lockedBefore ? null : homeLockSignal();
   const previousSummary = shellState.currentSummary ?? summaryBeforeLock;
   const previousAuthority = document.body.dataset.homeAuthority;
-  const summary = await (asked || fetchJson("/api/apps/home/summary", { signal }));
+  // A look from before a lock ends with it, or its answer changes the desktop of the next sign-in.
+  const summary = await (asked || fetchJson("/api/apps/home/summary", { signal: signal || lock }))
+    .catch((error) => { if (!lock?.aborted) throw error; });
+  // Another tab may have signed in by now. The lock that comes would hold against that sign-in.
+  if (homeSignsOut) return shellState.currentSummary;
   if (homeHostLocked) {
     // The lock holds against the sign-in that it closed. Only a newer one,
     // made in another tab, takes it away.

@@ -77,8 +77,9 @@ export function createWalletAccountActions({
       flowRow("Rename", "Change display name", () => openRenameAccount(account)),
       flowRow("Receive", "Show QR code", () => renderReceiveAddress(account)),
       flowRow("Copy address", shortAddress(account.address), async () => {
+        const sheet = currentSheet();
         await copyText(account.address);
-        closeModal();
+        if (sheet.live()) closeModal();
         showStatus("Address copied.", "success");
       }),
       flowRow(
@@ -148,6 +149,7 @@ export function createWalletAccountActions({
       ".wallet-modal-actions .wallet-button:not(.wallet-button-secondary)",
     );
     setBusy(button, true);
+    const sheet = currentSheet();
     try {
       await Promise.all(accountIds(account).map((accountId) =>
         fetchJson(`/api/apps/wallet/wallet/accounts/${encodeURIComponent(accountId)}`, {
@@ -156,7 +158,7 @@ export function createWalletAccountActions({
           body: JSON.stringify({ label }),
         }),
       ));
-      closeModal();
+      if (sheet.live()) closeModal();
       showStatus(`${label} renamed.`, "success");
       await refreshWalletState();
     } catch (error) {
@@ -306,6 +308,7 @@ export function createWalletAccountActions({
   }
 
   async function setDefaultAccount(account, displayName = account.name) {
+    const sheet = currentSheet();
     await fetchJson("/api/apps/wallet/wallet/default", {
       method: "POST",
       headers: shellHeaders({ "content-type": "application/json" }),
@@ -315,7 +318,7 @@ export function createWalletAccountActions({
         intent: defaultIntentForAccount(account),
       }),
     });
-    closeModal();
+    if (sheet.live()) closeModal();
     showStatus(
       `${readText(displayName) || accountName(account)} is now the default for ${defaultIntentLabel(account).toLowerCase()}.`,
       "success",

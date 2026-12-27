@@ -230,6 +230,31 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-provider-fence/src/stdio.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/bridge.rs",
+      "name": "decrypt-provider",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/bridge.rs",
+      "name": "literal:protected-content-decrypt",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/bridge.rs",
+      "name": "literal:protected-content-decrypt-provider",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/bridge.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-runtime/src/provider/registry.rs",
       "name": "literal:protected-content-decrypt",
       "slice": 3
@@ -311,6 +336,26 @@
     },
     {
       "file": "elastos/crates/elastos-server/src/api/gateway_tests/home_held_authority.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/ipfs_exchange/box_tests.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/newer_formats.rs",
+      "name": "custody-provider",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/newer_formats.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/start_census_tests/boxed_starts.rs",
       "name": "protected-content",
       "slice": 3
     },
@@ -1301,6 +1346,16 @@
     },
     {
       "file": "elastos/crates/elastos-server/src/api/gateway_tests/library/public_metadata.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/api/gateway_tests/library/used_home_starts_again.rs",
+      "name": "custody-provider",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/api/gateway_tests/library/used_home_starts_again.rs",
       "name": "protected-content",
       "slice": 3
     },

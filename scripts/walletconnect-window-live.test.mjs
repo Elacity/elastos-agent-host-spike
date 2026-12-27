@@ -625,7 +625,7 @@ for(const engine of ['chromium','webkit'])test(`an older link's late read leaves
  // A lost phone connection redraws the window while Home's new list is still on its way.
  assert.ok(r.fixture.setRelayAvailable(false)>0);await r.frame.getByText(/WalletConnect is reconnecting/).waitFor();
  assert.equal(await r.frame.locator('main').getAttribute('data-state'),'linked','the older link does not clear the newer result');
- assert.equal((await r.frame.locator('.connection-account code').innerText()).toLowerCase(),r.peer.address.toLowerCase().replace(/^(.{6}).*(.{4})$/,'$1…$2'),'the page shows the second address');
+ assert.equal((await r.frame.locator('.connection-account code').innerText()).trim().toLowerCase(),r.peer.address.toLowerCase().replace(/^(.{6}).*(.{4})$/,'$1…$2'),'the page shows the second address');
  r.fixture.setRelayAvailable(true);gates[2].open();await readsEnded(r);assert.deepEqual(r.errors,[]);
 });
 

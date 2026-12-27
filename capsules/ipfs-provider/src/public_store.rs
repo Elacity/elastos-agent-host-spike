@@ -2,8 +2,9 @@
 //! store, that keeps and announces only the public metadata Runtime gives it.
 //!
 //! Runtime selects this mode with `extra.runtime_store_mode = "public"` at
-//! Init. The instance then owns `ipfs-public-repo/`, `ipfs-public-coords.json`
-//! and `ipfs-public-startup.lock`, each marked `public`, and never reads the
+//! Init. The instance then owns `ipfs-public/repo`, `ipfs-public/coords.json`
+//! and `ipfs-public/startup.lock`, each marked `public`. An existing
+//! `ipfs-public-repo/` directory keeps the older layout. It never reads the
 //! private store's files. Kubo runs online as a DHT client with no gateway. The
 //! provider spawns it as its own child, proves that ownership in the coord from
 //! spawn on, and stops and reaps only that child.
@@ -22,9 +23,9 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub(crate) const PUBLIC_REPO_DIR: &str = "ipfs-public-repo";
-pub(crate) const PUBLIC_COORD_FILE: &str = "ipfs-public-coords.json";
-pub(crate) const PUBLIC_LOCK_FILE: &str = "ipfs-public-startup.lock";
+pub(crate) const PUBLIC_REPO_DIR: &str = "ipfs-public/repo";
+pub(crate) const PUBLIC_COORD_FILE: &str = "ipfs-public/coords.json";
+pub(crate) const PUBLIC_LOCK_FILE: &str = "ipfs-public/startup.lock";
 /// The repo's store-mode marker file, beside Kubo's own files.
 pub(crate) const STORE_MODE_MARKER: &str = "elastos-store-mode";
 /// The identity of every public repo, coord and lock.
@@ -484,6 +485,28 @@ pub(crate) struct PublicCoord {
     pub(crate) identity: String,
 }
 
+/// The coord identity of an engine whose birth record the confinement plan
+/// hides from this provider. It equals no real identity, so nobody signals a
+/// process because of it. None is needed there: the engine ends with the
+/// provider thread that holds it, and Runtime finds one that still holds the
+/// repo lock by that lock.
+#[cfg(target_os = "linux")]
+const HELD_IDENTITY: &str = "linux:held-by-provider";
+
+/// The identity the coord records for the engine this provider just started.
+#[cfg(target_os = "linux")]
+fn engine_identity(pid: u32) -> io::Result<Option<String>> {
+    match process_identity(pid) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(Some(HELD_IDENTITY.into()))
+        }
+        other => other,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+use process_identity as engine_identity;
+
 pub(crate) struct PublicStore {
     pub(crate) settings: PublicInit,
     /// The flocked startup lock, held while this provider owns Kubo.
@@ -509,8 +532,29 @@ impl PublicStore {
     }
 }
 
+pub(crate) fn public_repo_dir(data_dir: &Path) -> PathBuf {
+    let legacy = data_dir.join("ipfs-public-repo");
+    if legacy.is_dir() {
+        legacy
+    } else {
+        data_dir.join(PUBLIC_REPO_DIR)
+    }
+}
+
 pub(crate) fn public_coord_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(PUBLIC_COORD_FILE)
+    if data_dir.join("ipfs-public-repo").is_dir() {
+        data_dir.join("ipfs-public-coords.json")
+    } else {
+        data_dir.join(PUBLIC_COORD_FILE)
+    }
+}
+
+pub(crate) fn public_lock_path(data_dir: &Path) -> PathBuf {
+    if data_dir.join("ipfs-public-repo").is_dir() {
+        data_dir.join("ipfs-public-startup.lock")
+    } else {
+        data_dir.join(PUBLIC_LOCK_FILE)
+    }
 }
 
 #[cfg(unix)]
@@ -605,8 +649,8 @@ impl IpfsProvider {
         }
     }
 
-    /// Forgets a reaped child: its coord goes when it still names that child,
-    /// and the startup lock is released.
+    /// Forgets a reaped child. A legacy coord is emptied in place; any other
+    /// coord that still names this child is removed. The startup lock is released.
     fn public_child_reaped(&mut self, pid: u32) {
         self.kubo_child = None;
         let path = public_coord_path(&self.data_dir);
@@ -615,7 +659,13 @@ impl IpfsProvider {
             .and_then(|bytes| serde_json::from_slice::<PublicCoord>(&bytes).ok())
             .is_some_and(|coord| coord.pid == pid);
         if ours {
-            let _ = fs::remove_file(&path);
+            // The legacy coord is one inode in the Home root. Unlink needs a
+            // directory write, and that write would cover the device key.
+            if legacy_home_coord(&path, &self.data_dir) {
+                let _ = empty_legacy_coord(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
         }
         self.public_store().lock = None;
     }
@@ -628,7 +678,8 @@ impl IpfsProvider {
     }
 
     /// Stops the owned child: SIGTERM and up to `term_wait` (when not zero),
-    /// then SIGKILL, and reaps it by `bound`. Only this child is signalled.
+    /// then SIGKILL, and reaps it by `bound`. Only this child is signalled, or
+    /// let go where the confinement plan refuses a signal.
     /// Returns whether it was reaped.
     fn stop_owned_kubo(&mut self, term_wait: Duration, bound: Instant) -> bool {
         let Some(child) = self.kubo_child.as_mut() else {
@@ -644,16 +695,15 @@ impl IpfsProvider {
         };
         let mut reaped = false;
         if !term_wait.is_zero() {
-            #[cfg(unix)]
-            if let Some(target) = rustix::process::Pid::from_raw(pid as i32) {
-                // A concurrent exit makes this fail; the poll still reaps it.
-                let _ = rustix::process::kill_process(target, rustix::process::Signal::TERM);
-            }
+            // A concurrent exit makes this fail; the poll still reaps it.
+            crate::ask_kubo_to_stop(pid);
             reaped = exited(child, (Instant::now() + term_wait).min(bound));
         }
         if !reaped {
             // A concurrent exit can make kill fail; the poll still reaps it.
-            let _ = child.kill();
+            if child.kill().is_err() {
+                crate::ask_kubo_to_stop(pid);
+            }
             reaped = exited(child, bound);
         }
         if reaped {
@@ -716,7 +766,7 @@ impl IpfsProvider {
             .clone()
             .ok_or("kubo not found. Run: elastos setup --with kubo")?;
         let lock = open_public_lock(&self.data_dir)?;
-        let repo = self.data_dir.join(PUBLIC_REPO_DIR);
+        let repo = public_repo_dir(&self.data_dir);
         let repo_exists = public_repo_marked(&repo)?;
         clear_stale_public_coord(&self.data_dir)?;
         if !repo_lock_is_free(&repo) {
@@ -745,14 +795,15 @@ impl IpfsProvider {
             Ok(())
         })?;
 
-        let mut child = Command::new(&binary)
+        let mut command = Command::new(&binary);
+        command
             .args(public_daemon_args(api_port))
             .env("IPFS_PATH", &repo)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed to spawn kubo: {e}"))?;
+            .stderr(Stdio::piped());
+        let mut child =
+            crate::spawn_kubo(command).map_err(|e| format!("Failed to spawn kubo: {e}"))?;
         let pid = child.id();
         let (tail, done) = drain_stderr(child.stderr.take());
         self.kubo_child = Some(child);
@@ -766,7 +817,7 @@ impl IpfsProvider {
 
         // The coord names the child before it takes the repo lock, so its
         // ownership is provable from spawn on.
-        let identity = match process_identity(pid) {
+        let identity = match engine_identity(pid) {
             Ok(Some(identity)) => identity,
             other => {
                 self.kill_failed_start(deadline);
@@ -1010,13 +1061,22 @@ impl IpfsProvider {
 /// Opens, checks and flocks the public startup lock. Its content is the
 /// `public` marker; a lock marked otherwise is refused.
 fn open_public_lock(data_dir: &Path) -> Result<fs::File, String> {
-    fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
+    let lock_path = public_lock_path(data_dir);
+    // A legacy lock is a file in the Home root. Creating that directory is
+    // not this function's job, and a write grant on the Home would cover the
+    // device key. The fence creates the lock file before the provider starts.
+    if lock_path.parent() != Some(data_dir) {
+        fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Failed to create data dir: {e}"))?;
+        }
+    }
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(data_dir.join(PUBLIC_LOCK_FILE))
+        .open(&lock_path)
         .map_err(|e| format!("Failed to open the public startup lock: {e}"))?;
     let mut marker = Vec::new();
     (&mut file)
@@ -1067,6 +1127,7 @@ fn create_public_repo(repo: &Path) -> Result<(), String> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
+    builder.recursive(true);
     builder
         .create(repo)
         .map_err(|e| format!("Failed to create the public IPFS repo: {e}"))?;
@@ -1078,13 +1139,14 @@ fn create_public_repo(repo: &Path) -> Result<(), String> {
 
 /// `kubo init` of the public repo, bounded by the start deadline.
 fn init_public_repo(binary: &Path, repo: &Path, deadline: Instant) -> Result<(), String> {
-    let mut init = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .args(["init", "--empty-repo"])
         .env("IPFS_PATH", repo)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut init = elastos_common::held_child::HeldChild::spawn(command)
         .map_err(|e| format!("Failed to run kubo init: {e}"))?;
     loop {
         match init.try_wait() {
@@ -1108,8 +1170,12 @@ fn init_public_repo(binary: &Path, repo: &Path, deadline: Instant) -> Result<(),
 
 /// A coord at the public path that names a live public Kubo blocks the start:
 /// the provider never adopts or signals it, and Runtime's cleanup rule
-/// removes it. A coord whose process is gone is stale and removed. A coord
-/// without the `public` marker, or one that cannot be checked, refuses start.
+/// removes it. A coord whose process is gone is stale. The legacy file sits
+/// in the Home root, which is not writable, so a stale legacy coord is
+/// emptied in place and a zero-length legacy coord is absent. An empty file
+/// on any other layout still refuses start. Any other layout still removes
+/// a stale coord. A coord without the `public` marker, or one that cannot
+/// be checked, refuses start.
 fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
     let path = public_coord_path(data_dir);
     let bytes = match fs::read(&path) {
@@ -1117,6 +1183,13 @@ fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("Failed to read the public coord: {error}")),
     };
+    // Shutdown leaves this legacy inode empty. Unlink needs a Home-directory
+    // write, and that write would cover the device key, so the file stays.
+    // Runtime reads a zero-length legacy coord as no Kubo. An empty file on
+    // any other layout is not that inode.
+    if bytes.is_empty() && legacy_home_coord(&path, data_dir) {
+        return Ok(());
+    }
     let coord: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "The public coord is unreadable; start refused".to_string())?;
     if coord["mode"] != PUBLIC_MARKER {
@@ -1125,14 +1198,20 @@ fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
     let coord: PublicCoord = serde_json::from_value(coord)
         .map_err(|_| "The public coord is incomplete; start refused".to_string())?;
     match process_identity(coord.pid) {
-        Ok(Some(current)) if current == coord.identity => Err(format!(
-            "An earlier public Kubo (pid {}) still runs; start refused until Runtime clears it",
-            coord.pid
-        )),
+        Ok(Some(current)) if current == coord.identity && crate::is_pid_alive(coord.pid) => {
+            Err(format!(
+                "An earlier public Kubo (pid {}) still runs; start refused until Runtime clears it",
+                coord.pid
+            ))
+        }
         Ok(_) => {
-            tracing::debug!(pid = coord.pid, "removing a stale public coord");
-            fs::remove_file(&path)
-                .map_err(|e| format!("Failed to remove the stale public coord: {e}"))
+            tracing::debug!(pid = coord.pid, "clearing a stale public coord");
+            if legacy_home_coord(&path, data_dir) {
+                empty_legacy_coord(&path)
+            } else {
+                fs::remove_file(&path)
+                    .map_err(|error| format!("Failed to remove the stale public coord: {error}"))
+            }
         }
         Err(error) => Err(format!(
             "The public coord pid {} cannot be checked ({error}); start refused",
@@ -1141,12 +1220,52 @@ fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
     }
 }
 
+fn legacy_home_coord(path: &Path, data_dir: &Path) -> bool {
+    path.parent() == Some(data_dir)
+}
+
+/// Truncate a legacy coord. The Home directory is not granted, so the inode
+/// has to stay: unlink and create both need a directory write.
+fn empty_legacy_coord(path: &Path) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).truncate(true);
+    let file = options
+        .open(path)
+        .map_err(|error| format!("Failed to clear the stale public coord: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("Failed to clear the stale public coord: {error}"))
+}
+
 fn write_public_coord(data_dir: &Path, coord: &PublicCoord) -> Result<(), String> {
     let path = public_coord_path(data_dir);
-    let tmp = path.with_extension("tmp");
     let body = serde_json::to_vec_pretty(coord).map_err(|e| format!("public coord: {e}"))?;
+    if path.parent() == Some(data_dir) {
+        // The legacy coord sits in the Home root. A directory write there
+        // would cover the device key, so this write stays on the granted inode.
+        return write_granted_file(&path, &body);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to write the public coord: {e}"))?;
+    }
+    let tmp = path.with_extension("tmp");
     fs::write(&tmp, body)
         .and_then(|()| fs::rename(&tmp, &path))
+        .map_err(|e| format!("Failed to write the public coord: {e}"))
+}
+
+fn write_granted_file(path: &Path, body: &[u8]) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("Failed to write the public coord: {e}"))?;
+    file.write_all(body)
+        .and_then(|()| file.sync_all())
         .map_err(|e| format!("Failed to write the public coord: {e}"))
 }
 
@@ -1288,4 +1407,71 @@ fn check_event_stream(response: ureq::Response, deadline: Instant) -> Result<(),
         return Err("kubo event stream -> operation deadline passed".into());
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{write_public_coord, PublicCoord};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[test]
+    fn legacy_coord_is_rewritten_without_a_new_home_file() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        std::fs::create_dir(data.join("ipfs-public-repo")).unwrap();
+        let coord = data.join("ipfs-public-coords.json");
+        std::fs::write(&coord, b"{}").unwrap();
+        std::fs::set_permissions(&coord, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _restore = RestoreMode {
+            path: data.to_path_buf(),
+            mode: 0o700,
+        };
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_public_coord(
+            data,
+            &PublicCoord {
+                mode: "public".to_string(),
+                pid: 7,
+                identity: "stub".to_string(),
+            },
+        );
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert!(!data.join("ipfs-public-coords.tmp").exists());
+        let text = std::fs::read_to_string(&coord).unwrap();
+        assert!(text.contains("\"pid\": 7"), "{text}");
+        assert!(text.contains("public"), "{text}");
+    }
+
+    #[test]
+    fn current_public_coord_still_replaces_its_file_inside_the_store() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        write_public_coord(
+            data,
+            &PublicCoord {
+                mode: "public".to_string(),
+                pid: 9,
+                identity: "stub".to_string(),
+            },
+        )
+        .unwrap();
+        let coord = data.join("ipfs-public/coords.json");
+        assert!(coord.is_file());
+        assert!(!data.join("ipfs-public/coords.tmp").exists());
+        let text = std::fs::read_to_string(coord).unwrap();
+        assert!(text.contains("\"pid\": 9"), "{text}");
+    }
 }

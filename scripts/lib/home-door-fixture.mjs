@@ -241,7 +241,8 @@ export async function brightness(page) {
   const look = await page.context().newCDPSession(page);
   const { data: shot } = await look.send("Page.captureScreenshot", { format: "png" });
   await look.detach();
-  const eye = await page.context().newPage();
+  // In a window of its own: on a Mac a tab that comes back to the front has another size.
+  const eye = await page.context().browser().newPage();
   try {
     return await eye.evaluate(async (data) => {
       const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());

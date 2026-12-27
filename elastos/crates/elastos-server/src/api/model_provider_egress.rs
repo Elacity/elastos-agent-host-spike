@@ -424,7 +424,17 @@ pub fn start(
 }
 
 fn model_client_matches(peer: u32, identity: (u32, u64), current: Option<(u32, u64)>) -> bool {
-    peer == identity.0 && current == Some(identity)
+    peer == connection_opener(identity.0) && current == Some(identity)
+}
+
+/// The process that opens the model provider's connections. The Linux box lets
+/// the provider open none, so there Runtime does it and hands each one over.
+fn connection_opener(provider: u32) -> u32 {
+    if cfg!(target_os = "linux") {
+        std::process::id()
+    } else {
+        provider
+    }
 }
 
 async fn handle(
@@ -3879,10 +3889,13 @@ mod tests {
     #[test]
     fn caller_needs_both_the_peer_pid_and_the_original_process_birth() {
         let identity = (42, 500);
-        assert!(model_client_matches(42, identity, Some(identity)));
+        let opener = connection_opener(42);
+        assert!(model_client_matches(opener, identity, Some(identity)));
         assert!(!model_client_matches(43, identity, Some(identity)));
-        assert!(!model_client_matches(42, identity, Some((42, 501))));
-        assert!(!model_client_matches(42, identity, None));
+        assert!(!model_client_matches(opener, identity, Some((42, 501))));
+        assert!(!model_client_matches(opener, identity, None));
+        #[cfg(target_os = "linux")]
+        assert!(!model_client_matches(42, identity, Some(identity)));
     }
 
     #[tokio::test]
@@ -4952,10 +4965,16 @@ Connection: close\r\n\
         #[cfg(target_os = "linux")]
         if matches!(case, BrokerCase::OtherPid) {
             let identity = bridge.confined_model_identity().unwrap();
-            let _client = UnixStream::connect(hosted_socket).await.unwrap();
+            let mut client = tokio::process::Command::new("python3")
+                .args(["-c", "import socket, sys; client = socket.socket(socket.AF_UNIX); client.connect(sys.argv[1]); client.recv(1)"])
+                .arg(hosted_socket)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
             let (stream, _) = hosted_listener.accept().await.unwrap();
-            assert_eq!(peer_pid(&stream).unwrap(), std::process::id());
-            assert_ne!(identity.0, std::process::id());
+            let peer = peer_pid(&stream).unwrap();
+            assert_eq!(Some(peer), client.id());
+            assert!(peer != identity.0 && peer != std::process::id());
             let result = handle(stream, &bridge, identity, dir.path());
             let error = tokio::time::timeout(Duration::from_secs(2), result)
                 .await
@@ -4965,6 +4984,7 @@ Connection: close\r\n\
             bridge.shutdown().await.unwrap();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(error.to_string(), "wrong model client");
+            client.wait().await.unwrap();
             return;
         }
         // Shutdown removes the socket's folder. A second name still shows whether anybody listens.

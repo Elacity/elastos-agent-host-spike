@@ -691,6 +691,13 @@ test("a locked Home and somebody who can unlock it elsewhere", { timeout: 60_000
     assert.deepEqual(view.errors, []);
   });
 
+  await t.test("Home keys that cannot be used leave no button without a name", async (t) => {
+    const view = await openPage(t, browser, { ...fresh, locked: true, kek_backend: "unsupported" });
+    await view.dialog.getByText("Home keys are unavailable.").waitFor();
+    assert.deepEqual(await view.dialog.getByRole("button").allInnerTexts(), ["Cancel"]);
+    assert.deepEqual(view.errors, []);
+  });
+
   await t.test("a guest with a saved recovery reads the way that works, and gets no button that Home refuses", async (t) => {
     const now = Date.now(), key = "elastos.home.pending-registration/v1";
     const response = { id: "AQ", rawId: "AQ", type: "public-key", response: { clientDataJson: "AQ", attestationObject: "AQ" } };

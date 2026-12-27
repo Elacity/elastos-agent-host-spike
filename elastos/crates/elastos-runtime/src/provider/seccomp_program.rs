@@ -38,7 +38,8 @@ const NUMBERS: &str = concat!(
     // `statx`, and `newfstatat`. aarch64 musl has none of those three.
     // `recvmsg` is musl 1.2.5 `res_msend` (UDP and its TCP fallback, flags 0).
     // `restart_syscall` goes on with a timed wait after a stop. See `ENGINE_ONLY`.
-    "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212 restart_syscall:219:128",
+    "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212 restart_syscall:219:128 ",
+    "clock_gettime:228:113 nanosleep:35:101 gettid:186:178 sched_yield:24:124 set_robust_list:273:99",
 );
 
 // An absent cell excludes that call by policy on this architecture. An absent
@@ -263,6 +264,175 @@ fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     ));
     code.extend(ticker_sleep);
     code.push(stmt(6, DENY));
+    code
+}
+
+#[cfg(any(
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
+fn helper_number(name: &str, arch: AuditArch) -> Option<u32> {
+    number(name, arch).or(match (name, arch) {
+        // `brk` stays out of NUMBERS. Helpers still need it for the C heap.
+        ("brk", AuditArch::X86_64) => Some(12),
+        ("brk", AuditArch::Aarch64) => Some(214),
+        ("ioctl", AuditArch::X86_64) => Some(16),
+        ("ioctl", AuditArch::Aarch64) => Some(29),
+        _ => None,
+    })
+}
+
+#[cfg(any(
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
+const PR_SET_NAME: u32 = 15;
+
+#[cfg(any(
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
+pub(super) fn helper_program(
+    network: super::helper_plan::NetworkPolicy,
+    arch: AuditArch,
+) -> Vec<Instruction> {
+    let audit = match arch {
+        AuditArch::X86_64 => 0xc000_003e,
+        AuditArch::Aarch64 => 0xc000_00b7,
+    };
+    let mut code = vec![
+        stmt(0x20, 4),
+        jump(0x15, audit, 1, 0),
+        stmt(6, DENY),
+        stmt(0x20, 0),
+        jump(0x35, 0x4000_0000, 0, 1),
+        stmt(6, DENY),
+    ];
+    let mut names = String::from(
+        "execve execveat read write close openat newfstatat fstat mmap mprotect munmap futex \
+         rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack exit exit_group set_tid_address \
+         getcwd getrandom getpid geteuid fcntl poll ppoll unlink unlinkat clock_gettime nanosleep \
+         clock_nanosleep gettid sched_yield set_robust_list statx readlinkat writev readv lseek \
+         arch_prctl rseq getdents64 pread64 pwrite64 pipe2 brk stat lstat \
+         bind listen accept accept4 connect uname sysinfo faccessat openat2 flock \
+         epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 socketpair \
+         mkdir mkdirat rename renameat fsync ftruncate dup2 restart_syscall",
+    );
+    let outbound = network == super::helper_plan::NetworkPolicy::Outbound;
+    if outbound {
+        names.push_str(" sendto sendmmsg recvfrom recvmsg setsockopt getsockopt shutdown");
+        // TcpStream::connect_timeout toggles nonblocking mode. Check both
+        // words of the ioctl request (arg 1) against Linux FIONBIO.
+        code.extend([
+            jump(0x15, helper_number("ioctl", arch).unwrap(), 0, 6),
+            stmt(0x20, 24),
+            jump(0x15, 0x5421, 0, 3),
+            stmt(0x20, 28),
+            jump(0x15, 0, 0, 1),
+            stmt(6, ALLOW),
+            stmt(6, DENY),
+        ]);
+    }
+    // Unix sockets stay available for the helper relay. IP sockets need a
+    // grant for outbound traffic. AF_NETLINK is glibc address lookup.
+    if let Some(nr) = helper_number("socket", arch) {
+        if !outbound {
+            code.extend([
+                jump(0x15, nr, 0, 4),
+                stmt(0x20, 16),
+                jump(0x15, 1, 0, 1),
+                stmt(6, ALLOW),
+                stmt(6, DENY),
+            ]);
+        } else {
+            code.extend([
+                jump(0x15, nr, 0, 7),
+                stmt(0x20, 16),
+                jump(0x15, 1, 3, 0),
+                jump(0x15, 2, 2, 0),
+                jump(0x15, 10, 1, 0),
+                jump(0x15, 16, 0, 1),
+                stmt(6, ALLOW),
+                stmt(6, DENY),
+            ]);
+        }
+    }
+    // A thread may name itself. It may not undo what ties it to its owner.
+    code.extend([
+        jump(0x15, helper_number("prctl", arch).unwrap(), 0, 4),
+        stmt(0x20, 16),
+        jump(0x15, PR_SET_NAME, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
+    // Reading its own limits only: process 0 (itself) and no new limit.
+    code.extend([
+        jump(0x15, helper_number("prlimit64", arch).unwrap(), 0, 8),
+        stmt(0x20, 16),
+        jump(0x15, 0, 0, 5),
+        stmt(0x20, 32),
+        jump(0x15, 0, 0, 3),
+        stmt(0x20, 36),
+        jump(0x15, 0, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
+    // glibc retries with clone only on ENOSYS. Permit thread creation only.
+    code.extend([
+        jump(0x15, number("clone3", arch).unwrap(), 0, 1),
+        stmt(6, 0x0005_0026),
+        jump(0x15, number("clone", arch).unwrap(), 0, 4),
+        stmt(0x20, 16),
+        jump(0x45, 0x10000, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
+    for name in names.split_whitespace() {
+        if let Some(nr) = helper_number(name, arch) {
+            code.extend([jump(0x15, nr, 0, 1), stmt(6, ALLOW)]);
+        }
+    }
+    code.extend(musl_open_rule(arch));
+    code.push(stmt(6, DENY));
+    code
+}
+
+/// The model provider's measured program, without the calls that reach another
+/// program's socket. A filter cannot see where a connection goes, so Runtime
+/// opens each one and hands it over (`elastos_common::handed_socket`).
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(elastos_unsupported_os_check)
+    ),
+    test
+))]
+pub(super) fn model_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<Instruction> {
+    let nr = |name| number(name, arch).expect("model rule needs an architecture number");
+    let mut code = program(RuntimeProviderId::Model, admitted, arch);
+    let mut first = vec![
+        jump(0x15, nr("connect"), 1, 0),
+        jump(0x15, nr("socket"), 0, 1),
+        stmt(6, DENY),
+        jump(0x15, nr("recvmsg"), 0, 1),
+        stmt(6, ALLOW),
+    ];
+    first.extend(null_peer_rule(nr("sendto")));
+    // After the architecture check, before the first allowed name.
+    code.splice(6..6, first);
     code
 }
 
@@ -569,6 +739,119 @@ mod tests {
     use super::super::rights::admit_committed;
 
     #[test]
+    fn syscall_names_are_unique() {
+        let mut names = std::collections::HashSet::new();
+        for row in NUMBERS.split_whitespace() {
+            let (name, _) = row.split_once(':').unwrap();
+            assert!(names.insert(name), "duplicate syscall name: {name}");
+        }
+    }
+
+    #[test]
+    fn helper_filter_keeps_default_deny_and_checks_socket_domains() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            for policy in [Outbound, None, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                let check = |name, arg| interpret(&code, number(name, arch).unwrap(), [arg,0,0,0,0,0], audit);
+                assert_eq!(check("kill", 0), DENY, "{arch:?} {policy:?}");
+                assert_eq!(check("read", 0), ALLOW);
+                assert_eq!(check("socket", 1), ALLOW);
+                for domain in [2, 10, 16] {
+                    assert_eq!(check("socket", domain), if policy == Outbound { ALLOW } else { DENY });
+                }
+                assert_eq!(check("socket", 17), DENY);
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_changes_no_limit_and_keeps_its_owner() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            for policy in [Outbound, None, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                let limit = |pid, new| interpret(&code, helper_number("prlimit64", arch).unwrap(), [pid, 7, new, 0x1234, 0, 0], audit);
+                assert_eq!(limit(0, 0), ALLOW, "{arch:?} {policy:?}");
+                for (pid, new) in [(0, 0x1234), (0, 0x1_0000_0000), (4321, 0), (4321, 0x1234)] {
+                    assert_eq!(limit(pid, new), DENY, "{arch:?} {policy:?} {pid} {new:#x}");
+                }
+                let option = |name| interpret(&code, helper_number("prctl", arch).unwrap(), [name, 0, 0, 0, 0, 0], audit);
+                assert_eq!(option(15), ALLOW, "a thread's name");
+                for name in [1, 4, 22] {
+                    assert_eq!(option(name), DENY, "{arch:?} {policy:?} {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_limits_sendmmsg_to_outbound() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit, sendmmsg) in [(AuditArch::X86_64, 0xc000_003e, 307), (AuditArch::Aarch64, 0xc000_00b7, 269)] {
+            for policy in [Outbound, None, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                let expected = if policy == Outbound { ALLOW } else { DENY };
+                assert_eq!(interpret(&code, sendmmsg, [0; 6], audit), expected, "{arch:?} {policy:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_limits_fionbio_to_outbound() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit, ioctl) in [(AuditArch::X86_64, 0xc000_003e, 16), (AuditArch::Aarch64, 0xc000_00b7, 29)] {
+            for policy in [Outbound, None, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                let check = |request| interpret(&code, ioctl, [7, request, 0x1234, 0, 0, 0], audit);
+                assert_eq!(check(0x5421), if policy == Outbound { ALLOW } else { DENY }, "{arch:?} {policy:?}");
+                for request in [0, 0x5420, 0x5422, 0x1_0000_5421, 0xffff_ffff_0000_5421] {
+                    assert_eq!(check(request), DENY, "{arch:?} {policy:?} {request:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_allows_a_sleep_and_its_end_after_a_stop() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit, sleep, clock_sleep, restart) in [(AuditArch::X86_64, 0xc000_003e, 35, 230, 219), (AuditArch::Aarch64, 0xc000_00b7, 101, 115, 128)] {
+            for policy in [Outbound, None, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                for nr in [sleep, clock_sleep, restart] {
+                    assert_eq!(interpret(&code, nr, [0; 6], audit), ALLOW, "{arch:?} {policy:?} syscall {nr}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_clone3_returns_enosys_for_pthread_fallback() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            for policy in [None, Outbound, LoopbackOnly] {
+                let code = helper_program(policy, arch);
+                let check = |name, arg| interpret(&code, number(name, arch).unwrap(), [arg,0,0,0,0,0], audit);
+                assert_eq!(check("clone3", 0), 0x0005_0026);
+                assert_eq!(check("clone", 0x3d_0f00), ALLOW);
+                assert_eq!(check("clone", 0x11), DENY);
+            }
+        }
+    }
+
+    #[test]
+    fn helper_filter_applies_musl_open_flags_for_every_policy() {
+        use super::super::helper_plan::NetworkPolicy::{None, LoopbackOnly, Outbound};
+        for policy in [None, Outbound, LoopbackOnly] {
+            let code = helper_program(policy, AuditArch::X86_64);
+            let open = |flags| interpret(&code, 2, [0,flags,0,0,0,0], 0xc000_003e);
+            assert_eq!(open(0), ALLOW);
+            assert_eq!(open(0x0020_0000), DENY);
+            assert_eq!(open(0x0040_0000), DENY);
+        }
+    }
+
+    #[test]
     fn s3_f_engine_filter_owns_bind_but_both_programs_deny_network_domains_and_kill() {
         let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap();
         let engine = super::super::rights::admit_engine(&manifest.authority.unwrap()).unwrap();
@@ -749,6 +1032,38 @@ mod tests {
                 let want = if allow { super::ALLOW } else { super::DENY };
                 assert_eq!(got, want, "{arch:?} {label} returned {got:#x}");
             }
+        }
+    }
+
+    /// The started model provider reaches no socket by itself. Everything else
+    /// is decided as the measured program decides it.
+    #[test]
+    fn the_model_provider_opens_no_connection_of_its_own() {
+        let admitted = admit_committed(RuntimeProviderId::Model);
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let measured = program(RuntimeProviderId::Model, &admitted, arch);
+            let started = model_program(&admitted, arch);
+            assert!(started.len() <= 256, "{arch:?}: {}", started.len());
+            let check = |name, args| interpret(&started, number(name, arch).unwrap(), args, audit);
+            for (name, args) in [
+                ("connect", [3, 0x10000, 110, 0, 0, 0]),
+                ("socket", [1, 1, 0, 0, 0, 0]),
+                ("socket", [2, 1, 0, 0, 0, 0]),
+                ("sendto", [3, 0x10000, 1, 0, 0x10000, 110]),
+                ("sendto", [3, 0x10000, 1, 0, 1 << 32, 0]),
+                ("sendto", [3, 0x10000, 1, 0, 0, 110]),
+            ] {
+                assert_eq!(check(name, args), DENY, "{arch:?} {name} {args:?}");
+            }
+            assert_eq!(check("sendto", [3, 0x10000, 1, 0, 0, 0]), ALLOW);
+            assert_eq!(check("recvmsg", [3, 0x10000, 0x4000_0000, 0, 0, 0]), ALLOW);
+            let changed = ["connect", "socket", "sendto", "recvmsg"].map(|name| number(name, arch).unwrap());
+            for nr in (0..600).filter(|nr| !changed.contains(nr)) {
+                for args in [[0; 6], [1, 1, 0, 0, 0, 0], [3, 4, 0x800, 0, 0, 0], [0x3d_0f00, 0, 0, 0, 0, 0]] {
+                    assert_eq!(interpret(&started, nr, args, audit), interpret(&measured, nr, args, audit), "{arch:?} {nr} {args:?}");
+                }
+            }
+            assert_eq!(interpret(&started, number("read", arch).unwrap(), [0; 6], 1), DENY);
         }
     }
 
@@ -1463,6 +1778,26 @@ mod tests {
                 assert_eq!(interpret(&prog, unmap, [0; 6], audit), super::DENY, "{provider:?} munmap");
             }
             assert!(number("madvise", arch).is_none(), "madvise stays out of the number table");
+            assert!(number("brk", arch).is_none(), "brk stays out of the number table");
+        }
+    }
+
+    /// The helper filter must admit the post-seccomp `fexecve` pair. `brk`
+    /// stays out of NUMBERS and is allowed only on the helper program.
+    #[test]
+    fn helper_filter_allows_execveat_and_helper_brk() {
+        for arch in [AuditArch::X86_64, AuditArch::Aarch64] {
+            let audit = match arch {
+                AuditArch::X86_64 => 0xc000_003e,
+                AuditArch::Aarch64 => 0xc000_00b7,
+            };
+            let prog = helper_program(super::super::helper_plan::NetworkPolicy::None, arch);
+            let execve = number("execve", arch).expect("execve");
+            let execveat = number("execveat", arch).expect("execveat");
+            let brk = helper_number("brk", arch).expect("helper brk");
+            assert_eq!(interpret(&prog, execve, [0; 6], audit), super::ALLOW);
+            assert_eq!(interpret(&prog, execveat, [0; 6], audit), super::ALLOW);
+            assert_eq!(interpret(&prog, brk, [0; 6], audit), super::ALLOW);
             assert!(number("brk", arch).is_none(), "brk stays out of the number table");
         }
     }

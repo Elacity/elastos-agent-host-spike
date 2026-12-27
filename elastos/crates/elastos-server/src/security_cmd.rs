@@ -189,16 +189,20 @@ fn read_envelope_file(path: &Path) -> anyhow::Result<Vec<u8>> {
         "Audit envelope '{}' must be a regular file",
         path.display()
     );
-    let max_bytes = elastos_server::signature_envelope::MAX_ENVELOPE_BYTES;
+    let max_bytes = elastos_server::signature_envelope::MAX_REVIEW_BYTES;
+    let fits = |bytes: u64| {
+        let large = "Audit envelope exceeds";
+        anyhow::ensure!(bytes <= max_bytes as u64, "{large} {max_bytes} bytes");
+        Ok(())
+    };
+    // A file that is too large is not read. One that grows meanwhile ends one byte later.
+    fits(meta.len())?;
     let mut bytes = Vec::new();
     (&file)
         .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|err| anyhow::anyhow!("Cannot read audit envelope '{}': {err}", path.display()))?;
-    anyhow::ensure!(
-        bytes.len() <= max_bytes,
-        "Audit envelope exceeds {max_bytes} bytes"
-    );
+    fits(bytes.len() as u64)?;
     Ok(bytes)
 }
 

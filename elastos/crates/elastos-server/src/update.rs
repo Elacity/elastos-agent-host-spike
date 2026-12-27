@@ -397,6 +397,8 @@ async fn verify_candidate_before_migration(
 ) -> anyhow::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    // The program that is tried sees no Home from its box.
+    crate::newer_formats::refuse(transaction.data_dir())?;
     let parent = transaction
         .binary_path()
         .parent()
@@ -453,14 +455,28 @@ async fn verify_installed_binary_version(
     let prepared = crate::setup::verified_executable::VerifiedExecutable::prepare_for_probe(
         bin_path, checksum,
     )?;
-    let mut command = tokio::process::Command::new(prepared.exec_path());
+    // A candidate answers one question with no Home folder and no connection.
+    let plan = elastos_runtime::provider::FencePlan::helper(None, Default::default())
+        .map_err(anyhow::Error::msg)?;
+    // A candidate this computer cannot load has no box either.
+    let confined = prepared.confined_command(plan).map_err(|error| {
+        anyhow::anyhow!(
+            "failed to run installed binary {}: {error:#}",
+            bin_path.display()
+        )
+    })?;
+    let mut command = tokio::process::Command::from(confined);
     command
         .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .env(
+            crate::newer_formats::CANDIDATE_ENV,
+            crate::newer_formats::IN_A_BOX,
+        )
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     command.as_std_mut().process_group(0);
-    prepared.attach_tokio(&mut command, false)?;
     let mut child = crate::install_transaction::retry_text_file_busy_async(|| command.spawn())
         .await
         .map_err(|error| {
@@ -639,6 +655,7 @@ pub fn install_release(
     if let Some(current) = installed_source(data_dir) {
         ensure_recorded_install_path(&current, binary)?;
     }
+    crate::newer_formats::refuse(data_dir)?;
     let mut transaction = InstallTransaction::acquire(data_dir, binary)?;
     crate::update_controller::drop_cut_request(transaction.data_dir())?;
     if transaction.restart_record_if_any()?.is_some()
@@ -2595,7 +2612,7 @@ fn optional_release_object_cid(head: &serde_json::Value) -> anyhow::Result<Optio
 
 #[cfg(unix)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sources::save_trusted_sources;
 
@@ -6580,6 +6597,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn staged_executable_refusals_preserve_installation_and_allow_corrected_retry() {
+        const RAN_2_1: &str = "a Home that ran 2.1";
         let correct = b"#!/bin/sh\nprintf 'elastos 0.7.1\\n'\n";
         let components = b"{\"schema\":\"elastos.components/v1\",\"external\":{},\"profiles\":{},\"capsules\":{}}\n";
         let cases = [
@@ -6607,6 +6625,16 @@ mod tests {
                 "nonzero exit with matching stdout",
                 b"#!/bin/sh\nprintf 'elastos 0.7.1\\n'\nexit 23\n".as_slice(),
                 "version check failed",
+            ),
+            (
+                "a new release that cannot read this Home",
+                b"#!/bin/sh\nif [ -n \"$ELASTOS_UPDATE_CANDIDATE\" ]; then echo 'cannot read your payments' >&2; exit 1; fi\nprintf 'elastos 0.7.1\\n'\n".as_slice(),
+                "cannot read your payments",
+            ),
+            (
+                RAN_2_1,
+                correct.as_slice(),
+                "cannot read all of its data yet: your payments. Nothing was changed.",
             ),
             (
                 "loader refusal",
@@ -6723,6 +6751,13 @@ mod tests {
                 for (path, bytes) in preserved {
                     std::fs::write(data.join(path), bytes).unwrap();
                 }
+                let of_2_1 = data.join(
+                    "Users/0123456789abcdef01234567/.AppData/ElastOS/Runtime/transaction-effects-v2.json",
+                );
+                if name.ends_with(RAN_2_1) {
+                    std::fs::create_dir_all(of_2_1.parent().unwrap()).unwrap();
+                    std::fs::write(&of_2_1, b"{}").unwrap();
+                }
 
                 let attempt =
                     apply_signed_fixture_with_mode(&data, &source, executable, components, mode);
@@ -6765,6 +6800,10 @@ mod tests {
                         bytes,
                         "{name}: {path}"
                     );
+                }
+                if name.ends_with(RAN_2_1) {
+                    assert_eq!(std::fs::read(&of_2_1).unwrap(), b"{}");
+                    std::fs::remove_file(&of_2_1).unwrap();
                 }
 
                 apply_signed_fixture_with_mode(&data, &source, correct, components, mode)
@@ -7284,7 +7323,7 @@ mod tests {
 
     /// install.sh admission and recovery through the shared installation writer.
     #[cfg(unix)]
-    mod installer {
+    pub(crate) mod installer {
         use super::*;
         use std::collections::BTreeMap;
         use std::os::unix::fs::PermissionsExt;
@@ -7436,6 +7475,31 @@ mod tests {
             std::fs::create_dir_all(&data).unwrap();
             std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
             (fixture, data, binary)
+        }
+
+        /// The installer puts 3.0.0 on this Home, and Home updates itself to 3.0.1.
+        #[cfg(all(unix, feature = "product-bundle"))]
+        pub(crate) async fn installs_3_0_0_and_updates_to_3_0_1(data: &Path) {
+            let (fixture, _, binary) = empty();
+            let first = candidate(fixture.path(), &binary, "3.0.0", 7);
+            install(data, &binary, &first).unwrap();
+            let sources = load_trusted_sources(data).unwrap();
+            let source = sources.default_source().unwrap();
+            std::fs::write(data.join("components.json"), EMPTY_COMPONENTS).unwrap();
+            publish_installed_fixture(data, &binary, source, EMPTY_COMPONENTS);
+            let next = runtime("3.0.1");
+            apply_signed_fixture_with_version(
+                data,
+                &next,
+                EMPTY_COMPONENTS,
+                ApplyMode::Normal,
+                "3.0.1",
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&binary).unwrap(), next);
         }
 
         /// Every file's mode and bytes; unchanged means identical.
@@ -7945,6 +8009,41 @@ mod tests {
                     );
                     assert_eq!(files(fixture.path(), false), before, "{pending}");
                 }
+            }
+        }
+
+        /// Data of 2.1 stops the installer before it stops Home or takes a lock,
+        /// also without a record of the release. Without that data it goes on.
+        #[tokio::test]
+        async fn installer_changes_nothing_in_a_home_that_ran_2_1() {
+            for recorded in [true, false] {
+                let (fixture, data, binary) = empty();
+                let candidates = tempfile::tempdir().unwrap();
+                if recorded {
+                    let first = candidate(candidates.path(), &binary, "2.1.0", 7);
+                    install(&data, &binary, &first).unwrap();
+                }
+                let payments = data.join(
+                    "Users/0123456789abcdef01234567/.AppData/ElastOS/Runtime/transaction-effects-v2.json",
+                );
+                std::fs::create_dir_all(payments.parent().unwrap()).unwrap();
+                std::fs::write(&payments, "{}").unwrap();
+                let next = candidate(candidates.path(), &binary, "3.0.0", 7);
+                let before = files(fixture.path(), false);
+                for check in [true, false] {
+                    let paths = next.each_ref().map(PathBuf::as_path);
+                    let error = install_release(&data, &binary, paths, check).unwrap_err();
+                    let said = format!("{error:#}");
+                    assert!(
+                        said.contains(
+                            "cannot read all of its data yet: your payments. Nothing was changed."
+                        ),
+                        "{said}"
+                    );
+                    assert_eq!(files(fixture.path(), false), before);
+                }
+                std::fs::remove_file(&payments).unwrap();
+                install(&data, &binary, &next).unwrap();
             }
         }
 

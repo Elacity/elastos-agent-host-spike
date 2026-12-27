@@ -2096,6 +2096,10 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
                     record["engine_box"] = {"status": "not_applicable", "reason": "this journey proves that no engine starts"}
         else:
             subprocess.run([*command, "--home-only"], env=environment, check=True)
+        if not finite and not repair_runtime:
+            # The complete installed Home, after a person signed in and used it.
+            subprocess.run([sys.executable, "-I", "scripts/helper-box-acceptance.py", "--running",
+                            str(child.pid), str(data)], check=True)
         ui = json.loads((evidence / "home-journey.json").read_text())
         record["results"].update(ui["results"])
         if memory_gib == 4:

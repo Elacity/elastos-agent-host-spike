@@ -166,6 +166,65 @@ test("an import says what this Home kept and what came from the kit", () => {
     "Recovery Kit imported. Kept the contacts already on this Home. Restored your Profile.");
 });
 
+const LEFT = "Not everything in this Recovery Kit came back. This version of Home cannot use the keys of what you published in Creator. Keep this kit, and import it again when a later version can.";
+
+test("a kit of a newer version is never called whole", async () => {
+  const { success } = recoveryPage(false);
+  assert.equal(success({ left_in_kit: LEFT, people_identity_restore: { status: "restored" } }), `${LEFT} Restored your Profile.`);
+  const flow = recoveryFlow({ importResponse: { left_in_kit: LEFT } });
+  await flow.context.submitRecoveryImport({ schema: "elastos.full-recovery-bundle.import.request/v1" });
+  assert.equal(flow.note.textContent, LEFT);
+  assert.equal(flow.note.dataset.tone, "muted");
+  assert.equal(flow.statusNode.textContent, "Account recovered");
+  // Wallet did not answer either: both are said.
+  const both = recoveryFlow({ importResponse: { left_in_kit: LEFT, wallet_restore: { status: "incomplete", expected_count: 2 } } });
+  await both.context.submitRecoveryImport({ schema: "elastos.full-recovery-bundle.import.request/v1" });
+  assert.match(both.note.textContent, /none of its 2 Wallet keys/);
+  assert.ok(both.note.textContent.endsWith(LEFT));
+  // The card with the way on stays there, so it says the same, and never that only the record is missing.
+  const record = recoveryFlow({ importResponse: { left_in_kit: LEFT, runtime_audit: { status: "incomplete" } } });
+  await record.context.onRecoveryImport({ target: { files: [kitFile("person:current", "localhost://Users/current")] } });
+  const said = `Your account and Wallet were recovered. This Home's recovery record did not save. Choose Retry Recovery completion below to finish it. ${LEFT}`;
+  assert.deepEqual([record.pending.hidden, record.pending.textContent, record.note.textContent], [false, said, said]);
+  const whole = recoveryFlow();
+  await whole.context.submitRecoveryImport({ schema: "elastos.full-recovery-bundle.import.request/v1" });
+  assert.equal(whole.note.textContent, "Recovery Kit imported.");
+  assert.equal(whole.note.dataset.tone, "success");
+});
+
+test("what an import brought is said whatever the looks after it answer", async () => {
+  const summarySource = source.slice(source.indexOf("async function refreshSystemSummary("), source.indexOf("async function fetchJson("));
+  for (const fresh of [async () => ({ of: "the recovered account" }), async () => { throw new Error("request failed: 503"); }]) {
+    const flow = recoveryFlow({ importResponse: { status: "reassigned", left_in_kit: LEFT } });
+    const drawn = [];
+    let refuse;
+    let summary = () => new Promise((_, reject) => { refuse = reject; });
+    Object.assign(flow.context, {
+      choices: 0,
+      runtimeUpdateActive: true,
+      homeEndsUpdate: () => false,
+      showCommunityUnavailable: () => {},
+      renderSystemSummary: (shown) => drawn.push(shown.of),
+      refreshCommunityMembership: async () => {},
+      refreshCommunityPresence: async () => {},
+      refreshAccountList: async () => { throw new Error("request failed: 503"); },
+      fetchRuntimeUpdateJson: () => summary(),
+    });
+    vm.runInContext(summarySource, flow.context);
+    await flow.context.onRecoveryImport({ target: { files: [kitFile("person:other", "localhost://Users/other")] } });
+    // System asks every few seconds. This one still carries the session that the recovery ends.
+    const before = flow.context.refreshSystemSummary().catch((error) => error.status);
+    summary = fresh;
+    const attached = flow.context.onRecoveryAttach();
+    setImmediate(() => refuse(Object.assign(new Error("request failed: 401"), { status: 401 })));
+    await attached;
+    assert.equal(await before, 401);
+    assert.deepEqual([flow.statusNode.textContent, flow.note.textContent, flow.pending.hidden],
+      ["Account recovered", `Recovered root attached. ${LEFT}`, true]);
+    assert.deepEqual(drawn, await fresh().then(({ of }) => [of], () => []));
+  }
+});
+
 test("an import says what happens to the account in use, and which kit to save first", () => {
   const page = recoveryPage(false);
   const asked = page.pendingText({ kitRoot: "localhost://Users/ab" });
@@ -277,6 +336,7 @@ function recoveryFlow(options = {}) {
           status: "imported",
           wallet_restore: { status: "complete", imported_count: 0 },
           runtime_audit: { status: "complete" },
+          ...options.importResponse,
         };
       }
       throw new Error(`unexpected ${url}`);
@@ -303,6 +363,7 @@ function recoveryFlow(options = {}) {
     recoveryExportBusy: false,
     setRecoveryStatus: () => {},
     focusRequestedSettingsAction: () => {},
+    systemSummaryInFlight: null,
     refreshSystemSummary: async () => {},
     refreshAccountList: async () => {},
     notifyHomeSummaryChanged: () => {},
@@ -732,6 +793,7 @@ test("full Recovery Kit import sends a fresh passkey approval bound to the exact
       return response;
     },
     refreshRecoveryStatus: async () => {},
+    systemSummaryInFlight: null,
     refreshSystemSummary: async () => {},
     refreshAccountList: async () => {},
     notifyHomeSummaryChanged: () => {},

@@ -590,30 +590,17 @@ impl AttachableRuntimeKind {
 /// invoked on Darwin, which in turn made `elastos home` / `elastos chat` /
 /// gateway-launch paths time out waiting for a runtime that was actually alive.
 ///
-/// `kill(pid, 0)` is the portable POSIX way: it returns 0 when the target exists
-/// and the caller can signal it, sets `ESRCH` when no such process exists, and
-/// sets `EPERM` when the process exists but the caller may not signal it (still
-/// alive from our perspective). Anything other than `ESRCH` means alive.
+/// Home does not collect its children, so an ended one still has its number: it
+/// is dead. A process that this one may not signal is alive.
 ///
-/// Pid 0 does not name one process. `kill(0, 0)` signals the caller's process
-/// group and returns success, so a coordinates file that names pid 0 would
+/// Pid 0 does not name one process, so a coordinates file that names pid 0 would
 /// stay forever. A value that does not fit in a positive pid does not name
 /// one process either. Both are dead, and the file is removed.
 pub(crate) fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
     #[cfg(unix)]
     {
-        let pid_i32: libc::pid_t = match pid.try_into() {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        let ret = unsafe { libc::kill(pid_i32, 0) };
-        if ret == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        use elastos_common::process_identity::{has_ended, valid_pid};
+        valid_pid(pid).is_ok() && !has_ended(pid)
     }
     #[cfg(not(unix))]
     {
@@ -1246,9 +1233,7 @@ fn left_running(pid: u32) -> anyhow::Error {
 /// long as a new one may take to start. `None` if its process ended meanwhile.
 #[cfg(unix)]
 async fn version_of_answering_runtime(coords: &RuntimeCoords) -> anyhow::Result<Option<String>> {
-    use crate::update_controller::child::observe_exit;
-    // Home does not collect its children, so an ended one still has its number.
-    let ended = || !pid_is_alive(coords.pid) || matches!(observe_exit(coords.pid), Ok(Some(_)));
+    let ended = || !pid_is_alive(coords.pid);
     let asked = poll_until_ready(
         RUNTIME_READY_TIMEOUT,
         || Ok(ended().then_some(())),
@@ -1296,11 +1281,15 @@ async fn end_named_runtime(coords: &RuntimeCoords, coords_path: &Path) {
 
     #[cfg(unix)]
     if pid_is_alive(coords.pid) {
-        unsafe {
-            libc::kill(coords.pid as i32, libc::SIGKILL);
-        }
+        let helpers = gateway_children::HelperGroups::of_killed(coords.pid, || {
+            unsafe { libc::kill(coords.pid as i32, libc::SIGKILL) };
+            Ok(())
+        })
+        .unwrap_or_default();
         let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while pid_is_alive(coords.pid) && std::time::Instant::now() < kill_deadline {
+        while (pid_is_alive(coords.pid) || !helpers.gone(gateway_children::HELPER_GRACE))
+            && std::time::Instant::now() < kill_deadline
+        {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
@@ -3255,9 +3244,22 @@ mod tests {
         };
         let mut ended = std::process::Command::new("true").spawn().unwrap();
         ended.wait().unwrap();
+        // Its parent has not asked about this one.
+        let mut unasked = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let unasked_start = gateway_children::process_start(unasked.id()).unwrap();
+        unasked.kill().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while pid_is_alive(unasked.id()) {
+            assert!(std::time::Instant::now() < deadline, "it has ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let own = std::process::id();
         for (case, left) in [
             ("ended", marker(ended.id(), Some("an ended start"))),
+            ("unasked", marker(unasked.id(), Some(&unasked_start))),
             (
                 "the number is in use again",
                 marker(own, Some("an earlier start")),
@@ -3274,6 +3276,30 @@ mod tests {
         stop_earlier_home_runtime(data.path()).await;
         assert!(path.exists());
         drop(running);
+        unasked.wait().unwrap();
+    }
+
+    /// Home waits no longer than its Runtime takes to end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_runtime_that_home_started_is_ended_without_a_second_signal() {
+        let data = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let coords: RuntimeCoords = serde_json::from_value(serde_json::json!({
+            "api_url": "http://127.0.0.1:1", "pid": child.id(),
+            "attach_secret": "test", "runtime_kind": RUNTIME_KIND_MANAGED_HOME,
+        }))
+        .unwrap();
+        let asked = std::time::Instant::now();
+        end_named_runtime(&coords, &data.path().join("coords.json")).await;
+        let took = asked.elapsed();
+        assert!(!pid_is_alive(child.id()));
+        // Asking first and then forcing takes at least 5 seconds.
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        child.wait().unwrap();
     }
 
     #[test]

@@ -4,10 +4,11 @@
 use super::StagedDirectory;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Cursor, Read};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,32 @@ fn private_file(meta: &Metadata, size: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// A folder this provider only passes through. The handle can open children and
+/// be measured, and it cannot list the folder, so no right to list is needed.
+#[cfg(target_os = "linux")]
+const PASS_THROUGH: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+#[cfg(target_os = "macos")]
+const PASS_THROUGH: libc::c_int = libc::O_SEARCH;
+
+pub(super) fn enter(path: &Path) -> io::Result<File> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid("invalid folder"))?;
+    let fd = unsafe { libc::open(path.as_ptr(), PASS_THROUGH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) fn enter_at(dir: &File, name: &str) -> io::Result<File> {
+    let name = CString::new(name).map_err(|_| invalid("invalid staged name"))?;
+    let flags = PASS_THROUGH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 pub(super) fn open_at(dir: &File, name: &str, directory: bool) -> io::Result<File> {
     let name = CString::new(name).map_err(|_| invalid("invalid staged name"))?;
     let flags = libc::O_RDONLY
@@ -137,14 +164,11 @@ fn open_root_with_mode(path: &Path, mode: RootMode, data_root: &Path) -> io::Res
     {
         return Err(invalid("invalid staged root"));
     }
-    let mut dir = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open("/")?;
+    let mut dir = enter(Path::new("/"))?;
     let mut current = PathBuf::from("/");
     for (index, name) in parts.iter().enumerate() {
         current.push(name);
-        dir = open_at(&dir, name, true)?;
+        dir = enter_at(&dir, name)?;
         let meta = dir.metadata()?;
         if index + 1 == parts.len() {
             match mode {
@@ -602,7 +626,11 @@ pub(super) fn seal_backend_repository(repo: &Path) -> io::Result<()> {
     if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
         return Err(invalid("unsafe backend repository directory"));
     }
-    fs::set_permissions(repo, fs::Permissions::from_mode(0o700))?;
+    // Home makes this folder owner-only. Its confinement on Linux refuses a
+    // mode change, so change only a folder that is not.
+    if meta.mode() & 0o7777 != 0o700 {
+        fs::set_permissions(repo, fs::Permissions::from_mode(0o700))?;
+    }
     let sealed = fs::symlink_metadata(repo)?;
     if sealed.file_type().is_symlink()
         || !sealed.is_dir()
@@ -862,7 +890,7 @@ fn hash_directory_with_timeout(
 mod tests {
     use super::*;
     use crate::{IpfsProvider, KuboState, StagedFile};
-    use std::fs::{self, File};
+    use std::fs::{self, File, OpenOptions};
     use std::io::{BufRead, Read, Write};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::Path;

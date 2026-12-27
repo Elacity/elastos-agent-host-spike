@@ -134,6 +134,7 @@ pub mod enclave;
 pub mod esp_binding;
 pub mod fetcher;
 pub mod gateway_cmd;
+pub mod graph_storage;
 pub mod home_audit;
 pub(crate) mod home_key_custody;
 pub(crate) mod home_view;
@@ -162,6 +163,7 @@ mod install_transaction;
 pub use install_transaction::HeldInstallationLock;
 pub(crate) mod installed_release;
 pub mod ipfs;
+pub(crate) mod ipfs_exchange;
 #[cfg(test)]
 #[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
 mod isolated_test_subscriber;
@@ -171,6 +173,7 @@ pub mod library;
 pub mod local_apps;
 pub mod local_http;
 pub(crate) mod model_budget;
+pub mod newer_formats;
 pub mod notifications;
 pub mod object_authority;
 pub(crate) mod object_store;

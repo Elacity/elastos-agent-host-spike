@@ -1397,6 +1397,52 @@ async fn browser_setup_gives_a_new_home_its_first_key() {
     crate::HomeKeyVault::lock(dir);
 }
 
+/// A new Home has nothing to lock yet, so from its owner's sign-in on it starts
+/// an app for its owner, and for nobody else. The passphrase ends that app, and
+/// from then on a start needs the passphrase too.
+#[tokio::test]
+async fn before_its_passphrase_a_home_starts_an_app_for_its_owner_without_the_page() {
+    use crate::runtime::tests::{connected_people_runtime, wait_v2_status};
+    let (runtime, home, _providers) = connected_people_runtime().await;
+    let runtime = Arc::new(runtime);
+    let dir = home.path();
+    prepare(dir);
+    let owner = passkey_authority(dir);
+    let token = Some(owner.home_token.as_str());
+    assert!(!crate::home_key_custody::has_passphrase(dir));
+    let launch = |token| {
+        let body = Some(r#"{"target":"people"}"#);
+        send(dir, "POST", "/api/apps/home/launch", token, body)
+    };
+    assert_eq!(launch(None).await.0, StatusCode::FORBIDDEN);
+    let (status, text) = launch(token).await;
+    assert!(
+        status != StatusCode::FORBIDDEN && status != StatusCode::LOCKED,
+        "{status} {text}"
+    );
+
+    let folder = dir.join("people");
+    let person = || crate::resource_bridge::BridgePrincipal::for_test(&owner.principal_id);
+    let start =
+        || runtime.start_local_with_signer(&folder, vec![], Some(person()), Some("people"), None);
+    let id = start().await.unwrap().0.id;
+    let row = wait_v2_status(&runtime, id.as_str(), true).await;
+    assert_eq!(row.status, "running");
+    assert!(!plain_key(dir).exists(), "the start left a readable key");
+
+    crate::api::agent_plane::plant_retiring_runtime(dir, runtime.clone());
+    let (status, text) = send(dir, "POST", "/api/auth/home/wrap-keys", token, Some(GOOD)).await;
+    let row = runtime.get_capsule(id.as_str()).await.unwrap();
+    runtime.stop_capsule_by_id(id.as_str()).await.unwrap();
+    crate::api::agent_plane::release_idle_retiring(dir).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(row.cause.as_deref(), Some("stopped: Home locked"));
+    assert!(start()
+        .await
+        .is_err_and(|error| error.to_string().contains("home_locked")));
+    assert_eq!(launch(token).await.0, StatusCode::LOCKED);
+}
+
 #[tokio::test]
 async fn a_locked_home_refuses_an_app_start_inside_the_runtime() {
     let (runtime, home, _providers) = crate::runtime::tests::connected_people_runtime().await;
@@ -1507,6 +1553,47 @@ async fn an_unconfirmed_lock_goes_on_until_it_holds() {
     }
     let (started, held) = (rows("auth.home.locked"), rows("auth.home.lock_confirmed"));
     assert_eq!((started, held), (1, 1));
+}
+
+/// Nobody is signed in, so Home locks by itself, and an app does not confirm
+/// that it stopped. An owner opens Home while that failed lock ends, and Home
+/// stays open for them. Without an owner it stays closed.
+#[tokio::test]
+async fn a_failed_idle_lock_leaves_home_open_for_who_opened_it_meanwhile() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for owner_comes in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        prepare(dir);
+        unlock_phrase(dir);
+        let (answer, now) = tokio::sync::watch::channel(false);
+        let refused = StatusCode::SERVICE_UNAVAILABLE;
+        let calls = managed_runtime_that_waits(dir, StatusCode::NO_CONTENT, refused, now).await;
+        let watcher = tokio::spawn(crate::home_key_custody::watch_sessions(dir.into(), None));
+        let soon = || tokio::time::sleep(std::time::Duration::from_millis(20));
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while calls.lock.load(SeqCst) == 0 {
+                soon().await;
+            }
+        })
+        .await
+        .expect("the idle lock asks the apps to stop");
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+        if owner_comes {
+            passkey_authority(dir);
+            unlock_phrase(dir);
+        }
+        answer.send_replace(true);
+        // The failed lock ends, and the next look of the watcher follows.
+        let gate = crate::wallet_key_custody::operation(dir);
+        drop(gate.lock().await);
+        for _ in 0..75 {
+            soon().await;
+            assert_eq!(crate::HomeKeyVault::is_unlocked(dir), owner_comes);
+        }
+        watcher.abort();
+        crate::HomeKeyVault::lock(dir);
+    }
 }
 
 /// An app that breaks off its stop has ended all the same, so it cannot make
@@ -1957,6 +2044,11 @@ async fn a_saved_recovery_kit_lets_an_updated_home_set_its_passphrase() {
     assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{text}");
     assert!(
         text.contains("have their Recovery Kit file: owner"),
+        "{text}"
+    );
+    // Whoever has a kit reads here, before the yes, what it does not bring back.
+    assert!(
+        text.contains("A kit does not contain documents and photos, so back them up separately."),
         "{text}"
     );
     let saved = r#"{"passphrase":"test Home passphrase","recovery_kit_saved":true}"#;

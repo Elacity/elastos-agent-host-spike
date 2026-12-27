@@ -768,8 +768,7 @@ fn browser_profile_launch_descriptor(
     };
     let principal_root = root.localhost_root();
     let profile_uri = format!("{principal_root}/BrowserProfiles/default/profile.ext4");
-    let disk_path = rooted_localhost_fs_path(data_dir, &profile_uri)
-        .ok_or_else(|| anyhow::anyhow!("invalid Browser profile disk path"))?;
+    let disk_path = crate::api::browser_profile_reset::profile_disk(data_dir, &profile_uri)?;
     let disk_path_text = disk_path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Browser profile disk path must be UTF-8"))?
@@ -5697,11 +5696,76 @@ mod r4_root_tests {
             .unwrap();
             let uri = format!("{expected}/BrowserProfiles/default/profile.ext4");
             assert_eq!(descriptor["uri"], uri, "R4 Browser profile root");
-            assert_eq!(disk, rooted_localhost_fs_path(dir.path(), &uri).unwrap());
+            let mut home = dir.path().to_owned();
+            if cfg!(target_os = "linux") && matches!(kind, PrincipalKind::Human) {
+                home.push("browser-profiles");
+            }
+            assert_eq!(disk, rooted_localhost_fs_path(&home, &uri).unwrap());
             assert_eq!(
                 descriptor["public_uri"],
                 "localhost://Users/self/BrowserProfiles/default/profile.ext4"
             );
+        }
+    }
+
+    /// The machine runs in its box before anybody has a disk. It then makes the
+    /// disk of a new person, and it finds the one that an earlier Home made.
+    #[cfg(unix)]
+    #[test]
+    fn browsers_machine_opens_the_disk_that_home_names() {
+        // Its start holds the open files of other tests for a moment.
+        let name = "api::gateway::gateway_browser::r4_root_tests::browsers_machine_opens_the_disk_that_home_names";
+        if !crate::binaries::run_isolated(name) {
+            return;
+        }
+        use std::io::Write;
+        use std::process::Stdio;
+        for earlier in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            store(dir.path(), PrincipalKind::Human);
+            let id = crate::auth::r4_fixture::principal_id(PrincipalKind::Human);
+            let sh = FsPath::new("/bin/sh").canonicalize().unwrap();
+            let plan = elastos_runtime::provider::FencePlan::vm_host(dir.path(), vec![], vec![]);
+            let mut machine = plan.unwrap().command(&sh).unwrap();
+            machine.env("PATH", "/bin:/usr/bin").stdin(Stdio::piped());
+            let mut machine = machine.stdout(Stdio::piped()).spawn().unwrap();
+
+            let old = format!("{HUMAN_ROOT}/BrowserProfiles/default/profile.ext4");
+            let old = rooted_localhost_fs_path(dir.path(), &old).unwrap();
+            let person = old.ancestors().nth(3).unwrap();
+            std::fs::create_dir_all(person).unwrap();
+            std::fs::write(person.join("note.txt"), b"private").unwrap();
+            if earlier {
+                std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+                std::fs::write(&old, b"signed in,").unwrap();
+            }
+            let root = super::super::gateway_home_token::wallet_principal_root(dir.path(), id);
+            let root = root.unwrap();
+            for _ in 0..2 {
+                let (disk, _) = browser_profile_launch_descriptor(dir.path(), id, &root).unwrap();
+                let script = format!(
+                    "mkdir -p '{}' && printf opened, >> '{}'\ncat '{}'\n",
+                    disk.parent().unwrap().display(),
+                    disk.display(),
+                    person.join("note.txt").display(),
+                );
+                let words = machine.stdin.as_mut().unwrap();
+                words.write_all(script.as_bytes()).unwrap();
+            }
+            drop(machine.stdin.take());
+            let done = machine.wait_with_output().unwrap();
+            assert!(done.stdout.is_empty(), "{done:?}");
+            // An earlier Home looks in the old place.
+            let kept = std::fs::read_to_string(&old).unwrap();
+            let before = if earlier { "signed in," } else { "" };
+            assert_eq!(kept, format!("{before}opened,opened,"));
+            // The whole folder of a Home can be moved.
+            let moved = tempfile::tempdir().unwrap();
+            let home = moved.path().join("home");
+            std::fs::rename(dir.path(), &home).unwrap();
+            let there = home.join(old.strip_prefix(dir.path()).unwrap());
+            assert_eq!(std::fs::read_to_string(there).unwrap(), kept);
+            std::fs::rename(&home, dir.path()).unwrap();
         }
     }
 }

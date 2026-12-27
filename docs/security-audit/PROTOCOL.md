@@ -15,6 +15,8 @@ In wave 1, check the code present on the selected tree. In wave 2, review each f
 
 The program carries the digest of these file lists and refuses a record with other lists. No surface contains messages between Homes, and `outside` in the scope names every other trusted file that no surface covers, each under its reason. A review does not speak for either. A trusted file that stands in neither list is refused.
 
+A file leaves the scope only when it is deleted or moved in the code; a moved file is listed at its new place. It never leaves because a record grew too large. Then the record says things more briefly, or its limit, `MAX_REVIEW_BYTES` in `signature_envelope.rs`, is raised with a reason. That limit is for the signed review only: app catalogs and all other signed envelopes keep their smaller ones. Today it is 104 KiB, enough for every file of the scope, six families and 60 findings in long words, with about a quarter to spare.
+
 ## Checklist for every family and surface
 
 Record the command, expected result, observed result and evidence for each row. Explain any row that does not apply.
@@ -51,7 +53,7 @@ The record is one JSON file. `elastos security sign-review` refuses it when a fi
 | --- | --- |
 | `schema` | `elastos.security-audit.record/v1` |
 | `commit` | The reviewed commit, 40 lowercase hex digits. Every report names it. |
-| `surfaces` | The six surfaces, without `outside`: `name` and `files` (each `path` and `sha256`, exactly the files in [the scope](SCOPE.json)) |
+| `surfaces` | The six surfaces, without `outside`: `name` and `files`, exactly the files in [the scope](SCOPE.json). Each file is a list of two texts: its path and the SHA-256 of its bytes, `["path", "sha256"]` |
 | `reviewers` | Each family that took part, once: `family`, `model`, `verdict` (`PASS`), `read`, `report_path` and `report_sha256`. `read` has one row for each surface that the family read: `surface`, `written_percent` (its share of the product code, 0 to 100, rounded up) and `repaired` (whether it wrote a fix there) |
 | `declined` | Families that were asked and declined to review, or an empty list |
 | `findings` | Each finding: `id`, `severity`, `status` (`Fixed` or `AcceptedFollowUp`), `regression_test`, `tracking_issue`, `security` and `changed_code`. An entry that stays open in `SECURITY.md` uses its heading as `id`. |

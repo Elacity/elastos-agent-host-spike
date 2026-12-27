@@ -426,6 +426,8 @@ export function startExtensionWindow(kind, homeClipboard) {
     revision += 1;
     if (!operation && !uncertain && !fixedOutcome) { stage = chooseStage(); }
     draw();
+    // A read under way began before this event and is dropped. What Home holds, such as a wallet it has just linked, is read once more.
+    if (refreshing && !operation) void refresh();
   }
 
   mount.addEventListener('click', onClick);

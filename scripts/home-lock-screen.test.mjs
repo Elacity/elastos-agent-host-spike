@@ -4,7 +4,7 @@ import http from "node:http";
 import { extname } from "node:path";
 import test from "node:test";
 import { makeAppearanceRecord } from "./system-uiux-fixture.mjs";
-import { pressTopPageControl } from "./lib/home-top-page-press.mjs";
+import { bringPageToFront, pressTopPageControl } from "./lib/home-top-page-press.mjs";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 // The real Home page and the real Desktop; the Runtime's answers are a fixture.
@@ -49,13 +49,15 @@ function summary(home) {
 
 async function serve(t) {
   // `asleep` moves the Runtime's clock along with the page's.
-  const home = { session: "auth:1", signIns: 1, launches: 0, asleep: 0, windows: { browser_context_id: "", root_shell: "home-gui", windows: [] } };
+  const home = { session: "auth:1", signIns: 1, signOuts: 0, launches: 0, asleep: 0, windows: { browser_context_id: "", root_shell: "home-gui", windows: [] } };
   const seconds = () => Math.floor((Date.now() + home.asleep) / 1000);
   const answers = {
     "POST /api/auth/sessions/refresh": () => home.session ? { principal_id: PERSON, session_id: home.session, proof_binding_id: "proof:one", home_token: "fixture.home", role: home.role || "admin",
       expires_at: seconds() + 12 * 3600 } : 401,
     "POST /api/auth/sessions/sign-out": () => {
+      home.signOuts += 1;
       if (home.unreachable) return 503;
+      if (!home.session) return 401;
       home.session = "";
       home.locked = home.passphrase === true;
       return home.failsLate ? 409 : { status: "signed_out", ...(home.unfinished ? { lock_unfinished: home.unfinished } : {}) };
@@ -167,6 +169,23 @@ async function answered(page) {
   await desktop(page).locator("#toolbar-identity-menu").waitFor({ state: "hidden" });
 }
 
+// Home works on the next request to `path` at once, and its answer reaches the page only with `letGo()`.
+async function holdAnswer(page, path) {
+  let letGo, worked, held = false;
+  const free = new Promise((resolve) => { letGo = resolve; }), done = new Promise((resolve) => { worked = resolve; });
+  // The route stays for the life of the page: taking it away while the page reloads can leave the reload without an answer.
+  await page.route(`**${path}`, async (route) => {
+    if (held) return route.continue();
+    held = true;
+    const response = await route.fetch();
+    worked();
+    await free;
+    // The page may have ended the request itself.
+    await route.fulfill({ response }).catch(() => {});
+  });
+  return { letGo, done };
+}
+
 async function writeNote(page) {
   await press(page, desktop(page).locator('.taskbar [data-target="library"], .desktop-workspace [data-target="library"]').first());
   const note = desktop(page).frameLocator('.window iframe').locator("textarea");
@@ -245,6 +264,90 @@ test("Lock Screen ends the session", { timeout: 120_000 }, async (t) => {
     await press(page, keys(page).getByRole("button", { name: "Unlock Home" }));
     await desktop(page).frameLocator(".window iframe").locator("textarea").waitFor();
     assert.equal(home.session, "auth:2");
+  });
+
+  // Home ends the session, then stops apps, and only then it answers. By then the page has found the sign-in over by itself.
+  for (const [entry, leave] of [["Lock Screen", lockScreen], ["Sign Out", signOut]]) {
+    await t.test(`${entry} asks for the passkey only when Home has answered, so nothing closes the next sign-in`, async (t) => {
+      const { home, address, context } = await start(t, browser);
+      await context.clock.install();
+      const page = await openDesktop(context, address), { letGo, done } = await holdAnswer(page, "/api/auth/sessions/sign-out");
+      await leave(page);
+      await done;
+      const looked = page.waitForResponse((response) => response.url().endsWith("/api/auth/passkeys"));
+      await context.clock.fastForward(10_000);
+      assert.equal((await looked).status(), 401);
+      await page.evaluate(() => fetch("/api/auth/passkey/status"));
+      assert.equal(await page.locator("#home-unlock").isVisible(), false, "Home's late answer would end a sign-in made now");
+      letGo();
+      await press(page, picture(page));
+      await page.locator("#home-unlock").waitFor({ state: "hidden" });
+      const note = await writeNote(page);
+      await context.clock.fastForward(10_000);
+      await page.evaluate(() => fetch("/api/auth/passkey/status"));
+      assert.equal(await note.inputValue(), "not saved yet");
+      assert.equal(home.signIns, 2);
+    });
+  }
+
+  // The desktop stays in view until Home has answered, so a person presses again.
+  const answerLock = (page) => pressTopPageControl(question(page).getByRole("button", { name: "Lock Screen" }));
+  const confirmLock = async (page) => {
+    await lockScreen(page);
+    await answerLock(page);
+  };
+  // The press on Sign Out was on its way when the question of Lock Screen opened.
+  const signOutBehindQuestion = async (page) => {
+    await lockScreen(page);
+    await question(page).waitFor();
+    await desktop(page).locator("#identity-menu-sign-out").evaluate((button) => button.click());
+  };
+  for (const [name, writes, leave, ...again] of [
+    ["Lock Screen, then Lock Screen and Sign Out", false, lockScreen, lockScreen, signOut],
+    ["Sign Out, then Sign Out and Lock Screen", false, signOut, signOut, lockScreen],
+    ["Lock Screen with an open window, then Lock Screen and Sign Out", true, confirmLock, lockScreen, signOut],
+    ["Sign Out behind the question of Lock Screen, then its answer", true, signOutBehindQuestion, answerLock],
+  ]) {
+    await t.test(`a second and a third press wait for the first answer: ${name}`, async (t) => {
+      const { home, address, context } = await start(t, browser), page = await openDesktop(context, address);
+      if (writes) await writeNote(page);
+      const { letGo, done } = await holdAnswer(page, "/api/auth/sessions/sign-out");
+      await leave(page);
+      await done;
+      for (const pressAgain of again) {
+        await pressAgain(page);
+        await page.evaluate(() => fetch("/api/auth/passkey/status"));
+        assert.equal(await question(page).isVisible(), false, "Home asks nothing again");
+        await answered(page);
+        assert.equal(await page.locator("#home-unlock").isVisible(), false, "Home's late answer would end a sign-in made now");
+      }
+      letGo();
+      await press(page, picture(page));
+      await page.locator("#home-unlock").waitFor({ state: "hidden" });
+      await desktop(page).locator('body[data-home-status="ready"]').waitFor();
+      if (!writes) await writeNote(page);
+      await page.evaluate(() => fetch("/api/auth/passkey/status"));
+      await desktop(page).frameLocator(".window iframe").locator("textarea").waitFor();
+      assert.deepEqual([home.signOuts, home.session], [1, "auth:2"]);
+    });
+  }
+
+  await t.test("the next sign-in does not wait for a look at Home from before the lock", async (t) => {
+    const { address, context } = await start(t, browser), page = await openDesktop(context, address);
+    await page.waitForLoadState("networkidle");
+    const { letGo, done } = await holdAnswer(page, "/api/apps/home/summary"), loads = [];
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await done;
+    await lockScreen(page);
+    await picture(page).waitFor();
+    page.on("request", (request) => { if (request.isNavigationRequest() && request.url().includes("/apps/home-gui/")) loads.push(request.url()); });
+    await press(page, picture(page));
+    await desktop(page).locator('body[data-home-status="ready"]').waitFor();
+    const note = await writeNote(page);
+    letGo();
+    await page.evaluate(() => fetch("/api/auth/passkey/status"));
+    assert.equal(await note.inputValue(), "not saved yet");
+    assert.equal(loads.length, 1, "the new desktop loads once");
   });
 
   await t.test("Home says so when it could not end the session", async (t) => {
@@ -409,12 +512,17 @@ test("a sign-in in one tab opens the other tab, and neither closes the other", {
   };
   const signInAndWrite = async (page) => {
     // Whoever signs in here has this tab in front. A press on a new desktop in a tab behind another one does not reach it.
-    await page.bringToFront();
+    await bringPageToFront(page);
     await press(page, picture(page));
     await desktop(page).locator('body[data-home-status="ready"]').waitFor();
     return writeNote(page);
   };
   const ready = (page) => desktop(page).locator('body[data-home-status="ready"]').waitFor();
+  // A tab that comes to the front looks at Home at once. For the driver every tab is always in view, so the test says it.
+  const comeIntoView = async (page) => {
+    await bringPageToFront(page);
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  };
 
   for (const [name, openSecond] of [["a tab that was locked", openDesktop], ["a tab that opened at the sign-in picture", openHome]]) {
     await t.test(name, async (t) => {
@@ -429,6 +537,40 @@ test("a sign-in in one tab opens the other tab, and neither closes the other", {
       await renewed;
       await context.clock.fastForward(TICK);
       assert.equal(await note.inputValue(), "not saved yet");
+    });
+  }
+
+  for (const [entry, leave] of [["Lock Screen", lockScreen], ["Sign Out", signOut]]) {
+    await t.test(`${entry} pressed again while Home still answers does not end the sign-in in the other tab`, async (t) => {
+      const { home, address, context } = await start(t, browser);
+      await context.clock.install();
+      const first = await openDesktop(context, address), other = await openDesktop(context, address);
+      await bringPageToFront(first);
+      const { letGo, done } = await holdAnswer(first, "/api/auth/sessions/sign-out");
+      await leave(first);
+      await done;
+      // The other tab finds the sign-in over and shows the sign-in picture.
+      await comeIntoView(other);
+      const note = await signInAndWrite(other);
+      // This tab looks at Home and finds the sign-in of the other one.
+      const looked = first.waitForResponse((response) => response.url().endsWith("/api/apps/home/summary"));
+      await comeIntoView(first);
+      assert.equal((await looked).status(), 200);
+      await first.evaluate(() => fetch("/api/auth/passkey/status"));
+      for (const again of [lockScreen, signOut]) {
+        await again(first);
+        await first.evaluate(() => fetch("/api/auth/passkey/status"));
+        assert.equal(home.session, "auth:2", "the press belongs to the sign-in that ends");
+      }
+      // A reload looks at Home at once, the sign-in picture with its next look. Until then the old desktop still says "ready".
+      const over = leave === signOut ? first.waitForEvent("load") : picture(first).waitFor();
+      letGo();
+      await over;
+      if (leave === lockScreen) await context.clock.fastForward(TICK);
+      await ready(first);
+      await first.locator("#home-unlock").waitFor({ state: "hidden" });
+      assert.equal(await note.inputValue(), "not saved yet");
+      assert.deepEqual([home.signOuts, home.signIns, home.session], [1, 2, "auth:2"]);
     });
   }
 

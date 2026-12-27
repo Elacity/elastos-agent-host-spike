@@ -8,7 +8,7 @@
 //! capsules.
 
 #[cfg(all(test, unix))]
-mod pool_mint_tests;
+pub(crate) mod pool_mint_tests;
 pub mod remote_dash_source;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -123,7 +123,7 @@ mod tests {
             WINDOWS_CHECKED_PROVIDER
         );
 
-        let spawned = super::super::bridge::ProviderBridge::spawn(
+        let spawned = super::super::bridge::ProviderBridge::spawn_stdio(
             &checked,
             super::super::bridge::ProviderConfig::default(),
         )

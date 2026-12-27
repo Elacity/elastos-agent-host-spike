@@ -243,9 +243,17 @@ export class Person {
     if (!await panel.isVisible()) await this.press("people");
     const [contacts, back] = [panel.getByText(/^Contacts \(/), panel.getByRole("button", { name: /^(Back to your|Your) contacts$/ })];
     await contacts.or(back).first().waitFor(WAIT);
-    if (await back.isVisible()) await back.click(WAIT);
+    if (await back.isVisible()) await this.pressInPeople(back);
     await contacts.waitFor(WAIT);
     return panel;
+  }
+
+  // One of People's own buttons. Home takes no press for a screen that People has just replaced, and a closed People
+  // draws what is new only when it is opened again. So whoever presses here waits first for what is still to change.
+  async pressInPeople(button) {
+    const [answer] = await Promise.all([
+      this.page.waitForResponse((one) => new URL(one.url()).pathname === "/api/apps/home/press", WAIT), button.click(WAIT)]);
+    if (!answer.ok()) throw new Error(`Home did not take ${this.name}'s press in People: ${answer.status()}, ${await answer.text()}`);
   }
 
   async closePeople() {

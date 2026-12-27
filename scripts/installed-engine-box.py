@@ -469,9 +469,10 @@ def linux_probe(pid, role, allowed, refused, folder):
             "start another process": ("clone", 0x800, 0, 0, 0, 0),
             "signal another process": ("kill", os.getpid(), 0),
             "trace another process": ("ptrace", 0x4206, 2 ** 30, 0, 0),
+            "connect a socket": ("connect", -1, 0, 0),
         }
-        if role == ENGINE:
-            calls["connect a socket"] = ("connect", -1, 0, 0)
+        if role == PROVIDER:
+            calls["open a Unix socket"] = ("socket", socket.AF_UNIX, socket.SOCK_STREAM, 0)
         for name, call in calls.items():
             result = live.call(*call)
             if call[0] == "socket" and result >= 0:
@@ -797,8 +798,10 @@ def needed_facts(role, asked, absent=(), graphics=False):
         needed.add("open its model file" if role == ENGINE else "open its journal")
         if role == PROVIDER:
             needed.add("open the model file")
-        elif LINUX:
+        if LINUX:
             needed.add("connect a socket")
+        if LINUX and role == PROVIDER:
+            needed.add("open a Unix socket")
     return {**dict.fromkeys(needed, RUNNING), **dict.fromkeys(MACOS_TRIES if asked and not LINUX else (), UNDER_RULES)}
 
 

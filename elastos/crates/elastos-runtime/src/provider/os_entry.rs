@@ -272,7 +272,9 @@ pub(super) async fn start_provider(
 pub(super) fn start_generic_child(
     spec: super::child::ChildSpec<'_>,
 ) -> Result<super::child::Started, String> {
-    require_grant(&spec.admitted)?;
+    if spec.helper.is_none() {
+        require_grant(&spec.admitted)?;
+    }
     #[cfg(all(
         not(elastos_unsupported_os_check),
         target_os = "linux",
@@ -311,6 +313,7 @@ pub(super) fn start_generic_child(
             spec.executable.path(),
             spec.root,
             spec.stdio,
+            spec.helper.is_some(),
         )
         .map(|launched| super::child::Started {
             launched,
@@ -901,17 +904,19 @@ pub(super) fn refuse_unsupported_os(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     executable: &Path,
-    checked: CheckedDirectory<'_>,
+    checked: Option<CheckedDirectory<'_>>,
     stdio: ChildStdio,
+    helper: bool,
 ) -> Result<Launched, String> {
-    require_grant(admitted)?;
+    if !helper {
+        require_grant(admitted)?;
+    }
     let _ = (
         provider,
         executable,
-        checked.path,
-        checked.dev,
-        checked.ino,
+        checked.as_ref().map(|root| (root.path, root.dev, root.ino)),
         stdio,
+        helper,
     );
     Err(UNSUPPORTED_OS.to_string())
 }
@@ -935,7 +940,14 @@ fn dispatch(
     checked: CheckedDirectory<'_>,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
-    refuse_unsupported_os(provider, admitted, executable.path(), checked, stdio)
+    refuse_unsupported_os(
+        provider,
+        admitted,
+        executable.path(),
+        Some(checked),
+        stdio,
+        false,
+    )
 }
 
 #[cfg(any(
@@ -2318,8 +2330,9 @@ mod tests {
             RuntimeProviderId::Did,
             &admitted,
             &program,
-            checked_directory(dir.path()),
+            Some(checked_directory(dir.path())),
             stdio(),
+            false,
         )
         .unwrap_err();
         assert_eq!(
@@ -2362,17 +2375,19 @@ mod tests {
     #[test]
     fn unsupported_dispatch_only_calls_the_refusal() {
         let production = production_source();
-        let call = "refuse_unsupported_os(provider, admitted, executable.path(), checked, stdio)";
-        assert_eq!(production.matches(call).count(), 1);
-        let at = production.find(call).unwrap();
-        let head = production[..at].rfind("fn dispatch").unwrap();
+        let head = production
+            .find("_prepared: super::checked_executable::PreparedExecutable,")
+            .expect("unsupported dispatch");
         let open = production[head..].find('{').unwrap() + head;
         let close = production[open..].find('}').unwrap() + open;
         let body = production[open + 1..close]
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert_eq!(body, call);
+        assert_eq!(
+            body,
+            "refuse_unsupported_os( provider, admitted, executable.path(), Some(checked), stdio, false, )"
+        );
     }
 
     #[test]
@@ -2692,8 +2707,8 @@ mod tests {
         assert_eq!(definitions, 1);
         assert_eq!(
             mentions - definitions,
-            2,
-            "only assemble and prepare_engine build a filter"
+            3,
+            "assemble, prepare_engine, and prepare_helper build a filter"
         );
     }
 
@@ -2968,7 +2983,11 @@ mod tests {
             let mut probe = String::new();
             probe.push_str("use std::io::Read;\n");
             probe.push_str("use std::os::unix::fs::PermissionsExt;\n");
+            #[cfg(target_os = "macos")]
+            probe.push_str("extern \"C\" { fn sandbox_check(pid: i32, op: *const i8, filter: i32, ...) -> i32; }\n");
             probe.push_str("fn main() {\n");
+            #[cfg(target_os = "macos")]
+            probe.push_str("    assert_eq!(unsafe { sandbox_check(std::process::id() as i32, std::ptr::null(), 0) }, 1);\n");
             probe.push_str("    let mut hold = [0u8; 1];\n");
             probe.push_str("    let _ = std::io::stdin().read(&mut hold);\n");
             probe.push_str("    let mut report = String::new();\n");
@@ -3006,6 +3025,19 @@ mod tests {
                 pipes,
             );
             let mut launched = started.unwrap_or_else(|err| panic!("{key} did not start: {err}"));
+            #[cfg(target_os = "linux")]
+            {
+                let status =
+                    std::fs::read_to_string(format!("/proc/{}/status", launched.pid)).unwrap();
+                assert!(
+                    status.lines().any(|line| line == "NoNewPrivs:\t1"),
+                    "{key}: {status}"
+                );
+                assert!(
+                    status.lines().any(|line| line == "Seccomp:\t2"),
+                    "{key}: {status}"
+                );
+            }
             let release = std::fs::File::open("/dev/null").expect("the probe release");
             drop(std::mem::replace(
                 &mut launched.to_child,

@@ -48,7 +48,26 @@ using a verified copy of the binary. On Linux x86_64 and aarch64 the
 child installs the admitted rights rows between fork and exec. Every other
 operating system refuses that start. The localhost, object and chain providers
 start through `ProviderBridge::spawn_path_allow` with a list of the paths they
-may use. The other native providers have no such box yet. Runtime starts the
+may use. Of the `ElastOS` folder, localhost gets `Documents` only: not the
+wallet, not the sign-in records, and nothing that is made there later. The other
+native providers start through a `FencePlan`, which names the files, programs and
+connections each may use (`elastos/crates/elastos-provider-fence`).
+When a plan cannot be applied, that provider does not start. The Browser's
+virtual machine is the exception to listing rights: its box hides Home's private
+folders and keys, except the disks where Browser keeps people's sign-ins to websites,
+and leaves the rest of the computer visible to it. On Linux that box covers what is
+there when Home starts. What Home makes or replaces while it runs is covered from the
+next start on. The files through which programs of this computer reach the running
+Home stay outside its covers. On Linux the Browser's local-exit helper can listen on
+an address, because the supported kernels cannot refuse that for a program that may
+connect out.
+
+An app that you wrote or fetched yourself could save files in the `ElastOS`
+folder outside `Documents` under 2.0.2. After the upgrade those files stay on
+disk and encrypted, and v3.0 opens them for no program. Before you
+upgrade, let that app copy them to another folder it may use. Home names such a folder in its log at the start.
+
+Runtime starts the
 model provider and its separate `llama-server` child through `child::start`, using `model_plan.rs` and
 `engine_plan.rs`. On macOS, both use Seatbelt profiles that begin with
 `(deny default)` and `(deny network*)`, through a pinned Runtime watcher.
@@ -63,18 +82,16 @@ before it accepts the start. Runtime refuses engine start if it cannot create
 and confirm this namespace. The refusal names an AppArmor user namespace
 restriction when applicable and points to the operator remedies in
 [Model provider](docs/MODEL_PROVIDER.md#linux-user-namespaces).
-The Linux model provider starts in its own namespace too, where the host gives
-one. This closes sockets without a file name. It does not close sockets that
-have one: the provider can still connect to a socket file that the account of
-Home may write to.
+The Linux model provider cannot open a connection of its own. Runtime opens
+those to its private engine sockets, no others, and hands them over. It starts
+in its own namespace too, where the host gives one.
 Runtime's `engine_owner` owns engine start, health, memory admission,
 idle and pressure release, and reap. Runtime brokers private engine sockets;
 the model provider owns journaling, token counting, protocol adaptation, and
 cancel/release signaling. The rights of both come from the signed Runtime; a
 changed manifest in the Home folder is ignored.
 [What the engine's box holds](docs/MODEL_PROVIDER.md#what-the-engines-box-holds)
-lists each limit and how it is checked. The trusted shell helper
-also runs as a native host process. Terminal in the browser is a
+lists each limit and how it is checked. Terminal in the browser is a
 sealed app without rights of its own; no page starts a program on this computer.
 
 Home checks every program it starts on an installed release: apps, providers,
@@ -164,7 +181,10 @@ this Home mints, which the Runtime validates before import. It is a
 Runtime-only target with no HTTP gateway, and capsules cannot reach it. The
 IPFS network records this Home's network address with what it shares. Stop
 sharing ends the Home's sharing and survives a restart; copies that other
-nodes keep stay public. Protected ciphertext stays in the private store, which
+nodes keep stay public. On macOS, "stopped" relies on the records of the public
+node: without them a node that still runs is not noticed, and restarting the
+computer ends it. On Linux Home also looks for a running node that was started
+with this Home's public store, and for no other. Protected ciphertext stays in the private store, which
 runs offline
 ([Public Metadata Store](docs/CONTENT_AVAILABILITY.md#public-metadata-store)).
 
@@ -339,7 +359,7 @@ locked, files you share with your contacts wait until you unlock this Home.
 | Spaces: `ElastOS/SystemServices/WebSpaces` | No | None | Omitted |
 | Notifications: `Local/Shared/System/Notifications` | No | None | Omitted |
 | Built-in Wallet: `ElastOS/SystemServices/Wallet/wallet-state.json` | Signing keys only; account and approval records are plain | Derived in memory from the storage key supplied by Runtime and the person's principal ID | Active built-in Wallet account keys at export; export a key before removing an account |
-| Browser profile: `Users/<person>/BrowserProfiles/default/profile.ext4` | No | None | Omitted |
+| Browser profile: `Users/<person>/BrowserProfiles/default/profile.ext4`; on Linux below `browser-profiles/`, with a link in the old place | No | None | Omitted |
 | Model run records: `providers/model-provider/journal` | No; retains answers, events, and a hash of the input under its retention policy | None | Omitted |
 | Model provider credentials: `providers/model-provider/secrets` | No; files restricted to the host account | None | Omitted |
 | Publisher key and app catalog: `publisher/` | No; files restricted to the host account | `signing.key` in the same folder | Omitted; without this key you can never update or withdraw your apps. Copy the whole folder after each publish or withdrawal |

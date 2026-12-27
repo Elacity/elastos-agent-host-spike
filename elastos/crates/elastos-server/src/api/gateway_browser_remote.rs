@@ -713,8 +713,7 @@ fn remote_wallet_consumer_mediation(
 fn remote_engine_profile(data_dir: &FsPath, owner: &RemoteEngineOwner) -> Result<Value> {
     let storage = owner.storage_principal();
     let uri = format!("localhost://Users/{storage}/BrowserProfiles/default/profile.ext4");
-    let disk_path = rooted_localhost_fs_path(data_dir, &uri)
-        .context("Remote Engine profile path invalid")?
+    let disk_path = crate::api::browser_profile_reset::profile_disk(data_dir, &uri)?
         .to_str()
         .context("Remote Engine profile path must be UTF-8")?
         .to_owned();

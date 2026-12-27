@@ -37,3 +37,17 @@ export async function pressTopPageControl(control, options = {}) {
   await pointerOnTopPageControl(control, options);
   await control.click();
 }
+
+// Brings one of several tabs to the front, with all of its page within reach.
+//
+// Full Chromium without a window, on a Mac, gives a tab that comes back to the
+// front about 80 px less than its page is high. The page looks the same, but a
+// frame of another process hears no pointer in that lowest strip: the press
+// goes to the top page. In a visible window, in the headless shell and on Linux
+// this does not happen. The same size again changes nothing, another one does.
+export async function bringPageToFront(page) {
+  const size = page.viewportSize();
+  await page.bringToFront();
+  await page.setViewportSize({ ...size, height: size.height + 1 });
+  await page.setViewportSize(size);
+}

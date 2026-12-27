@@ -79,7 +79,7 @@ impl VerifiedExecutable {
     /// busy temp directory or a second fsync can finish after the online
     /// host's activation window. The probe still hashes the open file, copies
     /// those bytes, hashes the copy, and execs the copy.
-    pub(crate) fn prepare_for_probe(path: &Path, checksum: &str) -> Result<Self> {
+    pub fn prepare_for_probe(path: &Path, checksum: &str) -> Result<Self> {
         Self::hold(path, Some(checksum), false)
     }
 
@@ -289,6 +289,38 @@ impl VerifiedExecutable {
             let _ = (command, clear_env);
         }
         Ok(())
+    }
+
+    /// The one way to start a helper program from these checked bytes. The
+    /// plan's box is applied after fork and before exec; when it cannot be,
+    /// this or the spawn fails and the helper never runs. The environment is
+    /// empty: the caller adds only what the helper needs.
+    pub fn confined_command(
+        &self,
+        plan: elastos_runtime::provider::FencePlan,
+    ) -> Result<std::process::Command> {
+        let command = plan.command(&self.exec_path).map_err(anyhow::Error::msg)?;
+        // This value may go, with its copy, as soon as the program runs.
+        #[cfg(target_os = "macos")]
+        elastos_common::first_check::let_macos_check([self.exec_path.clone()]);
+        #[cfg(target_os = "linux")]
+        let command = {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            let mut command = command;
+            let fd = self.file.as_raw_fd();
+            // A script interpreter reopens /proc/self/fd/N after exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            command
+        };
+        Ok(command)
     }
 
     pub fn attach_tokio(
@@ -647,16 +679,27 @@ mod tests {
     #[test]
     fn a_program_from_its_private_copy_is_not_held_at_its_start() {
         use elastos_common::first_check::{new_program, starts_held};
-        let dir = tempfile::tempdir().unwrap();
-        let installed = dir.path().join("installed");
-        new_program(&installed);
-        let digest = sha256_hex(&mut File::open(&installed).unwrap()).unwrap();
-        let checksum = format!("sha256:{digest}");
-        let image = VerifiedExecutable::prepare(&installed, &checksum).unwrap();
-        assert_ne!(image.exec_path(), installed);
-        let mut command = std::process::Command::new(image.exec_path());
-        image.attach_std(&mut command, false).unwrap();
-        assert!(!starts_held(&mut command), "macOS still had to check it");
+        use elastos_runtime::provider::FencePlan;
+        for boxed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let installed = dir.path().join("installed");
+            new_program(&installed);
+            let digest = sha256_hex(&mut File::open(&installed).unwrap()).unwrap();
+            let checksum = format!("sha256:{digest}");
+            let image = VerifiedExecutable::prepare(&installed, &checksum).unwrap();
+            assert_ne!(image.exec_path(), installed);
+            let mut command = std::process::Command::new(image.exec_path());
+            if boxed {
+                // The start itself is without the box, whose own work before
+                // the program would hide that macOS holds it.
+                let plan = FencePlan::helper(None, Default::default()).unwrap();
+                image.confined_command(plan).unwrap();
+            } else {
+                image.attach_std(&mut command, false).unwrap();
+            }
+            let held = starts_held(&mut command);
+            assert!(!held, "macOS still had to check it, boxed: {boxed}");
+        }
     }
 
     #[test]

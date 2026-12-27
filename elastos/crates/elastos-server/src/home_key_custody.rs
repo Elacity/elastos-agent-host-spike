@@ -1008,9 +1008,25 @@ pub(crate) async fn watch_sessions(
                 crate::wallet_key_custody::lock_if_idle(&home, registry.clone(), None).await
             {
                 tracing::warn!(%error, "Home idle lock failed");
-                HomeKeyVault::lock(&home);
+                close_after_failed_lock(&home).await;
             }
         }
+    }
+}
+
+/// Closes what a failed idle lock may have left open. An owner can have opened
+/// Home since that lock ended, so it looks once more, in one step with the
+/// closing as a sign-out does.
+#[cfg(unix)]
+async fn close_after_failed_lock(home: &Path) {
+    let home = home.to_owned();
+    let closed = tokio::task::spawn_blocking(move || {
+        let auth = crate::api::gateway::home_launch_auth_data_dir(&home);
+        let reason = crate::wallet_key_custody::NO_OWNER;
+        record_lock_while(&home, &auth, None, reason, || true)
+    });
+    if let Err(error) = closed.await.unwrap_or_else(|error| Err(error.into())) {
+        tracing::warn!(%error, "the lock after a failed idle lock was not recorded");
     }
 }
 

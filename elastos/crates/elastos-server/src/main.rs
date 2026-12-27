@@ -82,6 +82,14 @@ use elastos_crosvm::{CrosvmConfig, CrosvmProvider};
 
 const ELASTOS_VERSION: &str = env!("ELASTOS_VERSION");
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn watch_reexec_fixture() {
+    if std::env::var_os("ELASTOS_CHILD_WATCH").is_some() {
+        assert!(provider::child::watch_reexec().unwrap());
+    }
+}
+
 #[cfg(unix)]
 fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
     // The installer runs setup with stdin from /dev/null. Output on a terminal
@@ -1566,6 +1574,10 @@ fn raise_nofile_soft_limit() -> Result<(libc::rlim_t, libc::rlim_t), String> {
 /// limit, and a confined helper may not set one itself. Linux gives a crash to
 /// a crash program even at a limit of 0. At a limit of 1 it does not, and no
 /// file is that small.
+///
+/// The updater asks a new release for its version from inside a box that
+/// refuses to change any limit. What started this program has the limit
+/// already, and then there is nothing to set.
 #[cfg(unix)]
 fn refuse_crash_files() -> std::io::Result<()> {
     let most = libc::rlim_t::from(cfg!(target_os = "linux"));
@@ -1578,8 +1590,12 @@ fn refuse_crash_files() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     // A limit that cannot be raised to 1 stays at 0.
-    limit.rlim_max = limit.rlim_max.min(most);
-    limit.rlim_cur = limit.rlim_max;
+    let wanted = limit.rlim_max.min(most);
+    if (limit.rlim_cur, limit.rlim_max) == (wanted, wanted) {
+        return Ok(());
+    }
+    limit.rlim_max = wanted;
+    limit.rlim_cur = wanted;
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -1607,6 +1623,8 @@ fn main() -> anyhow::Result<()> {
         let inherited = libc::umask(0o022);
         libc::umask(inherited | 0o022);
     }
+    #[cfg(unix)]
+    elastos_server::newer_formats::refuse_as_candidate()?;
     #[cfg(unix)]
     elastos_server::update_controller::take_inherited_lease();
     // Browser helpers (VZ supervisor, local exit) inherit this; macOS starts
@@ -1798,6 +1816,29 @@ fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
     }
 }
 
+/// Whether a command may read or change the data of this Home. The updater and
+/// the installer look for themselves, and must also be able to bring back the
+/// version before this one. The others work on a project's folder only.
+fn uses_this_home(command: &Commands) -> bool {
+    !matches!(
+        command,
+        Commands::Version
+            | Commands::Update { .. }
+            | Commands::UpdateController { .. }
+            | Commands::InstallRelease { .. }
+            | Commands::Init { .. }
+            | Commands::BuildCapsule { .. }
+            | Commands::Capsule {
+                command: Some(
+                    CapsuleSubcommand::Init { .. }
+                        | CapsuleSubcommand::Renew { .. }
+                        | CapsuleSubcommand::Build(_)
+                ),
+                ..
+            }
+    )
+}
+
 /// `elastos catalog refresh`: by the running Home, or here when none runs.
 async fn refresh_catalog(publisher: &str) -> anyhow::Result<()> {
     use elastos_server::app_catalog_sync::{
@@ -1838,6 +1879,16 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         json: false,
         cli_launch_token: false,
     });
+    if uses_this_home(&command) {
+        let data_dir = sources::default_data_dir();
+        // An unfinished restart goes back to its controller first. Without one the
+        // start below looks.
+        if !(matches!(&command, Commands::Home { browser: true, .. })
+            && elastos_server::update_controller::has_active_request(&data_dir))
+        {
+            elastos_server::newer_formats::refuse(&data_dir)?;
+        }
+    }
     if with_a_passphrase(&command) == WithAPassphrase::Refused {
         runtime_control::refuse_with_a_passphrase(&default_data_dir()).await?;
     }
@@ -2418,10 +2469,11 @@ impl TunnelBridge {
 /// mechanics, such as microVM packaging and immediate public-share tunneling.
 pub(crate) async fn get_operator_ipfs_bridge() -> anyhow::Result<IpfsBridge> {
     let binary = verified_ipfs_provider_binary()?;
-    let bridge = provider::ProviderBridge::spawn(&binary, Default::default())
+    let home = provider::ProviderBridge::inherited_data_dir();
+    let bridge = provider::ProviderBridge::spawn_ipfs(&binary, Default::default(), &home)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn ipfs-provider: {}", e))?;
-    Ok(IpfsBridge::new(Arc::new(bridge)))
+    Ok(IpfsBridge::new(Arc::new(bridge), home))
 }
 
 pub(crate) async fn get_content_registry() -> anyhow::Result<Arc<provider::ProviderRegistry>> {
@@ -2432,12 +2484,13 @@ pub(crate) async fn get_content_registry() -> anyhow::Result<Arc<provider::Provi
 async fn get_content_registry_with_local_ipfs_backend(
 ) -> anyhow::Result<(Arc<provider::ProviderRegistry>, IpfsBridge)> {
     let binary = verified_ipfs_provider_binary()?;
+    let home = provider::ProviderBridge::inherited_data_dir();
     let bridge = Arc::new(
-        provider::ProviderBridge::spawn(&binary, Default::default())
+        provider::ProviderBridge::spawn_ipfs(&binary, Default::default(), &home)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to spawn ipfs-provider: {}", e))?,
     );
-    let ipfs_bridge = IpfsBridge::new(bridge.clone());
+    let ipfs_bridge = IpfsBridge::new(bridge.clone(), home);
     let registry = Arc::new(provider::ProviderRegistry::new());
     let ipfs = Arc::new(provider::CapsuleProvider::with_scheme(bridge, "ipfs"));
     registry.register_sub_provider("ipfs", ipfs).await?;
@@ -2472,7 +2525,7 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
     verify_component_binary("tunnel-provider", &binary)?;
     // The checked start pins cloudflared and places it beside the provider.
     let checked = checked_native_provider(&binary);
-    let bridge = provider::ProviderBridge::spawn(&checked, Default::default())
+    let bridge = provider::ProviderBridge::spawn_tunnel(&checked, Default::default())
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn tunnel-provider: {}", e))?;
     Ok(TunnelBridge::new(Arc::new(bridge)))

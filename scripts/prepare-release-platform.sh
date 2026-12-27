@@ -9,6 +9,7 @@ source "$SOURCE_ROOT/scripts/publish-release.sh"
 usage() {
     cat <<'EOF'
 Usage: scripts/prepare-release-platform.sh --version X.Y.Z --output DIR [--reuse-support M1_DIR]
+       [--components DIR]
        [--browser-vm-image PATH --browser-vm-image-sha256 HEX]
        [--browser-vm-image-set DIR]
        [--browser-vm-image-cid CID --browser-vm-image-sha256 HEX --browser-vm-image-size BYTES]
@@ -28,6 +29,9 @@ the native target outside CI; CI keeps the existing fast source and package test
 Generic provider microVM rootfs and Browser substrate acceptance are separate.
 Fresh support requires ELASTOS_WALLETCONNECT_PROJECT_FILE to name a file with the
 WalletConnect project number; reused support must already carry it.
+Fresh support requires --components: the folder that scripts/build-release-components.sh
+made from this source and version, once for all systems. A release has one file of each
+app for every system, and two systems compile other bytes of the same source.
 Fresh Linux ARM64 support requires ELASTOS_LLAMA_ARM64_BUNDLE to name the reviewed b10516
 archive. The archive is verified against its build recipe before any build.
 Use --reuse-support to build a new Runtime while keeping the exact support,
@@ -45,14 +49,16 @@ BROWSER_VM_IMAGE_SHA256=""
 BROWSER_VM_IMAGE_SET=""
 BROWSER_VM_IMAGE_CID=""
 BROWSER_VM_IMAGE_SIZE=""
+COMPONENTS=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --version|--output|--reuse-support|--browser-vm-image|--browser-vm-image-sha256|--browser-vm-image-set|--browser-vm-image-cid|--browser-vm-image-size)
+        --version|--output|--reuse-support|--components|--browser-vm-image|--browser-vm-image-sha256|--browser-vm-image-set|--browser-vm-image-cid|--browser-vm-image-size)
             [[ $# -ge 2 && -n "$2" ]] || die "Missing value for $1"
             case "$1" in
                 --version) VERSION="$2" ;;
                 --output) OUTPUT="$2" ;;
                 --reuse-support) REUSE_SUPPORT="$2" ;;
+                --components) COMPONENTS="$2" ;;
                 --browser-vm-image) BROWSER_VM_IMAGE="$2" ;;
                 --browser-vm-image-sha256) BROWSER_VM_IMAGE_SHA256="$2" ;;
                 --browser-vm-image-set) BROWSER_VM_IMAGE_SET="$2" ;;
@@ -100,12 +106,21 @@ print(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))
 PY
 )
 fi
+[[ -z "$COMPONENTS" || "$COMPONENTS" == /* ]] || COMPONENTS="$CALLER_DIR/$COMPONENTS"
 [[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || die "Output already exists: $OUTPUT"
 SOURCE_COMMIT=$(git rev-parse HEAD)
 SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')
 [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || die "Source checkout must be clean"
 # People have these from earlier releases, so a release without one of them stops here, before it builds.
 [[ -n "$REUSE_SUPPORT" ]] || node scripts/stage-walletconnect-release.mjs --check
+if [[ -n "$REUSE_SUPPORT" ]]; then
+    [[ -z "$COMPONENTS" ]] || die "--reuse-support keeps its apps; supply --components only for fresh support"
+elif [[ -n "$COMPONENTS" ]]; then
+    check_release_components "$COMPONENTS" "$VERSION" "$SOURCE_COMMIT" "$SOURCE_TREE" || exit 1
+else
+    COMPILED_APPS=$(universal_component_apps)
+    [[ -z "$COMPILED_APPS" ]] || die "Fresh support requires --components, made once for all systems by scripts/build-release-components.sh. Compiled here, these apps would differ from the other systems' and the release would be refused: ${COMPILED_APPS//$'\n'/ }"
+fi
 jq -e '.model_catalog and .collaboration_network' components.json >/dev/null || die "components.json must pin the model catalogue and the Community network, or people lose them with this release"
 
 case "$(uname -s):$(uname -m)" in
@@ -290,7 +305,7 @@ BUILD_TARGET_ARGS=()
 RELEASE_PREPARE_LOCKED=true
 RELEASE_PREPARE_SOURCE_COMMIT="$SOURCE_COMMIT"
 SKIP_BUILD=false
-ARTIFACTS_DIR=""
+ARTIFACTS_DIR="$COMPONENTS"
 info "Preparing ${PLATFORM} from ${SOURCE_COMMIT} (native cache: ${CARGO_TARGET_DIR})"
 (cd elastos && cargo build --locked --release ${BUILD_TARGET_ARGS[@]+"${BUILD_TARGET_ARGS[@]}"} -p elastos-server --bin elastos)
 RUNTIME="$CARGO_TARGET_DIR/${BUILD_TARGET:+$BUILD_TARGET/}release/elastos"

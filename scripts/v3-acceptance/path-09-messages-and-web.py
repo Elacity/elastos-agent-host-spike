@@ -631,7 +631,7 @@ def web_access(case):
     home = case.home("public")
     # This Home looks for content that it does not have. A real kubo says so at once. The usual stand-in never answers,
     # and the time in which Home asks the publisher would run out before.
-    home.kubo = "echo 'no kubo in this test' >&2; exit 1"
+    home.kubo = "no kubo in this test"
     home.install()
     config = home.data / "config.toml"  # Marketplace shows other people's items only with protected content switched on
     config.write_text("protected_content = true\n" + config.read_text())

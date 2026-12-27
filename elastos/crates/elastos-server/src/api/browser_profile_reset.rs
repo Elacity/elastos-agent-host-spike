@@ -3,7 +3,7 @@
 //! while this guard is held. The removal worker owns the guard through unlink.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::ffi::{CStr, CString, OsString};
@@ -89,6 +89,52 @@ pub(super) struct ProfileResetGuard {
     lock_file: crate::host_lock::FileLock,
     #[cfg(unix)]
     disk_identity: Option<FileIdentity>,
+}
+
+/// Where the disk with this name lies: the place that Browser's machine opens.
+pub(super) fn profile_disk(data_dir: &Path, uri: &str) -> anyhow::Result<PathBuf> {
+    let disk = elastos_common::localhost::rooted_localhost_fs_path(data_dir, uri)
+        .ok_or_else(|| anyhow::anyhow!("invalid Browser profile disk path"))?;
+    #[cfg(target_os = "linux")]
+    let disk = disk_beside_users(data_dir, disk)?;
+    Ok(disk)
+}
+
+/// On Linux the box of Browser's machine covers `Users`. A person's Browser
+/// folder moves to where the machine may open it. A link stays in its old place,
+/// so that an earlier Home, after an update was undone, finds the same disk.
+#[cfg(target_os = "linux")]
+fn disk_beside_users(data_dir: &Path, disk: PathBuf) -> anyhow::Result<PathBuf> {
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    use std::os::unix::fs::DirBuilderExt;
+    let Ok(place) = disk.strip_prefix(data_dir.join("Users")) else {
+        return Ok(disk);
+    };
+    let beside = elastos_runtime::provider::browser_disks(data_dir).join(place);
+    let folder = |disk: &Path| disk.ancestors().nth(2).map(Path::to_owned);
+    let (Some(old), Some(new)) = (folder(&disk), folder(&beside)) else {
+        anyhow::bail!("invalid Browser profile disk path");
+    };
+    let person = new.parent().unwrap_or(data_dir);
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true).mode(0o700).create(person)?;
+    let is_folder = std::fs::symlink_metadata(&old).is_ok_and(|old| old.is_dir());
+    if is_folder && !new.exists() {
+        if let Err(error) = std::fs::rename(&old, &new) {
+            // Another page of the same person can have moved it just now.
+            anyhow::ensure!(new.exists(), "Browser profile did not move: {error}");
+        }
+    }
+    let up = place.components().skip(2).map(|_| "..");
+    let target: PathBuf = up.map(PathBuf::from).collect();
+    let target = target.join(new.strip_prefix(data_dir)?);
+    match std::os::unix::fs::symlink(target, &old) {
+        Err(error) if !matches!(error.kind(), AlreadyExists | NotFound) => {
+            tracing::warn!("an earlier Home would not find the Browser profile: {error}");
+        }
+        _ => {}
+    }
+    Ok(beside)
 }
 
 pub(super) async fn acquire_profile_reset(

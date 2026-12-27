@@ -4,12 +4,19 @@ use std::io::{self, BufRead, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+// The standard-library file of elastos-common, by its path: this helper has no
+// other use for that crate.
+#[path = "../../../elastos/crates/elastos-common/src/held_child.rs"]
+mod held_child;
+
+use held_child::HeldChild;
 
 const PROVIDER_ID: &str = "media-provider";
 const PROTOCOL_VERSION: &str = "elastos.media-provider/v1";
@@ -716,7 +723,7 @@ fn run_bounded_command_observed(
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
 ) -> Result<BoundedCommandOutput, ()> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|_| ())?;
+    let mut child = HeldChild::spawn(cmd).map_err(|_| ())?;
     observe_lifecycle(CommandLifecycleEvent::Spawned {
         child_id: child.id(),
     });
@@ -747,7 +754,7 @@ fn run_bounded_command_observed(
 }
 
 fn wait_for_child(
-    child: &mut Child,
+    child: &mut HeldChild,
     timeout: Duration,
     stdout_thread: thread::JoinHandle<Result<Vec<u8>, ()>>,
     stderr_thread: thread::JoinHandle<Result<Vec<u8>, ()>>,
@@ -879,7 +886,7 @@ where
 }
 
 fn terminate_child(
-    child: &mut Child,
+    child: &mut HeldChild,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
 ) -> Result<(), ()> {
     let child_id = child.id();
@@ -928,7 +935,7 @@ fn command_lifecycle_is_settled(events: &[CommandLifecycleEvent]) -> bool {
 }
 
 fn terminate_and_join(
-    child: &mut Child,
+    child: &mut HeldChild,
     stdout_thread: Option<thread::JoinHandle<Result<Vec<u8>, ()>>>,
     stderr_thread: Option<thread::JoinHandle<Result<Vec<u8>, ()>>>,
     observe_lifecycle: &mut dyn FnMut(CommandLifecycleEvent),
