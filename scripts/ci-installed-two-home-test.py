@@ -1324,7 +1324,7 @@ class FixtureManifestTests(unittest.TestCase):
                    "    0: Failed to bind requested Carrier address 10.0.2.2:46307\n"
                    "    1: Failed to bind sockets\n    2: Address already in use (os error 98)\n")
         self.assertEqual(reason(self.private_log(starting + carrier)),
-                         "its Carrier port is taken, while it started Carrier")
+                         "its Carrier port is taken, last seen when it began to start Carrier")
         web = "Error: Port 20001 is in use, perhaps by another Home on this computer. Stop that one, or start this one with another address.\n"
         started = starting + "INFO collaboration startup: background workers started\n"
         self.assertEqual(reason(self.private_log(started + web)), "its web port is taken, after Community had started")
@@ -1338,11 +1338,11 @@ class FixtureManifestTests(unittest.TestCase):
         self.assertEqual(reason(self.private_log(entering)), "its private network could not be entered, before its first line")
         # A cause that nobody expected is said to be unknown. Its text stays private.
         unknown = reason(self.private_log(starting + "Error: ana@example.org is not welcome\n"))
-        self.assertEqual(unknown, "Home gave a reason that this check does not know, while it started Carrier")
+        self.assertEqual(unknown, "Home gave a reason that this check does not know, last seen when it began to start Carrier")
         # Home went on after a warning, so the warning is not why it ended.
-        self.assertEqual(reason(self.private_log(starting)), "Home gave no reason, while it started Carrier")
+        self.assertEqual(reason(self.private_log(starting)), "Home gave no reason, last seen when it began to start Carrier")
         panic = "thread 'main' panicked at /home/ana/src/main.rs:7:1:\nPermission denied\n"
-        self.assertEqual(reason(self.private_log(starting + panic)), "the program panicked, while it started Carrier")
+        self.assertEqual(reason(self.private_log(starting + panic)), "the program panicked, last seen when it began to start Carrier")
         # What an earlier start of the same Home said does not count.
         earlier = starting + carrier
         log = self.private_log(earlier + started + web)

@@ -1707,9 +1707,9 @@ START_REFUSALS = (
 START_STEPS = (  # the last one that Home reached, latest first
     ("after its web port was open", "ElastOS Gateway v"),
     ("after Community had started", "collaboration startup: background workers started"),
-    ("while it started Community", "collaboration startup: entering configured collaboration setup"),
-    ("while it started Carrier", "collaboration startup: starting Carrier"),
-    ("while it started its services", "checking local app files"),
+    ("last seen when it began to start Community", "collaboration startup: entering configured collaboration setup"),
+    ("last seen when it began to start Carrier", "collaboration startup: starting Carrier"),
+    ("last seen when it began to start its services", "checking local app files"),
     ("before it started its services", "[gateway] ElastOS "),
 )
 START_LOG_LIMIT = 4 * 1024 ** 2
