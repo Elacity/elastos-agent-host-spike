@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { WAIT, ask, assert, installedHomePassphrase, journey, until } from "./lib/journey.mjs";
 import { installTestWallet, testWallet } from "./lib/test-wallet.mjs";
+import { BROWSER_MACHINES } from "./lib/update-hop-kept.mjs";
 
 const [screens, base, size] = process.argv.slice(2);
 assert(screens && base && size, "usage: journey-first-day.mjs <folder for pictures> <Home URL> <desk|phone>");
@@ -13,8 +14,9 @@ const APPS = {
 };
 
 // What every Home has. An empty list of icons is no proof that all of them open.
-const ALWAYS = ["browser", "chat-room", "gba-nonogram", "gba-ucity", "inbox", "library", "marketplace", "people",
-  "wallet"];
+const ALWAYS = ["chat-room", "gba-nonogram", "gba-ucity", "inbox", "library", "marketplace", "people", "wallet"];
+// Browser has no Engine for Linux on Intel, and there Home shows no icon that could not open.
+const HAS_BROWSER = BROWSER_MACHINES.includes(`${process.platform}-${process.arch}`);
 
 // Documents has no icon, because it opens a file. Marketplace offers to open every installed app: then Documents shows
 // what is open, and without a document it says how to come to one.
@@ -102,6 +104,7 @@ await journey(screens, async ({ person, step }) => {
   await step("every app on the desktop opens from its icon", async () => {
     const icons = await maya.icons();
     assert.deepEqual(ALWAYS.filter((target) => !icons.includes(target)), [], `icons are missing: she sees ${icons}`);
+    assert.equal(icons.includes("browser"), HAS_BROWSER, `Browser's icon belongs only where Browser can open: ${icons}`);
     assert(!icons.includes("demo"), "Home offers an app that only shows something made up");
     assert(!icons.includes("documents"), "Documents has an icon, and it opens nothing by itself");
     const menu = await maya.menu();
