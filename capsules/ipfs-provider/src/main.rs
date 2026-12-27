@@ -2631,22 +2631,24 @@ fn write_coord_file(data_dir: &Path, coord: &CoordFile) {
     replace_json(&path, coord);
 }
 
-/// Atomic write: tmp + rename, both inside ipfs-coord/.
-fn replace_json(path: &Path, value: &impl Serialize) {
+/// Atomic write: tmp + rename, both inside ipfs-coord/. Says whether it is kept.
+fn replace_json(path: &Path, value: &impl Serialize) -> bool {
     let json = serde_json::to_string_pretty(value).unwrap_or_default();
     let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, &json).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    }
+    fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, path).is_ok()
 }
 
 /// The old record goes first: one that cannot be kept is missing, never old.
-fn write_idle_record(data_dir: &Path, record: &IdleRecord) {
+/// False: neither was possible, so an older count may still stand there.
+fn write_idle_record(data_dir: &Path, record: &IdleRecord) -> bool {
     let folder = data_dir.join("ipfs-coord");
     let _ = fs::create_dir(&folder);
     let path = folder.join("idle.json");
-    let _ = fs::remove_file(&path);
-    replace_json(&path, record);
+    let gone = match fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    };
+    replace_json(&path, record) || gone
 }
 
 fn remove_coord_file(data_dir: &Path) {
@@ -2750,10 +2752,13 @@ fn ask_kubo_to_stop(pid: u32) -> bool {
 /// started is out of a signal's reach, so the process that holds the repo is
 /// asked through its API too. Its coord stays for as long as it holds the
 /// repo: without the coord no provider could use or stop it any more. Each
-/// attempt is counted before Kubo is asked, whatever comes of it.
+/// attempt is counted before Kubo is asked, whatever comes of it. While an old
+/// count can be neither replaced nor removed, Kubo is left for the next look.
 fn stop_idle_kubo(coord: &CoordFile, data_dir: &Path, record: &mut IdleRecord) {
     record.idle_stop_attempts += 1;
-    write_idle_record(data_dir, record);
+    if !write_idle_record(data_dir, record) {
+        return;
+    }
     let holds_repo = || holds_repo_lock(coord.kubo_pid, &data_dir.join("ipfs-repo"));
     ask_kubo_to_stop(coord.kubo_pid);
     if holds_repo() {
@@ -5867,6 +5872,36 @@ mod tests {
         record.idle_stop_attempts += 1;
         write_idle_record(root.path(), &record);
         assert!(!folder.join("idle.json").exists());
+    }
+
+    /// Kubo is asked to stop only when no older count can stand for this one.
+    #[test]
+    #[cfg(unix)]
+    fn idle_stop_waits_while_an_old_record_can_be_neither_replaced_nor_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("ipfs-repo");
+        fs::create_dir_all(&repo).unwrap();
+        // A folder with something in it stands where the record belongs.
+        let stuck = root.path().join("ipfs-coord/idle.json");
+        fs::create_dir_all(stuck.join("inside")).unwrap();
+        let kubo = hold_repo_lock_in_another_process(&repo.join("repo.lock"));
+        write_old_coord(root.path(), kubo as u32, unshared_port());
+        let coord = read_coord_file(root.path()).unwrap();
+        let mut record = IdleRecord::new(HostRole::User);
+        stop_idle_kubo(&coord, root.path(), &mut record);
+        let left = (
+            holds_repo_lock(kubo as u32, &repo),
+            read_coord_file(root.path()).is_some(),
+        );
+        fs::remove_dir_all(&stuck).unwrap();
+        stop_idle_kubo(&coord, root.path(), &mut record);
+        let after = read_coord_file(root.path()).is_none();
+        unsafe {
+            libc::kill(kubo, libc::SIGKILL);
+            libc::waitpid(kubo, std::ptr::null_mut(), 0);
+        }
+        assert_eq!((left, after), ((true, true), true));
+        assert_eq!(idle_record(root.path())["idle_stop_attempts"], 2);
     }
 
     fn idle_record(root: &Path) -> serde_json::Value {
