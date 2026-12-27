@@ -230,9 +230,9 @@ def main():
         assert not any((consumer_data / name).exists() for name in ("bin/ipfs-provider", "bin/kubo", "ipfs-repo"))
         assert get(f"http://127.0.0.1:{gateway_port}/content/{cids[0]}", warmup.stat().st_size) == warmup.read_bytes()
         assert carrier_fetch(consumer_auth, cids[0], warmup) == warmup.read_bytes()
-        assert "Runtime host role Gateway; idle stop disabled" in processes.text("always-on-holder", "stderr")
         holder_identity, consumer_identity = identity(holder.pid), identity(consumer.pid)
         native_identity = provider_identity(observer, holder_fixture, holder, data / "bin/ipfs-provider")
+        assert holder_fixture.idle_stops(data, native_identity, "gateway", None) == 0
         coord_path = data / "ipfs-coord/coords.json"
         before = json.loads(coord_path.read_bytes())
         kubo_identity = identity(before["kubo_pid"])
@@ -251,7 +251,7 @@ def main():
         idle_coord = json.loads(coord_path.read_bytes())
         assert idle_coord == before
         assert idle_elapsed > 600 and int(time.time()) - before["last_used"] > 600
-        assert "Kubo idle for" not in processes.text("always-on-holder", "stderr")
+        assert holder_fixture.idle_stops(data, native_identity, "gateway", None) == 0
         # Serve reaps attach sessions idle >600s on a 60s timer. Refresh
         # only the consumer's local authorization after the real idle interval;
         # the holder's first operation remains the single Carrier content read.

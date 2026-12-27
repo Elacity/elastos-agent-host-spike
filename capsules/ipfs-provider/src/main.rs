@@ -590,8 +590,14 @@ impl HostRole {
         }
     }
 
+    /// After how many idle seconds Kubo is stopped; a gateway keeps it.
+    fn idle_limit(self) -> Option<u64> {
+        (self == Self::User).then_some(IDLE_TIMEOUT_SECS)
+    }
+
     fn idle_stop_due(self, last_used: u64, now: u64) -> bool {
-        self == Self::User && now.saturating_sub(last_used) > IDLE_TIMEOUT_SECS
+        self.idle_limit()
+            .is_some_and(|limit| now.saturating_sub(last_used) > limit)
     }
 }
 
@@ -620,6 +626,29 @@ impl CoordFile {
     /// Whether the daemon was started as this release starts one.
     fn is_current(&self) -> bool {
         self.offline && self.synced
+    }
+}
+
+/// How this provider treats an idle Kubo and how often it stopped one, kept
+/// beside the coord. Home passes a provider's words on to nobody, so a check
+/// from outside reads this. Fixed words and numbers only. Nothing depends on
+/// it, and another provider of the same Home writes its own number over it.
+#[derive(Debug, Serialize)]
+struct IdleRecord {
+    provider_pid: u32,
+    runtime_host_role: HostRole,
+    idle_stop_after_seconds: Option<u64>,
+    idle_stops: u64,
+}
+
+impl IdleRecord {
+    fn new(role: HostRole) -> Self {
+        Self {
+            provider_pid: std::process::id(),
+            runtime_host_role: role,
+            idle_stop_after_seconds: role.idle_limit(),
+            idle_stops: 0,
+        }
     }
 }
 
@@ -1102,6 +1131,7 @@ impl IpfsProvider {
                 "600s"
             }
         );
+        write_idle_record(&self.data_dir, &IdleRecord::new(self.host_role));
         Response::ok(serde_json::json!({
             "provider": "ipfs-provider",
             "state": self.state,
@@ -2596,12 +2626,22 @@ fn write_coord_file(data_dir: &Path, coord: &CoordFile) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let json = serde_json::to_string_pretty(coord).unwrap_or_default();
-    // Atomic write: tmp + rename, both inside ipfs-coord/.
+    replace_json(&path, coord);
+}
+
+/// Atomic write: tmp + rename, both inside ipfs-coord/.
+fn replace_json(path: &Path, value: &impl Serialize) {
+    let json = serde_json::to_string_pretty(value).unwrap_or_default();
     let tmp = path.with_extension("tmp");
     if fs::write(&tmp, &json).is_ok() {
-        let _ = fs::rename(&tmp, &path);
+        let _ = fs::rename(&tmp, path);
     }
+}
+
+fn write_idle_record(data_dir: &Path, record: &IdleRecord) {
+    let folder = data_dir.join("ipfs-coord");
+    let _ = fs::create_dir(&folder);
+    replace_json(&folder.join("idle.json"), record);
 }
 
 fn remove_coord_file(data_dir: &Path) {
@@ -2704,9 +2744,11 @@ fn ask_kubo_to_stop(pid: u32) -> bool {
 /// Stops an idle Kubo and drops its coord. One that an earlier provider
 /// started is out of a signal's reach, so the process that holds the repo is
 /// asked through its API too. Its coord stays for as long as it holds the
-/// repo: without the coord no provider could use or stop it any more.
-fn stop_idle_kubo(coord: &CoordFile, data_dir: &Path) {
+/// repo: without the coord no provider could use or stop it any more. A stop is
+/// counted before the coord goes, and only when that Kubo ran until now.
+fn stop_idle_kubo(coord: &CoordFile, data_dir: &Path, record: &mut IdleRecord) {
     let holds_repo = || holds_repo_lock(coord.kubo_pid, &data_dir.join("ipfs-repo"));
+    let ran = holds_repo();
     ask_kubo_to_stop(coord.kubo_pid);
     if holds_repo() {
         stop_through_api(coord.api_port);
@@ -2717,6 +2759,10 @@ fn stop_idle_kubo(coord: &CoordFile, data_dir: &Path) {
             return;
         }
         std::thread::sleep(KUBO_STOP_POLL_INTERVAL);
+    }
+    if ran {
+        record.idle_stops += 1;
+        write_idle_record(data_dir, record);
     }
     remove_coord_file(data_dir);
 }
@@ -3572,6 +3618,7 @@ fn collect_ls_files_recursive(
 
 fn spawn_idle_watcher(data_dir: PathBuf, activity: Arc<Mutex<()>>, role: HostRole) {
     std::thread::spawn(move || {
+        let mut record = IdleRecord::new(role);
         loop {
             std::thread::sleep(IDLE_CHECK_INTERVAL);
             // The provider keeps startup and active reads ahead of an idle stop.
@@ -3583,7 +3630,7 @@ fn spawn_idle_watcher(data_dir: PathBuf, activity: Arc<Mutex<()>>, role: HostRol
                         "ipfs-provider: Kubo idle for {}s (threshold {}s), stopping",
                         idle_secs, IDLE_TIMEOUT_SECS
                     );
-                    stop_idle_kubo(&coord, &data_dir);
+                    stop_idle_kubo(&coord, &data_dir, &mut record);
                 }
             }
         }
@@ -5806,6 +5853,81 @@ mod tests {
         assert!(provider.kubo_child.is_none());
     }
 
+    fn idle_record(root: &Path) -> serde_json::Value {
+        let bytes = fs::read(root.join("ipfs-coord/idle.json")).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Home passes this provider's words on to nobody, so the record beside the
+    /// coord says which role it has and how often its own watcher stopped Kubo.
+    /// The count is there when the coord goes. A coord of an older release, whose
+    /// Kubo ended by itself, goes too, and that is no stop.
+    #[test]
+    #[cfg(unix)]
+    fn idle_record_counts_only_what_the_own_watcher_stopped() {
+        let expected = |role: &str, limit: Option<u64>, stops: u64| {
+            serde_json::json!({"provider_pid": std::process::id(), "runtime_host_role": role,
+                "idle_stop_after_seconds": limit, "idle_stops": stops})
+        };
+        let root = tempfile::tempdir().unwrap();
+        let init = |role: &str| {
+            let mut provider = IpfsProvider::new();
+            let config = serde_json::json!({"base_path": root.path(),
+                "extra": {"runtime_host_role": role}});
+            assert!(matches!(provider.init(config), Response::Ok { .. }));
+        };
+        init("gateway");
+        assert_eq!(idle_record(root.path()), expected("gateway", None, 0));
+        init("user");
+        let limit = Some(IDLE_TIMEOUT_SECS);
+        assert_eq!(idle_record(root.path()), expected("user", limit, 0));
+
+        let repo = root.path().join("ipfs-repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("config"), FIXTURE_IDENTITY).unwrap();
+        let activity = Arc::new(Mutex::new(()));
+        let mut active = activity.lock().unwrap();
+        spawn_idle_watcher(
+            root.path().to_path_buf(),
+            Arc::clone(&activity),
+            HostRole::User,
+        );
+        // What the record says as soon as the coord is gone.
+        let record_at_removal = || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while read_coord_file(root.path()).is_some() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (
+                read_coord_file(root.path()).is_none(),
+                idle_record(root.path()),
+            )
+        };
+        for stops in [1, 2] {
+            let kubo = hold_repo_lock_in_another_process(&repo.join("repo.lock"));
+            write_old_coord(root.path(), kubo as u32, unshared_port());
+            mark_coord_current(root.path());
+            let mut coord = read_coord_file(root.path()).unwrap();
+            coord.last_used = 1;
+            write_coord_file(root.path(), &coord);
+            drop(active);
+            let seen = record_at_removal();
+            unsafe {
+                libc::kill(kubo, libc::SIGKILL);
+                libc::waitpid(kubo, std::ptr::null_mut(), 0);
+            }
+            active = activity.lock().unwrap();
+            assert_eq!(seen, (true, expected("user", limit, stops)));
+        }
+        let gone = serde_json::json!({"kubo_pid": NO_PID, "api_port": 1, "gateway_port": 1,
+            "started_at": 1, "last_used": 1});
+        let old = legacy_coord_file_path(root.path());
+        fs::write(&old, gone.to_string()).unwrap();
+        drop(active);
+        assert_eq!(record_at_removal(), (true, expected("user", limit, 2)));
+        assert!(!old.exists());
+    }
+
     /// Home asks for a ready engine before the graph helper works with it. That
     /// helper cannot say by itself that it uses the engine, so this counts.
     #[test]
@@ -6140,7 +6262,11 @@ mod tests {
             if !holds_repo_lock(coord.kubo_pid, &provider.repo_dir) {
                 return Err("the system does not name the daemon as the repo's holder".into());
             }
-            stop_idle_kubo(&coord, root.path());
+            let mut record = IdleRecord::new(HostRole::User);
+            stop_idle_kubo(&coord, root.path(), &mut record);
+            if record.idle_stops != 1 || idle_record(root.path())["idle_stops"] != 1 {
+                return Err(format!("the stop was not counted: {record:?}"));
+            }
             if read_coord_file(root.path()).is_some() || !repo_lock_is_free(&provider.repo_dir) {
                 return Err("the idle daemon kept its coord or the repo".into());
             }

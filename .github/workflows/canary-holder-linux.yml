@@ -277,12 +277,12 @@ jobs:
                   record.update(passed=False, error_type=type(error).__name__)
               result['reads'].append(record)
               return record['passed']
-          def idle_stop(data, owner, identity, label, log_label):
+          def idle_stop(data, owner, identity, label):
               coord_path = data / 'ipfs-coord/coords.json'
               coord = json.loads(coord_path.read_bytes())
               before = child_identity(coord['kubo_pid'])
               assert holder_fixture.runs_installed(before['exe'], data / 'bin/kubo')
-              initial_stops = len(re.findall(r'Kubo idle for [0-9]+s \(threshold 600s\), stopping', processes.text(log_label, 'stderr')))
+              initial_stops = holder_fixture.idle_stops(data, identity, 'user', 600)
               aged = {**coord, 'last_used': int(time.time()) - 601}
               # The fixture changes only its clock input. The production watcher
               # owns SIGTERM, coordination cleanup and the next cycle.
@@ -300,14 +300,13 @@ jobs:
                   time.sleep(.2)
               else:
                   raise AssertionError('production idle watcher did not stop Kubo within 75s')
-              stop_count = len(re.findall(r'Kubo idle for [0-9]+s \(threshold 600s\), stopping', processes.text(log_label, 'stderr')))
-              assert stop_count == initial_stops + 1
+              assert holder_fixture.idle_stops(data, identity, 'user', 600) == initial_stops + 1
               # Start the next read as soon as the watcher removes coordinates.
               # Provider recovery owns waiting for shutdown and reaping the child.
               result['idle_stops'].append({'label': label, 'elapsed_seconds': time.monotonic() - started,
                   'original_last_used': coord['last_used'], 'fixture_last_used': aged['last_used'],
                   'coord_removed': True, 'recovery_waited_for_old_process': False,
-                  'provider': identity, 'kubo': before, 'watcher_log_observed': True})
+                  'provider': identity, 'kubo': before, 'watcher_record_observed': True})
               return coord
           def restarted(data, before, label):
               after = json.loads((data / 'ipfs-coord/coords.json').read_bytes())
@@ -429,7 +428,7 @@ jobs:
               # public gateway rendering has its own file size limit. This proof
               # does not claim a separate legacy Carrier content_fetch journey.
               fetched_runtime = consumer_home / '.local/bin/carrier-fetched-elastos'
-              before = idle_stop(data, holder, provider_before, 'carrier-release-binary', 'holder')
+              before = idle_stop(data, holder, provider_before, 'carrier-release-binary')
               assert content_read(consumer_auth, cids[1], runtime, 'carrier-release-binary-after-idle',
                   carrier=True, destination=fetched_runtime)
               restarted(data, before, 'carrier-release-binary')
@@ -440,10 +439,10 @@ jobs:
                   'sha256': sha(fetched_runtime), 'version': fetched_version,
                   'matches_accepted_runtime': True, 'carrier_route': 'typed Content availability/provider_invoke',
                   'legacy_carrier_content_fetch_journey': False}
-              before = idle_stop(data, holder, provider_before, 'local-content-release-binary', 'holder')
+              before = idle_stop(data, holder, provider_before, 'local-content-release-binary')
               assert content_read(holder_auth, cids[1], runtime, 'local-content-release-binary-after-idle')
               restarted(data, before, 'local-content-release-binary')
-              before = idle_stop(data, holder, provider_before, 'carrier-content-generic-file', 'holder')
+              before = idle_stop(data, holder, provider_before, 'carrier-content-generic-file')
               assert content_read(consumer_auth, cids[2], generic, 'carrier-content-generic-file-after-idle', carrier=True)
               restarted(data, before, 'carrier-content-generic-file')
               assert holder.poll() is None and consumer.poll() is None
@@ -466,7 +465,7 @@ jobs:
               gateway_provider = provider_identity(gateway, gateway_data / 'bin/ipfs-provider')
               # The gateway role keeps Kubo up (idle stop disabled); the next step
               # proves that over real idle time. Here the uncached read must reuse it.
-              assert 'Runtime host role Gateway; idle stop disabled' in processes.text('gateway', 'stderr')
+              assert holder_fixture.idle_stops(gateway_data, gateway_provider, 'gateway', None) == 0
               gateway_kubo = json.loads((gateway_data / 'ipfs-coord/coords.json').read_bytes())['kubo_pid']
               assert read(gateway_home, gateway_port, cids[2], generic, 'gateway-generic-file-uncached')
               assert json.loads((gateway_data / 'ipfs-coord/coords.json').read_bytes())['kubo_pid'] == gateway_kubo
@@ -522,7 +521,7 @@ jobs:
               bounded_hit('bounded-before-idle')
               for cycle in (1, 2):
                   label = 'bounded-cycle-' + str(cycle)
-                  before = idle_stop(bounded_data, native, native_identity, label, 'bounded')
+                  before = idle_stop(bounded_data, native, native_identity, label)
                   started = time.monotonic()
                   miss = native_request(bounded_request, 6)
                   elapsed = time.monotonic() - started
