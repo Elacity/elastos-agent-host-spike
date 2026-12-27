@@ -527,9 +527,9 @@ mod tests {
 
     #[test]
     fn a_refused_hold_keeps_every_held_frame() {
-        // Codex round 4: many large single frames plus two small frames from
-        // one sender, just under the byte budget. Evicting the small frames
-        // cannot make room for another large one, so nothing may be removed.
+        // Many large single frames plus two small frames from one sender, just
+        // under the byte budget. Evicting the small frames cannot make room for
+        // another large one, so nothing may be removed.
         let frames = HeldFrames::default();
         let large = 63 * 1024;
         let flooders = (MAX_HELD_BYTES - 2 * 3 * 1024) / large;

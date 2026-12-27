@@ -603,10 +603,22 @@ offline, and neither invents a third party to hide it:
   and 290 seconds old, for Homes that were apart when the others confirmed it,
   as after a restart of the Community node. No such repeat goes out while
   another post of the writer's Home waits for a first confirmation or has less
-  than 30 seconds left, or when fewer than 8 of the 32 places for confirmations
+  than 60 seconds left, or when fewer than 8 of the 32 places for confirmations
   of the post itself are free. A repeat can wait, and is left out if its own
   post runs out first. An age that passed while the writer's Home was off is
-  left out too. A Home that comes after the last copy misses the post.
+  left out too. A Home that comes after the last copy, and whose person shows
+  themselves in Community, gets the post from the Community history when it
+  finds the Home of the writer, or of somebody else who has the post, within
+  24 hours and while the post is among the newest kept there.
+- What a repeat can cost: it uses one of the five places in ten seconds at a
+  receiving Home and one of the 32 places for confirmations of its post, and
+  the confirmations it brings change what the writer's Home sends after it; so
+  in rare orders of Homes that come, go and start again, a post or a
+  confirmation that would have arrived without the repeat does not. When more
+  than 32 Homes confirm one post, the later confirmations are not kept, and a
+  repeat can bring that moment nearer. Measured in 5,000 random simulated
+  orders: 33 of 111,171 posts and 65 of 99,925 confirmations did not arrive,
+  and 13,063 posts and 12,878 confirmations arrived only with the repeats.
 - Profile updates: the announcement chain segment retains the last 8 signed
   revisions. A contact more than 8 renames behind cannot be bridged; the
   receiving store refuses the gap explicitly ("accepted profile chain skips a

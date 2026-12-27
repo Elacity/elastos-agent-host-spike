@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
+use elastos_common::collaboration_protocol::MAX_COLLABORATION_CLOCK_SKEW_SECS;
 use elastos_runtime::provider::{
     Provider, ProviderCarrierRoute, ProviderError, ProviderInvocation, ProviderInvocationTransport,
     ProviderRegistry, ProviderTransfer, ResourceRequest, ResourceResponse,
@@ -81,10 +82,16 @@ const CONFIRMED_POST_AGES: [u64; 4] = [75, 135, 195, 290];
 /// start.
 const MAX_POSTS_WITH_REPEATS: usize = COMMUNITY_RECEIVES_PER_SENDER_PER_WINDOW - 1;
 /// No repeat goes out while another own post has less than this left: another
-/// Home could hold that post behind the repeat until it runs out.
-const LAST_SECS_WITHOUT_REPEATS: u64 = 3 * COMMUNITY_RATE_WINDOW_SECS;
+/// Home could hold that post behind the repeat until it runs out. These are 60 s:
+/// 30 for a clock there that is ahead, where the post ends so much earlier, and
+/// three windows of ten, in which the places there get free again.
+const LAST_SECS_WITHOUT_REPEATS: u64 =
+    MAX_COLLABORATION_CLOCK_SKEW_SECS + 3 * COMMUNITY_RATE_WINDOW_SECS;
 /// No repeat goes out for a post with fewer free places for confirmations: the
-/// Homes that a repeat reaches take places that a direct delivery needs.
+/// Homes that a repeat reaches take places that a direct delivery needs. This
+/// keeps no place free for sure. When more than
+/// `MAX_ACCEPTANCE_RECEIPTS_PER_OUTGOING` Homes confirm one post, the later
+/// confirmations are not kept, and a repeat can bring that moment nearer.
 const FREE_ACCEPTANCES_FOR_A_REPEAT: usize = 8;
 
 #[derive(Clone)]
@@ -111,8 +118,9 @@ struct GossipSchedule {
     /// The Shared posts of the last `COMMUNITY_RATE_WINDOW_SECS`, also those
     /// that expired since: a Home that took one still counts it.
     recent: HashMap<String, Instant>,
-    /// The confirmed post that went out again last. For one window only that
-    /// one may go out once more, if no neighbour took it.
+    /// The confirmed post that went out again last. For one window no other
+    /// confirmed post goes out. This one may: again if no neighbour took it, or
+    /// when its next age has come.
     last_repeat: Option<(String, Instant)>,
 }
 
@@ -3958,6 +3966,8 @@ mod tests {
         /// It starts again each time it comes back, and has forgotten which
         /// posts it held and counted.
         forgets: bool,
+        /// Its clock is so many seconds ahead of the writer's.
+        ahead: u64,
     }
 
     /// The limit of the other Homes.
@@ -4126,6 +4136,7 @@ mod tests {
                         delay: self.below(1_500),
                         loses: 0,
                         forgets: false,
+                        ahead: 0,
                     }
                 })
                 .collect();
@@ -4197,6 +4208,7 @@ mod tests {
                         delay: self.below(1_500),
                         loses: 0,
                         forgets: false,
+                        ahead: 0,
                     });
                 }
             }
@@ -4378,7 +4390,7 @@ mod tests {
                         intake.start_again();
                         continue;
                     }
-                    intake.round(&order.written, NOW + round / 1_000);
+                    intake.round(&order.written, NOW + round / 1_000 + home.ahead);
                     for post in intake.fresh.drain(..) {
                         outcome.arrived.entry((index, post)).or_insert(round);
                     }
@@ -4451,7 +4463,8 @@ mod tests {
                     continue;
                 }
                 outcome.came.entry((index, post)).or_insert(false);
-                if limited && !intakes[index].ingest(post, &order.written, now, &mut 0) {
+                let its_now = now + home.ahead;
+                if limited && !intakes[index].ingest(post, &order.written, its_now, &mut 0) {
                     continue;
                 }
                 outcome.arrived.entry((index, post)).or_insert(*at);
@@ -4532,7 +4545,7 @@ mod tests {
                 let mut others = order.written.iter().enumerate();
                 let ends = others.any(|(other, written)| {
                     let age = (at / 1_000).saturating_sub(written / 1_000);
-                    other != *post && (TTL - 29..TTL).contains(&age)
+                    other != *post && (TTL - 59..TTL).contains(&age)
                 });
                 assert!(!ends, "order {number}: another post ends at {at} ms");
             }
@@ -4542,7 +4555,7 @@ mod tests {
 
     /// All posts are of one writer, B confirms those that are repeated later and
     /// leaves, C comes late and stays. Times in milliseconds.
-    fn named_orders() -> [(&'static str, Order); 10] {
+    fn named_orders() -> [(&'static str, Order); 13] {
         let home = |from, to| OtherHome {
             there: vec![(from, to)],
             seen: Vec::new(),
@@ -4550,6 +4563,7 @@ mod tests {
             delay: 100,
             loses: 0,
             forgets: false,
+            ahead: 0,
         };
         let order = |written: &[u64], b, starts_again: u64, off: Option<(u64, u64)>, joins| {
             let (from, to) = b;
@@ -4605,6 +4619,27 @@ mod tests {
         order_17.homes[1].seen = vec![(90_000, 600_000)];
         order_17.homes.extend((1..31).map(|_| home(0, 10_000)));
         order_17.homes.push(home(74_000, 80_000));
+        // C joins with its clock ahead of the writer's, within the allowed 30 s.
+        let clock_ahead = |ahead| {
+            let written = [0, 60_000, 120_000, 180_000, 195_000, 272_000];
+            let mut order = order(&written, (0, 196_000), 268_000, None, 269_500);
+            order.homes[1].seen = vec![(274_000, 600_000)];
+            order.homes[1].ahead = ahead;
+            order
+        };
+        // 24 Homes confirm the post, a hidden one comes at 74 s, and then eight
+        // more get it directly, C as the last one.
+        let mut order_21 = order(&[0], (0, 10_000), 0, None, 130_000);
+        order_21.homes[1].seen = vec![(130_000, 600_000)];
+        order_21.homes.extend((1..24).map(|_| home(0, 10_000)));
+        order_21.homes.push(home(74_000, 600_000));
+        order_21.homes.extend((0..7).map(|index| {
+            let from = 90_000 + index * 4_000;
+            OtherHome {
+                seen: vec![(from, 600_000)],
+                ..home(from, 600_000)
+            }
+        }));
         let (x, y) = (0, 205_000);
         let five = [281_000, 282_000, 283_000, 284_000, 285_000];
         let four = [291_000, 292_000, 293_000, 294_000];
@@ -4689,13 +4724,16 @@ mod tests {
             ("order 16", order_16),
             ("order 17", order_17),
             ("order 16b", order_16b),
+            ("order 20, 21 s ahead", clock_ahead(21)),
+            ("order 20, 25 s ahead", clock_ahead(25)),
+            ("order 21", order_21),
         ]
     }
 
     /// What `new` lost of the posts and confirmations of `old`, and why.
     #[derive(Debug, Default, PartialEq)]
     struct Losses {
-        /// The post ran out, and in its last 30 s the Home gave a place to a post
+        /// The post ran out, and in its last 60 s the Home gave a place to a post
         /// that a repeat brought.
         behind_a_repeat: (usize, usize),
         /// The post comes more than ten seconds later.
@@ -4732,7 +4770,7 @@ mod tests {
                     .filter(|(key, repeat)| key.0 == home && **repeat);
                 repeats.any(|(key, _)| {
                     let at = new.arrived.get(key);
-                    key.1 != post && at.is_some_and(|at| (end - 29_999..end).contains(at))
+                    key.1 != post && at.is_some_and(|at| (end - 59_999..end).contains(at))
                 })
             };
             for ((home, post), before) in &old.arrived {
@@ -4784,7 +4822,7 @@ mod tests {
     const SIDES: [(&str, bool, Limit); 1] = [("sender", false, Limit::Published)];
 
     #[test]
-    fn a_repeat_costs_no_post_and_no_confirmation_in_the_named_orders() {
+    fn a_repeat_costs_one_confirmation_in_each_of_two_named_orders_and_nothing_in_the_others() {
         let (epoch, sides) = (Instant::now(), SIDES);
         for (name, order) in named_orders() {
             let old = play(&order, true, Limit::Published, epoch);
@@ -4800,6 +4838,16 @@ mod tests {
                     };
                     assert_eq!(losses, one, "{name}, {side}");
                     assert_eq!(new.arrived[&(1, 5)], old.arrived[&(1, 5)] + 5_000);
+                    continue;
+                }
+                if name == "order 21" {
+                    // The repeat brings one confirmation, and C's is number 33.
+                    let one = Losses {
+                        record_full: 1,
+                        ..Losses::default()
+                    };
+                    assert_eq!(losses, one, "{name}, {side}");
+                    assert!(new.refused.contains(&(1, 0)), "{name}, {side}");
                     continue;
                 }
                 assert_eq!(losses, Losses::default(), "{name}, {side}");
@@ -4826,7 +4874,7 @@ mod tests {
     /// what they hold; frames get lost, Homes come, go and start again, some get
     /// posts directly, and the record of confirmations can be full.
     #[test]
-    fn a_repeat_costs_no_post_and_no_confirmation_in_random_orders() {
+    fn what_the_repeats_cost_in_random_orders_is_counted_by_its_cause() {
         const THREADS: u64 = 10;
         let (epoch, sides) = (Instant::now(), SIDES);
         let play_some = |thread: u64| {
@@ -4888,18 +4936,22 @@ mod tests {
                  later {later}; besides {more} posts, {direct} of them not by a repeat, and {more_known} confirmations"
             );
         }
+        let counts = all.each_ref().map(|(_, counts)| counts[..4].to_vec());
         let lost = all.map(|(losses, _)| losses);
-        // Of 111,171 posts and 99,925 confirmations. No post runs out behind a
+        // 33 posts and 65 confirmations are lost. No post runs out behind a
         // repeat, and no record gets full by one.
         let expected = Losses {
-            much_later: 40,
+            much_later: 33,
             stopped_earlier: (17, 11),
-            forgotten: (5, 5),
-            confirmation_lost: 64,
-            other_turn: (16, 5),
+            forgotten: (4, 3),
+            confirmation_lost: 47,
+            other_turn: (12, 4),
             ..Losses::default()
         };
         assert_eq!(lost, [expected]);
+        // Posts and confirmations that arrive without repeats, and those that
+        // arrive only with them.
+        assert_eq!(counts, [[111_171, 99_925, 13_063, 12_878]]);
     }
 
     /// The orders 12, 14, 15, 16, 12a and 12b with real Homes. All
@@ -4921,7 +4973,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn a_repeat_costs_a_late_home_no_post_and_no_confirmation() {
+    async fn a_late_home_shows_the_posts_of_the_named_orders_and_confirms_them() {
         let orders = [
             RealOrder {
                 name: "12",
@@ -4958,8 +5010,8 @@ mod tests {
                     (254.0, 254.0),
                     (0.0, 263.0),
                     (0.0, 263.0),
-                    (177.0, 263.5),
-                    // The two first posts end at 300 s.
+                    // The two first posts end at 300 s, and until then no
+                    // repeat goes out.
                     (177.0, 300.0),
                     (177.0, 310.0),
                 ],
@@ -5248,11 +5300,13 @@ mod tests {
         }
     }
 
-    /// A repeat goes out while no other post has less than 30 s left. Else it
-    /// waits, and is left out if its own post ends first. 24 confirmations of 32
-    /// leave enough places for the Homes that a repeat reaches, 25 do not.
+    /// A repeat goes out while no other post has less than 60 s left. Else it
+    /// waits, and is left out if its own post ends first. With 24 confirmations
+    /// of 32 a repeat goes out, with 25 none does. The eight places can still
+    /// get full: by the Homes that the repeat reaches and by those that come
+    /// later (order 21).
     #[test]
-    fn a_repeat_waits_while_another_post_ends_and_leaves_places_for_confirmations() {
+    fn a_repeat_waits_while_another_post_ends_and_needs_eight_free_places() {
         type Sends = &'static [(u64, usize)];
         let orders: [(&[(u64, usize)], Sends); 6] = [
             (&[(0, 24)], &[(75, 0), (135, 0), (195, 0), (290, 0)]),
@@ -5264,8 +5318,8 @@ mod tests {
                     (75, 0),
                     (135, 0),
                     (195, 0),
-                    (270, 1),
                     (290, 0),
+                    (300, 1),
                     (330, 1),
                     (390, 1),
                     (485, 1),
@@ -5317,7 +5371,7 @@ mod tests {
     /// hidden at 74 s, and C gets the post directly at 90 s.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn a_repeat_leaves_a_place_for_the_confirmation_of_a_direct_delivery() {
+    async fn no_repeat_takes_the_last_place_from_a_direct_delivery() {
         let (seed, _) = generate_keypair();
         let a = bootstrap_fixture(&seed);
         let (b, c) = (peer_fixture(&a), peer_fixture(&a));
@@ -5355,7 +5409,7 @@ mod tests {
 
     /// Five posts of one second and a round at each of the ages. Those that nobody
     /// confirmed go out, as published, and no repeat beside them. If all are
-    /// confirmed, one repeat goes out in ten seconds, and none in their last 30.
+    /// confirmed, one repeat goes out in ten seconds, and none in their last 60.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn repeats_take_only_the_places_that_other_posts_leave() {
