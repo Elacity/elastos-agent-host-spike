@@ -143,6 +143,19 @@ impl PendingOutgoingProductProjection {
 }
 
 impl DurableOutgoingMessage {
+    /// A Shared post as the schedule of its repeats sees it.
+    #[cfg(test)]
+    pub(crate) fn post_for_test(name: &str, created_at: u64, confirmed: bool) -> Self {
+        Self {
+            envelope_bytes: Vec::new(),
+            envelope_sha256: name.to_string(),
+            created_at,
+            shared_chat: true,
+            accepted_endpoints: confirmed.then(String::new).into_iter().collect(),
+            presence_sender: None,
+        }
+    }
+
     pub(crate) fn shared_chat(&self) -> bool {
         self.shared_chat
     }
@@ -221,7 +234,6 @@ pub(crate) struct CollaborationTransportIncomingAcceptance {
     product_handoff_pending: bool,
     message_hash: String,
     message_expires_at: u64,
-    shared_chat: bool,
 }
 
 impl CollaborationTransportIncomingAcceptance {
@@ -232,10 +244,6 @@ impl CollaborationTransportIncomingAcceptance {
     /// The accepted post this receipt confirms.
     pub(crate) fn message_hash(&self) -> &str {
         &self.message_hash
-    }
-
-    pub(crate) fn shared_chat(&self) -> bool {
-        self.shared_chat
     }
 
     /// When the accepted post expires. A receipt for it is worth sending
@@ -3323,13 +3331,6 @@ fn transport_incoming_acceptance(
         message_expires_at: accepted.authorized.message().envelope().payload.expires_at,
         acceptance_receipt_bytes: accepted.acceptance_receipt_bytes,
         product_handoff_pending: accepted.product_handoff_pending,
-        shared_chat: accepted
-            .authorized
-            .message()
-            .envelope()
-            .payload
-            .payload_type
-            == COMMUNITY_RATE_LIMITED_PAYLOAD_TYPE,
     }
 }
 

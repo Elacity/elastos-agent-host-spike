@@ -16,11 +16,15 @@ use tokio::time::Instant;
 use crate::collaboration_carrier::{
     CollaborationCarrierSendOutcome, JoinedCollaborationNetwork, COLLABORATION_RECEIVE_BATCH_SIZE,
 };
-use crate::collaboration_core::{CollaborationCore, CollaborationTransportIngestion};
+use crate::collaboration_core::{
+    CollaborationCore, CollaborationTransportIngestion, DurableOutgoingMessage,
+};
 use crate::collaboration_presence::CollaborationPresenceProductPort;
-use crate::collaboration_product::CHAT_MESSAGE_TTL_SECS;
 use crate::collaboration_protocol::{
     authenticated_carrier_source_endpoint, MAX_COLLABORATION_TRANSPORT_FRAME_BYTES,
+};
+use crate::collaboration_rate_limit::{
+    COMMUNITY_RATE_WINDOW_SECS, COMMUNITY_RECEIVES_PER_SENDER_PER_WINDOW,
 };
 
 pub(crate) struct CollaborationTransportDriver {
@@ -68,12 +72,12 @@ const MAX_SHARED_DELIVERY_BYTES: usize = MAX_COLLABORATION_TRANSPORT_FRAME_BYTES
 pub(crate) const MAX_SHARED_CARRIER_REPLY_BYTES: usize = MAX_SHARED_DELIVERY_BYTES + 64;
 const HOME_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SHARED_GOSSIP_RETRY: Duration = Duration::from_secs(60);
-/// The age in seconds at which a Shared post goes out once more, just before
-/// it expires.
-const SHARED_LAST_SEND_AGE: u64 = CHAT_MESSAGE_TTL_SECS - 10;
-/// A Home confirms a post it gets again when its last confirmation is this
-/// old: about three times in the life of a post, not once for every copy.
-const RECEIPT_REPEAT: Duration = Duration::from_secs(120);
+/// The ages in seconds at which a Shared post that a Home confirmed goes out
+/// once more, for the Homes that were apart when the others confirmed it.
+const CONFIRMED_POST_AGES: [u64; 4] = [75, 135, 195, 290];
+/// A Home takes this many posts of one sender in `COMMUNITY_RATE_WINDOW_SECS`.
+/// The repeats of confirmed posts leave one of these places for a new post.
+const MAX_POSTS_WITH_REPEATS: usize = COMMUNITY_RECEIVES_PER_SENDER_PER_WINDOW - 1;
 
 #[derive(Clone)]
 struct SharedHomeDelivery {
@@ -89,16 +93,16 @@ struct SharedRetrySchedule {
     next: usize,
 }
 
-/// When each pending original first and last went out over gossip in this run.
+/// When each pending original last went out over gossip, and how often.
 #[derive(Default)]
 struct GossipSchedule {
-    sent: HashMap<String, GossipSends>,
-}
-
-#[derive(Clone, Copy)]
-struct GossipSends {
-    first: Instant,
-    last: Instant,
+    sent: HashMap<String, (Instant, u32)>,
+    /// For each Shared post that a Home confirmed, the age from which its
+    /// repeats are open. What passed before this Home started is not made up.
+    open_from: HashMap<String, u64>,
+    /// The Shared posts of the last `COMMUNITY_RATE_WINDOW_SECS`, also those
+    /// that expired since: a Home that took one still counts it.
+    recent: HashMap<String, Instant>,
 }
 
 /// The acceptance receipts this Home owes senders whose posts it holds
@@ -113,10 +117,6 @@ struct GossipSends {
 struct ReceiptQueue {
     held: VecDeque<HeldReceipt>,
     bytes: usize,
-    /// The posts whose receipt went out: when each expires, and when its
-    /// receipt last went out. A sender repeats a post for the Homes that miss
-    /// it; the others stay silent for `RECEIPT_REPEAT`.
-    confirmed: HashMap<String, (u64, Instant)>,
 }
 
 struct HeldReceipt {
@@ -161,7 +161,8 @@ impl ReceiptQueue {
 }
 
 /// Wait after `sends` gossip broadcasts of one original. Presence keeps the
-/// slow cadence; a Shared post backs off 5, 10, 20, 40, then 60 s.
+/// slow cadence; a Shared post backs off 5, 10, 20, 40, then 60 s until a
+/// Home receipt.
 fn gossip_resend_interval(shared: bool, sends: u32) -> Duration {
     if !shared {
         return SHARED_CUSTODY_RETRY;
@@ -171,25 +172,102 @@ fn gossip_resend_interval(shared: bool, sends: u32) -> Duration {
         .min(MAX_SHARED_GOSSIP_RETRY)
 }
 
-/// Whether an original goes out again now. A Shared post has fixed times after
-/// its first broadcast in this run (5, 15, 35, 75, 135 s and so on) and goes
-/// out once more at 290 s of its `age`. That last one moves no fixed time, so
-/// a Home that starts again late still repeats the post 5 s after the first.
-fn gossip_resend_due(shared: bool, sends: GossipSends, now: Instant, age: u64) -> bool {
-    let rest = now.duration_since(sends.last);
-    if rest < SHARED_CUSTODY_RETRY || !shared {
-        return rest >= gossip_resend_interval(shared, 1);
+impl GossipSchedule {
+    /// The originals that go out now: first those that no Home confirmed, each
+    /// at its own times, and then, in the places they leave free, the repeats
+    /// of confirmed posts. A repeat never goes out before a receipt: a Home
+    /// that confirmed it would end the times of a post that nobody else has.
+    fn select(
+        &mut self,
+        pending: Vec<DurableOutgoingMessage>,
+        attempted_at: Instant,
+        now: u64,
+    ) -> Vec<DurableOutgoingMessage> {
+        // A Shared post leaves these times at its first Home receipt; direct
+        // delivery keeps it pending for the other Homes.
+        let (live, confirmed): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|message| !message.shared_chat() || !message.remote_acceptance_recorded());
+        let window = Duration::from_secs(COMMUNITY_RATE_WINDOW_SECS);
+        self.recent
+            .retain(|_, last| attempted_at.duration_since(*last) < window);
+        let mut known = std::mem::take(&mut self.open_from);
+        for message in &confirmed {
+            let hash = message.envelope_sha256();
+            let open_from = known.remove(hash).unwrap_or_else(|| {
+                let rest = self.recent.get(hash).map_or(Duration::ZERO, |last| {
+                    SHARED_CUSTODY_RETRY.saturating_sub(attempted_at.duration_since(*last))
+                });
+                let age = now.saturating_sub(message.created_at());
+                age.saturating_add(rest.as_secs())
+            });
+            self.open_from.insert(hash.to_string(), open_from);
+        }
+        let hashes = live
+            .iter()
+            .map(|message| message.envelope_sha256())
+            .collect::<HashSet<_>>();
+        self.sent.retain(|hash, _| hashes.contains(hash.as_str()));
+        let mut shared = 0;
+        let mut selected = live
+            .into_iter()
+            .filter(|message| {
+                if message.shared_chat() && shared == MAX_CUSTODY_RETRIES_PER_CYCLE {
+                    return false;
+                }
+                let due = self
+                    .sent
+                    .get(message.envelope_sha256())
+                    .is_none_or(|(last, sends)| {
+                        attempted_at.duration_since(*last)
+                            >= gossip_resend_interval(message.shared_chat(), *sends)
+                    });
+                shared += usize::from(due && message.shared_chat());
+                due
+            })
+            .collect::<Vec<_>>();
+        let free = MAX_CUSTODY_RETRIES_PER_CYCLE
+            .min(MAX_POSTS_WITH_REPEATS.saturating_sub(self.recent.len()))
+            .saturating_sub(shared);
+        let repeats = confirmed.into_iter().filter(|message| {
+            let hash = message.envelope_sha256();
+            let age = now.saturating_sub(message.created_at());
+            CONFIRMED_POST_AGES
+                .iter()
+                .any(|due| (self.open_from[hash]..=age).contains(due))
+                && self
+                    .recent
+                    .get(hash)
+                    .is_none_or(|last| attempted_at.duration_since(*last) >= SHARED_CUSTODY_RETRY)
+        });
+        selected.extend(repeats.take(free));
+        selected
     }
-    let mut fixed = Duration::ZERO;
-    for count in 1.. {
-        fixed += gossip_resend_interval(shared, count);
-        if fixed > sends.last.duration_since(sends.first) {
-            break;
+
+    /// A repeat of a confirmed post moves none of the published times.
+    fn attempted(&mut self, message: &DurableOutgoingMessage, attempted_at: Instant) {
+        let hash = message.envelope_sha256();
+        if message.shared_chat() {
+            self.recent.insert(hash.to_string(), attempted_at);
+            if message.remote_acceptance_recorded() {
+                return;
+            }
+        }
+        let entry = self
+            .sent
+            .entry(hash.to_string())
+            .or_insert((attempted_at, 0));
+        *entry = (attempted_at, entry.1.saturating_add(1));
+    }
+
+    /// A neighbour took this broadcast. Only then is the repeat of a confirmed
+    /// post used up.
+    fn taken(&mut self, message: &DurableOutgoingMessage, now: u64) {
+        if let Some(open_from) = self.open_from.get_mut(message.envelope_sha256()) {
+            let age = now.saturating_sub(message.created_at());
+            *open_from = age.saturating_add(1).max(*open_from);
         }
     }
-    let last_age = age.saturating_sub(rest.as_secs());
-    now.duration_since(sends.first) >= fixed
-        || (last_age < SHARED_LAST_SEND_AGE && age >= SHARED_LAST_SEND_AGE)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -547,13 +625,12 @@ impl CollaborationTransportDriver {
                     held.message_hash.clone(),
                     held.receipt_frame.clone(),
                     held.original_frame.clone(),
-                    held.expires_at,
                 ));
             }
             due
         };
         let mut summary = CollaborationOutgoingRetrySummary::default();
-        for (message_hash, receipt_frame, original_frame, expires_at) in due {
+        for (message_hash, receipt_frame, original_frame) in due {
             self.core.community_membership().require_joined()?;
             summary.attempted += 1;
             match self
@@ -563,7 +640,7 @@ impl CollaborationTransportDriver {
             {
                 Ok(CollaborationCarrierSendOutcome::RemoteBroadcast { .. }) => {
                     summary.remote_broadcasts += 1;
-                    self.release_receipt(&message_hash, expires_at, now)?;
+                    self.release_receipt(&message_hash)?;
                 }
                 Ok(CollaborationCarrierSendOutcome::LocalOnlyBuffered) => {
                     summary.local_only_buffered += 1;
@@ -610,29 +687,21 @@ impl CollaborationTransportDriver {
         Ok(())
     }
 
-    /// Forgets a receipt a neighbour took, and notes when it went out. It goes
-    /// out again only for a later copy of the post (`RECEIPT_REPEAT`).
-    fn release_receipt(&self, message_hash: &str, expires_at: u64, now: u64) -> anyhow::Result<()> {
-        let mut queue = self
-            .receipts
+    /// Forgets a receipt a neighbour took, so it never goes out twice.
+    fn release_receipt(&self, message_hash: &str) -> anyhow::Result<()> {
+        self.receipts
             .lock()
-            .map_err(|_| anyhow::anyhow!("held receipt lock poisoned"))?;
-        queue.retain(|held| held.message_hash != message_hash);
-        queue.confirmed.retain(|_, (until, _)| now < *until);
-        queue
-            .confirmed
-            .insert(message_hash.to_string(), (expires_at, Instant::now()));
+            .map_err(|_| anyhow::anyhow!("held receipt lock poisoned"))?
+            .retain(|held| held.message_hash != message_hash);
         Ok(())
     }
 
-    /// Broadcasts each pending original at once, then resends it: Presence
-    /// every 5 s until a receipt settles it, a Shared post at its fixed times
-    /// (`gossip_resend_due`) until it expires. Gossip reaches Homes that
-    /// no presence or Discovery lists and no direct dial reaches. A bootstrap
-    /// node only forwards and sends nothing. A receipt says that one Home has
-    /// the post; another may come later, or miss it while the bootstrap node
-    /// restarts, so no receipt ends the repeats of a Shared post. When more
-    /// posts are due than one round takes, those without a receipt go first.
+    /// Broadcasts each pending original at once, then resends it until a
+    /// receipt settles it: Presence every 5 s, a Shared post with back-off
+    /// (`gossip_resend_interval`). Gossip reaches Homes that no presence or
+    /// Discovery lists and no direct dial reaches. A bootstrap node only
+    /// forwards and sends nothing. A receipt says that one Home has the post;
+    /// for the others it goes out again at `CONFIRMED_POST_AGES`.
     async fn retry_gossip_once(
         &self,
         now: u64,
@@ -650,32 +719,7 @@ impl CollaborationTransportDriver {
                 .gossip
                 .lock()
                 .map_err(|_| anyhow::anyhow!("gossip schedule lock poisoned"))?;
-            // The store keeps the order in which the posts were written, and
-            // this sort keeps it within each group.
-            let mut live = self.core.pending_outgoing(now)?;
-            live.sort_by_key(|message| message.remote_acceptance_recorded());
-            let hashes = live
-                .iter()
-                .map(|message| message.envelope_sha256())
-                .collect::<HashSet<_>>();
-            schedule
-                .sent
-                .retain(|hash, _| hashes.contains(hash.as_str()));
-            let mut shared = 0;
-            live.into_iter()
-                .filter(|message| {
-                    if message.shared_chat() && shared == MAX_CUSTODY_RETRIES_PER_CYCLE {
-                        return false;
-                    }
-                    let sent = schedule.sent.get(message.envelope_sha256());
-                    let age = now.saturating_sub(message.created_at());
-                    let due = sent.is_none_or(|sends| {
-                        gossip_resend_due(message.shared_chat(), *sends, attempted_at, age)
-                    });
-                    shared += usize::from(due && message.shared_chat());
-                    due
-                })
-                .collect::<Vec<_>>()
+            schedule.select(self.core.pending_outgoing(now)?, attempted_at, now)
         };
         let mut summary = CollaborationOutgoingRetrySummary::default();
         for outgoing in selected {
@@ -701,14 +745,7 @@ impl CollaborationTransportDriver {
                     .gossip
                     .lock()
                     .map_err(|_| anyhow::anyhow!("gossip schedule lock poisoned"))?;
-                schedule
-                    .sent
-                    .entry(outgoing.envelope_sha256().to_string())
-                    .and_modify(|sends| sends.last = attempted_at)
-                    .or_insert(GossipSends {
-                        first: attempted_at,
-                        last: attempted_at,
-                    });
+                schedule.attempted(&outgoing, attempted_at);
             }
             let frame = self
                 .core
@@ -726,6 +763,10 @@ impl CollaborationTransportDriver {
             match self.network.send_gossip(&self.core, &frame, None).await {
                 Ok(CollaborationCarrierSendOutcome::RemoteBroadcast { .. }) => {
                     summary.remote_broadcasts += 1;
+                    self.gossip
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("gossip schedule lock poisoned"))?
+                        .taken(&outgoing, now);
                 }
                 Ok(CollaborationCarrierSendOutcome::LocalOnlyBuffered) => {
                     summary.local_only_buffered += 1;
@@ -867,17 +908,6 @@ impl CollaborationTransportDriver {
             }
             Ok(CollaborationTransportIngestion::Incoming(accepted)) => {
                 summary.incoming_acceptances += 1;
-                let confirmed = accepted.shared_chat()
-                    && match self.receipts.lock() {
-                        Ok(queue) => queue
-                            .confirmed
-                            .get(accepted.message_hash())
-                            .is_some_and(|(_, sent)| sent.elapsed() < RECEIPT_REPEAT),
-                        Err(_) => return false,
-                    };
-                if confirmed {
-                    return true;
-                }
                 let Ok(receipt_frame) = self
                     .core
                     .prepare_transport_frame(accepted.acceptance_receipt_bytes())
@@ -891,11 +921,7 @@ impl CollaborationTransportDriver {
                 {
                     Ok(CollaborationCarrierSendOutcome::RemoteBroadcast { .. }) => {
                         summary.acceptance_receipt_broadcasts += 1;
-                        let until = accepted.message_expires_at();
-                        if self
-                            .release_receipt(accepted.message_hash(), until, now)
-                            .is_err()
-                        {
+                        if self.release_receipt(accepted.message_hash()).is_err() {
                             return false;
                         }
                     }
@@ -2667,7 +2693,7 @@ mod tests {
                 bd.process_incoming_once(NOW + 5).await.unwrap(),
                 CollaborationIncomingOnceOutcome::Acknowledged(CollaborationIncomingOnceSummary {
                     incoming_acceptances: 2,
-                    acceptance_receipt_broadcasts: 1,
+                    acceptance_receipt_broadcasts: 2,
                     ..CollaborationIncomingOnceSummary::default()
                 })
             );
@@ -2676,25 +2702,25 @@ mod tests {
             assert_eq!(
                 ad.process_incoming_once(NOW + 6).await.unwrap(),
                 CollaborationIncomingOnceOutcome::Acknowledged(CollaborationIncomingOnceSummary {
-                    remote_acceptances: 1,
+                    remote_acceptances: 2,
                     ..CollaborationIncomingOnceSummary::default()
                 })
             );
             let accepted = &ac.pending_outgoing(NOW + 6).unwrap()[0];
             assert!(accepted.accepted_by(&bc.local_device_did()));
             assert_eq!(ac.summary().unwrap().remotely_accepted_outgoing, 1);
-            tokio::time::advance(SHARED_CUSTODY_RETRY * 2).await;
-            ad.retry_outgoing_once(NOW + 15).await.unwrap();
+            tokio::time::advance(SHARED_CUSTODY_RETRY).await;
+            ad.retry_outgoing_once(NOW + 11).await.unwrap();
             assert_eq!(
                 relay.inbox(&b_carrier).len(),
-                3,
-                "a Home receipt does not end gossip: another Home may miss the post"
+                2,
+                "the Home receipt ends gossip"
             );
 
-            // The seed forwarded three posts and one receipt and admitted none.
+            // The seed forwarded both posts and receipts and admitted none.
             assert_eq!(relay.inbox(&seed_carrier).len(), 4);
             assert!(matches!(
-                sd.process_incoming_once(NOW + 15).await.unwrap(),
+                sd.process_incoming_once(NOW + 11).await.unwrap(),
                 CollaborationIncomingOnceOutcome::Acknowledged(summary)
                     if summary.deterministic_rejections == 4 && summary.incoming_acceptances == 0
             ));
@@ -2746,13 +2772,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(shared, [5, 10, 20, 40, 60, 60, 60]);
         assert!((1..=7).all(|sends| gossip_resend_interval(false, sends) == SHARED_CUSTODY_RETRY));
-        // In the last seconds of its life too.
-        let first = Instant::now();
-        let due = |rest| {
-            let sends = GossipSends { first, last: first };
-            gossip_resend_due(false, sends, first + Duration::from_secs(rest), 290)
-        };
-        assert!(!due(4) && due(5));
     }
 
     #[cfg(unix)]
@@ -3447,51 +3466,31 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// A sender repeats its own post for the Homes that miss it. A Home that
-    /// confirmed it stays silent for two minutes and then confirms the next
-    /// copy again. A Home that starts again does not know whether it did, so
-    /// it confirms once more.
-    #[tokio::test(start_paused = true)]
-    async fn a_resent_post_is_receipted_once_in_two_minutes_in_each_run_of_a_home() {
+    /// A sender re-sends its own post on its back-off until a Home receipts
+    /// it. That copy arrives at a new Carrier position, so it is receipted
+    /// again.
+    #[tokio::test]
+    async fn a_resent_post_is_receipted_again_at_its_new_carrier_position() {
         let fixture = Fixture::new();
         let core = fixture.core();
+        let carrier = FakeCarrier::new();
+        let driver = fixture.driver(core.clone(), carrier.clone()).await;
         let (key, message) = remote_message(&fixture, generate_keypair().0, "resent post");
         let frame = sign_collaboration_transport_frame(&key, &message).unwrap();
         let hash = collaboration_message_envelope_sha256(&message);
         let sent = serde_json::json!({"status":"ok","data":{"remote_peer_count":1}});
-        for _run in 0..2 {
-            let carrier = FakeCarrier::new();
-            let driver = fixture.driver(core.clone(), carrier.clone()).await;
-            let start = Instant::now();
-            let mut confirmed_at = Vec::new();
-            for (cursor, second) in (0..).zip([0, 1, 2, 119, 120, 239, 240]) {
-                tokio::time::sleep_until(start + Duration::from_secs(second)).await;
-                let before = receipted_hashes(&carrier).len();
-                carrier.push([peek(cursor, cursor + 1, vec![gossip(&frame)])]);
-                carrier.push((second % 120 == 0).then(|| sent.clone()));
-                carrier.push([ack(cursor, cursor + 1)]);
-                assert!(matches!(
-                    driver.process_incoming_once(NOW + second).await.unwrap(),
-                    CollaborationIncomingOnceOutcome::Acknowledged(summary)
-                        if summary.incoming_acceptances == 1
-                ));
-                if receipted_hashes(&carrier).len() > before {
-                    confirmed_at.push(second);
-                }
-            }
-            assert_eq!(confirmed_at, [0, 120, 240]);
-            assert_eq!(receipted_hashes(&carrier), [hash.as_str(); 3]);
-        }
-        // A receipt does end the repeats of a presence, so each copy gets one.
-        let carrier = FakeCarrier::new();
-        let driver = fixture.driver(core.clone(), carrier.clone()).await;
-        let presence = presence_frame(&fixture, &generate_keypair().0, NOW);
         for cursor in 0..2 {
-            let batch = peek(cursor, cursor + 1, vec![gossip(&presence)]);
-            carrier.push([batch, sent.clone(), ack(cursor, cursor + 1)]);
-            driver.process_incoming_once(NOW + cursor).await.unwrap();
+            carrier.push([
+                peek(cursor, cursor + 1, vec![gossip(&frame)]),
+                sent.clone(),
+                ack(cursor, cursor + 1),
+            ]);
+            assert!(matches!(
+                driver.process_incoming_once(NOW + cursor).await.unwrap(),
+                CollaborationIncomingOnceOutcome::Acknowledged(_)
+            ));
         }
-        assert_eq!(receipted_hashes(&carrier).len(), 2);
+        assert_eq!(receipted_hashes(&carrier), [hash.clone(), hash]);
     }
 
     #[cfg(unix)]
@@ -3520,25 +3519,22 @@ mod tests {
         let mut acknowledged = Vec::new();
         for (second, frame) in [(0, &first), (1, &next), (2, &first)] {
             carrier.drain_replies();
-            carrier.push([peek(0, 1, vec![gossip(frame)])]);
-            carrier.push((second < 2).then(|| sent.clone()));
-            carrier.push([ack(0, 1)]);
+            carrier.push([peek(0, 1, vec![gossip(frame)]), sent.clone(), ack(0, 1)]);
             acknowledged.push(matches!(
                 driver.process_incoming_once(NOW + second).await,
-                Ok(CollaborationIncomingOnceOutcome::Acknowledged(summary))
-                    if summary.incoming_acceptances == 1
+                Ok(CollaborationIncomingOnceOutcome::Acknowledged(_))
             ));
         }
 
         assert_eq!(
             receipted_hashes(&carrier),
-            [first_hash, next_hash],
-            "each post at the reused position earns its own receipt, and one only"
+            [first_hash.clone(), next_hash, first_hash],
+            "each frame at the reused position earns its own receipt"
         );
         assert_eq!(
             acknowledged,
             [true, true, true],
-            "every cycle ingests its frame and completes its range"
+            "every cycle completes its range"
         );
         assert_eq!(
             request_ops(&carrier),
@@ -3551,6 +3547,7 @@ mod tests {
                 "gossip_send",
                 "gossip_ack",
                 "gossip_peek",
+                "gossip_send",
                 "gossip_ack",
             ]
         );
@@ -3595,8 +3592,8 @@ mod tests {
 
     #[cfg(unix)]
     /// A receipt that reached no neighbour stays this Home's to send. A
-    /// gossip-only post leaves its sender at 0, 5, 15, 35, 75, 135, 195, 255
-    /// and 290 s of its 300 s lifetime, so a receipt dropped late leaves a
+    /// gossip-only post leaves its sender at 0, 5, 15, 35, 75, 135, 195 and
+    /// 255 s of its 300 s lifetime, so a receipt dropped at 255 s leaves a
     /// post that this Home holds durably showing "Sending" until it expires.
     #[tokio::test(start_paused = true)]
     async fn a_receipt_that_reached_nobody_is_sent_again_until_the_post_expires() {
@@ -3610,7 +3607,7 @@ mod tests {
         let local_only = serde_json::json!({
             "status":"ok","broadcast":"local_only","data":{"remote_peer_count":0}
         });
-        // A late gossip attempt of the sender; the post expires 45 s later.
+        // The sender's last gossip attempt; the post expires 45 s later.
         let received_at = NOW + 255;
         carrier.push([
             peek(0, 1, vec![gossip(&frame)]),
@@ -3651,9 +3648,9 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// A receipt a neighbour took is not sent again by itself. The limit this
-    /// change keeps is that a stuck batch costs one receipt per frame, not one
-    /// per 500 ms cycle.
+    /// A receipt a neighbour took is never sent again. The limit this change
+    /// keeps is that a stuck batch costs one receipt per frame, not one per
+    /// 500 ms cycle.
     #[tokio::test(start_paused = true)]
     async fn a_receipt_that_reached_a_neighbour_is_not_sent_again() {
         let fixture = Fixture::new();
@@ -3897,26 +3894,278 @@ mod tests {
             .any(|message| message.envelope_bytes() == outgoing.envelope_bytes()));
     }
 
-    /// Every order in which somebody missed a post, by the second each other Home
-    /// comes: a confirmation before the next Home is there, a late return, and
-    /// hidden Homes that come one after the other. And what one post costs.
+    /// One order of events, in milliseconds after the first post.
+    struct Order {
+        written: Vec<u64>,
+        /// When the worker of the writer's Home runs; `true` is a new start.
+        rounds: Vec<(u64, bool)>,
+        /// While the writer's Home is off, a confirmation finds nobody.
+        off: Vec<(u64, u64)>,
+        /// The writer's Home has no neighbour.
+        alone: Vec<(u64, u64)>,
+        homes: Vec<OtherHome>,
+    }
+
+    struct OtherHome {
+        there: Vec<(u64, u64)>,
+        /// Its confirmations are lost behind its neighbour.
+        lost: Vec<(u64, u64)>,
+        delay: u64,
+    }
+
+    /// Numbers that are the same in every run of a test.
+    struct Chance(u64);
+
+    impl Chance {
+        fn below(&mut self, end: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut x = self.0;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (x ^ (x >> 31)) % end
+        }
+
+        /// Up to `most` spans; every second one begins in the last 40 s of the
+        /// first post, where one lost send is the last one.
+        fn spans(&mut self, most: u64, longest: u64) -> Vec<(u64, u64)> {
+            let mut spans = Vec::new();
+            for _ in 0..self.below(most + 1) {
+                let from = match self.below(2) {
+                    0 => self.below(300_000),
+                    _ => 260_000 + self.below(40_000),
+                };
+                spans.push((from, from + 500 + self.below(longest)));
+            }
+            spans
+        }
+
+        fn order(&mut self) -> Order {
+            let apart = [1, 10_000, 100_000][self.below(3) as usize];
+            let mut written = vec![0];
+            for _ in 0..self.below(7) {
+                written.push(self.below(apart));
+            }
+            written.sort_unstable();
+            let (off, pauses) = (self.spans(3, 40_000), self.spans(2, 12_000));
+            let mut rounds = vec![(0, true)];
+            let (mut at, mut start) = (0, false);
+            while at < written[written.len() - 1] + 300_000 {
+                at += 500 + self.below(40);
+                let is_off = within_any(&off, at);
+                start |= is_off;
+                if !is_off && !within_any(&pauses, at) {
+                    rounds.push((at, std::mem::take(&mut start)));
+                }
+            }
+            let homes = (0..=self.below(4))
+                .map(|_| {
+                    let mut there = self.spans(3, 90_000);
+                    if self.below(3) == 0 {
+                        there.push((0, self.below(400_000)));
+                    }
+                    OtherHome {
+                        there,
+                        lost: self.spans(2, 60_000),
+                        delay: self.below(1_500),
+                    }
+                })
+                .collect();
+            Order {
+                written,
+                rounds,
+                off,
+                alone: self.spans(2, 20_000),
+                homes,
+            }
+        }
+    }
+
+    fn within_any(spans: &[(u64, u64)], at: u64) -> bool {
+        spans.iter().any(|(from, to)| (*from..*to).contains(&at))
+    }
+
+    /// The choice of a round as the published state a85358b7c8 makes it.
+    fn published_choice(
+        sent: &mut HashMap<String, (Instant, u32)>,
+        pending: Vec<DurableOutgoingMessage>,
+        attempted_at: Instant,
+    ) -> Vec<DurableOutgoingMessage> {
+        let live = pending
+            .into_iter()
+            .filter(|message| !message.shared_chat() || !message.remote_acceptance_recorded())
+            .collect::<Vec<_>>();
+        let mut shared = 0;
+        let selected = live
+            .into_iter()
+            .filter(|message| {
+                if message.shared_chat() && shared == 4 {
+                    return false;
+                }
+                let due = sent
+                    .get(message.envelope_sha256())
+                    .is_none_or(|(last, sends)| {
+                        let wait = [5, 10, 20, 40, 60][(*sends as usize - 1).min(4)];
+                        attempted_at.duration_since(*last) >= Duration::from_secs(wait)
+                    });
+                shared += usize::from(due && message.shared_chat());
+                due
+            })
+            .collect::<Vec<_>>();
+        for message in &selected {
+            let entry = sent
+                .entry(message.envelope_sha256().to_string())
+                .or_insert((attempted_at, 0));
+            *entry = (attempted_at, entry.1 + 1);
+        }
+        selected
+    }
+
+    /// What one rule makes of an order. The keys of the two maps are the other
+    /// Home and the post, the values the first moment.
+    #[derive(Default)]
+    struct Outcome {
+        /// The sends of posts that nobody had confirmed.
+        first: Vec<(u64, usize)>,
+        repeats: Vec<(u64, usize)>,
+        arrived: std::collections::BTreeMap<(usize, usize), u64>,
+        confirmed: std::collections::BTreeMap<(usize, usize), u64>,
+    }
+
+    fn play(order: &Order, published: bool, epoch: Instant) -> Outcome {
+        let mut outcome = Outcome::default();
+        let mut sent = HashMap::new();
+        let mut schedule = GossipSchedule::default();
+        for (at, new_start) in &order.rounds {
+            if *new_start {
+                sent.clear();
+                schedule = GossipSchedule::default();
+            }
+            let now = NOW + at / 1_000;
+            let attempted_at = epoch + Duration::from_millis(*at);
+            let mut pending = Vec::new();
+            for (post, written) in order.written.iter().enumerate() {
+                let created_at = NOW + written / 1_000;
+                if written <= at && now < created_at + TTL {
+                    let known = (0..order.homes.len())
+                        .filter_map(|home| outcome.confirmed.get(&(home, post)))
+                        .any(|known| known <= at);
+                    let name = post.to_string();
+                    pending.push(DurableOutgoingMessage::post_for_test(
+                        &name, created_at, known,
+                    ));
+                }
+            }
+            let selected = if published {
+                published_choice(&mut sent, pending, attempted_at)
+            } else {
+                schedule.select(pending, attempted_at, now)
+            };
+            assert!(selected.len() <= 4, "a round takes four posts");
+            for message in selected {
+                let post = message.envelope_sha256().parse::<usize>().unwrap();
+                if message.remote_acceptance_recorded() {
+                    outcome.repeats.push((*at, post));
+                } else {
+                    outcome.first.push((*at, post));
+                }
+                schedule.attempted(&message, attempted_at);
+                if within_any(&order.alone, *at) {
+                    continue;
+                }
+                schedule.taken(&message, now);
+                for (index, home) in order.homes.iter().enumerate() {
+                    if !within_any(&home.there, *at) {
+                        continue;
+                    }
+                    outcome.arrived.entry((index, post)).or_insert(*at);
+                    let back = at + home.delay;
+                    if !within_any(&home.lost, back) && !within_any(&order.off, back) {
+                        let known = outcome.confirmed.entry((index, post)).or_insert(back);
+                        *known = back.min(*known);
+                    }
+                }
+            }
+        }
+        outcome
+    }
+
+    /// The repeats of confirmed posts come besides the published rule. So
+    /// whatever happens, a post and a confirmation that arrive by the published
+    /// rule arrive now too, and not a moment later.
+    #[test]
+    fn the_repeats_take_nothing_from_the_published_rule_in_any_order() {
+        let epoch = Instant::now();
+        let mut chance = Chance(20_261_227);
+        let (mut the_same, mut more) = (0, 0);
+        for number in 0..4_000 {
+            let order = chance.order();
+            let old = play(&order, true, epoch);
+            let new = play(&order, false, epoch);
+            for (what, old, new) in [
+                ("post", &old.arrived, &new.arrived),
+                ("confirmation", &old.confirmed, &new.confirmed),
+            ] {
+                for (key, before) in old {
+                    let after = new.get(key);
+                    assert!(
+                        after.is_some_and(|after| after <= before),
+                        "order {number}: {what} {key:?} came at {before} ms, now {after:?}"
+                    );
+                }
+                the_same += old.len();
+                more += new.len() - old.len();
+            }
+            assert!(old.repeats.is_empty());
+            assert_eq!(new.first, old.first, "order {number}");
+            let sends = new.first.iter().chain(&new.repeats);
+            for (at, post) in &new.repeats {
+                let age = at / 1_000 - order.written[*post] / 1_000;
+                assert!((75..TTL).contains(&age), "order {number}: age {age}");
+                // A new start does not know what went out before it.
+                let mut starts = order
+                    .rounds
+                    .iter()
+                    .filter(|(round, new)| *new && round <= at);
+                let started = starts.next_back().unwrap().0;
+                let sends = sends.clone().filter(|(sent, _)| *sent >= started);
+                let before = sends.clone().filter(|(sent, _)| sent < at);
+                assert!(
+                    !before
+                        .clone()
+                        .any(|(sent, other)| other == post && sent + 5_000 > *at),
+                    "order {number}: post {post} twice in 5 s at {at} ms"
+                );
+                let in_window = sends
+                    .clone()
+                    .filter(|(sent, _)| sent <= at && sent + 10_000 > *at)
+                    .map(|(_, post)| post)
+                    .collect::<HashSet<_>>();
+                assert!(in_window.len() <= 4, "order {number}: {in_window:?}");
+            }
+        }
+        assert!(the_same > 10_000 && more > 1_000, "{the_same}, {more}");
+    }
+
+    /// One post, by the second each other Home comes and stays: when it goes
+    /// out, that each Home shows it once, and how many confirmations come.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn a_post_goes_out_until_it_runs_out_and_each_home_confirms_it_every_two_minutes() {
-        // With the number of confirmations: a Home that is there from the start
-        // confirms the copies of 0, 135 and 255 s.
-        let orders: [(&[u64], usize); 9] = [
-            (&[0, 1], 6),
-            (&[0, 40, 115], 7),
-            (&[250], 1),
-            (&[0, 250], 4),
-            (&[210, 250], 2),
-            (&[0, 210, 289], 5),
-            (&[0; 1], 3),
-            (&[0; 4], 12),
-            (&[0; 19], 57),
+    async fn a_confirmed_post_goes_out_again_at_four_ages_for_the_homes_that_missed_it() {
+        let ordinary: &[u64] = &[0, 75, 135, 195, 290];
+        let late: &[u64] = &[0, 5, 15, 35, 75, 135, 195, 255, 290];
+        let orders: [(&[u64], &[u64], usize); 10] = [
+            (&[0, 1], ordinary, 9),
+            (&[0, 40, 115], ordinary, 12),
+            (&[0, 250], ordinary, 6),
+            (&[0, 210, 289], ordinary, 7),
+            (&[70], &[0, 5, 15, 35, 75, 135, 195, 290], 4),
+            (&[250], late, 2),
+            (&[210, 250], late, 4),
+            (&[0; 1], ordinary, 5),
+            (&[0; 4], ordinary, 20),
+            (&[0; 19], ordinary, 95),
         ];
-        for (comes, expected) in orders {
+        for (comes, expected, confirmations) in orders {
             let (seed, _) = generate_keypair();
             let a = bootstrap_fixture(&seed);
             let ac = a.core();
@@ -3950,32 +4199,45 @@ mod tests {
                 ad.process_incoming_once(now).await.unwrap();
                 tokio::time::advance(Duration::from_secs(1)).await;
             }
-            assert_eq!(sent_at, [0, 5, 15, 35, 75, 135, 195, 255, 290], "{comes:?}");
+            assert_eq!(sent_at, expected, "{comes:?}");
             let known = &ac.pending_outgoing(NOW + TTL - 1).unwrap()[0];
             for (_, core, _, shown) in &others {
                 assert_eq!(*shown, 1, "each Home shows it once: {comes:?}");
                 assert!(known.accepted_by(&core.local_device_did()));
             }
-            let confirmations = relay.inbox(&a_carrier).len();
-            assert_eq!(confirmations, expected, "{comes:?}");
+            assert_eq!(relay.inbox(&a_carrier).len(), confirmations, "{comes:?}");
         }
     }
 
-    /// The Home of the writer starts again late in the life of its post, and a
-    /// hidden Home comes 3 s after that. Every fixed time of the new start is
-    /// kept, and the one of second 290 comes besides.
+    /// The writer's Home starts again, and a hidden Home comes `joins`. A post
+    /// that nobody confirmed goes out at the published times, also when the
+    /// worker stands still in between; one that somebody confirmed goes out at
+    /// the ages that are still to come.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn a_late_start_of_the_writers_home_repeats_the_post_after_five_seconds() {
-        let runs: [(u64, &[u64]); 6] = [
-            (291, &[291, 296]),
-            (288, &[288, 293]),
-            (283, &[283, 288, 293, 298]),
-            (261, &[261, 266, 276, 290, 296]),
-            (257, &[257, 262, 272, 290, 295]),
-            (100, &[100, 105, 115, 135, 175, 235, 290, 295]),
+    async fn a_new_start_keeps_the_published_times_and_makes_up_no_age() {
+        type Run = (bool, u64, std::ops::Range<u64>, u64, &'static [u64], bool);
+        let runs: [Run; 11] = [
+            (false, 291, 0..0, 294, &[291, 296], true),
+            (false, 288, 0..0, 291, &[288, 293], true),
+            (false, 288, 0..0, 294, &[288, 293], false),
+            (false, 278, 283..288, 294, &[278, 288, 298], true),
+            (false, 261, 0..0, 294, &[261, 266, 276, 296], true),
+            (false, 257, 0..0, 260, &[257, 262, 272, 292], true),
+            (
+                false,
+                100,
+                0..0,
+                294,
+                &[100, 105, 115, 135, 175, 235, 295],
+                true,
+            ),
+            (true, 100, 0..0, 194, &[135, 195, 290], true),
+            (true, 200, 0..0, 203, &[290], true),
+            (true, 100, 130..200, 200, &[200, 290], true),
+            (true, 291, 0..0, 292, &[], false),
         ];
-        for (start, expected) in runs {
+        for (confirmed, start, pause, joins, expected, arrives) in runs {
             let (seed, _) = generate_keypair();
             let a = bootstrap_fixture(&seed);
             let ac = a.core();
@@ -3986,39 +4248,48 @@ mod tests {
             let before = a.driver(ac.clone(), relay.join()).await;
             before.retry_outgoing_once(NOW).await.unwrap();
             drop(before);
+            if confirmed {
+                let receipt = remote_receipt(&a, &post, generate_keypair().0);
+                ac.record_remote_acceptance(&receipt, NOW + 1).unwrap();
+            }
             let again = a.driver(ac.clone(), relay.join()).await;
             let c = peer_fixture(&a);
             let cc = c.core();
             let mut cd = None;
             let mut sent_at = Vec::new();
             for second in start..TTL {
-                if second == start + 3 {
+                if second == joins {
                     cd = Some(c.driver(cc.clone(), relay.join()).await);
                 }
-                let sent = again.retry_outgoing_once(NOW + second).await.unwrap();
-                sent_at.extend((sent.remote_broadcasts > 0).then_some(second));
+                if !pause.contains(&second) {
+                    let sent = again.retry_outgoing_once(NOW + second).await.unwrap();
+                    sent_at.extend((sent.remote_broadcasts > 0).then_some(second));
+                }
                 if let Some(cd) = &cd {
                     cd.process_incoming_once(NOW + second).await.unwrap();
                 }
                 tokio::time::advance(Duration::from_secs(1)).await;
             }
             assert_eq!(sent_at, expected, "a new start at {start}");
-            assert_eq!(cc.pending_product_handoffs().unwrap().len(), 1, "{start}");
+            let shown = cc.pending_product_handoffs().unwrap().len();
+            assert_eq!(shown, usize::from(arrives), "a new start at {start}");
         }
     }
 
-    /// Five posts of one second, and the Home of the writer has one round
-    /// before they are over. The posts that nobody confirmed go first, then the
-    /// others, the oldest first in each group, and four at most.
+    /// Five posts of one second and one round at `age`. Those that nobody
+    /// confirmed go first, as published; the repeats take what is left.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn posts_that_nobody_confirmed_go_out_first() {
-        let rounds: [(&[usize], [usize; 4]); 3] = [
-            (&[0, 1, 2, 3], [4, 0, 1, 2]),
-            (&[1, 3], [0, 2, 4, 1]),
-            (&[], [0, 1, 2, 3]),
+    async fn repeats_take_only_the_places_that_other_posts_leave() {
+        let rounds: [(u64, &[usize], &[usize]); 6] = [
+            (299, &[0, 1, 2, 3], &[4]),
+            (299, &[1, 3], &[0, 2, 4]),
+            (290, &[], &[0, 1, 2, 3]),
+            (290, &[0], &[1, 2, 3, 4]),
+            (290, &[0, 1, 2, 3], &[4, 0, 1, 2]),
+            (290, &[0, 1, 2, 3, 4], &[0, 1, 2, 3]),
         ];
-        for (confirmed, expected) in rounds {
+        for (age, confirmed, expected) in rounds {
             let (seed, _) = generate_keypair();
             let a = bootstrap_fixture(&seed);
             let ac = a.core();
@@ -4034,12 +4305,10 @@ mod tests {
                 }
                 posts.push(post.envelope_sha256().to_string());
             }
-            // The one round of the new start, 299.75 s after the posts.
-            tokio::time::advance(Duration::from_millis(299_750)).await;
             let relay = BootstrapRelay::new(&a.profile);
             let c = relay.join();
             let again = a.driver(ac.clone(), relay.join()).await;
-            again.retry_outgoing_once(NOW + 299).await.unwrap();
+            again.retry_outgoing_once(NOW + age).await.unwrap();
             let arrived = relay.inbox(&c);
             let arrived = arrived.iter().map(|frame| {
                 let frame = crate::collaboration_protocol::verify_collaboration_transport_frame(
@@ -4053,44 +4322,84 @@ mod tests {
         }
     }
 
-    /// A neighbour took the confirmation of B, and it was lost behind it. B
-    /// confirms a later copy again, so the writer learns that B has the post.
+    /// A repeat that no neighbour took is not used up: it goes out when the
+    /// writer's Home has a neighbour again.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn a_confirmation_that_was_lost_on_the_way_comes_again() {
+    async fn a_repeat_that_reached_nobody_goes_out_when_somebody_is_there() {
         let (seed, _) = generate_keypair();
         let a = bootstrap_fixture(&seed);
-        let b = peer_fixture(&a);
-        let (ac, bc) = (a.core(), b.core());
-        let relay = BootstrapRelay::new(&a.profile);
-        let (a_carrier, b_carrier) = (relay.join(), relay.join());
-        let ad = a.driver(ac.clone(), a_carrier.clone()).await;
-        let bd = b.driver(bc.clone(), b_carrier.clone()).await;
-        let post = prepare_outgoing(&ac, "lost", serde_json::json!({"body":"hi"}));
+        let ac = a.core();
+        let post = prepare_outgoing(&ac, "alone", serde_json::json!({"body":"hi"}));
         ac.acknowledge_outgoing_product_projection(post.envelope_sha256())
             .unwrap();
-        let mut confirmed_at = Vec::new();
-        let mut known_at = None;
-        for second in 0..TTL {
-            let now = NOW + second;
-            ad.retry_outgoing_once(now).await.unwrap();
-            let before = relay.inbox(&a_carrier).len();
-            bd.process_incoming_once(now).await.unwrap();
-            if relay.inbox(&a_carrier).len() > before {
-                confirmed_at.push(second);
+        let receipt = remote_receipt(&a, &post, generate_keypair().0);
+        ac.record_remote_acceptance(&receipt, NOW + 1).unwrap();
+        let pending = |second| ac.pending_outgoing(NOW + second).unwrap();
+        let mut schedule = GossipSchedule::default();
+        let (epoch, mut tried) = (Instant::now(), Vec::new());
+        for second in 60..TTL {
+            let at = epoch + Duration::from_secs(second);
+            for message in schedule.select(pending(second), at, NOW + second) {
+                schedule.attempted(&message, at);
+                if second >= 85 {
+                    schedule.taken(&message, NOW + second);
+                }
+                tried.push(second);
             }
-            if second == 0 {
-                relay.homes.lock().unwrap()[a_carrier.home].0.clear();
-            }
-            ad.process_incoming_once(now).await.unwrap();
-            if ac.pending_outgoing(now).unwrap()[0].accepted_by(&bc.local_device_did()) {
-                known_at.get_or_insert(second);
-            }
-            tokio::time::advance(Duration::from_secs(1)).await;
         }
-        assert_eq!(confirmed_at, [0, 135, 255]);
-        assert_eq!(known_at, Some(135));
-        assert_eq!(bc.pending_product_handoffs().unwrap().len(), 1);
+        assert_eq!(tried, [75, 80, 85, 135, 195, 290]);
+    }
+
+    /// A neighbour took the confirmation of B, and it was lost behind it. B
+    /// confirms every copy, so the writer learns with the next one that B has
+    /// the post.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmation_that_was_lost_on_the_way_comes_with_the_next_copy() {
+        for (comes, lost_until, expected, known) in [
+            (0, 1, &[0, 5, 75, 135, 195, 290][..], 5),
+            (190, 200, &[195, 255, 290][..], 255),
+        ] {
+            let (seed, _) = generate_keypair();
+            let a = bootstrap_fixture(&seed);
+            let b = peer_fixture(&a);
+            let (ac, bc) = (a.core(), b.core());
+            let relay = BootstrapRelay::new(&a.profile);
+            let a_carrier = relay.join();
+            let ad = a.driver(ac.clone(), a_carrier.clone()).await;
+            let mut bd = None;
+            let post = prepare_outgoing(&ac, "lost", serde_json::json!({"body":"hi"}));
+            ac.acknowledge_outgoing_product_projection(post.envelope_sha256())
+                .unwrap();
+            let mut confirmed_at = Vec::new();
+            let mut known_at = None;
+            for second in 0..TTL {
+                let now = NOW + second;
+                if second == comes {
+                    bd = Some(b.driver(bc.clone(), relay.join()).await);
+                }
+                ad.retry_outgoing_once(now).await.unwrap();
+                let before = relay.inbox(&a_carrier).len();
+                if let Some(bd) = &bd {
+                    bd.process_incoming_once(now).await.unwrap();
+                }
+                if relay.inbox(&a_carrier).len() > before {
+                    confirmed_at.push(second);
+                }
+                if second < lost_until {
+                    relay.homes.lock().unwrap()[a_carrier.home].0.clear();
+                }
+                ad.process_incoming_once(now).await.unwrap();
+                if ac.pending_outgoing(now).unwrap()[0].accepted_by(&bc.local_device_did()) {
+                    known_at.get_or_insert(second);
+                }
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            assert_eq!(confirmed_at, expected);
+            assert_eq!(known_at, Some(known));
+            assert_eq!(bc.pending_product_handoffs().unwrap().len(), 1);
+        }
     }
 
     /// The meeting point of Community. It runs like a process of its own, so
@@ -4175,10 +4484,12 @@ mod tests {
                 let (core, driver) = (core.clone(), driver.clone());
                 async move {
                     let mut stopped = stopping.clone();
+                    let started = Instant::now();
                     let posts = async {
                         loop {
-                            let _ = driver.retry_outgoing_once(NOW).await;
-                            let _ = driver.process_incoming_once(NOW).await;
+                            let now = NOW + started.elapsed().as_secs();
+                            let _ = driver.retry_outgoing_once(now).await;
+                            let _ = driver.process_incoming_once(now).await;
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     };

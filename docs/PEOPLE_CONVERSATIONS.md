@@ -596,6 +596,15 @@ offline, and neither invents a third party to hide it:
   durably. This is a transport reach limit, not a storage bug, and it is the
   shared-room half of the same offline gap. J6 CH5 requires bounded retained
   public-room catch-up before release acceptance.
+- A post in the shared room lives for five minutes. Until a first Home confirms
+  it, the writer's Home sends it at once and again after 5, 10, 20 and 40
+  seconds, then every 60. A Home confirms every copy it gets. A confirmed post
+  goes out again when it is 75, 135, 195 and 290 seconds old, so Homes that
+  were apart when the others confirmed it, as after a restart of the Community
+  node, get it too. These repeats use only the places that posts still without
+  a confirmation leave free, and may wait up to ten seconds for one. An age
+  that passed while the writer's Home was off is not made up. A Home that comes
+  after the last copy misses the post.
 - Profile updates: the announcement chain segment retains the last 8 signed
   revisions. A contact more than 8 renames behind cannot be bridged; the
   receiving store refuses the gap explicitly ("accepted profile chain skips a
