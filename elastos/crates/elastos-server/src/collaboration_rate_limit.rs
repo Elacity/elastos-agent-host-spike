@@ -4,8 +4,8 @@
 //! before anything leaves the Home. Every receiving Home limits each remote
 //! Profile at the same rate, so a modified Home that skips its own limit still
 //! cannot flood the room. A receiving Home holds a refused message and retries
-//! it itself, because its sender stops resending once any other Home accepts
-//! it. Receive windows and held messages live in memory and reset on restart.
+//! it itself, because its sender's next copy may be a minute away, or none.
+//! Receive windows and held messages live in memory and reset on restart.
 
 use std::collections::{HashMap, VecDeque};
 

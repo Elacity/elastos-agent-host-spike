@@ -238,7 +238,7 @@ test("the pages say that the Community server gets the name of a person who is h
 test("Leave Community says what stays on: the news of published apps", () => {
   // The choice moves the Community topic. Every Home joins this other one at its start.
   assert.match(read(`${server}collaboration_startup.rs`), /\(false, false\) => Some\(link\.leave\(\)\.await\)/);
-  assert.match(read(`${server}carrier.rs`), /for id in community_bootstrap_node_ids \{[\s\S]{0,400}join_gossip_topic_direct\(&mut state, TOPIC, peers\)/);
+  assert.match(read(`${server}carrier.rs`), /let known = community_bootstrap_node_ids\.iter\(\);\s*state\.meeting_points = known[\s\S]{0,400}for id in &state\.meeting_points \{[\s\S]{0,400}join_gossip_topic_direct\(&mut state, TOPIC, peers\)/);
   const system = read("capsules/system/browser/system.js").match(/"(Community and Public stopped on this Home\.[^"]*)"/)[1];
   assert.equal(system, "Community and Public stopped on this Home. Home still exchanges news of published apps with other Homes, and they can see its address.");
   assert.match(line(read("docs/COLLABORATION_NETWORK_PROFILE.md")), /joins it through the same Community node, and stays in it after \*\*Leave Community\*\*/);

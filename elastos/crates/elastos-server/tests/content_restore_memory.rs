@@ -77,6 +77,8 @@ static ALLOCATOR: Counting = Counting;
 /// Restore and repair may hold manifests and paths; never object content.
 const HEAP_BOUND: usize = 16 * 1024 * 1024;
 const HELD_CID: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+/// A replica of this Home that lies in no folder here.
+const OTHER_CID: &str = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
 const MEDIA_CID: &str = "bafybeihgnsjhpoktqbyspaqv6moblyny3txs5nkjdxfx7wm346odxkhlrm";
 // Sparse fixture files read as zeros; these are SHA-256 digests of N zero bytes.
 const QWEN_WEIGHTS_BYTES: u64 = 1_117_320_736;
@@ -245,6 +247,14 @@ async fn restore_and_repair_stream_large_objects_and_skip_model_packages() {
         data.path().to_path_buf(),
         Arc::downgrade(&registry),
     ));
+
+    // Without any Content receipt there is nothing to restore, so nothing is imported.
+    content.restore_complete_local_objects().await;
+    assert!(ipfs.imported.lock().await.is_empty());
+    ipfs.stored.lock().await.insert(OTHER_CID.into());
+    let other = json!({"op": "ensure", "cid": OTHER_CID});
+    assert_eq!(content.send_raw(&other).await.unwrap()["status"], "ok");
+    ipfs.pinned.lock().await.clear();
 
     // Startup restore imports both ordinary objects by path and size.
     let ((), growth) = heap_growth(content.restore_complete_local_objects()).await;

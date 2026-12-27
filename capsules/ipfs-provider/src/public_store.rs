@@ -11,7 +11,7 @@
 
 use super::{
     kubo_rpc_url, repo_lock_is_free, rewrite_kubo_config, try_flock_exclusive, IpfsProvider,
-    KuboState, Request, Response, BASE64, HEALTH_POLL_INTERVAL, PROVIDER_VERSION,
+    KuboState, Request, Response, StartupLock, BASE64, HEALTH_POLL_INTERVAL, PROVIDER_VERSION,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -510,7 +510,7 @@ use process_identity as engine_identity;
 pub(crate) struct PublicStore {
     pub(crate) settings: PublicInit,
     /// The flocked startup lock, held while this provider owns Kubo.
-    lock: Option<fs::File>,
+    lock: Option<StartupLock>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_done: Option<mpsc::Receiver<()>>,
     /// Test-only config changes after the public settings, which keep a real
@@ -1060,7 +1060,7 @@ impl IpfsProvider {
 
 /// Opens, checks and flocks the public startup lock. Its content is the
 /// `public` marker; a lock marked otherwise is refused.
-fn open_public_lock(data_dir: &Path) -> Result<fs::File, String> {
+pub(crate) fn open_public_lock(data_dir: &Path) -> Result<StartupLock, String> {
     let lock_path = public_lock_path(data_dir);
     // A legacy lock is a file in the Home root. Creating that directory is
     // not this function's job, and a write grant on the Home would cover the
@@ -1077,9 +1077,10 @@ fn open_public_lock(data_dir: &Path) -> Result<fs::File, String> {
         .create(true)
         .truncate(false)
         .open(&lock_path)
+        .map(StartupLock)
         .map_err(|e| format!("Failed to open the public startup lock: {e}"))?;
     let mut marker = Vec::new();
-    (&mut file)
+    (&mut file.0)
         .take(64)
         .read_to_end(&mut marker)
         .map_err(|e| format!("Failed to read the public startup lock: {e}"))?;
@@ -1093,8 +1094,9 @@ fn open_public_lock(data_dir: &Path) -> Result<fs::File, String> {
         return Err("Another process is starting the public IPFS store".into());
     }
     if marker.is_empty() {
-        file.write_all(PUBLIC_MARKER.as_bytes())
-            .and_then(|()| file.sync_all())
+        file.0
+            .write_all(PUBLIC_MARKER.as_bytes())
+            .and_then(|()| file.0.sync_all())
             .map_err(|e| format!("Failed to mark the public startup lock: {e}"))?;
     }
     Ok(file)

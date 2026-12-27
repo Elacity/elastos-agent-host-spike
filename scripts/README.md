@@ -88,6 +88,9 @@ unit-test names can differ, so uncertain mappings widen to a full unit target
 or touched crate. Test listing and a positive passed-test count protect against
 zero-test success. Broad selection keeps that refusal for a target with zero
 enabled tests; source test attributes alone do not prove host coverage.
+A change of `capsules/ipfs-provider` also runs
+`scripts/ipfs-provider-kubo-test.sh`: every test of that crate with the pinned
+Kubo, the ignored ones too. The holder canary runs the same script.
 Selected server process tests first build their three
 candidate provider inputs and set their test paths under the same lease.
 Workspace manifests, lockfiles and Rust configuration widen the Rust scope.

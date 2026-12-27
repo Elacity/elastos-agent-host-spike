@@ -86,6 +86,16 @@ pub(crate) fn sign_capsule_announcement(
     verify_capsule_announcement(&signed)?;
     Ok(signed)
 }
+/// The offer of a small app.
+#[cfg(all(test, unix))]
+pub(crate) fn offer_for_test(key: &publisher_key::PublisherKey) -> CapsuleAnnouncementV1 {
+    let row = json!({"schema":SCHEMA, "publisher_did":key.did(),
+        "publisher_fingerprint":key.fingerprint(), "holder_did":key.did(), "published_at":now_ts(),
+        "bundle_cid":crate::bundle_admission::tests::CID_A, "detached_signature":"sample",
+        "name":"notes", "version":"1", "description":"Notes", "asks":[],
+        "bus_contract":elastos_common::ELASTOS_BUS_V2_CONTRACT});
+    sign_capsule_announcement(key, serde_json::from_value(row).unwrap()).unwrap()
+}
 /// An offer of a program that does not look at what it signs.
 #[cfg(test)]
 pub(crate) fn sign_unchecked_for_test(

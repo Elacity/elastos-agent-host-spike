@@ -616,8 +616,8 @@ Each limit is a constant in the Runtime and refuses only the extra item:
   to save does not count. Every receiving Home also accepts at most 5
   messages per sender Profile in 10 seconds, and keeps at most 8 per sender
   waiting for Chat. Past either limit it holds that sender's message and
-  retries it itself, since the sender stops resending once any other Home
-  accepts it; other senders' messages in the same batch keep flowing. Network
+  retries it itself, since the sender's next copy may be a minute away, or
+  none; other senders' messages in the same batch keep flowing. Network
   delay can bunch an honest sender's messages into one window; the Home holds
   them and lets them in as the window slides. A Home holds at most 5 messages
   per sender, and drops a sender's flood beyond that. When its 64 held

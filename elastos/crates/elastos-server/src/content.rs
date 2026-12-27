@@ -5411,6 +5411,10 @@ impl ContentProvider {
                 return;
             }
         };
+        // Finding an object's CID copies all its files into Kubo and starts it.
+        if held.is_empty() {
+            return;
+        }
         for dir in complete_local_object_dirs(&self.data_dir) {
             match self.import_local_object_dir(&registry, &dir).await {
                 Ok(cid) if !held.contains(&cid) => tracing::warn!(
@@ -16542,7 +16546,14 @@ mod tests {
         )
         .unwrap();
 
+        // There is nothing to restore: no file is copied and no Kubo is asked.
+        content.restore_complete_local_objects().await;
+        assert!(ipfs.added_directories.lock().await.is_empty());
+
         // No Content receipt names the imported CID: it is never pinned.
+        let other = json!({"op": "ensure", "cid": OTHER_CID});
+        assert_eq!(content.send_raw(&other).await.unwrap()["status"], "ok");
+        ipfs.pinned.lock().await.clear();
         content.restore_complete_local_objects().await;
         assert_eq!(ipfs.added_directories.lock().await.len(), 1);
         assert!(ipfs.pinned.lock().await.is_empty());

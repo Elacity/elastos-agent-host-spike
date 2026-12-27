@@ -2775,13 +2775,32 @@ fn try_flock_exclusive(_file: &fs::File) -> bool {
     true
 }
 
-fn open_startup_lock(data_dir: &Path) -> Result<fs::File, String> {
+/// The open file of a start lock. Letting it go ends the lock itself: a program
+/// that another thread is just starting has a copy of this open file until it
+/// runs, and with a plain close the lock would last as long as that copy.
+struct StartupLock(fs::File);
+
+impl std::ops::Deref for StartupLock {
+    type Target = fs::File;
+    fn deref(&self) -> &fs::File {
+        &self.0
+    }
+}
+
+impl Drop for StartupLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn open_startup_lock(data_dir: &Path) -> Result<StartupLock, String> {
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {}", e))?;
     fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(data_dir.join("ipfs-startup.lock"))
+        .map(StartupLock)
         .map_err(|e| format!("Failed to open lockfile: {}", e))
 }
 
@@ -5004,8 +5023,10 @@ mod tests {
     #[test]
     fn real_kubo_opens_a_repo_whose_set_up_files_were_empty() {
         let binary = PathBuf::from(std::env::var("ELASTOS_TEST_KUBO").expect("ELASTOS_TEST_KUBO"));
-        let root = tempfile::tempdir().unwrap();
-        let mut provider = cold_fixture_provider(root.path());
+        let folder = tempfile::tempdir().unwrap();
+        // Without links, as Home names its folder; on macOS the temporary folder has one.
+        let root = folder.path().canonicalize().unwrap();
+        let mut provider = cold_fixture_provider(&root);
         provider.kubo_binary = Some(binary);
         // As the confinement plan makes it before the first start.
         fs::create_dir(&provider.repo_dir).unwrap();
@@ -5015,7 +5036,7 @@ mod tests {
             let cid = added.unwrap()["cid"].as_str().unwrap().to_owned();
             for name in KUBO_SETUP_FILES {
                 stop_fixture_daemon(&mut provider);
-                remove_coord_file(root.path());
+                remove_coord_file(&root);
                 provider.state = KuboState::Cold;
                 fs::write(provider.repo_dir.join(name), b"").unwrap();
                 provider
@@ -9359,6 +9380,45 @@ int main(int argc, char **argv) {
             path: home.to_path_buf(),
             mode,
         }
+    }
+
+    /// A program that another thread is just starting holds a copy of the open
+    /// lock file until it runs. A lock that was let go is free all the same.
+    #[test]
+    #[cfg(unix)]
+    fn a_start_lock_that_was_let_go_is_free_beside_a_starting_program() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let root = tempfile::tempdir().unwrap();
+        let public = public_store::open_public_lock(root.path()).unwrap();
+        let private = open_startup_lock(root.path()).unwrap();
+        assert!(try_flock_exclusive(&private));
+        let (mut copied, tell) = io::pipe().unwrap();
+        let (wait, mut go_on) = io::pipe().unwrap();
+        let (tell_fd, wait_fd) = (tell.as_raw_fd(), wait.as_raw_fd());
+        let mut starting = Command::new("true");
+        // SAFETY: only read and write on open pipes between fork and exec.
+        unsafe {
+            starting.pre_exec(move || {
+                let mut byte = 0_u8;
+                libc::write(tell_fd, (&raw const byte).cast(), 1);
+                libc::read(wait_fd, (&raw mut byte).cast(), 1);
+                Ok(())
+            });
+        }
+        let start = std::thread::spawn(move || starting.status());
+        copied.read_exact(&mut [0]).unwrap();
+        let held = public_store::open_public_lock(root.path()).is_err()
+            && !try_flock_exclusive(&open_startup_lock(root.path()).unwrap());
+        drop((public, private));
+        let public = public_store::open_public_lock(root.path()).map(drop);
+        let private = try_flock_exclusive(&open_startup_lock(root.path()).unwrap());
+        // The program goes on before anything here can fail.
+        go_on.write_all(&[0]).unwrap();
+        assert!(start.join().unwrap().unwrap().success());
+        assert!(held, "a lock in use refuses a second start");
+        assert_eq!(public, Ok(()));
+        assert!(private);
     }
 
     /// The fence's empty coord is not a Kubo. Start rewrites that inode, and

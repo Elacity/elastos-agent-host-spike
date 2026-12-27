@@ -5963,7 +5963,8 @@ class InstalledJourneyTests(unittest.TestCase):
                 (home / "journey-runtime.private.log").write_text("")
                 (home / "model-inputs/qwen-inputs").mkdir()
                 memory_gib = {"1 GiB": 1, "4 GiB": 4}.get(kind, 0)
-                owner = mock.Mock(outside=[], error=None, failure=None, known={}, record={}, control=home / "finite-control")
+                owner = mock.Mock(outside=[], error=None, failure=None, known={}, record={}, control=home / "finite-control",
+                                  ended_for_memory=mock.Mock(return_value=None))
 
                 def start():
                     # The browser of this unit is a stand-in too, so its receipt is written here.
@@ -6991,7 +6992,8 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
         owner.group = Path("/sys/fs/cgroup") / owner.binding["ControlGroup"].lstrip("/")
         owner.pid = 100
         owner.known, owner.fds, owner.metric_fds, owner.actions = {}, {}, {}, []
-        owner.outside, owner.last_action = [900], 0
+        owner.outside, owner.last_action, owner.last_seen = [900], 0, set()
+        owner.own_need_highest_look = 0
         owner.engine, owner.engine_members = None, set()
         owner.stop = mock.Mock()
         owner.stop.is_set.return_value = False
@@ -7001,8 +7003,8 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
         owner.show = mock.Mock(return_value=dict(owner.binding))
         owner.command = mock.Mock()
         values = {"memory.max": str(owner.budget), "memory.swap.max": "0", "pids.max": "512",
-                  "memory.current": "100", "memory.peak": "200", "memory.events": "oom 0\noom_kill 0",
-                  "cgroup.events": "populated 0"}
+                  "memory.current": "100", "memory.peak": "200", "memory.events": "max 0\noom 0\noom_kill 0",
+                  "memory.stat": "anon 60\nfile 25\nkernel 15\nsock 2\nshmem 3", "cgroup.events": "populated 0"}
         owner.metric = mock.Mock(side_effect=lambda name: values[name])
         return owner, values
 
@@ -7543,7 +7545,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         self.assertEqual(self.journey["finite_memory_preflight"]("linux", proc, root), "/outside")
 
     def test_finite_census_binds_pidfds_and_rejects_reuse_escaped_children_and_oom(self):
-        for fault in (None, "birth", "uid", "escaped", "observer_inside", "oom", "peak", "limit_changed", "swap_changed",
+        for fault in (None, "birth", "uid", "escaped", "observer_inside", "oom", "over_limit", "own_need", "own_unknown", "limit_changed", "swap_changed",
                       "duplicate", "census_bound", "omitted_live", "omitted_exited", "nested", "unknown_executable"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
                 owner, values = self.finite_owner(Path(temp))
@@ -7572,8 +7574,28 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         self.globals["cgroup_membership"] = lambda *_: owner.binding["ControlGroup"]
                     elif fault == "oom":
                         values["memory.events"] = "oom 1\noom_kill 0"
-                    elif fault == "peak":
-                        values["memory.peak"] = str(owner.budget + 1)
+                    elif fault == "over_limit":
+                        # The kernel counted more than the limit, but Home itself needs no more than before.
+                        values["memory.current"] = values["memory.peak"] = str(owner.budget + 4096)
+                        self.assertEqual(set(owner.observe_once()), set(rows))
+                        self.assertEqual(owner.own_need_highest_look, 80)
+                        continue
+                    elif fault == "own_need":
+                        # Each part counts, up to the last byte of the budget.
+                        for index in (1, 5, 7, 9):
+                            parts = "anon 60 file 25 kernel 15 sock 2 shmem 3".split()
+                            others = 80 - int(parts[index])
+                            for over in (0, 1):
+                                parts[index] = str(owner.budget - others + over)
+                                values["memory.stat"] = "\n".join(map(" ".join, zip(parts[::2], parts[1::2])))
+                                if over:
+                                    with self.assertRaisesRegex(RuntimeError, rf"own memory exceeded its budget \(own {owner.budget + 1}\): limit .* oom_kill 0$"):
+                                        owner.observe_once()
+                                else:
+                                    owner.observe_once()
+                        continue
+                    elif fault == "own_unknown":
+                        values["memory.stat"] = "anon 60\nfile 25\nsock 2\nshmem 3"
                     elif fault == "limit_changed":
                         values["memory.max"] = "max"
                     elif fault == "swap_changed":
@@ -7998,10 +8020,11 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 self.assertEqual(opened.call_count, len(rows))
 
     def test_finite_census_waits_out_exit_race_and_still_refuses_a_quiet_pidfd(self):
-        for readable in (True, False):
-            with self.subTest(readable=readable), tempfile.TemporaryDirectory() as temp:
+        # The file link can go before the first look at a new child, or between that and the second one.
+        for readable, look, gone in itertools.product((True, False), (1, 2), (FileNotFoundError, ProcessLookupError)):
+            with self.subTest(readable=readable, look=look, gone=gone), tempfile.TemporaryDirectory() as temp:
                 owner, _ = self.finite_owner(Path(temp))
-                row, reads = self.process_rows(owner)[100], []
+                row, reads, looks = self.process_rows(owner)[100], [], []
                 outer = self.globals["bounded_text"]
                 child = owner.binding["ControlGroup"]
 
@@ -8017,7 +8040,9 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
 
                 def identity(pid, **_):
                     if pid == 100:
-                        raise FileNotFoundError("fixture child exited")
+                        looks.append(pid)
+                        if len(looks) == look:
+                            raise gone("fixture child exited")
                     return dict(row)
 
                 with mock.patch.dict(self.globals, {"bounded_text": census, "pidfd_exited": exited,
@@ -8030,7 +8055,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(RuntimeError, "live child identity is unavailable"):
                             owner.observe_once(require_runtime=False)
-                self.assertEqual(reads, [(1100, 250)])
+                self.assertEqual(reads, [(1100, 0)] * (look - 1) + [(1100, 250)])
                 closed.assert_called_once_with(1100)
                 self.assertEqual((owner.known, owner.fds), ({}, {}))
 
@@ -8609,6 +8634,160 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 self.assertEqual(receipt["observer_failure"], expected)
                 self.assertEqual(receipt.get("runtime_exited_before_cleanup"), True if exited else None)
 
+    OOM_NUMBERS = {"limit": 4 * 1024 ** 3, "current": 100, "peak": 200, "anon": 60, "kernel": 15, "shmem": 3, "sock": 2,
+                   "file": 25, "max": 7, "oom": 1, "oom_kill": 1}
+    OOM_TEXT = ("finite journey lost a program that was ended for memory (first look: oom 1, oom_kill 1; "
+                "second look: oom 1, oom_kill 1; ended since the last look: {}): "
+                "limit 4294967296, current 100, peak 200, anon 60, kernel 15, shmem 3, sock 2, file 25, max 7, oom 1, oom_kill 1")
+
+    def test_finite_observer_names_a_program_ended_for_memory_before_what_follows_from_it(self):
+        # What the same look finds when the kernel ended a program, and what it says when nothing was ended.
+        symptoms = {
+            "runtime": "finite journey Runtime left its unit",
+            "provider": "finite journey live child left its unit census",
+            "stage": "finite journey engine stage deadline",
+            "limit": "finite journey kernel limits changed",
+            "own": f"finite journey Home's own memory exceeded its budget (own {4 * 1024 ** 3 + 20})",
+            "none": None,
+        }
+        gone = {"runtime": ("bin/elastos", 100), "provider": ("bin/model-provider", 101)}
+        for (symptom, words), killed in itertools.product(symptoms.items(), (False, True)):
+            if words is None and not killed:
+                continue
+            with self.subTest(symptom=symptom, killed=killed), tempfile.TemporaryDirectory() as temp:
+                owner, values = self.finite_owner(Path(temp))
+                rows = self.process_rows(owner)
+                owner.started, polls = time.monotonic(), []
+
+                def fault(_):
+                    # The first look is good. The fault comes between two looks.
+                    polls.append(1)
+                    self.assertEqual(len(polls), 1)
+                    if killed:
+                        values["memory.events"] = "max 7\noom 1\noom_kill 1"
+                    if symptom in gone:
+                        rows.pop(gone[symptom][1])
+                        ended = symptom == "runtime" or killed
+                        self.globals["pidfd_exited"] = lambda fd, timeout=0: ended and fd == gone[symptom][1] + 1000
+                    elif symptom == "stage":
+                        self.journey["private_json"](owner.control / "request.json", {"id": 1, "action": "engine_running"})
+                        owner.action = mock.Mock(side_effect=RuntimeError(words))
+                        if killed:  # after the look, before the stage gives up
+                            values["memory.events"] = "max 0\noom 0\noom_kill 0"
+                            def ends(_):
+                                values["memory.events"] = "max 7\noom 1\noom_kill 1"
+                                raise RuntimeError(words)
+                            owner.action.side_effect = ends
+                    elif symptom == "limit":
+                        values["memory.max"] = "max"
+                    elif symptom == "own":
+                        values["memory.stat"] = values["memory.stat"].replace("anon 60", f"anon {owner.budget}")
+
+                owner.stop.wait.side_effect = fault
+                for row in rows.values():
+                    row["uid"] = os.getuid()
+                with self.observations(owner, rows), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    owner.observe()
+                    if killed:
+                        # The clean-up takes the same look without the observer around it.
+                        with self.assertRaisesRegex(self.globals["MemoryRefusal"], "lost a program"):
+                            owner.observe_once(require_runtime=False)
+                message = owner.failure["message"]
+                if killed:
+                    expected = self.OOM_TEXT.format(gone.get(symptom, ("none that was seen",))[0])
+                    numbers = dict(self.OOM_NUMBERS)
+                    if symptom == "limit":
+                        expected, numbers["limit"] = expected.replace("4294967296", "unknown"), None
+                    if symptom == "own":
+                        expected, numbers["anon"] = expected.replace("anon 60", "anon 4294967296"), 4294967296
+                    self.assertEqual((message, owner.failure["memory"]), (expected, numbers))
+                else:
+                    self.assertEqual(message.split(": ")[0], words)
+                self.assertEqual(self.globals["failure_suffix"](owner.failure),
+                                 f" ({owner.failure['phase']}: RuntimeError: {message})")
+
+    def test_finite_observer_prints_both_counters_of_both_looks_and_names_no_cause(self):
+        # oom counts the unit's own limit and oom_kill also the OOM killer of the whole computer, each
+        # by itself: no order of the two tells which event ended the program, so the text names none.
+        lost, event = "lost a program that was ended for memory", "observed an OOM event"
+        for first, second, words in (((1, 1), (1, 1), lost), ((0, 1), (0, 1), lost),
+                                     # The other counter, or the kill itself, came between the two looks.
+                                     ((0, 1), (1, 1), lost), ((1, 0), (1, 1), lost), ((1, 0), (2, 1), lost),
+                                     ((0, 1), None, lost), ((1, 1), None, lost),
+                                     ((1, 0), (1, 0), event), ((1, 0), None, event)):
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as temp:
+                owner, values = self.finite_owner(Path(temp))
+                looks = iter(["" if look is None else "oom {}\noom_kill {}".format(*look) for look in (first, second)])
+                owner.metric.side_effect = lambda name: next(looks) if name == "memory.events" else values[name]
+                with self.assertRaises(self.globals["MemoryRefusal"]) as refused:
+                    owner.refuse_oom()
+                counters = "first look: oom {}, oom_kill {}; second look: oom {}, oom_kill {}".format(
+                    *first, *(second or ("unknown", "unknown")))
+                ended = "; ended since the last look: none that was seen" if words is lost else ""
+                self.assertEqual(str(refused.exception).split(": limit ")[0], f"finite journey {words} ({counters}{ended})")
+
+    def test_finite_green_line_does_not_call_the_highest_look_a_maximum(self):
+        line = self.journey["memory_line"](1, {"own_need_highest_look_bytes": 80, "memory": {"peak": 200, "file": None}})
+        self.assertEqual(line, "Memory of the 1 GiB unit: Home's own 80 bytes at the highest look "
+                               "(more between two looks is possible), peak 200, file unknown")
+
+    def test_finite_memory_numbers_are_unknown_and_never_zero_when_the_kernel_does_not_answer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            owner, values = self.finite_owner(Path(temp))
+            values["memory.current"] = "x"
+            values["memory.stat"] = "anon 60\nkernel"
+            owner.metric.side_effect = lambda name: values[name] if name != "memory.peak" else (_ for _ in ()).throw(OSError(19, "gone"))
+            self.assertEqual(owner.memory_numbers(), {**dict.fromkeys(self.OOM_NUMBERS), "limit": owner.budget, "anon": 60,
+                                                      "max": 0, "oom": 0, "oom_kill": 0})
+            # A unit that is gone hides nothing that was found before, and invents no reason.
+            owner.metric.side_effect = OSError(19, "gone")
+            self.assertEqual(set(owner.memory_numbers().values()), {None})
+            first = RuntimeError("finite journey Runtime left its unit")
+            self.assertIs(owner.named_first(first), first)
+            self.assertIsNone(owner.ended_for_memory())
+
+    def test_finite_journey_reports_a_program_ended_for_memory_that_no_look_has_seen(self):
+        for moment in ("start", "health", "browser", "cleanup"):
+            with self.subTest(moment=moment), tempfile.TemporaryDirectory() as temp:
+                owner, values = self.finite_owner(Path(temp) / "observer")
+                owner.known = self.process_rows(owner)
+                owner.fds = {pid: pid + 1000 for pid in owner.known}
+                owner.last_seen = set(owner.known)
+                self.journey["private_json"](owner.control / "runtime-stopped.json", {"reaped": True})
+                case = InstalledJourneyTests()
+                home, data, evidence, _ = case.fixture(Path(temp) / "journey", "linux")
+                (home / "journey-runtime.private.log").write_text("")
+
+                def oom():
+                    values["memory.events"] = "max 7\noom 1\noom_kill 1"
+
+                def start():
+                    (evidence / "home-journey.json").write_text(json.dumps({"results": {}}))
+                    if moment in ("start", "health"):
+                        oom()
+                    if moment == "start":
+                        raise FileNotFoundError("the Runtime is gone")
+                    return owner
+
+                def show():
+                    if moment == "cleanup":
+                        oom()
+                    return dict(owner.binding)
+
+                owner.start, owner.show = start, show
+                if moment == "browser":
+                    owner.poll = oom
+                elif moment == "cleanup":
+                    owner.poll = lambda: None
+                with mock.patch.dict(self.globals, {"pidfd_exited": lambda fd, timeout=0: fd == 1100}), \
+                        mock.patch.object(os, "close"), self.assertRaises((RuntimeError, AssertionError)) as raised:
+                    case.execute(home, data, evidence, memory_gib=1, finite=mock.Mock(return_value=owner),
+                                 exited=0 if moment == "cleanup" else 1)
+                self.assertIn(self.OOM_TEXT.format("bin/elastos"), str(raised.exception))
+                saved = json.loads((evidence / "installed-journeys.json").read_text())["finite_memory"]
+                self.assertEqual((saved["status"], saved["memory_refusal"]["memory"]), ("failed", self.OOM_NUMBERS))
+
     def test_finite_poll_reports_no_status_it_cannot_observe(self):
         with tempfile.TemporaryDirectory() as temp:
             owner, _ = self.finite_owner(Path(temp))
@@ -8835,7 +9014,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
 
     def test_finite_start_requires_actual_runtime_and_every_kernel_limit(self):
         for fault in (None, "launcher_pid", "wrong_parent", "unit_max", "swap", "tasks", "tighter_parent",
-                      "missing_max", "missing_current", "malformed_current"):
+                      "missing_max", "missing_current", "malformed_current", "oom"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
                 owner, values = self.finite_owner(Path(temp))
                 rows = self.process_rows(owner)
@@ -8850,6 +9029,9 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     values["memory.swap.max"] = "max"
                 if fault == "tasks":
                     values["pids.max"] = "max"
+                if fault == "oom":
+                    looks = iter(("oom 0\noom_kill 1", "oom 1\noom_kill 1"))
+                    owner.metric.side_effect = lambda name: next(looks) if name == "memory.events" else values[name]
 
                 def ancestor(path, *_):
                     if Path(path).name == "memory.max":
@@ -8866,11 +9048,14 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                                                     "linux_process_identity": lambda pid, **_: runtime,
                                                     "bounded_text": ancestor}), \
                         mock.patch.object(os, "getuid", return_value=1001), \
-                        mock.patch.object(os, "open", side_effect=range(700, 707)), \
+                        mock.patch.object(os, "open", side_effect=range(700, 708)), \
                         mock.patch.object(self.globals["threading"], "Thread") as observer:
                     if fault:
-                        with self.assertRaises((RuntimeError, FileNotFoundError)):
+                        with self.assertRaises((RuntimeError, FileNotFoundError)) as refused:
                             owner.start()
+                        if fault == "oom":
+                            self.assertIn("starts with an OOM event (first look: oom 0, oom_kill 1; second look: oom 1, oom_kill 1): ",
+                                          str(refused.exception))
                         observer.assert_not_called()
                         owner.observe_once.assert_not_called()
                     else:
@@ -8881,9 +9066,11 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 self.assertEqual(owner.command.call_args.args[0], "systemd-run")
                 self.assertIn("--property=MemoryMax=" + str(owner.budget), owner.command.call_args.args)
                 self.assertIn("--property=MemorySwapMax=0", owner.command.call_args.args)
+                # Else systemd removes the unit and its counters before a look can name the ended program.
+                self.assertIn("--property=OOMPolicy=continue", owner.command.call_args.args)
 
     def test_finite_cleanup_needs_whole_exit_reap_empty_unit_and_finished_observer(self):
-        for fault in (None, "live_sibling", "populated", "oom", "peak", "unreaped", "observer", "unit_reused", "unit_replaced_late",
+        for fault in (None, "live_sibling", "populated", "oom", "own_need", "unreaped", "observer", "unit_reused", "unit_replaced_late",
                       "partial_start", "stop_failure", "reap_timeout", "helper_release_timeout", "unknown_child"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
                 owner, values = self.finite_owner(Path(temp))
@@ -8901,8 +9088,11 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     values["cgroup.events"] = "populated 1"
                 if fault == "oom":
                     values["memory.events"] = "oom 0\noom_kill 1"
-                if fault == "peak":
-                    values["memory.peak"] = str(owner.budget + 1)
+                if fault is None:
+                    # The kernel may count a moment above the limit; the receipt keeps the number.
+                    values["memory.peak"] = str(owner.budget + 4096)
+                if fault == "own_need":
+                    values["memory.stat"] = values["memory.stat"].replace("anon 60", f"anon {owner.budget}")
                 if fault == "observer":
                     owner.thread = mock.Mock()
                     owner.thread.is_alive.return_value = True
@@ -8949,7 +9139,13 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     owner.command.assert_not_called()
                 else:
                     owner.command.assert_called_once_with("systemctl", "stop", owner.unit)
+                if fault == "own_need":
+                    self.assertIn("own memory exceeded its budget", receipt["memory_refusal"]["message"])
+                if fault == "oom":
+                    self.assertIn("lost a program that was ended for memory (first look: oom 0, oom_kill 1; "
+                                  "second look: oom 0, oom_kill 1; ended since", receipt["memory_refusal"]["message"])
                 if fault is None:
+                    self.assertEqual((receipt["memory_peak_bytes"], receipt["own_need_highest_look_bytes"]), (owner.budget + 4096, 80))
                     self.assertTrue(receipt["whole_process_exit"])
                     self.assertTrue(receipt["runtime_reaped"])
                     self.assertNotEqual(receipt["actual_runtime_pid"], receipt["helper_main_pid"])
@@ -9141,7 +9337,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 "installed_engine": {"executable_sha256": "f" * 64}, "results": {name: "passed" for name in flags},
                 **({"crash_rounds": 1} if gib == 4 else {}),
                 "finite_memory": {"status": "passed", "limit_bytes": gib * 1024 ** 3, "swap_limit_bytes": 0,
-                                  "tasks_limit": 512, "memory_peak_bytes": 512 * 1024 ** 2,
+                                  "tasks_limit": 512, "memory_peak_bytes": 512 * 1024 ** 2, "own_need_highest_look_bytes": 256 * 1024 ** 2,
                                   "memory_events_before": {"oom": 0, "oom_kill": 0},
                                   "memory_events_after": {"oom": 0, "oom_kill": 0},
                                   "cgroup_empty": True, "whole_process_exit": True, "runtime_reaped": True,
@@ -9199,6 +9395,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             for field, value in (("status", "failed"), ("limit_bytes", 0), ("swap_limit_bytes", "max"),
                                  ("tasks_limit", 0), ("memory_peak_bytes", 0), ("memory_peak_bytes", True),
                                  ("memory_peak_bytes", "100"), ("actual_runtime_pid", None),
+                                 *(("own_need_highest_look_bytes", value) for value in (None, 0, True, "100", gib * 1024 ** 3 + 1)),
                                  ("helper_main_pid", 100), ("processes", []),
                                  ("control_group", None), ("control_group", True),
                                  ("control_group", "/foreign/elastos-ci-model-fixture.service"),
@@ -9213,7 +9410,11 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     row = json.loads(json.dumps(original))
                     row["finite_memory"][field] = value
                     self.assertFalse(self.journey["finite_receipt_valid"](row, gib))
-            for field in ("control_group", "native_membership_verified", "browser_closed"):
+            # The kernel's own sum is kept as a number. It is not the measure of what Home needs.
+            row = json.loads(json.dumps(original))
+            row["finite_memory"].update(memory_peak_bytes=gib * 1024 ** 3 + 4096, own_need_highest_look_bytes=gib * 1024 ** 3)
+            self.assertTrue(self.journey["finite_receipt_valid"](row, gib))
+            for field in ("control_group", "native_membership_verified", "browser_closed", "own_need_highest_look_bytes"):
                 with self.subTest(gib=gib, missing=field):
                     row = json.loads(json.dumps(original))
                     row["finite_memory"].pop(field)

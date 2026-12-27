@@ -16615,6 +16615,7 @@ async fn home_launches_only_the_active_installed_app() -> anyhow::Result<()> {
         calls: Default::default(),
     };
     let data = home.data();
+    let sign_ins = sign_ins_of(&data);
     let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
     let next = stage_notes(&home, &publisher, "0.2.0", &["read"]).await;
     write_approved_publishers_config(&data, &[&publisher]);
@@ -16657,7 +16658,9 @@ async fn home_launches_only_the_active_installed_app() -> anyhow::Result<()> {
     let (status, body) = decide("approve").await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(notes_summary(&data)["active_cid"], wide);
-    // This fixture's Runtime reads trust from its own root. Home still sees a launchable app.
+    // Without the person's Home, this fixture's Runtime reads trust from its own
+    // root. Home still sees a launchable app.
+    drop(sign_ins);
     record_revocations(home.dir.path(), &[withdrawal(&publisher, &wide)])?;
     assert_eq!(notes_summary(&data)["launchable"], true);
     let (status, body) = open().await?;
@@ -16676,6 +16679,17 @@ pub(crate) async fn stage_wallet_app_update(data: &Path) -> anyhow::Result<(Stri
     fs::rename(home.data().join("capsules"), data.join("capsules"))?;
     write_approved_publishers_config(data, &[&publisher]);
     Ok((old, wide))
+}
+
+/// The apps' Runtime of these tests has a folder of its own, like that of an
+/// installed Home. It looks for the sign-ins that opened its apps in the
+/// person's Home as long as this is held. An app whose sign-in is not there
+/// ends soon.
+#[cfg(unix)]
+fn sign_ins_of(home: &Path) -> Box<dyn std::any::Any> {
+    Box::new(crate::api::gateway::set_test_home_launch_auth_data_dir(
+        home,
+    ))
 }
 
 #[cfg(unix)]
@@ -16707,6 +16721,7 @@ async fn an_app_opened_from_the_desktop_belongs_to_who_opened_it() -> anyhow::Re
         calls: Default::default(),
     };
     let data = home.data();
+    let _sign_ins = sign_ins_of(&data);
     let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
     write_approved_publishers_config(&data, &[&publisher]);
     let router = notes_gateway(&data, &cid).await?;
@@ -16746,6 +16761,7 @@ struct NotesHome {
     cid: String,
     router: axum::Router,
     runtime_api: (axum::Router, String),
+    _sign_ins: Box<dyn std::any::Any>,
 }
 
 #[cfg(all(
@@ -16770,6 +16786,7 @@ impl NotesHome {
             home,
             cid,
             runtime_api: (server.app, server.shell_token),
+            _sign_ins: sign_ins_of(&data),
         })
     }
 
@@ -17046,6 +17063,7 @@ async fn home_launch_reports_revocation() -> anyhow::Result<()> {
         calls: Default::default(),
     };
     let data = home.data();
+    let _sign_ins = sign_ins_of(&data);
     let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
     write_approved_publishers_config(&data, &[&publisher]);
     let router = notes_gateway(&data, &cid).await?;
@@ -17446,6 +17464,7 @@ async fn installed_app_named_home_gui_does_not_shadow_shell_affordance() -> anyh
         calls: Default::default(),
     };
     let data = home.data();
+    let _sign_ins = sign_ins_of(&data);
     let notes = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
     let bytes = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"

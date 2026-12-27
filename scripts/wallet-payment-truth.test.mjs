@@ -610,3 +610,41 @@ for (const presentation of ["window", "rail"]) test(`every button of a page is f
   assert.deepEqual(Object.fromEntries(Object.entries(pages).map(([name, page]) => [name, [...new Set(page.covered)]])),
     Object.fromEntries(Object.keys(pages).map(name => [name, []])), "something lay over a button");
 });
+
+// The words of what has the focus, and where it stands: "wallet-modal" is the
+// sentence or a question over the page, "wallet-accounts-back" a page itself.
+const focusOf = view => view.frame.locator("body").evaluate(() => [document.activeElement?.closest("[id^=wallet-]")?.id || "", document.activeElement?.textContent || ""]);
+const ADVICE = "Save a new Recovery Kit";
+async function createAside(view) {
+  await view.frame.locator("[data-wallet-create-account]").first().click();
+  await view.frame.getByRole("button", { name: /^EVM/ }).click();
+  await view.frame.getByRole("button", { name: "Create", exact: true }).click();
+  while (!view.calls.some(call => call.path.endsWith("/wallet/managed"))) await view.page.waitForTimeout(10);
+}
+
+test("Tab and Enter answer the sentence, not the page that changed behind it", async t => {
+  const made = held(), view = await sendAside(t, {}, { "/wallet/managed": made });
+  await createAside(view);
+  view.lose();
+  await view.sentence.waitFor();
+  made.go({ body: {} });
+  const advice = view.frame.locator("#wallet-accounts-back h2").filter({ hasText: ADVICE });
+  await advice.waitFor();
+  assert.deepEqual(await focusOf(view), ["wallet-modal", "Payment not confirmed"], "a page behind the sentence took the focus");
+  // Nothing behind it can be reached, however often Tab is pressed.
+  for (const key of ["Tab", "Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
+    await view.page.keyboard.press(key);
+    const [place, words] = await focusOf(view);
+    assert(place === "wallet-modal" || !place, `${key} reached "${words.slice(0, 40)}" behind the sentence`);
+  }
+  await view.note.getByRole("heading").focus();
+  await view.page.keyboard.press("Tab");
+  assert.deepEqual(await focusOf(view), ["wallet-modal", "Done"]);
+  await view.page.keyboard.press("Enter");
+  await view.note.waitFor({ state: "hidden" });
+  assert(await advice.isVisible(), "Enter closed the page behind the sentence");
+  assert.deepEqual(await focusOf(view), ["wallet-accounts-back", ADVICE]);
+  // And the page is free again.
+  await view.page.keyboard.press("Tab");
+  assert.deepEqual(await focusOf(view), ["wallet-accounts-back", "Done"]);
+});

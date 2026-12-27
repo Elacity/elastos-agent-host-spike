@@ -3059,12 +3059,69 @@ async fn spawn_frame_runtime(
     Arc<elastos_runtime::session::SessionRegistry>,
 ) {
     let (app, shells, audit, sessions) = frame_runtime_router(data_dir, runtime, secret);
+    let (api_url, task) = serve_app_runtime(app).await;
+    (api_url, task, shells, audit, sessions)
+}
+
+#[cfg(unix)]
+async fn serve_app_runtime(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    (api_url, task, shells, audit, sessions)
+    (api_url, task)
+}
+
+/// A frame read that has begun in the app Runtime stands still there until the
+/// test lets it go on. What the test does meanwhile happens during the read,
+/// however long it takes: the app Runtime's own wait cannot end first.
+#[cfg(unix)]
+#[derive(Default)]
+struct HeldFrameRead {
+    hold_next: std::sync::atomic::AtomicBool,
+    begun: tokio::sync::Notify,
+    go_on: tokio::sync::Notify,
+}
+
+#[cfg(unix)]
+impl HeldFrameRead {
+    fn in_front_of(app: Router) -> (Arc<Self>, Router) {
+        use futures_util::FutureExt as _;
+        use std::sync::atomic::Ordering;
+        let held = Arc::new(Self::default());
+        let reads = held.clone();
+        let hold = move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let reads = reads.clone();
+            async move {
+                let is_read = request.uri().path() == "/api/residents/frame";
+                let mut answer = Box::pin(next.run(request));
+                if !is_read || !reads.hold_next.swap(false, Ordering::SeqCst) {
+                    return answer.await;
+                }
+                let early = (&mut answer).now_or_never();
+                reads.begun.notify_one();
+                reads.go_on.notified().await;
+                match early {
+                    Some(answer) => answer,
+                    None => answer.await,
+                }
+            }
+        };
+        (held, app.layer(axum::middleware::from_fn(hold)))
+    }
+
+    /// Runs `read` and comes back when it stands still in the app Runtime.
+    async fn begin<T: Send + 'static>(
+        &self,
+        read: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        self.hold_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let read = tokio::spawn(read);
+        self.begun.notified().await;
+        read
+    }
 }
 
 #[cfg(unix)]
@@ -3769,7 +3826,8 @@ async fn forty_runtime_restarts_keep_at_most_32_frame_shells() {
 }
 
 /// The app Runtime is another program and does not hear of a sign-out. A first
-/// read it was holding must still bring the signed-out page nothing.
+/// read it was holding must still bring the signed-out page nothing, whether the
+/// app painted meanwhile or the wait ran out without a picture.
 #[cfg(unix)]
 #[tokio::test]
 async fn signing_out_ends_a_first_frame_read_in_the_app_runtime() {
@@ -3794,20 +3852,26 @@ async fn signing_out_ends_a_first_frame_read_in_the_app_runtime() {
         Some(provider.clone()),
     ));
     let secret = "frame-first-read-sign-out";
-    let (api_url, task, _, _, _) = spawn_frame_runtime(dir.path(), runtime.clone(), secret).await;
+    let (routes, _, _, _) = frame_runtime_router(dir.path(), runtime.clone(), secret);
+    let (held, routes) = HeldFrameRead::in_front_of(routes);
+    let (api_url, task) = serve_app_runtime(routes).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
 
-    for (name, leaves) in [("first-read-stays", false), ("first-read-leaves", true)] {
+    for (name, leaves, paints) in [
+        ("first-read-stays", false, true),
+        ("first-read-leaves", true, true),
+        ("first-read-leaves-unpainted", true, false),
+    ] {
         let owner = person(name);
         let principal = owner.principal_id.as_str();
         let handle = started_v2_resident(&provider).await;
         register_documents_resident(&runtime, handle.id.as_str(), principal).await;
         let read = {
             let (app, token) = (app.clone(), owner.home_token.clone());
-            tokio::spawn(async move { frame_body(&app, &token, "app=documents").await })
+            held.begin(async move { frame_body(&app, &token, "app=documents").await })
+                .await
         };
-        tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!read.is_finished(), "{name}: the read waits for the paint");
         if leaves {
             let request = test_browser_request("localhost:61180", "http://localhost:61180")
@@ -3819,13 +3883,16 @@ async fn signing_out_ends_a_first_frame_read_in_the_app_runtime() {
             let left = app.clone().oneshot(request).await.unwrap();
             assert_eq!(left.status(), StatusCode::OK);
         }
-        provider.testing_store_v2_frame(
-            handle.id.as_str(),
-            Some(principal),
-            vec![Block::Paragraph {
-                spans: vec![Span::Plain("private words".into())],
-            }],
-        );
+        if paints {
+            provider.testing_store_v2_frame(
+                handle.id.as_str(),
+                Some(principal),
+                vec![Block::Paragraph {
+                    spans: vec![Span::Plain("private words".into())],
+                }],
+            );
+        }
+        held.go_on.notify_one();
         let (status, body) = read.await.unwrap();
         assert_eq!(body.contains("private words"), !leaves, "{name}: {body}");
         assert_eq!(status == StatusCode::OK, !leaves, "{name}: {status} {body}");
@@ -3944,7 +4011,9 @@ async fn a_frame_asked_by_opening_is_never_an_earlier_ones() {
         Some(provider.clone()),
     ));
     let secret = "frame-by-opening";
-    let (api_url, task, _, _, _) = spawn_frame_runtime(dir.path(), runtime.clone(), secret).await;
+    let (routes, _, _, _) = frame_runtime_router(dir.path(), runtime.clone(), secret);
+    let (held, routes) = HeldFrameRead::in_front_of(routes);
+    let (api_url, task) = serve_app_runtime(routes).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let paint = |id: &str, text: &str| {
@@ -3975,9 +4044,9 @@ async fn a_frame_asked_by_opening_is_never_an_earlier_ones() {
         .remove(first.id.as_str());
     let (status, body) = ask(&owner.home_token, second.id.as_str()).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, NOTHING));
-    let read = tokio::spawn(ask(&owner.home_token, second.id.as_str()));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let read = held.begin(ask(&owner.home_token, second.id.as_str())).await;
     paint(second.id.as_str(), "second document");
+    held.go_on.notify_one();
     let (_, body) = read.await.unwrap();
     assert!(body.contains("second document"), "{body}");
 
@@ -11457,7 +11526,7 @@ async fn home_events_long_poll_refuses_after_sign_out() {
 
     let poll_app = app.clone();
     let poll_token = authority.home_token.clone();
-    let poll = tokio::spawn(async move {
+    let mut poll = Box::pin(async move {
         poll_app
             .oneshot(
                 test_browser_request("localhost:61180", "http://localhost:61180")
@@ -11471,7 +11540,10 @@ async fn home_events_long_poll_refuses_after_sign_out() {
             .await
             .unwrap()
     });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // It waits, and stands still while the person signs out: its own limit
+    // cannot end it first.
+    let soon = tokio::time::timeout(std::time::Duration::from_millis(200), &mut poll);
+    assert!(soon.await.is_err(), "the poll waits");
 
     let signed_out = app
         .clone()
@@ -11494,8 +11566,7 @@ async fn home_events_long_poll_refuses_after_sign_out() {
 
     let response = tokio::time::timeout(std::time::Duration::from_secs(3), poll)
         .await
-        .expect("long poll finished")
-        .unwrap();
+        .expect("long poll finished");
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -11545,9 +11616,11 @@ async fn home_events_long_poll_answers_signed_out_when_the_passkey_is_removed() 
             .unwrap();
         let first: serde_json::Value = serde_json::from_slice(&first).unwrap();
         let cursor = first["cursor"].as_str().unwrap();
-        let poll = tokio::spawn(events(format!("wait_ms=4000&cursor={cursor}")));
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(!poll.is_finished(), "wallet={wallet}");
+        // It waits, and stands still while the passkey is removed: its own
+        // limit cannot end it first.
+        let mut poll = Box::pin(events(format!("wait_ms=4000&cursor={cursor}")));
+        let soon = tokio::time::timeout(std::time::Duration::from_millis(200), &mut poll);
+        assert!(soon.await.is_err(), "wallet={wallet}");
 
         let mut auth = crate::auth::load_auth_state(dir.path()).unwrap();
         for principal in &mut auth.principals {
@@ -11560,7 +11633,6 @@ async fn home_events_long_poll_answers_signed_out_when_the_passkey_is_removed() 
         let response = tokio::time::timeout(std::time::Duration::from_secs(3), poll)
             .await
             .expect("long poll finished")
-            .unwrap()
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "wallet={wallet}");
     }

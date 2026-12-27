@@ -32,6 +32,7 @@ on:
       - scripts/holder-canary-fixture.py
       - scripts/update-hop-compare.py
       - scripts/seed-kubo-cache.sh
+      - scripts/ipfs-provider-kubo-test.sh
       - scripts/release-upstream-input.py
       - scripts/release-upstream-recipes.json
   workflow_dispatch:
@@ -145,12 +146,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          # The tests marked "ignored" are the ones that need these programs, so they run here. One makes a repository with
-          # Kubo's own command and requires that it is private.
-          umask 077
-          export ELASTOS_TEST_KUBO="$HOLDER_BUILD/kubo-input/bin/kubo" ELASTOS_TEST_KUBO_PATH="$HOLDER_BUILD/kubo-input/bin/kubo"
-          export ELASTOS_TEST_IPFS_PROVIDER_PATH="$HOLDER_BUILD/ipfs-provider"
-          cargo test --locked --manifest-path capsules/ipfs-provider/Cargo.toml --features kubo-integration -- --include-ignored
+          scripts/ipfs-provider-kubo-test.sh "$HOLDER_BUILD/ipfs-provider" "$HOLDER_BUILD/kubo-input/bin/kubo"
       - name: prove repeated watcher stops and uncached gateway and Carrier recovery
         timeout-minutes: 20
         run: |

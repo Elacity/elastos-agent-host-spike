@@ -273,7 +273,7 @@ with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
     if carrier:
         summary.write("\nThe reply package lives only in a separate holder Home's Kubo. The consumer Home knows that holder as one Carrier peer and holds no package, so Get reads every piece over Carrier.\n")
     if finite:
-        summary.write("\nThe 1 GiB Home admits the signed model, then refuses Assistant Send before engine spawn. The 4 GiB Home proves Busy, Stop, idle closure and engine crash recovery. Runtime and its native children share each finite unit; the browser, holder and observer run outside it. Both units require zero OOM events and confirmed whole-process cleanup.\n")
+        summary.write("\nThe 1 GiB Home admits the signed model, then refuses Assistant Send before engine spawn. The 4 GiB Home proves Busy, Stop, idle closure and engine crash recovery. Runtime and its native children share each finite unit; the browser, holder and observer run outside it. Both units require an unchanged kernel limit without swap, zero OOM events, Home's own memory within the budget at every look and confirmed whole-process cleanup.\n")
     if repair:
         summary.write("\nA separate production Home proves Stop closes the engine, Get selects a different model and Assistant replies, then interrupted Get survives Home restart. Retry preserves the verified prefix and reads the remaining model bytes over Carrier.\n")
     if core:

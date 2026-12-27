@@ -1126,7 +1126,12 @@ mod tests {
                 && fs::symlink_metadata(&provider_binary).unwrap().is_file()
         );
         let root = tempfile::tempdir().unwrap();
-        let repo = root.path().canonicalize().unwrap().join("repo");
+        // Where the provider of this data folder keeps its repo. It takes over a running
+        // Kubo only when that one says that it serves this repo.
+        let child_data = root.path().canonicalize().unwrap().join("provider-data");
+        fs::create_dir(&child_data).unwrap();
+        fs::set_permissions(&child_data, fs::Permissions::from_mode(0o700)).unwrap();
+        let repo = child_data.join("ipfs-repo");
         let fixture = KuboFixture {
             binary,
             root,
@@ -1294,8 +1299,7 @@ mod tests {
             "distinct imported payload blocks"
         );
         let received = fixture.root.path().join("received");
-        let child_data = fixture.root.path().join("provider-data");
-        for path in [&received, &child_data, &received.join("notices")] {
+        for path in [&received, &received.join("notices")] {
             fs::create_dir(path).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -1376,10 +1380,16 @@ mod tests {
         let total = capacity["data"]["capacity_bytes"].as_u64().unwrap();
         let available = capacity["data"]["available_bytes"].as_u64().unwrap();
         assert!(total > 0 && available <= total && available >= 1);
-        assert!(
-            !child_data.join("ipfs-repo").exists(),
-            "capacity must observe the daemon's repo, not the child's default"
-        );
+        // A Kubo of the provider's own would have put its number and port in the record.
+        let still_the_daemon = || {
+            let coord = crate::read_coord_file(&child_data).expect("the daemon's record");
+            assert_eq!(
+                (coord.kubo_pid, coord.api_port),
+                (daemon.0.id(), port),
+                "capacity must observe the daemon's repo, not one that the provider started"
+            );
+        };
+        still_the_daemon();
         let transfer_started = Instant::now();
         let mut transferred = 0u64;
         let mut digests = Vec::new();
@@ -1459,6 +1469,7 @@ mod tests {
             serde_json::json!({"status":"ok","data":{"cid":golden}})
         );
         let hash_elapsed = hash_started.elapsed();
+        still_the_daemon();
         call(serde_json::json!({"op":"shutdown"}));
         let expected_calls = 5 + descriptor
             .files
@@ -1956,8 +1967,11 @@ mod tests {
         let kept = kubo.try_wait().unwrap().is_none();
         // Without use, the existing idle stop still ends the daemon.
         let deadline = Instant::now() + Duration::from_secs(crate::IDLE_TIMEOUT_SECS + 3);
+        // The watcher takes the record away after the daemon has ended.
+        let mut ended = false;
         let stopped = loop {
-            if kubo.try_wait().unwrap().is_some() {
+            ended = ended || kubo.try_wait().unwrap().is_some();
+            if ended && crate::read_coord_file(root.path()).is_none() {
                 break true;
             }
             if Instant::now() >= deadline {
@@ -1965,13 +1979,13 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        if !stopped {
+        if !ended {
             let _ = kubo.kill();
             kubo.wait().unwrap();
         }
         assert!(kept, "idle stop ended kubo during capacity checks");
-        assert!(stopped, "idle stop no longer ends unused kubo");
-        assert!(crate::read_coord_file(root.path()).is_none());
+        assert!(ended, "idle stop no longer ends unused kubo");
+        assert!(stopped, "the record of an ended kubo stayed");
     }
 
     #[test]

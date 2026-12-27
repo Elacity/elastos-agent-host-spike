@@ -113,7 +113,7 @@ export function createWalletFlows({
       accountsBackNode.setAttribute("role", "dialog");
       accountsBackNode.setAttribute("aria-modal", "true");
       accountsBackNode.setAttribute("aria-label", title);
-      showAccountsBack(() => heading.focus({ preventScroll: true }));
+      showAccountsBack(() => { if (!note) heading.focus({ preventScroll: true }); });
       return;
     }
     if (useHero) {
@@ -122,14 +122,22 @@ export function createWalletFlows({
       heroBackNode.setAttribute("role", "dialog");
       heroBackNode.setAttribute("aria-modal", "true");
       heroBackNode.setAttribute("aria-label", title);
-      showHeroBack(() => heading.focus({ preventScroll: true }));
+      showHeroBack(() => { if (!note) heading.focus({ preventScroll: true }); });
       return;
     }
     if (!note) captureRestoreFocus();
     modalNode.setAttribute("aria-label", elastosSheet.clean(title));
     modalNode.hidden = false;
     modalBackdropNode.hidden = false;
+    holdBehindNote();
     heading.focus({ preventScroll: true });
+  }
+
+  /** While a note is open, nothing behind it takes a key. */
+  function holdBehindNote() {
+    for (const node of modalNode.parentNode?.children || []) {
+      if (node !== modalNode && node !== modalBackdropNode) node.inert = Boolean(note);
+    }
   }
 
   function showHeroBack(onReady = null) {
@@ -480,7 +488,8 @@ export function createWalletFlows({
     note = afterNote = null;
     modalNode.hidden = true;
     modalBackdropNode.hidden = true;
-    const back = focus?.isConnected && focus !== document.body ? focus : page ? null : restoreFocusNode;
+    holdBehindNote();
+    const back = focus?.isConnected && focus !== document.body ? focus : page ? flowHost().querySelector("h2") : restoreFocusNode;
     if (!page) restoreFocusNode = null;
     if (back?.isConnected && document.hasFocus()) back.focus({ preventScroll: true });
     next?.();

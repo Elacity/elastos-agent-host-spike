@@ -542,6 +542,7 @@ async fn home_says_why_an_installed_paid_app_does_not_open() -> anyhow::Result<(
         calls: Default::default(),
     };
     let (rt, data) = (&home.runtime, home.data());
+    let _sign_ins = sign_ins_of(&data);
     empty_installed_inventory(&data);
     let cid = home
         .staged(

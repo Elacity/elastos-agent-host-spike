@@ -18,6 +18,7 @@ use crate::collaboration_carrier::{
 };
 use crate::collaboration_core::{CollaborationCore, CollaborationTransportIngestion};
 use crate::collaboration_presence::CollaborationPresenceProductPort;
+use crate::collaboration_product::CHAT_MESSAGE_TTL_SECS;
 use crate::collaboration_protocol::{
     authenticated_carrier_source_endpoint, MAX_COLLABORATION_TRANSPORT_FRAME_BYTES,
 };
@@ -67,6 +68,12 @@ const MAX_SHARED_DELIVERY_BYTES: usize = MAX_COLLABORATION_TRANSPORT_FRAME_BYTES
 pub(crate) const MAX_SHARED_CARRIER_REPLY_BYTES: usize = MAX_SHARED_DELIVERY_BYTES + 64;
 const HOME_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SHARED_GOSSIP_RETRY: Duration = Duration::from_secs(60);
+/// The age in seconds at which a Shared post goes out once more, just before
+/// it expires.
+const SHARED_LAST_SEND_AGE: u64 = CHAT_MESSAGE_TTL_SECS - 10;
+/// A Home confirms a post it gets again when its last confirmation is this
+/// old: about three times in the life of a post, not once for every copy.
+const RECEIPT_REPEAT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 struct SharedHomeDelivery {
@@ -82,10 +89,16 @@ struct SharedRetrySchedule {
     next: usize,
 }
 
-/// When each pending original last went out over gossip, and how often.
+/// When each pending original first and last went out over gossip in this run.
 #[derive(Default)]
 struct GossipSchedule {
-    sent: HashMap<String, (Instant, u32)>,
+    sent: HashMap<String, GossipSends>,
+}
+
+#[derive(Clone, Copy)]
+struct GossipSends {
+    first: Instant,
+    last: Instant,
 }
 
 /// The acceptance receipts this Home owes senders whose posts it holds
@@ -100,6 +113,10 @@ struct GossipSchedule {
 struct ReceiptQueue {
     held: VecDeque<HeldReceipt>,
     bytes: usize,
+    /// The posts whose receipt went out: when each expires, and when its
+    /// receipt last went out. A sender repeats a post for the Homes that miss
+    /// it; the others stay silent for `RECEIPT_REPEAT`.
+    confirmed: HashMap<String, (u64, Instant)>,
 }
 
 struct HeldReceipt {
@@ -144,8 +161,7 @@ impl ReceiptQueue {
 }
 
 /// Wait after `sends` gossip broadcasts of one original. Presence keeps the
-/// slow cadence; a Shared post backs off 5, 10, 20, 40, then 60 s until a
-/// Home receipt.
+/// slow cadence; a Shared post backs off 5, 10, 20, 40, then 60 s.
 fn gossip_resend_interval(shared: bool, sends: u32) -> Duration {
     if !shared {
         return SHARED_CUSTODY_RETRY;
@@ -153,6 +169,27 @@ fn gossip_resend_interval(shared: bool, sends: u32) -> Duration {
     SHARED_CUSTODY_RETRY
         .saturating_mul(1 << sends.saturating_sub(1).min(4))
         .min(MAX_SHARED_GOSSIP_RETRY)
+}
+
+/// Whether an original goes out again now. A Shared post has fixed times after
+/// its first broadcast in this run (5, 15, 35, 75, 135 s and so on) and goes
+/// out once more at 290 s of its `age`. That last one moves no fixed time, so
+/// a Home that starts again late still repeats the post 5 s after the first.
+fn gossip_resend_due(shared: bool, sends: GossipSends, now: Instant, age: u64) -> bool {
+    let rest = now.duration_since(sends.last);
+    if rest < SHARED_CUSTODY_RETRY || !shared {
+        return rest >= gossip_resend_interval(shared, 1);
+    }
+    let mut fixed = Duration::ZERO;
+    for count in 1.. {
+        fixed += gossip_resend_interval(shared, count);
+        if fixed > sends.last.duration_since(sends.first) {
+            break;
+        }
+    }
+    let last_age = age.saturating_sub(rest.as_secs());
+    now.duration_since(sends.first) >= fixed
+        || (last_age < SHARED_LAST_SEND_AGE && age >= SHARED_LAST_SEND_AGE)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -510,12 +547,13 @@ impl CollaborationTransportDriver {
                     held.message_hash.clone(),
                     held.receipt_frame.clone(),
                     held.original_frame.clone(),
+                    held.expires_at,
                 ));
             }
             due
         };
         let mut summary = CollaborationOutgoingRetrySummary::default();
-        for (message_hash, receipt_frame, original_frame) in due {
+        for (message_hash, receipt_frame, original_frame, expires_at) in due {
             self.core.community_membership().require_joined()?;
             summary.attempted += 1;
             match self
@@ -525,7 +563,7 @@ impl CollaborationTransportDriver {
             {
                 Ok(CollaborationCarrierSendOutcome::RemoteBroadcast { .. }) => {
                     summary.remote_broadcasts += 1;
-                    self.release_receipt(&message_hash)?;
+                    self.release_receipt(&message_hash, expires_at, now)?;
                 }
                 Ok(CollaborationCarrierSendOutcome::LocalOnlyBuffered) => {
                     summary.local_only_buffered += 1;
@@ -572,20 +610,29 @@ impl CollaborationTransportDriver {
         Ok(())
     }
 
-    /// Forgets a receipt a neighbour took, so it never goes out twice.
-    fn release_receipt(&self, message_hash: &str) -> anyhow::Result<()> {
-        self.receipts
+    /// Forgets a receipt a neighbour took, and notes when it went out. It goes
+    /// out again only for a later copy of the post (`RECEIPT_REPEAT`).
+    fn release_receipt(&self, message_hash: &str, expires_at: u64, now: u64) -> anyhow::Result<()> {
+        let mut queue = self
+            .receipts
             .lock()
-            .map_err(|_| anyhow::anyhow!("held receipt lock poisoned"))?
-            .retain(|held| held.message_hash != message_hash);
+            .map_err(|_| anyhow::anyhow!("held receipt lock poisoned"))?;
+        queue.retain(|held| held.message_hash != message_hash);
+        queue.confirmed.retain(|_, (until, _)| now < *until);
+        queue
+            .confirmed
+            .insert(message_hash.to_string(), (expires_at, Instant::now()));
         Ok(())
     }
 
-    /// Broadcasts each pending original at once, then resends it until a
-    /// receipt settles it: Presence every 5 s, a Shared post with back-off
-    /// (`gossip_resend_interval`). Gossip reaches Homes that no presence or
-    /// Discovery lists and no direct dial reaches. A bootstrap node only
-    /// forwards and sends nothing.
+    /// Broadcasts each pending original at once, then resends it: Presence
+    /// every 5 s until a receipt settles it, a Shared post at its fixed times
+    /// (`gossip_resend_due`) until it expires. Gossip reaches Homes that
+    /// no presence or Discovery lists and no direct dial reaches. A bootstrap
+    /// node only forwards and sends nothing. A receipt says that one Home has
+    /// the post; another may come later, or miss it while the bootstrap node
+    /// restarts, so no receipt ends the repeats of a Shared post. When more
+    /// posts are due than one round takes, those without a receipt go first.
     async fn retry_gossip_once(
         &self,
         now: u64,
@@ -603,14 +650,10 @@ impl CollaborationTransportDriver {
                 .gossip
                 .lock()
                 .map_err(|_| anyhow::anyhow!("gossip schedule lock poisoned"))?;
-            // A Shared post leaves gossip at its first Home receipt; direct
-            // delivery keeps it pending for the other Homes.
-            let live = self
-                .core
-                .pending_outgoing(now)?
-                .into_iter()
-                .filter(|message| !message.shared_chat() || !message.remote_acceptance_recorded())
-                .collect::<Vec<_>>();
+            // The store keeps the order in which the posts were written, and
+            // this sort keeps it within each group.
+            let mut live = self.core.pending_outgoing(now)?;
+            live.sort_by_key(|message| message.remote_acceptance_recorded());
             let hashes = live
                 .iter()
                 .map(|message| message.envelope_sha256())
@@ -624,14 +667,11 @@ impl CollaborationTransportDriver {
                     if message.shared_chat() && shared == MAX_CUSTODY_RETRIES_PER_CYCLE {
                         return false;
                     }
-                    let due =
-                        schedule
-                            .sent
-                            .get(message.envelope_sha256())
-                            .is_none_or(|(last, sends)| {
-                                attempted_at.duration_since(*last)
-                                    >= gossip_resend_interval(message.shared_chat(), *sends)
-                            });
+                    let sent = schedule.sent.get(message.envelope_sha256());
+                    let age = now.saturating_sub(message.created_at());
+                    let due = sent.is_none_or(|sends| {
+                        gossip_resend_due(message.shared_chat(), *sends, attempted_at, age)
+                    });
                     shared += usize::from(due && message.shared_chat());
                     due
                 })
@@ -661,11 +701,14 @@ impl CollaborationTransportDriver {
                     .gossip
                     .lock()
                     .map_err(|_| anyhow::anyhow!("gossip schedule lock poisoned"))?;
-                let entry = schedule
+                schedule
                     .sent
                     .entry(outgoing.envelope_sha256().to_string())
-                    .or_insert((attempted_at, 0));
-                *entry = (attempted_at, entry.1.saturating_add(1));
+                    .and_modify(|sends| sends.last = attempted_at)
+                    .or_insert(GossipSends {
+                        first: attempted_at,
+                        last: attempted_at,
+                    });
             }
             let frame = self
                 .core
@@ -824,6 +867,17 @@ impl CollaborationTransportDriver {
             }
             Ok(CollaborationTransportIngestion::Incoming(accepted)) => {
                 summary.incoming_acceptances += 1;
+                let confirmed = accepted.shared_chat()
+                    && match self.receipts.lock() {
+                        Ok(queue) => queue
+                            .confirmed
+                            .get(accepted.message_hash())
+                            .is_some_and(|(_, sent)| sent.elapsed() < RECEIPT_REPEAT),
+                        Err(_) => return false,
+                    };
+                if confirmed {
+                    return true;
+                }
                 let Ok(receipt_frame) = self
                     .core
                     .prepare_transport_frame(accepted.acceptance_receipt_bytes())
@@ -837,7 +891,11 @@ impl CollaborationTransportDriver {
                 {
                     Ok(CollaborationCarrierSendOutcome::RemoteBroadcast { .. }) => {
                         summary.acceptance_receipt_broadcasts += 1;
-                        if self.release_receipt(accepted.message_hash()).is_err() {
+                        let until = accepted.message_expires_at();
+                        if self
+                            .release_receipt(accepted.message_hash(), until, now)
+                            .is_err()
+                        {
                             return false;
                         }
                     }
@@ -2138,13 +2196,18 @@ mod tests {
     /// A fixture whose profile names `seed` as its Community bootstrap.
     #[cfg(unix)]
     fn bootstrap_fixture(seed: &SigningKey) -> Fixture {
+        bootstrap_fixture_at(seed, None)
+    }
+
+    #[cfg(unix)]
+    fn bootstrap_fixture_at(seed: &SigningKey, address: Option<std::net::SocketAddr>) -> Fixture {
         let mut fixture = Fixture::new();
         let key = crate::carrier::did_to_public_key(&crate::crypto::encode_signing_key_did(seed))
             .unwrap();
-        let ticket = serde_json::to_vec(
-            &serde_json::json!({"topic":null,"endpoints":[iroh::EndpointAddr::from(key)]}),
-        )
-        .unwrap();
+        let endpoint = iroh::EndpointAddr::from(key)
+            .with_addrs(address.into_iter().map(iroh::TransportAddr::Ip));
+        let ticket =
+            serde_json::to_vec(&serde_json::json!({"topic":null,"endpoints":[endpoint]})).unwrap();
         let bootstrap = crate::collaboration_network::CollaborationBootstrapPeer {
             node_id: key.to_string(),
             connect_ticket: data_encoding::BASE32_NOPAD
@@ -2604,7 +2667,7 @@ mod tests {
                 bd.process_incoming_once(NOW + 5).await.unwrap(),
                 CollaborationIncomingOnceOutcome::Acknowledged(CollaborationIncomingOnceSummary {
                     incoming_acceptances: 2,
-                    acceptance_receipt_broadcasts: 2,
+                    acceptance_receipt_broadcasts: 1,
                     ..CollaborationIncomingOnceSummary::default()
                 })
             );
@@ -2613,25 +2676,25 @@ mod tests {
             assert_eq!(
                 ad.process_incoming_once(NOW + 6).await.unwrap(),
                 CollaborationIncomingOnceOutcome::Acknowledged(CollaborationIncomingOnceSummary {
-                    remote_acceptances: 2,
+                    remote_acceptances: 1,
                     ..CollaborationIncomingOnceSummary::default()
                 })
             );
             let accepted = &ac.pending_outgoing(NOW + 6).unwrap()[0];
             assert!(accepted.accepted_by(&bc.local_device_did()));
             assert_eq!(ac.summary().unwrap().remotely_accepted_outgoing, 1);
-            tokio::time::advance(SHARED_CUSTODY_RETRY).await;
-            ad.retry_outgoing_once(NOW + 11).await.unwrap();
+            tokio::time::advance(SHARED_CUSTODY_RETRY * 2).await;
+            ad.retry_outgoing_once(NOW + 15).await.unwrap();
             assert_eq!(
                 relay.inbox(&b_carrier).len(),
-                2,
-                "the Home receipt ends gossip"
+                3,
+                "a Home receipt does not end gossip: another Home may miss the post"
             );
 
-            // The seed forwarded both posts and receipts and admitted none.
+            // The seed forwarded three posts and one receipt and admitted none.
             assert_eq!(relay.inbox(&seed_carrier).len(), 4);
             assert!(matches!(
-                sd.process_incoming_once(NOW + 11).await.unwrap(),
+                sd.process_incoming_once(NOW + 15).await.unwrap(),
                 CollaborationIncomingOnceOutcome::Acknowledged(summary)
                     if summary.deterministic_rejections == 4 && summary.incoming_acceptances == 0
             ));
@@ -2683,6 +2746,13 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(shared, [5, 10, 20, 40, 60, 60, 60]);
         assert!((1..=7).all(|sends| gossip_resend_interval(false, sends) == SHARED_CUSTODY_RETRY));
+        // In the last seconds of its life too.
+        let first = Instant::now();
+        let due = |rest| {
+            let sends = GossipSends { first, last: first };
+            gossip_resend_due(false, sends, first + Duration::from_secs(rest), 290)
+        };
+        assert!(!due(4) && due(5));
     }
 
     #[cfg(unix)]
@@ -3377,31 +3447,51 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// A sender re-sends its own post on its back-off until a Home receipts
-    /// it. That copy arrives at a new Carrier position, so it is receipted
-    /// again.
-    #[tokio::test]
-    async fn a_resent_post_is_receipted_again_at_its_new_carrier_position() {
+    /// A sender repeats its own post for the Homes that miss it. A Home that
+    /// confirmed it stays silent for two minutes and then confirms the next
+    /// copy again. A Home that starts again does not know whether it did, so
+    /// it confirms once more.
+    #[tokio::test(start_paused = true)]
+    async fn a_resent_post_is_receipted_once_in_two_minutes_in_each_run_of_a_home() {
         let fixture = Fixture::new();
         let core = fixture.core();
-        let carrier = FakeCarrier::new();
-        let driver = fixture.driver(core.clone(), carrier.clone()).await;
         let (key, message) = remote_message(&fixture, generate_keypair().0, "resent post");
         let frame = sign_collaboration_transport_frame(&key, &message).unwrap();
         let hash = collaboration_message_envelope_sha256(&message);
         let sent = serde_json::json!({"status":"ok","data":{"remote_peer_count":1}});
-        for cursor in 0..2 {
-            carrier.push([
-                peek(cursor, cursor + 1, vec![gossip(&frame)]),
-                sent.clone(),
-                ack(cursor, cursor + 1),
-            ]);
-            assert!(matches!(
-                driver.process_incoming_once(NOW + cursor).await.unwrap(),
-                CollaborationIncomingOnceOutcome::Acknowledged(_)
-            ));
+        for _run in 0..2 {
+            let carrier = FakeCarrier::new();
+            let driver = fixture.driver(core.clone(), carrier.clone()).await;
+            let start = Instant::now();
+            let mut confirmed_at = Vec::new();
+            for (cursor, second) in (0..).zip([0, 1, 2, 119, 120, 239, 240]) {
+                tokio::time::sleep_until(start + Duration::from_secs(second)).await;
+                let before = receipted_hashes(&carrier).len();
+                carrier.push([peek(cursor, cursor + 1, vec![gossip(&frame)])]);
+                carrier.push((second % 120 == 0).then(|| sent.clone()));
+                carrier.push([ack(cursor, cursor + 1)]);
+                assert!(matches!(
+                    driver.process_incoming_once(NOW + second).await.unwrap(),
+                    CollaborationIncomingOnceOutcome::Acknowledged(summary)
+                        if summary.incoming_acceptances == 1
+                ));
+                if receipted_hashes(&carrier).len() > before {
+                    confirmed_at.push(second);
+                }
+            }
+            assert_eq!(confirmed_at, [0, 120, 240]);
+            assert_eq!(receipted_hashes(&carrier), [hash.as_str(); 3]);
         }
-        assert_eq!(receipted_hashes(&carrier), [hash.clone(), hash]);
+        // A receipt does end the repeats of a presence, so each copy gets one.
+        let carrier = FakeCarrier::new();
+        let driver = fixture.driver(core.clone(), carrier.clone()).await;
+        let presence = presence_frame(&fixture, &generate_keypair().0, NOW);
+        for cursor in 0..2 {
+            let batch = peek(cursor, cursor + 1, vec![gossip(&presence)]);
+            carrier.push([batch, sent.clone(), ack(cursor, cursor + 1)]);
+            driver.process_incoming_once(NOW + cursor).await.unwrap();
+        }
+        assert_eq!(receipted_hashes(&carrier).len(), 2);
     }
 
     #[cfg(unix)]
@@ -3430,22 +3520,25 @@ mod tests {
         let mut acknowledged = Vec::new();
         for (second, frame) in [(0, &first), (1, &next), (2, &first)] {
             carrier.drain_replies();
-            carrier.push([peek(0, 1, vec![gossip(frame)]), sent.clone(), ack(0, 1)]);
+            carrier.push([peek(0, 1, vec![gossip(frame)])]);
+            carrier.push((second < 2).then(|| sent.clone()));
+            carrier.push([ack(0, 1)]);
             acknowledged.push(matches!(
                 driver.process_incoming_once(NOW + second).await,
-                Ok(CollaborationIncomingOnceOutcome::Acknowledged(_))
+                Ok(CollaborationIncomingOnceOutcome::Acknowledged(summary))
+                    if summary.incoming_acceptances == 1
             ));
         }
 
         assert_eq!(
             receipted_hashes(&carrier),
-            [first_hash.clone(), next_hash, first_hash],
-            "each frame at the reused position earns its own receipt"
+            [first_hash, next_hash],
+            "each post at the reused position earns its own receipt, and one only"
         );
         assert_eq!(
             acknowledged,
             [true, true, true],
-            "every cycle completes its range"
+            "every cycle ingests its frame and completes its range"
         );
         assert_eq!(
             request_ops(&carrier),
@@ -3458,7 +3551,6 @@ mod tests {
                 "gossip_send",
                 "gossip_ack",
                 "gossip_peek",
-                "gossip_send",
                 "gossip_ack",
             ]
         );
@@ -3503,8 +3595,8 @@ mod tests {
 
     #[cfg(unix)]
     /// A receipt that reached no neighbour stays this Home's to send. A
-    /// gossip-only post leaves its sender at 0, 5, 15, 35, 75, 135, 195 and
-    /// 255 s of its 300 s lifetime, so a receipt dropped at 255 s leaves a
+    /// gossip-only post leaves its sender at 0, 5, 15, 35, 75, 135, 195, 255
+    /// and 290 s of its 300 s lifetime, so a receipt dropped late leaves a
     /// post that this Home holds durably showing "Sending" until it expires.
     #[tokio::test(start_paused = true)]
     async fn a_receipt_that_reached_nobody_is_sent_again_until_the_post_expires() {
@@ -3518,7 +3610,7 @@ mod tests {
         let local_only = serde_json::json!({
             "status":"ok","broadcast":"local_only","data":{"remote_peer_count":0}
         });
-        // The sender's last gossip attempt; the post expires 45 s later.
+        // A late gossip attempt of the sender; the post expires 45 s later.
         let received_at = NOW + 255;
         carrier.push([
             peek(0, 1, vec![gossip(&frame)]),
@@ -3559,9 +3651,9 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// A receipt a neighbour took is never sent again. The limit this change
-    /// keeps is that a stuck batch costs one receipt per frame, not one per
-    /// 500 ms cycle.
+    /// A receipt a neighbour took is not sent again by itself. The limit this
+    /// change keeps is that a stuck batch costs one receipt per frame, not one
+    /// per 500 ms cycle.
     #[tokio::test(start_paused = true)]
     async fn a_receipt_that_reached_a_neighbour_is_not_sent_again() {
         let fixture = Fixture::new();
@@ -3803,5 +3895,464 @@ mod tests {
             .unwrap()
             .iter()
             .any(|message| message.envelope_bytes() == outgoing.envelope_bytes()));
+    }
+
+    /// Every order in which somebody missed a post, by the second each other Home
+    /// comes: a confirmation before the next Home is there, a late return, and
+    /// hidden Homes that come one after the other. And what one post costs.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_post_goes_out_until_it_runs_out_and_each_home_confirms_it_every_two_minutes() {
+        // With the number of confirmations: a Home that is there from the start
+        // confirms the copies of 0, 135 and 255 s.
+        let orders: [(&[u64], usize); 9] = [
+            (&[0, 1], 6),
+            (&[0, 40, 115], 7),
+            (&[250], 1),
+            (&[0, 250], 4),
+            (&[210, 250], 2),
+            (&[0, 210, 289], 5),
+            (&[0; 1], 3),
+            (&[0; 4], 12),
+            (&[0; 19], 57),
+        ];
+        for (comes, expected) in orders {
+            let (seed, _) = generate_keypair();
+            let a = bootstrap_fixture(&seed);
+            let ac = a.core();
+            let relay = BootstrapRelay::new(&a.profile);
+            let a_carrier = relay.join();
+            let ad = a.driver(ac.clone(), a_carrier.clone()).await;
+            let post = prepare_outgoing(&ac, "one-post", serde_json::json!({"body":"hi"}));
+            ac.acknowledge_outgoing_product_projection(post.envelope_sha256())
+                .unwrap();
+            let mut others = Vec::new();
+            let mut sent_at = Vec::new();
+            for second in 0..TTL {
+                let now = NOW + second;
+                for _ in comes.iter().filter(|comes| **comes == second) {
+                    let fixture = peer_fixture(&a);
+                    let core = fixture.core();
+                    let driver = fixture.driver(core.clone(), relay.join()).await;
+                    others.push((fixture, core, driver, 0));
+                }
+                let sent = ad.retry_outgoing_once(now).await.unwrap();
+                sent_at.extend((sent.remote_broadcasts > 0).then_some(second));
+                for (_, core, driver, shown) in &mut others {
+                    driver.process_incoming_once(now).await.unwrap();
+                    for arrived in core.pending_product_handoffs().unwrap() {
+                        *shown += 1;
+                        let message = arrived.authorized_message().message();
+                        core.acknowledge_product_handoff(message.envelope_sha256())
+                            .unwrap();
+                    }
+                }
+                ad.process_incoming_once(now).await.unwrap();
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            assert_eq!(sent_at, [0, 5, 15, 35, 75, 135, 195, 255, 290], "{comes:?}");
+            let known = &ac.pending_outgoing(NOW + TTL - 1).unwrap()[0];
+            for (_, core, _, shown) in &others {
+                assert_eq!(*shown, 1, "each Home shows it once: {comes:?}");
+                assert!(known.accepted_by(&core.local_device_did()));
+            }
+            let confirmations = relay.inbox(&a_carrier).len();
+            assert_eq!(confirmations, expected, "{comes:?}");
+        }
+    }
+
+    /// The Home of the writer starts again late in the life of its post, and a
+    /// hidden Home comes 3 s after that. Every fixed time of the new start is
+    /// kept, and the one of second 290 comes besides.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_late_start_of_the_writers_home_repeats_the_post_after_five_seconds() {
+        let runs: [(u64, &[u64]); 6] = [
+            (291, &[291, 296]),
+            (288, &[288, 293]),
+            (283, &[283, 288, 293, 298]),
+            (261, &[261, 266, 276, 290, 296]),
+            (257, &[257, 262, 272, 290, 295]),
+            (100, &[100, 105, 115, 135, 175, 235, 290, 295]),
+        ];
+        for (start, expected) in runs {
+            let (seed, _) = generate_keypair();
+            let a = bootstrap_fixture(&seed);
+            let ac = a.core();
+            let relay = BootstrapRelay::new(&a.profile);
+            let post = prepare_outgoing(&ac, "late-start", serde_json::json!({"body":"hi"}));
+            ac.acknowledge_outgoing_product_projection(post.envelope_sha256())
+                .unwrap();
+            let before = a.driver(ac.clone(), relay.join()).await;
+            before.retry_outgoing_once(NOW).await.unwrap();
+            drop(before);
+            let again = a.driver(ac.clone(), relay.join()).await;
+            let c = peer_fixture(&a);
+            let cc = c.core();
+            let mut cd = None;
+            let mut sent_at = Vec::new();
+            for second in start..TTL {
+                if second == start + 3 {
+                    cd = Some(c.driver(cc.clone(), relay.join()).await);
+                }
+                let sent = again.retry_outgoing_once(NOW + second).await.unwrap();
+                sent_at.extend((sent.remote_broadcasts > 0).then_some(second));
+                if let Some(cd) = &cd {
+                    cd.process_incoming_once(NOW + second).await.unwrap();
+                }
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            assert_eq!(sent_at, expected, "a new start at {start}");
+            assert_eq!(cc.pending_product_handoffs().unwrap().len(), 1, "{start}");
+        }
+    }
+
+    /// Five posts of one second, and the Home of the writer has one round
+    /// before they are over. The posts that nobody confirmed go first, then the
+    /// others, the oldest first in each group, and four at most.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn posts_that_nobody_confirmed_go_out_first() {
+        let rounds: [(&[usize], [usize; 4]); 3] = [
+            (&[0, 1, 2, 3], [4, 0, 1, 2]),
+            (&[1, 3], [0, 2, 4, 1]),
+            (&[], [0, 1, 2, 3]),
+        ];
+        for (confirmed, expected) in rounds {
+            let (seed, _) = generate_keypair();
+            let a = bootstrap_fixture(&seed);
+            let ac = a.core();
+            let mut posts = Vec::new();
+            for index in 0..5 {
+                let body = serde_json::json!({"body":format!("post {index}")});
+                let post = prepare_outgoing(&ac, &format!("post-{index}"), body);
+                ac.acknowledge_outgoing_product_projection(post.envelope_sha256())
+                    .unwrap();
+                if confirmed.contains(&index) {
+                    let receipt = remote_receipt(&a, &post, generate_keypair().0);
+                    ac.record_remote_acceptance(&receipt, NOW + 1).unwrap();
+                }
+                posts.push(post.envelope_sha256().to_string());
+            }
+            // The one round of the new start, 299.75 s after the posts.
+            tokio::time::advance(Duration::from_millis(299_750)).await;
+            let relay = BootstrapRelay::new(&a.profile);
+            let c = relay.join();
+            let again = a.driver(ac.clone(), relay.join()).await;
+            again.retry_outgoing_once(NOW + 299).await.unwrap();
+            let arrived = relay.inbox(&c);
+            let arrived = arrived.iter().map(|frame| {
+                let frame = crate::collaboration_protocol::verify_collaboration_transport_frame(
+                    frame.as_bytes(),
+                )
+                .unwrap();
+                let hash = collaboration_message_envelope_sha256(frame.envelope_bytes());
+                posts.iter().position(|post| *post == hash).unwrap()
+            });
+            assert_eq!(arrived.collect::<Vec<_>>(), expected, "{confirmed:?}");
+        }
+    }
+
+    /// A neighbour took the confirmation of B, and it was lost behind it. B
+    /// confirms a later copy again, so the writer learns that B has the post.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmation_that_was_lost_on_the_way_comes_again() {
+        let (seed, _) = generate_keypair();
+        let a = bootstrap_fixture(&seed);
+        let b = peer_fixture(&a);
+        let (ac, bc) = (a.core(), b.core());
+        let relay = BootstrapRelay::new(&a.profile);
+        let (a_carrier, b_carrier) = (relay.join(), relay.join());
+        let ad = a.driver(ac.clone(), a_carrier.clone()).await;
+        let bd = b.driver(bc.clone(), b_carrier.clone()).await;
+        let post = prepare_outgoing(&ac, "lost", serde_json::json!({"body":"hi"}));
+        ac.acknowledge_outgoing_product_projection(post.envelope_sha256())
+            .unwrap();
+        let mut confirmed_at = Vec::new();
+        let mut known_at = None;
+        for second in 0..TTL {
+            let now = NOW + second;
+            ad.retry_outgoing_once(now).await.unwrap();
+            let before = relay.inbox(&a_carrier).len();
+            bd.process_incoming_once(now).await.unwrap();
+            if relay.inbox(&a_carrier).len() > before {
+                confirmed_at.push(second);
+            }
+            if second == 0 {
+                relay.homes.lock().unwrap()[a_carrier.home].0.clear();
+            }
+            ad.process_incoming_once(now).await.unwrap();
+            if ac.pending_outgoing(now).unwrap()[0].accepted_by(&bc.local_device_did()) {
+                known_at.get_or_insert(second);
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(confirmed_at, [0, 135, 255]);
+        assert_eq!(known_at, Some(135));
+        assert_eq!(bc.pending_product_handoffs().unwrap().len(), 1);
+    }
+
+    /// The meeting point of Community. It runs like a process of its own, so
+    /// that it can end as in a power cut: without a word to anybody.
+    #[cfg(unix)]
+    struct MeetingPoint {
+        runtime: tokio::runtime::Runtime,
+        running: (crate::carrier::CarrierNode, JoinedCollaborationNetwork),
+    }
+
+    #[cfg(unix)]
+    impl MeetingPoint {
+        async fn start(fixture: &Fixture, address: std::net::SocketAddr) -> Self {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let (key, root) = (fixture.device_key.clone(), fixture.data_root.clone());
+            let profile = fixture.profile.clone();
+            let running = runtime
+                .spawn(async move {
+                    let own = profile.profile().bootstrap_peers[0].node_id.clone();
+                    let node =
+                        crate::carrier::start_isolated_community_node(&key, root, address, &[own])
+                            .await
+                            .unwrap();
+                    let carrier =
+                        crate::carrier::CarrierGossipProvider::new(node.gossip_state.clone());
+                    let network = join_collaboration_network(Arc::new(carrier), &profile)
+                        .await
+                        .unwrap();
+                    (node, network)
+                })
+                .await
+                .unwrap();
+            Self { runtime, running }
+        }
+
+        async fn power_cut(self) {
+            tokio::task::spawn_blocking(move || {
+                self.runtime.shutdown_timeout(Duration::from_secs(5));
+                drop(self.running);
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    /// A Home of Community with its own Carrier and the workers that Home runs.
+    #[cfg(unix)]
+    struct CommunityHome {
+        fixture: Fixture,
+        core: Arc<CollaborationCore>,
+        node: crate::carrier::CarrierNode,
+        carrier: Arc<crate::carrier::CarrierGossipProvider>,
+        driver: Arc<CollaborationTransportDriver>,
+        shutdown: tokio::sync::watch::Sender<bool>,
+        worker: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    impl CommunityHome {
+        async fn start(owner: &Fixture) -> Self {
+            let fixture = peer_fixture(owner);
+            let core = fixture.core();
+            let meeting_point = &fixture.profile.profile().bootstrap_peers[0].node_id;
+            let node = crate::carrier::start_isolated_community_node(
+                &fixture.device_key,
+                fixture.data_root.clone(),
+                "127.0.0.1:0".parse().unwrap(),
+                std::slice::from_ref(meeting_point),
+            )
+            .await
+            .unwrap();
+            let carrier = Arc::new(crate::carrier::CarrierGossipProvider::new(
+                node.gossip_state.clone(),
+            ));
+            let driver = Arc::new(fixture.driver(core.clone(), carrier.clone()).await);
+            let (shutdown, stopping) = tokio::sync::watch::channel(false);
+            let worker = tokio::spawn({
+                let (core, driver) = (core.clone(), driver.clone());
+                async move {
+                    let mut stopped = stopping.clone();
+                    let posts = async {
+                        loop {
+                            let _ = driver.retry_outgoing_once(NOW).await;
+                            let _ = driver.process_incoming_once(NOW).await;
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = stopped.changed() => {}
+                        _ = posts => {}
+                        () = crate::collaboration_startup::run_community_bootstrap_worker(
+                            stopping,
+                            core.community_membership().subscribe(),
+                            driver.community_link(),
+                        ) => {}
+                    }
+                }
+            });
+            Self {
+                fixture,
+                core,
+                node,
+                carrier,
+                driver,
+                shutdown,
+                worker,
+            }
+        }
+
+        fn id(&self) -> String {
+            self.node.endpoint.id().to_string()
+        }
+
+        /// Both Homes know each other, like two contacts.
+        async fn meet(&self, other: &Self) {
+            let address = other.node.endpoint.bound_sockets()[0];
+            let endpoint = iroh::EndpointAddr::from(other.node.endpoint.id()).with_ip_addr(address);
+            let ticket =
+                serde_json::to_vec(&serde_json::json!({"topic":null,"endpoints":[endpoint]}))
+                    .unwrap();
+            let ticket = data_encoding::BASE32_NOPAD
+                .encode(&ticket)
+                .to_ascii_lowercase();
+            let topic = self.driver.community_link().topic_for_test();
+            for request in [
+                serde_json::json!({"op":"remember_peer", "ticket":ticket}),
+                serde_json::json!({"op":"gossip_join_peers", "topic":topic, "peers":[other.id()]}),
+            ] {
+                let reply = self.carrier.send_raw(&request).await.unwrap();
+                assert_eq!(reply["status"], "ok", "{reply}");
+            }
+        }
+
+        async fn lists(&self, peer: &str) -> bool {
+            let peers = self.driver.community_link().topic_peers().await.unwrap();
+            peers.peers.iter().any(|listed| listed == peer)
+        }
+
+        fn post(&self, text: &str) -> String {
+            let request = text.replace(' ', "-");
+            let post = prepare_outgoing(&self.core, &request, serde_json::json!({"body":text}));
+            self.core
+                .acknowledge_outgoing_product_projection(post.envelope_sha256())
+                .unwrap();
+            post.envelope_sha256().to_string()
+        }
+
+        fn confirmed(&self, post: &str) -> bool {
+            let pending = self.core.pending_outgoing(NOW).unwrap();
+            pending
+                .iter()
+                .any(|own| own.envelope_sha256() == post && own.remote_acceptance_recorded())
+        }
+
+        fn has(&self, post: &str) -> bool {
+            let arrived = self.core.pending_product_handoffs().unwrap();
+            arrived
+                .iter()
+                .any(|one| one.authorized_message().message().envelope_sha256() == post)
+        }
+
+        async fn stop(self) {
+            let _ = self.shutdown.send(true);
+            self.worker.await.unwrap();
+            drop(self.driver);
+            self.node.shutdown().await;
+            drop(self.fixture);
+        }
+    }
+
+    /// Waits for something that several Homes do in real time.
+    #[cfg(unix)]
+    async fn within<F: std::future::Future<Output = bool>>(
+        seconds: u64,
+        what: &str,
+        test: impl Fn() -> F,
+    ) {
+        let done = tokio::time::timeout(Duration::from_secs(seconds), async {
+            while !test().await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        assert!(done.await.is_ok(), "not within {seconds} s: {what}");
+    }
+
+    /// The meeting point is gone in a power cut and back at once. Homes that
+    /// were there did not hear its end and list it still; Homes that come now
+    /// find the new one. What both sides wrote in that time, each confirmed by
+    /// a Home of its own side, reaches everybody when they are together again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn posts_written_while_the_meeting_point_was_new_reach_both_sides() {
+        let address = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (seed, _) = generate_keypair();
+        let mut place = bootstrap_fixture_at(&seed, Some(address));
+        place.device_key = seed;
+        let meeting_point = place.profile.profile().bootstrap_peers[0].node_id.clone();
+        let meeting_point = meeting_point.as_str();
+        let old = MeetingPoint::start(&place, address).await;
+        let (a, b) = (
+            CommunityHome::start(&place).await,
+            CommunityHome::start(&place).await,
+        );
+        a.meet(&b).await;
+        b.meet(&a).await;
+        within(20, "A and B are in Community", || async {
+            a.lists(meeting_point).await
+                && b.lists(meeting_point).await
+                && a.lists(&b.id()).await
+                && b.lists(&a.id()).await
+        })
+        .await;
+
+        old.power_cut().await;
+        let new = MeetingPoint::start(&place, address).await;
+        let (c, d) = (
+            CommunityHome::start(&place).await,
+            CommunityHome::start(&place).await,
+        );
+        within(10, "C and D are in Community", || async {
+            c.lists(meeting_point).await && d.lists(meeting_point).await
+        })
+        .await;
+        assert!(
+            a.lists(meeting_point).await && b.lists(meeting_point).await,
+            "A and B did not hear that their meeting point is a new one"
+        );
+        let (from_a, from_c) = (a.post("written by A"), c.post("written by C"));
+        within(10, "each side confirms its own post", || async {
+            a.confirmed(&from_a) && b.has(&from_a) && c.confirmed(&from_c) && d.has(&from_c)
+        })
+        .await;
+        assert!(
+            ![&c, &d].iter().any(|home| home.has(&from_a))
+                && ![&a, &b].iter().any(|home| home.has(&from_c)),
+            "the two sides were apart when the posts were written"
+        );
+
+        within(120, "the posts reached the other side", || async {
+            c.has(&from_a) && d.has(&from_a) && a.has(&from_c) && b.has(&from_c)
+        })
+        .await;
+        // The same Homes and the same meeting point carry Marketplace.
+        let publisher = crate::publisher_key::open_publisher_key(&a.fixture.data_root).unwrap();
+        let offer = crate::marketplace_capsule_discovery::offer_for_test(&publisher);
+        let from = crate::carrier::market(&a.node.endpoint).await.unwrap();
+        let to = crate::carrier::market(&c.node.endpoint).await.unwrap();
+        within(60, "an app of A reached Marketplace of C", || async {
+            from.tell_for_test(&offer).await;
+            !to.0.lock().await.entries().is_empty()
+        })
+        .await;
+        for home in [a, b, c, d] {
+            home.stop().await;
+        }
+        new.power_cut().await;
     }
 }

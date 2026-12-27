@@ -188,9 +188,9 @@ struct LocalTicketData {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TopicPeersData {
+pub(crate) struct TopicPeersData {
     topic: String,
-    peers: Vec<String>,
+    pub(crate) peers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -399,7 +399,12 @@ impl JoinedCollaborationNetwork {
         Ok(())
     }
 
-    async fn topic_peers(&self) -> anyhow::Result<TopicPeersData> {
+    #[cfg(all(test, unix))]
+    pub(crate) fn topic_for_test(&self) -> &str {
+        &self.topic
+    }
+
+    pub(crate) async fn topic_peers(&self) -> anyhow::Result<TopicPeersData> {
         let response = self
             .carrier
             .send_raw(&serde_json::json!({

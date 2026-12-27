@@ -588,6 +588,9 @@ def gates(root, paths, lease):
             run([*args, "--", "-D", "warnings"], workspace, lease=lease)
         for package in scope["units"]:
             crate_units(root, workspace, package, paths, lease)
+            if package["name"] == "ipfs-provider":
+                # Its ignored tests need the real Kubo; on GitHub only the holder canary runs them.
+                run(["./scripts/ipfs-provider-kubo-test.sh"], root, lease=lease)
 
 
 def interrupted(signum, frame):

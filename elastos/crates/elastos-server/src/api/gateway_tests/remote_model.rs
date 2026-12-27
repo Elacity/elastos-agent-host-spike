@@ -5,7 +5,7 @@ use super::home_system::{
 use super::*;
 use crate::api::gateway::gateway_model_service::{
     cancel_grant_runs, install_create_race_barrier, model_grant_id, remote_principal_id,
-    CreateRacePoint,
+    CreateRacePoint, LooksWithoutLimit,
 };
 use crate::collaboration_contact_store::CollaborationContactStore;
 use crate::collaboration_discovery::*;
@@ -423,9 +423,16 @@ struct TwoRuntimes {
     seed_node: crate::carrier::CarrierNode,
     seed_did: String,
     grant_id: String,
+    /// The tests about the time limit of a look at Home's records set it.
+    no_limit: std::cell::Cell<Option<LooksWithoutLimit>>,
 }
 
 impl TwoRuntimes {
+    /// Whether a look at Home's records may run out of time, as it can for a person.
+    fn limit_looks(&self, limited: bool) {
+        self.no_limit.set((!limited).then(LooksWithoutLimit::begin));
+    }
+
     async fn start() -> Self {
         let owner = tempfile::tempdir().unwrap();
         let seed = tempfile::tempdir().unwrap();
@@ -491,6 +498,7 @@ impl TwoRuntimes {
             seed_node,
             seed_did,
             grant_id: model_grant_id(REQUEST_ID),
+            no_limit: Some(LooksWithoutLimit::begin()).into(),
         };
         write_home_principal_object_json_for_authority(
             fixture.owner.path(),
@@ -1360,6 +1368,7 @@ async fn a_held_share_read_times_out_and_does_not_block_the_async_thread() {
     let request = scoped_create_request(&fx, "held-share-read");
     let (created, _) = tokio::join!(fx.call("runs_create", request.clone()), async {
         barrier.wait_prepared().await;
+        fx.limit_looks(true);
         let path = fx.owner.path().to_path_buf();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -3149,6 +3158,7 @@ fn assert_authority_timeout_refusal(response: &Value, request: &Value) {
 async fn a_same_home_authority_timeout_is_not_an_inactive_grant() {
     let fx = TwoRuntimes::start().await;
     let (release_tx, holder) = hold_home_audit_lock(fx.owner.path());
+    fx.limit_looks(true);
     let listed = fx
         .call(
             "offers_list",
@@ -3173,6 +3183,7 @@ async fn a_same_home_authority_timeout_is_not_an_inactive_grant() {
         .send(())
         .expect("release the same-home audit lock");
     holder.join().expect("audit lock holder");
+    fx.limit_looks(false);
     let resumed = fx
         .create_run("after-same-home-audit-lock", "qwen-local")
         .await;
@@ -3190,6 +3201,7 @@ async fn a_same_home_authority_timeout_before_dispatch_releases_the_reservation(
     let request = scoped_create_request(&fx, "before-dispatch-same-home-timeout");
     let (created, _) = tokio::join!(fx.call("runs_create", request.clone()), async {
         barrier.wait_prepared().await;
+        fx.limit_looks(true);
         let (release_tx, holder) = hold_home_audit_lock(&owner);
         barrier.release();
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -3222,6 +3234,7 @@ async fn a_same_home_authority_timeout_before_dispatch_releases_the_reservation(
         index["pending"].as_object().unwrap().is_empty(),
         "reservation remained: {index}"
     );
+    fx.limit_looks(false);
     let resumed = fx
         .create_run("after-pre-dispatch-timeout", "qwen-local")
         .await;
@@ -3239,6 +3252,7 @@ async fn a_same_home_authority_timeout_after_dispatch_cancels_the_run() {
         fx.create_run("after-dispatch-same-home-timeout", "qwen-local"),
         async {
             barrier.wait_prepared().await;
+            fx.limit_looks(true);
             let (release_tx, holder) = hold_home_audit_lock(&owner);
             barrier.release();
             tokio::time::sleep(Duration::from_secs(2)).await;

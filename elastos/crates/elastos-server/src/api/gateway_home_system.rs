@@ -1781,11 +1781,10 @@ pub(super) async fn home_v2_frame(
         super::gateway_home_runtime::picture_ready(&state.data_dir, &app);
     }
     // A read can wait for the app and does not hear of a sign-out meanwhile, so
-    // the same gate is asked again. Whoever signed out or was removed gets none.
-    if query.after.is_some() || frame != HomeFrame::default() {
-        if let Err(refusal) = reader() {
-            return *refusal;
-        }
+    // the same gate is asked again. Whoever signed out or was removed gets none,
+    // not even the empty answer of a wait that ran out.
+    if let Err(refusal) = reader() {
+        return *refusal;
     }
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],

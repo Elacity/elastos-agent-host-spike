@@ -38,7 +38,25 @@ impl Openers {
             windows: Mutex::default(),
         };
         openers.join(sign_in);
+        #[cfg(test)]
+        openers.know_the_sign_in();
         openers
+    }
+
+    /// A person's start was just let in by this sign-in. A test whose Runtime
+    /// looks for it in another folder loses the app a second later, or not, as
+    /// fast as the machine is. It fails here instead, each time.
+    #[cfg(test)]
+    fn know_the_sign_in(&self) {
+        let asked: Vec<_> = self.windows().iter().map(|w| w.sign_in.clone()).collect();
+        let found = sign_ins(&self.auth, &self.person, &asked, crate::auth::now_ts());
+        let known = |found: &SignIn| *found != SignIn::Gone;
+        assert!(
+            found.is_ok_and(|(_, found)| found.iter().all(known)),
+            "the sign-in that opens this app is not in {}: name the person's Home \
+             with set_test_home_launch_auth_data_dir",
+            self.auth.display()
+        );
     }
 
     /// Another window of the same person opened the running app.

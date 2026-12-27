@@ -992,15 +992,50 @@ fn with_offers(mut result: Value, offers: Vec<Value>) -> Value {
     result
 }
 
-/// Reads share state off the async thread. `None` when it takes longer than
-/// an authority check may, so a slow read never holds the share gate.
+/// Reads Home's records off the async thread. `None` when it takes longer than
+/// an authority check may.
+async fn look_in_time<T: Send + 'static>(
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let read = tokio::task::spawn_blocking(read);
+    #[cfg(test)]
+    if LOOKS_WITHOUT_LIMIT.get() > 0 {
+        return Some(read.await);
+    }
+    tokio::time::timeout(AUTHORITY_DEADLINE, read).await.ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOOKS_WITHOUT_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// For a test that is not about [`AUTHORITY_DEADLINE`]: until this is dropped,
+/// a busy machine makes a look on this thread slower and its answer no other.
+#[cfg(test)]
+pub(crate) struct LooksWithoutLimit(());
+
+#[cfg(test)]
+impl LooksWithoutLimit {
+    pub(crate) fn begin() -> Self {
+        LOOKS_WITHOUT_LIMIT.set(LOOKS_WITHOUT_LIMIT.get() + 1);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for LooksWithoutLimit {
+    fn drop(&mut self) {
+        LOOKS_WITHOUT_LIMIT.set(LOOKS_WITHOUT_LIMIT.get() - 1);
+    }
+}
+
+/// Share state, or `None` when it could not be read in time, so a slow read
+/// never holds the share gate.
 async fn read_share_state<T: Send + 'static>(
     read: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    tokio::time::timeout(AUTHORITY_DEADLINE, tokio::task::spawn_blocking(read))
-        .await
-        .ok()?
-        .ok()
+    look_in_time(read).await?.ok()
 }
 
 async fn read_authority(
@@ -1014,24 +1049,20 @@ async fn read_authority(
     let network = network.clone();
     let grant_id = grant_id.to_string();
     let requester_principal_id = requester_principal_id.to_string();
-    match tokio::time::timeout(
-        AUTHORITY_DEADLINE,
-        tokio::task::spawn_blocking(move || {
-            super::gateway_home_system::authorize_home_service_model(
-                &data_dir,
-                &network,
-                &source,
-                &grant_id,
-                &requester_principal_id,
-                crate::auth::now_ts(),
-            )
-        }),
-    )
-    .await
-    {
-        Ok(Ok(result)) => result,
-        Ok(Err(err)) => Err(anyhow::anyhow!("model authority task failed: {err}")),
-        Err(_) => Err(anyhow::Error::new(ModelAuthorityDeadline)),
+    let read = look_in_time(move || {
+        super::gateway_home_system::authorize_home_service_model(
+            &data_dir,
+            &network,
+            &source,
+            &grant_id,
+            &requester_principal_id,
+            crate::auth::now_ts(),
+        )
+    });
+    match read.await {
+        Some(Ok(result)) => result,
+        Some(Err(err)) => Err(anyhow::anyhow!("model authority task failed: {err}")),
+        None => Err(anyhow::Error::new(ModelAuthorityDeadline)),
     }
 }
 

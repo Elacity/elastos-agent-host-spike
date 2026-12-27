@@ -934,6 +934,10 @@ impl CarrierGossipSender {
 use crate::marketplace_capsule_discovery::*;
 /// How often a publisher's Home repeats its offers.
 const OFFERS_AGAIN: Duration = Duration::from_secs(900);
+/// How often a Home joins its meeting points in Marketplace again. After a
+/// restart the meeting point knows no Home, and two Homes that have each other
+/// would never miss it. Nothing leaves this Home while they are neighbours.
+const MEETING_POINT_AGAIN: Duration = Duration::from_secs(60);
 /// The offers on disk are written again at most this often.
 const KEEP_OFFERS: Duration = Duration::from_secs(60);
 pub(crate) struct Market(
@@ -946,6 +950,15 @@ impl Market {
     /// any is still looking.
     pub(crate) async fn looking(&self) -> bool {
         self.2.elapsed() < OFFERS_AGAIN && self.0.lock().await.entries().is_empty()
+    }
+}
+#[cfg(all(test, unix))]
+impl Market {
+    pub(crate) async fn tell_for_test(&self, notice: &CapsuleAnnouncementV1) {
+        self.1
+            .broadcast(notice_frame(notice).unwrap())
+            .await
+            .unwrap();
     }
 }
 type MarketPeers = HashMap<iroh::EndpointId, Weak<Market>>;
@@ -991,6 +1004,8 @@ pub struct GossipState {
     direct_only: bool,
     /// Set on a Community bootstrap node; every gossip actor it spawns is a hub.
     community_hub: bool,
+    /// The Community bootstrap nodes, without this node itself.
+    meeting_points: Vec<iroh::EndpointId>,
     browser_exit_network: Option<crate::collaboration_network::VerifiedCollaborationNetworkProfile>,
     browser_exit_reservations: browser_exit::BrowserExitReservations,
     browser_engine_probe_slots: Arc<tokio::sync::Semaphore>,
@@ -1033,6 +1048,7 @@ impl GossipState {
             did,
             direct_only: false,
             community_hub: false,
+            meeting_points: Vec::new(),
         }
     }
 
@@ -1769,13 +1785,15 @@ async fn join_gossip_topic_direct(
         let mut peers = MARKETS.lock().await;
         peers.retain(|_, p| p.strong_count() > 0);
         peers.insert(state.endpoint.id(), Arc::downgrade(&service));
-        Some((service, state.publication_root.clone()))
+        let home = state.publication_root.clone();
+        Some((service, home, state.meeting_points.clone()))
     } else {
         None
     };
     let receiver_task = tokio::spawn(async move {
-        if let Some((service, home)) = market {
+        if let Some((service, home, meeting_points)) = market {
             let mut rx = iroh_receiver;
+            let mut asked_at = tokio::time::Instant::now();
             // An app published from the command line is announced soon after.
             // The others are announced again now and then: a notice ends after
             // a day, and somebody may have missed it.
@@ -1793,6 +1811,10 @@ async fn join_gossip_topic_direct(
                     },
                     _ = again.tick() => None,
                 };
+                if !meeting_points.is_empty() && asked_at.elapsed() >= MEETING_POINT_AGAIN {
+                    asked_at = tokio::time::Instant::now();
+                    let _ = service.1.join_peers(meeting_points.clone()).await;
+                }
                 if let Some(Ok(iroh_gossip::api::Event::Received(msg))) = &event {
                     if let Ok(frame) = serde_json::from_slice::<GossipMessage>(&msg.content) {
                         unkept |= service.0.lock().await.receive(&frame.content).is_ok();
@@ -2572,6 +2594,33 @@ pub(crate) async fn start_isolated_carrier_node_with_registry(
     .await
 }
 
+/// A Community meeting point, or a Home that knows one, at an address of this
+/// computer alone. A restarted meeting point keeps its key and its address.
+#[cfg(all(test, unix))]
+pub(crate) async fn start_isolated_community_node(
+    signing_key: &ed25519_dalek::SigningKey,
+    data_dir: PathBuf,
+    address: std::net::SocketAddr,
+    meeting_points: &[String],
+) -> Result<CarrierNode> {
+    start_carrier_node_with_network(
+        signing_key,
+        &crate::crypto::encode_signing_key_did(signing_key),
+        data_dir,
+        None,
+        CarrierNetworkPolicy {
+            network: CarrierNodeNetwork::Isolated,
+            relay: None,
+            certificate: None,
+            lan_discovery: false,
+            module: None,
+        },
+        Some(address),
+        meeting_points,
+    )
+    .await
+}
+
 /// How a starting Carrier node attaches to the network.
 struct CarrierNetworkPolicy {
     network: CarrierNodeNetwork,
@@ -2720,12 +2769,15 @@ async fn start_carrier_node_with_network(
         state.relay_lookups = Some(policy);
         state.publication_root = data_dir.clone();
         // Homes that never added each other meet through the Community peers.
+        let known = community_bootstrap_node_ids.iter();
+        state.meeting_points = known
+            .filter_map(|id| id.parse::<iroh::EndpointId>().ok())
+            .filter(|id| *id != endpoint.id())
+            .collect();
         let mut peers = state.bootstrap_peers.clone();
-        for id in community_bootstrap_node_ids {
-            if let Ok(id) = id.parse::<iroh::EndpointId>() {
-                if id != endpoint.id() && !peers.contains(&id) {
-                    peers.push(id);
-                }
+        for id in &state.meeting_points {
+            if !peers.contains(id) {
+                peers.push(*id);
             }
         }
         if let Err(error) = join_gossip_topic_direct(&mut state, TOPIC, peers).await {

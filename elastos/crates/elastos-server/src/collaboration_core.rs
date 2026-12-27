@@ -221,6 +221,7 @@ pub(crate) struct CollaborationTransportIncomingAcceptance {
     product_handoff_pending: bool,
     message_hash: String,
     message_expires_at: u64,
+    shared_chat: bool,
 }
 
 impl CollaborationTransportIncomingAcceptance {
@@ -231,6 +232,10 @@ impl CollaborationTransportIncomingAcceptance {
     /// The accepted post this receipt confirms.
     pub(crate) fn message_hash(&self) -> &str {
         &self.message_hash
+    }
+
+    pub(crate) fn shared_chat(&self) -> bool {
+        self.shared_chat
     }
 
     /// When the accepted post expires. A receipt for it is worth sending
@@ -1370,7 +1375,7 @@ impl CollaborationCore {
         // Count only an authorized, new message, so a forged or replayed frame
         // cannot spend another sender's budget. A per-sender refusal lets the
         // rest of the batch move on; this Home holds the frame and retries it,
-        // because the sender stops resending once any other Home accepts it.
+        // because the sender's next copy may be a minute away, or none.
         let rate_limited_sender = (incoming.message().envelope().payload.payload_type
             == COMMUNITY_RATE_LIMITED_PAYLOAD_TYPE)
             .then(|| {
@@ -3318,6 +3323,13 @@ fn transport_incoming_acceptance(
         message_expires_at: accepted.authorized.message().envelope().payload.expires_at,
         acceptance_receipt_bytes: accepted.acceptance_receipt_bytes,
         product_handoff_pending: accepted.product_handoff_pending,
+        shared_chat: accepted
+            .authorized
+            .message()
+            .envelope()
+            .payload
+            .payload_type
+            == COMMUNITY_RATE_LIMITED_PAYLOAD_TYPE,
     }
 }
 
