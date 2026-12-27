@@ -2973,6 +2973,8 @@ async function probeHomeLink(page, frame, dir) {
     document.getElementById("active-shell-frame").contentWindow.postMessage(message, "*");
   }, { type: "home:link-status", reachable, stopped });
   const read = () => frame.evaluate(() => {
+    // The bar has to hold at every hour, also when the time is as wide as it gets.
+    document.querySelector(".toolbar-clock-time").textContent = "10:40 AM";
     const banner = document.querySelector(".notification-center-link");
     const dot = document.querySelector(".toolbar-link-status-dot").getBoundingClientRect();
     return {

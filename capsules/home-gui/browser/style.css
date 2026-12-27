@@ -6063,6 +6063,12 @@ body[data-form-factor="phone"] .window-question[data-layout="sheet"] {
     clip: rect(0, 0, 0, 0);
   }
 
+  /* The buttons bring space of their own. The dot stays clear of the brand
+     also when the clock says 10:40 AM. */
+  body[data-home-link] .toolbar-link-status {
+    margin-right: 2px;
+  }
+
   .control-centre-quick-open {
     display: block;
   }
