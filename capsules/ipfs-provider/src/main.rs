@@ -629,16 +629,18 @@ impl CoordFile {
     }
 }
 
-/// How this provider treats an idle Kubo and how often it stopped one, kept
-/// beside the coord. Home passes a provider's words on to nobody, so a check
-/// from outside reads this. Fixed words and numbers only. Nothing depends on
-/// it, and another provider of the same Home writes its own number over it.
+/// How this provider treats an idle Kubo and how often its own watcher found
+/// one idle and began to stop it, kept beside the coord. It does not say that
+/// the attempt worked or who ended Kubo: a coord that is gone says that Kubo
+/// ended. Home passes a provider's words on to nobody, so a check from outside
+/// reads this. Fixed words and numbers only. Nothing depends on it, and another
+/// provider of the same Home writes its own number over it.
 #[derive(Debug, Serialize)]
 struct IdleRecord {
     provider_pid: u32,
     runtime_host_role: HostRole,
     idle_stop_after_seconds: Option<u64>,
-    idle_stops: u64,
+    idle_stop_attempts: u64,
 }
 
 impl IdleRecord {
@@ -647,7 +649,7 @@ impl IdleRecord {
             provider_pid: std::process::id(),
             runtime_host_role: role,
             idle_stop_after_seconds: role.idle_limit(),
-            idle_stops: 0,
+            idle_stop_attempts: 0,
         }
     }
 }
@@ -2744,11 +2746,12 @@ fn ask_kubo_to_stop(pid: u32) -> bool {
 /// Stops an idle Kubo and drops its coord. One that an earlier provider
 /// started is out of a signal's reach, so the process that holds the repo is
 /// asked through its API too. Its coord stays for as long as it holds the
-/// repo: without the coord no provider could use or stop it any more. A stop is
-/// counted before the coord goes, and only when that Kubo ran until now.
+/// repo: without the coord no provider could use or stop it any more. Each
+/// attempt is counted before Kubo is asked, whatever comes of it.
 fn stop_idle_kubo(coord: &CoordFile, data_dir: &Path, record: &mut IdleRecord) {
+    record.idle_stop_attempts += 1;
+    write_idle_record(data_dir, record);
     let holds_repo = || holds_repo_lock(coord.kubo_pid, &data_dir.join("ipfs-repo"));
-    let ran = holds_repo();
     ask_kubo_to_stop(coord.kubo_pid);
     if holds_repo() {
         stop_through_api(coord.api_port);
@@ -2759,10 +2762,6 @@ fn stop_idle_kubo(coord: &CoordFile, data_dir: &Path, record: &mut IdleRecord) {
             return;
         }
         std::thread::sleep(KUBO_STOP_POLL_INTERVAL);
-    }
-    if ran {
-        record.idle_stops += 1;
-        write_idle_record(data_dir, record);
     }
     remove_coord_file(data_dir);
 }
@@ -5859,15 +5858,15 @@ mod tests {
     }
 
     /// Home passes this provider's words on to nobody, so the record beside the
-    /// coord says which role it has and how often its own watcher stopped Kubo.
-    /// The count is there when the coord goes. A coord of an older release, whose
-    /// Kubo ended by itself, goes too, and that is no stop.
+    /// coord says which role it has and how often its own watcher began to stop
+    /// an idle Kubo. The count is there when the coord goes. A coord of an older
+    /// release counts too, also when its Kubo had ended by itself.
     #[test]
     #[cfg(unix)]
-    fn idle_record_counts_only_what_the_own_watcher_stopped() {
-        let expected = |role: &str, limit: Option<u64>, stops: u64| {
+    fn idle_record_counts_each_attempt_of_the_own_watcher() {
+        let expected = |role: &str, limit: Option<u64>, attempts: u64| {
             serde_json::json!({"provider_pid": std::process::id(), "runtime_host_role": role,
-                "idle_stop_after_seconds": limit, "idle_stops": stops})
+                "idle_stop_after_seconds": limit, "idle_stop_attempts": attempts})
         };
         let root = tempfile::tempdir().unwrap();
         let init = |role: &str| {
@@ -5903,7 +5902,7 @@ mod tests {
                 idle_record(root.path()),
             )
         };
-        for stops in [1, 2] {
+        for attempts in [1, 2] {
             let kubo = hold_repo_lock_in_another_process(&repo.join("repo.lock"));
             write_old_coord(root.path(), kubo as u32, unshared_port());
             mark_coord_current(root.path());
@@ -5917,15 +5916,87 @@ mod tests {
                 libc::waitpid(kubo, std::ptr::null_mut(), 0);
             }
             active = activity.lock().unwrap();
-            assert_eq!(seen, (true, expected("user", limit, stops)));
+            assert_eq!(seen, (true, expected("user", limit, attempts)));
         }
         let gone = serde_json::json!({"kubo_pid": NO_PID, "api_port": 1, "gateway_port": 1,
             "started_at": 1, "last_used": 1});
         let old = legacy_coord_file_path(root.path());
         fs::write(&old, gone.to_string()).unwrap();
         drop(active);
-        assert_eq!(record_at_removal(), (true, expected("user", limit, 2)));
+        assert_eq!(record_at_removal(), (true, expected("user", limit, 3)));
         assert!(!old.exists());
+    }
+
+    /// A Kubo that does not end in time keeps its coord, and the watcher tries
+    /// again: two attempts, each counted before Kubo is asked. The repo's holder
+    /// here hears no signal and follows only the second request to its API.
+    #[test]
+    #[cfg(unix)]
+    fn idle_record_counts_a_failed_attempt_and_the_next_one_as_two() {
+        use std::io::{Read, Write};
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("ipfs-repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(root.path().join("ipfs-coord")).unwrap();
+        let api = std::net::TcpListener::bind(("127.0.0.1", unshared_port())).unwrap();
+        api.set_nonblocking(true).unwrap();
+        // Only this thread blocks SIGTERM, and the holder inherits that.
+        let kubo = unsafe {
+            let (mut term, mut before) = std::mem::zeroed::<(libc::sigset_t, libc::sigset_t)>();
+            libc::sigemptyset(&mut term);
+            libc::sigaddset(&mut term, libc::SIGTERM);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &term, &mut before),
+                0
+            );
+            let kubo = hold_repo_lock_in_another_process(&repo.join("repo.lock"));
+            libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+            kubo
+        };
+        write_old_coord(root.path(), kubo as u32, api.local_addr().unwrap().port());
+        mark_coord_current(root.path());
+        let mut coord = read_coord_file(root.path()).unwrap();
+        coord.last_used = 1;
+        write_coord_file(root.path(), &coord);
+        spawn_idle_watcher(
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(())),
+            HostRole::User,
+        );
+
+        // What the record says when the request to shut down arrives, and
+        // whether the coord is there at that moment.
+        let attempts = || {
+            fs::read(root.path().join("ipfs-coord/idle.json")).map_or(0, |bytes| {
+                let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                record["idle_stop_attempts"].as_u64().unwrap_or(0)
+            })
+        };
+        let at_request = || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                if let Ok((mut request, _)) = api.accept() {
+                    let seen = (attempts(), read_coord_file(root.path()).is_some());
+                    request.set_nonblocking(false).unwrap();
+                    let _ = request.read(&mut [0; 1024]);
+                    let _ = request.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    return Some(seen);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            None
+        };
+        let requests = [at_request(), at_request()];
+        // The holder follows the second request.
+        unsafe { libc::kill(kubo, libc::SIGKILL) };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while read_coord_file(root.path()).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let end = (attempts(), read_coord_file(root.path()).is_some());
+        unsafe { libc::waitpid(kubo, std::ptr::null_mut(), 0) };
+        let expected = ([Some((1, true)), Some((2, true))], (2, false));
+        assert_eq!((requests, end), expected);
     }
 
     /// Home asks for a ready engine before the graph helper works with it. That
@@ -6264,8 +6335,9 @@ mod tests {
             }
             let mut record = IdleRecord::new(HostRole::User);
             stop_idle_kubo(&coord, root.path(), &mut record);
-            if record.idle_stops != 1 || idle_record(root.path())["idle_stops"] != 1 {
-                return Err(format!("the stop was not counted: {record:?}"));
+            if record.idle_stop_attempts != 1 || idle_record(root.path())["idle_stop_attempts"] != 1
+            {
+                return Err(format!("the attempt was not counted: {record:?}"));
             }
             if read_coord_file(root.path()).is_some() || !repo_lock_is_free(&provider.repo_dir) {
                 return Err("the idle daemon kept its coord or the repo".into());

@@ -507,15 +507,16 @@ def runs_provider(row, provider):
     return runs_installed(executable, provider)
 
 
-def idle_stops(data, provider, role, limit):
-    """How often this ipfs-provider's own watcher stopped an idle Kubo, from the record beside its coordinates.
+def idle_stop_attempts(data, provider, role, limit):
+    """How often this ipfs-provider's own watcher found Kubo idle and began to stop it, from the record beside its
+    coordinates. A failed attempt counts too. That Kubo ended is for the caller to show: the coordinates are gone.
     Home passes a provider's words on to nobody, so its stderr proves nothing here."""
     record = json.loads((data / "ipfs-coord/idle.json").read_bytes())
-    stops = record.pop("idle_stops")
+    attempts = record.pop("idle_stop_attempts")
     assert record == {"provider_pid": provider["pid"], "runtime_host_role": role, "idle_stop_after_seconds": limit}, \
         f"the idle record is not this provider's as {role}: {record}"
-    assert type(stops) is int and stops >= 0
-    return stops
+    assert type(attempts) is int and attempts >= 0
+    return attempts
 
 
 def restrict_components(data, published, names):

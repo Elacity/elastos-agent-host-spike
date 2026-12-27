@@ -232,7 +232,7 @@ def main():
         assert carrier_fetch(consumer_auth, cids[0], warmup) == warmup.read_bytes()
         holder_identity, consumer_identity = identity(holder.pid), identity(consumer.pid)
         native_identity = provider_identity(observer, holder_fixture, holder, data / "bin/ipfs-provider")
-        assert holder_fixture.idle_stops(data, native_identity, "gateway", None) == 0
+        assert holder_fixture.idle_stop_attempts(data, native_identity, "gateway", None) == 0
         coord_path = data / "ipfs-coord/coords.json"
         before = json.loads(coord_path.read_bytes())
         kubo_identity = identity(before["kubo_pid"])
@@ -251,7 +251,7 @@ def main():
         idle_coord = json.loads(coord_path.read_bytes())
         assert idle_coord == before
         assert idle_elapsed > 600 and int(time.time()) - before["last_used"] > 600
-        assert holder_fixture.idle_stops(data, native_identity, "gateway", None) == 0
+        assert holder_fixture.idle_stop_attempts(data, native_identity, "gateway", None) == 0
         # Serve reaps attach sessions idle >600s on a 60s timer. Refresh
         # only the consumer's local authorization after the real idle interval;
         # the holder's first operation remains the single Carrier content read.
