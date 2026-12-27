@@ -2640,10 +2640,13 @@ fn replace_json(path: &Path, value: &impl Serialize) {
     }
 }
 
+/// The old record goes first: one that cannot be kept is missing, never old.
 fn write_idle_record(data_dir: &Path, record: &IdleRecord) {
     let folder = data_dir.join("ipfs-coord");
     let _ = fs::create_dir(&folder);
-    replace_json(&folder.join("idle.json"), record);
+    let path = folder.join("idle.json");
+    let _ = fs::remove_file(&path);
+    replace_json(&path, record);
 }
 
 fn remove_coord_file(data_dir: &Path) {
@@ -5850,6 +5853,20 @@ mod tests {
         assert!(asked_first && asked_again, "not asked: {requests:?}");
         assert!(left.is_none() && let_go, "{left:?} {requests:?}");
         assert!(provider.kubo_child.is_none());
+    }
+
+    #[test]
+    fn idle_record_that_cannot_be_kept_is_missing_and_never_old() {
+        let root = tempfile::tempdir().unwrap();
+        let mut record = IdleRecord::new(HostRole::User);
+        write_idle_record(root.path(), &record);
+        let folder = root.path().join("ipfs-coord");
+        assert!(folder.join("idle.json").exists());
+        // Nothing can be written where the new record is prepared.
+        fs::create_dir(folder.join("idle.tmp")).unwrap();
+        record.idle_stop_attempts += 1;
+        write_idle_record(root.path(), &record);
+        assert!(!folder.join("idle.json").exists());
     }
 
     fn idle_record(root: &Path) -> serde_json::Value {
