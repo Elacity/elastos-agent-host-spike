@@ -20,6 +20,7 @@ use crate::collaboration_core::{
     CollaborationCore, CollaborationTransportIngestion, DurableOutgoingMessage,
 };
 use crate::collaboration_presence::CollaborationPresenceProductPort;
+use crate::collaboration_product::CHAT_MESSAGE_TTL_SECS;
 use crate::collaboration_protocol::{
     authenticated_carrier_source_endpoint, MAX_COLLABORATION_TRANSPORT_FRAME_BYTES,
 };
@@ -78,6 +79,10 @@ const CONFIRMED_POST_AGES: [u64; 4] = [75, 135, 195, 290];
 /// A Home takes this many posts of one sender in `COMMUNITY_RATE_WINDOW_SECS`.
 /// The repeats of confirmed posts leave one of these places for a new post.
 const MAX_POSTS_WITH_REPEATS: usize = COMMUNITY_RECEIVES_PER_SENDER_PER_WINDOW - 1;
+/// A Home holds a post that finds its sender's places taken, and loses it when
+/// the post runs out first. So while a Shared post without a confirmation has
+/// less than two windows to live, no repeat goes out before it.
+const LAST_SECONDS_WITHOUT_REPEATS: u64 = 2 * COMMUNITY_RATE_WINDOW_SECS;
 
 #[derive(Clone)]
 struct SharedHomeDelivery {
@@ -177,6 +182,8 @@ impl GossipSchedule {
     /// at its own times, and then, in the places they leave free, the repeats
     /// of confirmed posts. A repeat never goes out before a receipt: a Home
     /// that confirmed it would end the times of a post that nobody else has.
+    /// Nor does it go out in the last seconds of such a post; it stays open and
+    /// goes out after them, if it still lives.
     fn select(
         &mut self,
         pending: Vec<DurableOutgoingMessage>,
@@ -208,6 +215,10 @@ impl GossipSchedule {
             .map(|message| message.envelope_sha256())
             .collect::<HashSet<_>>();
         self.sent.retain(|hash, _| hashes.contains(hash.as_str()));
+        let one_ends = live.iter().any(|message| {
+            let age = now.saturating_sub(message.created_at());
+            message.shared_chat() && age + LAST_SECONDS_WITHOUT_REPEATS > CHAT_MESSAGE_TTL_SECS
+        });
         let mut shared = 0;
         let mut selected = live
             .into_iter()
@@ -226,9 +237,13 @@ impl GossipSchedule {
                 due
             })
             .collect::<Vec<_>>();
-        let free = MAX_CUSTODY_RETRIES_PER_CYCLE
-            .min(MAX_POSTS_WITH_REPEATS.saturating_sub(self.recent.len()))
-            .saturating_sub(shared);
+        let free = if one_ends {
+            0
+        } else {
+            MAX_CUSTODY_RETRIES_PER_CYCLE
+                .min(MAX_POSTS_WITH_REPEATS.saturating_sub(self.recent.len()))
+                .saturating_sub(shared)
+        };
         let repeats = confirmed.into_iter().filter(|message| {
             let hash = message.envelope_sha256();
             let age = now.saturating_sub(message.created_at());
@@ -972,6 +987,9 @@ mod tests {
     use crate::collaboration_presence_grant::PresenceDecision;
     #[cfg(unix)]
     use crate::collaboration_protocol::sign_collaboration_transport_frame;
+    use crate::collaboration_rate_limit::{
+        HeldFrame, HeldFrames, HoldOutcome, ProfileRateLimiter, COMMUNITY_SENDS_PER_WINDOW,
+    };
     #[cfg(unix)]
     use crate::esp_binding::{esp_request_binding, EspRequestBinding};
     #[cfg(unix)]
@@ -996,7 +1014,6 @@ mod tests {
     const SERVICE: &str = "chat";
     const OPERATION_CAPSULE: &str = "chat-room";
     const NOW: u64 = 1_800_000_000;
-    #[cfg(unix)]
     const TTL: u64 = 300;
 
     struct FakeCarrier {
@@ -1271,10 +1288,20 @@ mod tests {
         request_id: &str,
         payload: serde_json::Value,
     ) -> crate::collaboration_core::DurableOutgoingMessage {
+        prepare_post(core, &generate_keypair().0, request_id, payload, NOW)
+    }
+
+    #[cfg(unix)]
+    fn prepare_post(
+        core: &CollaborationCore,
+        profile_key: &SigningKey,
+        request_id: &str,
+        payload: serde_json::Value,
+        written: u64,
+    ) -> crate::collaboration_core::DurableOutgoingMessage {
         let payload_type = "elastos.chat.message/v1";
-        let (profile_key, _) = generate_keypair();
         let profile = crate::collaboration_profile_authority::signed_profile_document_for_test(
-            &profile_key,
+            profile_key,
             "Local Profile",
             None,
             1,
@@ -1288,7 +1315,7 @@ mod tests {
             &profile,
             payload_type,
             payload,
-            NOW,
+            written,
             TTL,
         )
         .unwrap()
@@ -3911,6 +3938,90 @@ mod tests {
         /// Its confirmations are lost behind its neighbour.
         lost: Vec<(u64, u64)>,
         delay: u64,
+        /// It starts again each time it comes back, and has forgotten which
+        /// posts it held and counted.
+        forgets: bool,
+    }
+
+    /// What another Home does with the posts of this one writer, with the limit
+    /// and the holding that a real Home has.
+    struct Intake {
+        limit: ProfileRateLimiter,
+        held: HeldFrames,
+        /// What came since its last round.
+        came: Vec<usize>,
+        accepted: HashSet<usize>,
+        /// Confirmations that wait for a neighbour.
+        owed: Vec<usize>,
+        waiting: HashSet<usize>,
+        /// Posts it held when it started again: nothing held is on disk.
+        forgotten: HashSet<usize>,
+        /// Posts that came while it held five of this writer.
+        dropped: HashSet<usize>,
+        next_round: u64,
+    }
+
+    impl Intake {
+        fn new(next_round: u64) -> Self {
+            Self {
+                limit: ProfileRateLimiter::new(
+                    COMMUNITY_RECEIVES_PER_SENDER_PER_WINDOW,
+                    COMMUNITY_RATE_WINDOW_SECS,
+                ),
+                held: HeldFrames::default(),
+                came: Vec::new(),
+                accepted: HashSet::new(),
+                owed: Vec::new(),
+                waiting: HashSet::new(),
+                forgotten: HashSet::new(),
+                dropped: HashSet::new(),
+                next_round,
+            }
+        }
+
+        fn start_again(&mut self) {
+            let mut fresh = Self::new(self.next_round);
+            fresh.accepted = std::mem::take(&mut self.accepted);
+            fresh.dropped = std::mem::take(&mut self.dropped);
+            fresh.forgotten = std::mem::take(&mut self.forgotten);
+            fresh.forgotten.extend(self.waiting.drain());
+            *self = fresh;
+        }
+
+        /// As `process_incoming_once`: first what it holds, then what came.
+        fn round(&mut self, written: &[u64], now: u64) {
+            for held in self.held.take(now) {
+                let post = std::str::from_utf8(held.frame()).unwrap().parse().unwrap();
+                self.ingest(post, written, now);
+                self.held.complete(held);
+            }
+            for post in std::mem::take(&mut self.came) {
+                self.ingest(post, written, now);
+            }
+        }
+
+        fn ingest(&mut self, post: usize, written: &[u64], now: u64) {
+            let expires_at = NOW + written[post] / 1_000 + TTL;
+            if expires_at <= now {
+                return;
+            }
+            if !self.accepted.contains(&post) {
+                if self.limit.check("writer", now).is_err() {
+                    let name = post.to_string();
+                    let held = HeldFrame::new(name.as_bytes(), &name, "writer", expires_at);
+                    match self.held.hold(held, now) {
+                        HoldOutcome::Held => self.waiting.insert(post),
+                        HoldOutcome::Dropped => self.dropped.insert(post),
+                        HoldOutcome::HomeFull => unreachable!("one writer cannot fill a Home"),
+                    };
+                    return;
+                }
+                self.limit.record("writer", now);
+                self.accepted.insert(post);
+                self.waiting.remove(&post);
+            }
+            self.owed.push(post);
+        }
     }
 
     /// Numbers that are the same in every run of a test.
@@ -3967,6 +4078,7 @@ mod tests {
                         there,
                         lost: self.spans(2, 60_000),
                         delay: self.below(1_500),
+                        forgets: false,
                     }
                 })
                 .collect();
@@ -3977,6 +4089,43 @@ mod tests {
                 alone: self.spans(2, 20_000),
                 homes,
             }
+        }
+    }
+
+    impl Chance {
+        /// An order in which the writer also writes in bursts, as fast as a
+        /// Home lets a Profile write, and some of the others start again.
+        fn order_with_bursts(&mut self) -> Order {
+            let mut order = self.order();
+            for _ in 0..=self.below(4) {
+                let from = match self.below(2) {
+                    0 => self.below(300_000),
+                    _ => 250_000 + self.below(60_000),
+                };
+                for _ in 0..=self.below(5) {
+                    order.written.push(from + self.below(10_000));
+                }
+            }
+            order.written.sort_unstable();
+            let limit =
+                ProfileRateLimiter::new(COMMUNITY_SENDS_PER_WINDOW, COMMUNITY_RATE_WINDOW_SECS);
+            order.written.retain(|at| {
+                let now = NOW + at / 1_000;
+                let fits = limit.check("writer", now).is_ok();
+                if fits {
+                    limit.record("writer", now);
+                }
+                fits
+            });
+            let end = order.written[order.written.len() - 1] + 300_000;
+            while order.rounds[order.rounds.len() - 1].0 < end {
+                let at = order.rounds[order.rounds.len() - 1].0 + 500 + self.below(40);
+                order.rounds.push((at, false));
+            }
+            for home in &mut order.homes {
+                home.forgets = self.below(2) == 0;
+            }
+            order
         }
     }
 
@@ -4027,15 +4176,52 @@ mod tests {
         /// The sends of posts that nobody had confirmed.
         first: Vec<(u64, usize)>,
         repeats: Vec<(u64, usize)>,
+        /// With a limit, the moment the other Home accepts the post.
         arrived: std::collections::BTreeMap<(usize, usize), u64>,
         confirmed: std::collections::BTreeMap<(usize, usize), u64>,
+        intakes: Vec<Intake>,
     }
 
-    fn play(order: &Order, published: bool, epoch: Instant) -> Outcome {
+    impl Outcome {
+        fn confirm(&mut self, order: &Order, index: usize, post: usize, at: u64) {
+            let home = &order.homes[index];
+            let back = at + home.delay;
+            if !within_any(&home.lost, back) && !within_any(&order.off, back) {
+                let known = self.confirmed.entry((index, post)).or_insert(back);
+                *known = back.min(*known);
+            }
+        }
+    }
+
+    /// `limited`: the other Homes accept five posts in ten seconds and hold
+    /// what comes besides; without it a post that arrives is there.
+    fn play(order: &Order, published: bool, limited: bool, epoch: Instant) -> Outcome {
+        let mut intakes = (0..order.homes.len() as u64)
+            .map(|index| Intake::new(index * 97 % 500))
+            .collect::<Vec<_>>();
         let mut outcome = Outcome::default();
         let mut sent = HashMap::new();
         let mut schedule = GossipSchedule::default();
         for (at, new_start) in &order.rounds {
+            for (index, home) in order.homes.iter().enumerate().filter(|_| limited) {
+                let intake = &mut intakes[index];
+                while intake.next_round <= *at {
+                    let round = intake.next_round;
+                    intake.next_round += 500;
+                    let there = within_any(&home.there, round);
+                    if home.forgets && !there {
+                        intake.start_again();
+                        continue;
+                    }
+                    intake.round(&order.written, NOW + round / 1_000);
+                    for post in &intake.accepted {
+                        outcome.arrived.entry((index, *post)).or_insert(round);
+                    }
+                    for post in intake.owed.drain(..).filter(|_| there) {
+                        outcome.confirm(order, index, post, round);
+                    }
+                }
+            }
             if *new_start {
                 sent.clear();
                 schedule = GossipSchedule::default();
@@ -4077,15 +4263,16 @@ mod tests {
                     if !within_any(&home.there, *at) {
                         continue;
                     }
-                    outcome.arrived.entry((index, post)).or_insert(*at);
-                    let back = at + home.delay;
-                    if !within_any(&home.lost, back) && !within_any(&order.off, back) {
-                        let known = outcome.confirmed.entry((index, post)).or_insert(back);
-                        *known = back.min(*known);
+                    if limited {
+                        intakes[index].came.push(post);
+                        continue;
                     }
+                    outcome.arrived.entry((index, post)).or_insert(*at);
+                    outcome.confirm(order, index, post, *at);
                 }
             }
         }
+        outcome.intakes = intakes;
         outcome
     }
 
@@ -4099,8 +4286,8 @@ mod tests {
         let (mut the_same, mut more) = (0, 0);
         for number in 0..4_000 {
             let order = chance.order();
-            let old = play(&order, true, epoch);
-            let new = play(&order, false, epoch);
+            let old = play(&order, true, false, epoch);
+            let new = play(&order, false, false, epoch);
             for (what, old, new) in [
                 ("post", &old.arrived, &new.arrived),
                 ("confirmation", &old.confirmed, &new.confirmed),
@@ -4144,6 +4331,155 @@ mod tests {
             }
         }
         assert!(the_same > 10_000 && more > 1_000, "{the_same}, {more}");
+    }
+
+    /// Post 0 has no confirmation. Post 1 is confirmed by a Home that leaves,
+    /// and its repeat is due just before the writer's four new posts, for which
+    /// the other Home has a place each. The writer's Home starts at `start`.
+    fn five_places_and_six_posts(start: u64, repeated: u64, joins: u64, new: [u64; 4]) -> Order {
+        let off = (256_000, start);
+        let mut written = vec![0, repeated];
+        written.extend(new);
+        let rounds = (0..1_200)
+            .map(|round| round * 500)
+            .filter(|at| !within_any(&[off], *at))
+            .map(|at| (at, at == 0 || at == start))
+            .collect();
+        let home = |from, to| OtherHome {
+            there: vec![(from, to)],
+            lost: Vec::new(),
+            delay: 100,
+            forgets: false,
+        };
+        Order {
+            written,
+            rounds,
+            off: vec![off],
+            alone: Vec::new(),
+            homes: vec![home(repeated, 255_000), home(joins, 600_000)],
+        }
+    }
+
+    /// The other Homes accept five posts of a writer in ten seconds and hold
+    /// what comes besides. A repeat can take such a place. A post that a Home
+    /// accepts by the published rule it accepts now too, at most ten seconds
+    /// later. Two kinds are worse, and counted here: the receiving Home starts
+    /// again and forgets what it held, or it holds five posts of the writer
+    /// already and drops one more.
+    #[test]
+    fn a_repeat_delays_what_a_home_accepts_by_ten_seconds_at_most() {
+        let epoch = Instant::now();
+        let mut chance = Chance(12_131_227);
+        let fixed = [
+            // Post 0 goes out last at 298 s: the repeat of 293 s waits.
+            five_places_and_six_posts(
+                283_000,
+                218_000,
+                292_000,
+                [294_000, 295_000, 296_000, 297_000],
+            ),
+            // Post 0 has 20 s to live: the repeat of 280 s goes out, and post 0
+            // of 283 s is held until 290 s.
+            five_places_and_six_posts(
+                268_000,
+                205_000,
+                279_000,
+                [280_500, 281_000, 281_500, 282_000],
+            ),
+        ];
+        let delays = fixed.map(|order| {
+            let old = play(&order, true, true, epoch);
+            let new = play(&order, false, true, epoch);
+            assert!(old.arrived.keys().all(|key| new.arrived.contains_key(key)));
+            assert!(!old.arrived.contains_key(&(1, 1)) && new.arrived.contains_key(&(1, 1)));
+            new.arrived[&(1, 0)] - old.arrived[&(1, 0)]
+        });
+        assert_eq!(delays, [0, 7_000]);
+
+        let (mut compared, mut more, mut later, mut slowest) = (0, 0, 0, 0);
+        let (mut forgotten, mut dropped) = (0, 0);
+        for number in 0..2_000 {
+            let order = chance.order_with_bursts();
+            let old = play(&order, true, true, epoch);
+            let new = play(&order, false, true, epoch);
+            for (key, before) in &old.arrived {
+                compared += 1;
+                let after = new.arrived.get(key);
+                let delay = after.map(|after| after.saturating_sub(*before));
+                if let Some(delay) = delay.filter(|delay| *delay <= 10_000) {
+                    later += usize::from(delay > 0);
+                    slowest = slowest.max(delay);
+                    continue;
+                }
+                let intake = &new.intakes[key.0];
+                if intake.forgotten.contains(&key.1) {
+                    forgotten += 1;
+                } else if intake.dropped.contains(&key.1) {
+                    dropped += 1;
+                } else {
+                    panic!("order {number}: {key:?} accepted at {before} ms, now {after:?}");
+                }
+            }
+            let all = new.arrived.keys();
+            more += all.filter(|key| !old.arrived.contains_key(key)).count();
+        }
+        println!("{compared} compared, {more} more, {later} later by {slowest} ms at most");
+        assert!(compared > 20_000 && more > 5_000 && later > 100);
+        assert_eq!((forgotten, dropped), (9, 1));
+    }
+
+    /// The first of these orders with real Homes. B confirms the second post
+    /// and leaves; C comes when the first has eight seconds to live.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_repeat_waits_while_a_post_without_a_confirmation_ends() {
+        let (seed, _) = generate_keypair();
+        let a = bootstrap_fixture(&seed);
+        let (b, c) = (peer_fixture(&a), peer_fixture(&a));
+        let (ac, bc, cc) = (a.core(), b.core(), c.core());
+        let relay = BootstrapRelay::new(&a.profile);
+        let (writer, _) = generate_keypair();
+        let mut ad = a.driver(ac.clone(), relay.join()).await;
+        let (mut bd, mut cd) = (None, None);
+        let (mut posts, mut shown) = (Vec::new(), Vec::new());
+        for second in 0..320 {
+            let now = NOW + second;
+            if [0, 218, 294, 295, 296, 297].contains(&second) {
+                let body = serde_json::json!({"body":format!("post {second}")});
+                let post = prepare_post(&ac, &writer, &format!("post-{second}"), body, now);
+                ac.acknowledge_outgoing_product_projection(post.envelope_sha256())
+                    .unwrap();
+                posts.push((post.envelope_sha256().to_string(), second));
+            }
+            match second {
+                218 => bd = Some(b.driver(bc.clone(), relay.join()).await),
+                255 => bd = None,
+                283 => ad = a.driver(ac.clone(), relay.join()).await,
+                292 => cd = Some(c.driver(cc.clone(), relay.join()).await),
+                _ => {}
+            }
+            ad.retry_outgoing_once(now).await.unwrap();
+            for driver in [&bd, &cd].into_iter().flatten() {
+                driver.process_incoming_once(now).await.unwrap();
+            }
+            for arrived in cc.pending_product_handoffs().unwrap() {
+                let hash = arrived.authorized_message().message().envelope_sha256();
+                let (_, written) = posts.iter().find(|(post, _)| post == hash).unwrap();
+                shown.push((*written, second));
+                cc.acknowledge_product_handoff(hash).unwrap();
+            }
+            ad.process_incoming_once(now).await.unwrap();
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let expected = [
+            (294, 294),
+            (295, 295),
+            (296, 296),
+            (297, 297),
+            (0, 298),
+            (218, 305),
+        ];
+        assert_eq!(shown, expected, "the post written at, shown by C at");
     }
 
     /// One post, by the second each other Home comes and stays: when it goes
@@ -4277,16 +4613,18 @@ mod tests {
     }
 
     /// Five posts of one second and one round at `age`. Those that nobody
-    /// confirmed go first, as published; the repeats take what is left.
+    /// confirmed go first, as published; the repeats take what is left, and
+    /// nothing in the last 20 s of a post that nobody confirmed.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn repeats_take_only_the_places_that_other_posts_leave() {
-        let rounds: [(u64, &[usize], &[usize]); 6] = [
+        let rounds: [(u64, &[usize], &[usize]); 7] = [
+            (195, &[0, 1, 2, 3], &[4, 0, 1, 2]),
             (299, &[0, 1, 2, 3], &[4]),
             (299, &[1, 3], &[0, 2, 4]),
             (290, &[], &[0, 1, 2, 3]),
             (290, &[0], &[1, 2, 3, 4]),
-            (290, &[0, 1, 2, 3], &[4, 0, 1, 2]),
+            (290, &[0, 1, 2, 3], &[4]),
             (290, &[0, 1, 2, 3, 4], &[0, 1, 2, 3]),
         ];
         for (age, confirmed, expected) in rounds {
