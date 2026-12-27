@@ -609,10 +609,11 @@ offline, and neither invents a third party to hide it:
   left out too. A Home that comes after the last copy, and whose person shows
   themselves in Community, gets the post from the Community history when it
   finds the Home of the writer, or of somebody else who has the post, within
-  24 hours and while the post is among the newest kept there.
+  24 hours and while the post is among the newest that both Homes keep.
 - What a repeat can cost: it uses one of the five places in ten seconds at a
-  receiving Home and one of the 32 places for confirmations of its post, and
-  the confirmations it brings change what the writer's Home sends after it; so
+  receiving Home, a place among the messages that a Home takes in at one time,
+  and one of the 32 places for confirmations of its post. The confirmations it
+  brings change what the writer's Home sends after it. So
   in rare orders of Homes that come, go and start again, a post or a
   confirmation that would have arrived without the repeat does not. When more
   than 32 Homes confirm one post, the later confirmations are not kept, and a

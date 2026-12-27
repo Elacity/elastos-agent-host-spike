@@ -4480,7 +4480,7 @@ mod tests {
     /// whatever happens, a post and a confirmation that arrive by the published
     /// rule arrive now too, and not a moment later.
     #[test]
-    fn the_repeats_take_nothing_from_the_published_rule_in_any_order() {
+    fn the_repeats_are_measured_against_the_published_rule_in_random_orders() {
         let epoch = Instant::now();
         let mut chance = Chance(20_261_227);
         let (mut the_same, mut more) = (0, 0);
@@ -5371,7 +5371,7 @@ mod tests {
     /// hidden at 74 s, and C gets the post directly at 90 s.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn no_repeat_takes_the_last_place_from_a_direct_delivery() {
+    async fn a_post_with_31_confirmations_is_not_repeated_before_a_direct_delivery() {
         let (seed, _) = generate_keypair();
         let a = bootstrap_fixture(&seed);
         let (b, c) = (peer_fixture(&a), peer_fixture(&a));
