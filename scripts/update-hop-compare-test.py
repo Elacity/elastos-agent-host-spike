@@ -5,6 +5,7 @@ import copy
 import contextlib
 import base64
 import errno
+import gzip
 import hashlib
 import http.client
 import http.server
@@ -911,6 +912,20 @@ class CliFixtureTests(unittest.TestCase):
         for workflow in (Path(observer.__file__).resolve().parents[1] / ".github/workflows").glob("*.yml"):
             for variable in (observer.CLI_PIN_ENV, observer.CLI_BROKEN_ONCE_ENV):
                 self.assertNotIn(variable, workflow.read_text(), workflow.name)
+
+    def test_the_start_from_source_is_the_source_that_the_published_release_signs(self):
+        """Two commits called themselves 2.1.0-rc.4. The lab built the earlier one, which made another wallet at sign-up, so
+        its path was green where the published release stopped."""
+        signed = Path(observer.__file__).resolve().parents[1] / (
+            "elastos/crates/elastos-server/tests/fixtures/release-" + observer.CLI_SOURCE_RELEASE["version"] + ".json.gz")
+        raw = gzip.decompress(signed.read_bytes())
+        release = json.loads(raw)
+        self.assertEqual({"version": release["payload"]["version"], "signer": release["signer_did"], "source": release["payload"]["source"]},
+                         observer.CLI_SOURCE_RELEASE)
+        # The file is the published one, as long as GitHub's own update job starts from that version too.
+        pin = observer.cli_previous_pin(observer.CLI_PREVIOUS_PIN)
+        if pin["version"] == observer.CLI_SOURCE_RELEASE["version"]:
+            self.assertEqual((hashlib.sha256(raw).hexdigest(), release["signer_did"]), (pin["release_sha256"], pin["signer_did"]))
 
     def test_a_release_from_source_is_built_once_and_counts_only_with_its_hash(self):
         cache, work, built = self.root / "cache", self.root / "work", []
@@ -4100,7 +4115,7 @@ class CliFixtureTests(unittest.TestCase):
     CONTACT = "c" * 64  # update-hop-kept.test.mjs has the contact and the apps; the page test has a stand-in for them.
     # update-hop-made.test.mjs has what the person made; the page test has a stand-in for it.
     MADE = {name + "_sha256": str(at) * 64 for at, name in enumerate(("talk", "published", "large_file", "photo", "linked_wallet"))}
-    WALLET_ACCOUNT = hashlib.sha256(b'["wallet:one","eip155:20","0xowner",5]').hexdigest()
+    WALLET_ACCOUNT = hashlib.sha256(b'[["wallet:one","eip155:20","0xowner",5]]').hexdigest()
     # The one chat that the page test saves: its id, its title, and who said what.
     def hop_result(self, pinned="0.8.0-alpha.8", new="0.8.0-alpha.9", following="0.8.0-alpha.10", platform="x86_64-linux", staging="restored",
                    rehearsal=False):
@@ -5261,7 +5276,8 @@ echo '{"ready":true}'
         script = available + r"""
 import check from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
+let SYSTEM_UPDATE_CURRENT = "2.0.2";
+const SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
 const request_id = "a".repeat(32);
 const HOME_PASSPHRASE = "the phrase of the page test", HOME_URL = "http://localhost:8090/home/";
 const launchTokenFromRoute = route => new URLSearchParams(route.split("#")[1]).get("home_token");
@@ -5393,15 +5409,15 @@ const updated = installed_version => ({ shown: true, installed_version, current_
   same_window: false, status: `Updated to ${installed_version}. Reload Home to finish.` });
 const kept = { shown: true, same_window: true, can_apply: true, installed_version: "3.0.0", current_version: "3.0.0" };
 function journeyStates() {
-  const first = offer("new", "2.0.2", "3.0.0");
-  return [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
+  const first = offer("new", SYSTEM_UPDATE_CURRENT, "3.0.0");
+  return [{shown:true, installed_version:SYSTEM_UPDATE_CURRENT, status:"Home is up to date."}, first, first, updated("3.0.0"),
     offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
     offer("next"), updated("3.0.1"), offer("next")];
 }
 // Home keeps the update from the published updater once it has a passphrase.
 const updaterStates = () => [offer("tampered-binary"), {...kept, status: "Stop Home and start it again, then select Update."}];
 let navigated, loading = false, cutLook = false, cutOff = false, uncounted = 0, aborted = false;
-let locked = false, wallets = 0, starting = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
+let locked = false, wallets = 0, late = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks, guests = false, returned = false, messages = [];
 const readSystemUpdateState = () => {
   check(!locked, "read System of a locked Home");
@@ -5520,16 +5536,25 @@ async function fetch(path, options) {
     check.equal(options.headers["x-elastos-home-token"], "library");
     check.deepEqual(JSON.parse(options.body), {chain_namespace: "eip155:20"});
     if (locked && corrupt !== "wallet_open") return Response.json({code: "home_locked"}, {status: 423});
-    // The published release may still start its wallet when it is asked for the first time.
-    if (!rows.before && (corrupt === "wallet_never" || corrupt === null && starting < 2 && ++starting)) return Response.json({}, {status: 503});
     wallets++;
-    if (rows.before && corrupt === "wallet_closed") return Response.json({available: false, accounts: []});
+    // A Home that answers only when it is asked again did not have its wallet at once.
+    // Its first answer is right in everything but its status, so only the look at the status can refuse it.
+    const cutover = rows.rollback && !rows.cutover;
+    const status = corrupt === (cutover ? "wallet_late_cutover" : rows.before ? "wallet_late" : "wallet_late_first") && !late++ ? 503 : 200;
     const account = {account_id: "wallet:one", chain_namespace: "eip155:20", address: "0xowner", linked_at: 5};
     if (rows.before && corrupt === "wallet_changed") account.address = "0xother";
     const second = rows.before && corrupt === "wallet_second" ? [{...account, address: "0xother"}] : [];
+    // Since 2.1.0-rc.4 a new owner has a second row for the same key. The order of the rows says nothing.
+    const base = {...account, account_id: "wallet:base", chain_namespace: "eip155:8453"};
+    if (rows.before && corrupt === "wallet_base_changed") base.linked_at = 6;
+    if (rows.before && corrupt === "wallet_base_moved") base.address = "0xother";
+    const gone = corrupt === "wallet_base_never" || rows.before && corrupt === "wallet_base_lost";
+    if (corrupt === "wallet_early" || SYSTEM_UPDATE_CURRENT !== "2.0.2" && !gone) second.unshift(base);
     // The wallet of another program that the person linked stands beside Home's own.
     const linked = {...account, account_id: "wallet:linked", address: "0xLinked", connector_id: "wallet-metamask"};
-    return Response.json({available: true, accounts: [account, ...(rows.before ? [linked] : []), ...second]});
+    // Rows that Home itself does not vouch for are no answer, however right they look.
+    const closed = rows.before && corrupt === "wallet_closed" || cutover && corrupt === "wallet_closed_cutover";
+    return Response.json({available: !closed, accounts: [...second, account, ...(rows.before ? [linked] : [])]}, {status});
   }
   if (path === "http://localhost:8090/api/apps/system/access/guest-registration") {
     guests = JSON.parse(options.body).enabled;
@@ -5587,13 +5612,22 @@ const launchFailures = {
   no_runtime: {launch_status: "failed", launch_detail: "managed local runtime could not start"}};
 const notOpened = (launch_status, why) => 'Home did not open people at cutover, seen ' + JSON.stringify({status: 200,
   attach_kind: "component", launch_status, why, held: ["attach_kind", "launch_detail", "launch_status", "target"]});
-const failures = {app_refused: notOpened("failed", ["runtime launch failed (400", "app_not_prepared"]),
+const walletSeen = (name, chains, addresses, available, status = 200) => `Home did not show its own wallet accounts at ${name}, seen `
+  + JSON.stringify({status, available, chains, addresses});
+// The update that stays: the wallet is there at once in the new release too, whichever release the Home began with.
+const walletAtCutover = chains => ({wallet_late_cutover: walletSeen("cutover", chains, 1, true, 503),
+  wallet_closed_cutover: walletSeen("cutover", chains, 1, false)});
+// What only a Home that began with 2.1.0-rc.4 can lose.
+const twoRows = {...walletAtCutover(["eip155:20", "eip155:8453"]), wallet_base_never: walletSeen("before", ["eip155:20"], 1, true), wallet_base_lost: walletSeen("rollback", ["eip155:20"], 1, true),
+  wallet_base_moved: walletSeen("rollback", ["eip155:20", "eip155:8453"], 2, true), wallet_base_changed: /^Home changed the wallet account at rollback$/};
+const failures = {...walletAtCutover(["eip155:20"]), app_refused: notOpened("failed", ["runtime launch failed (400", "app_not_prepared"]),
   app_unanswered: notOpened("unconfirmed", ["launch_unconfirmed"]),
   no_runtime: notOpened("failed", ["managed local runtime could not start"]), contact_lost: /^Home lost the contact at rollback$/, document_lost: /^Library lost the publication of the person's document at rollback$/, message_lost: /^Chat did not show the person's two messages at rollback$/,
   message_changed: /^Chat changed the person's messages at rollback$/, guests_lost: /^Home lost the owner's permission for guests at rollback$/, wallet_changed: /^Home changed the wallet account at rollback$/,
-  wallet_never: /^Home did not show its one wallet account at before$/,
-  wallet_closed: /^Home did not show its one wallet account at rollback$/,
-  wallet_second: /^Home did not show its one wallet account at rollback$/,
+  wallet_early: walletSeen("before", ["eip155:20", "eip155:8453"], 1, true),
+  wallet_closed: walletSeen("rollback", ["eip155:20"], 1, false),
+  wallet_late: walletSeen("rollback", ["eip155:20"], 1, true, 503), wallet_late_first: walletSeen("before", ["eip155:20"], 1, true, 503),
+  wallet_second: walletSeen("rollback", ["eip155:20", "eip155:20"], 2, true),
   wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^the passphrase question stayed$/,
   stays_open: /^Home did not refuse its apps before the owner unlocked it at fresh-start$/,
   reloads: /^the page of a locked Home loaded itself again and again for 60s$/,
@@ -5608,10 +5642,11 @@ const failures = {app_refused: notOpened("failed", ["runtime launch failed (400"
   phrase_changed: /authority changed/, salt: /salt/, nonce: /nonce/, encrypted_root_descriptor: /root descriptor/,
   signature: /Profile signature/, salt_changed: /authority changed at cutover/, nonce_changed: /authority changed at cutover/,
   encrypted_root_descriptor_changed: /authority changed at cutover/, signature_changed: /authority changed at cutover/};
-for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
+for ([SYSTEM_UPDATE_CURRENT, corrupt] of [...[null, 2, ...Object.keys(twoRows)].map(name => ["2.1.0-rc.4", name]),
+  ...[null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)].map(name => ["2.0.2", name])]) {
   [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, 0];
   const retry = corrupt !== null;
-  starting = 0;
+  late = 0;
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
   [phrase, approved, unlocks, locked, wallets, guests, messages] = [null, false, 0, false, 0, false, []];
@@ -5627,7 +5662,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   looked = [];
   const run = checkSystemUpdate(page, passkey);
   if (corrupt) {
-    await check.rejects(run, {message: failures[corrupt] ?? /document changed/});
+    await check.rejects(run, {message: (SYSTEM_UPDATE_CURRENT === "2.0.2" ? failures : twoRows)[corrupt] ?? /document changed/});
     check(!endless() || now < 100_000, "the journey asked a page without end");
   }
   else {
@@ -5635,7 +5670,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
     check.deepEqual([reads, writes, "rollback" in rows], [retry ? 6 : 4, 1, retry]);
     // The passphrase, the fresh start, the next update, Undo and the crash each leave Home locked. It gives nothing first.
     check.deepEqual([unlocks, refusals, later > 0], retry ? [5, 5, true] : [0, 0, true]);
-    check.deepEqual([wallets, starting], retry ? [12, 0] : [8, 2]);
+    check.equal(wallets, retry ? 12 : 8);
     check.deepEqual([loading, cutLook, cutOff, uncounted, aborted], [false, false, false, 0, false]);
     if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
     check.deepEqual(trusted, retry ? ["asked", "closed"] : []);

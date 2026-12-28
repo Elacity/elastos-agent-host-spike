@@ -3,6 +3,7 @@
 // Home, unlock it, change the passphrase, sign out and come back. Every step is a click or typed text
 // on Home's own page. Path 8 of scripts/v3-acceptance runs this.
 import assert from "node:assert/strict";
+import { pointerOnTopPageControl, pressTopPageControl } from "./lib/home-top-page-press.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const [base, first] = process.argv.slice(2);
@@ -34,7 +35,7 @@ const steady = async (ask) => {
     try {
       return await ask();
     } catch (error) {
-      if (tries === 20 || !/context was destroyed|Failed to fetch|Cannot find context|[Ff]rame (was|got) detached|contentFrame/
+      if (tries === 20 || !/context was destroyed|Failed to fetch|Cannot find context|[Ff]rame (was|got) detached|contentFrame|Target page, context or browser has been closed/
         .test(error.message)) throw error;
       await page.waitForLoadState().catch(() => {});
       await new Promise((done) => setTimeout(done, 200));
@@ -53,15 +54,27 @@ const becomes = async (locked, when) => {
   }
   assert.fail(`${when}: Home says ${JSON.stringify(await state())}`);
 };
+// A press goes to what the browser has drawn. Right after a sheet has closed that is still the sheet, and the press on
+// the desktop below is lost. A picture is there only when the page is drawn anew.
+const press = async (control) => {
+  await control.waitFor(wait);
+  await page.screenshot();
+  await control.click(wait);
+};
 const menu = (item) => steady(async () => {
   await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
     && document.body.dataset.homeAuthority === "signed", null, wait);
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   assert(shell, "contentFrame: Home's desktop is just loading");
   await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible", ...wait });
-  if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
+  if (await shell.locator("#setup-sheet").isVisible()) await press(shell.locator("#setup-sheet-close"));
   const list = shell.locator("#toolbar-identity-menu");
-  if (!await list.isVisible()) await shell.locator("[aria-controls=toolbar-identity-menu]").first().click();
+  if (!await list.isVisible()) {
+    // Right after a sheet of the top page has gone, the browser still sends a press to the page above the desktop.
+    const logo = shell.locator("[aria-controls=toolbar-identity-menu]").first();
+    await pointerOnTopPageControl(logo, wait);
+    await logo.click();
+  }
   await shell.locator(item).click(wait);
   return shell;
 });
@@ -174,6 +187,11 @@ try {
 
   step = "sign out";
   await menu("#identity-menu-sign-out");
+  // System is still open, so Home asks first. Nobody is signed out before the answer.
+  const leave = page.getByRole("dialog", { name: "Sign Out?" });
+  await leave.waitFor({ state: "visible", ...wait });
+  assert.equal(await page.evaluate(() => document.body.dataset.homeAuthority), "signed", "Home signed out before the answer");
+  await pressTopPageControl(leave.getByRole("button", { name: "Sign Out", exact: true }), wait);
   await page.waitForFunction(() => document.body && document.body.dataset.homeAuthority !== "signed", null, wait);
   // Nobody is signed in any more, so Home closes its keys by itself.
   await becomes(true, "after the last person signed out");

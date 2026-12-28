@@ -151,6 +151,17 @@ impl KuboRuntime {
         }
     }
 
+    /// Leaves `Ready` after a look that found no Kubo to use. An own child that
+    /// has finished is waited for here, which takes no time. One that still runs
+    /// stays in its place: the next `ensure_kubo` waits for it, within its bound,
+    /// before it starts another. A borrowed Kubo is not this provider's child.
+    pub(crate) fn leave_ready(&mut self) {
+        let still_runs = |child: &mut Child| matches!(child.try_wait(), Ok(None));
+        if !self.child_mut().is_some_and(still_runs) {
+            *self = Self::cold();
+        }
+    }
+
     pub(crate) fn take_child(&mut self) -> Option<Child> {
         match self {
             Self::Ready { child, .. } => child.take(),

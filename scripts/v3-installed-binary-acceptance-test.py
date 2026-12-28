@@ -696,6 +696,38 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                 # The Homes under test see the PATH as it was: a node that only the test has is not theirs.
                 self.assertIn(f"{found} None {path} []", private)
 
+    def test_the_last_page_of_sharing_is_no_answer_to_an_opening_or_a_press(self):
+        """Path 18 with an app that is slow: what stood there before is still there when somebody looks again."""
+        code = ast.parse((SOURCE / "path-18-everyday-apps.py").read_text())
+        code.body = [part for part in code.body if isinstance(part, ast.ClassDef) and part.name == "Sharing"]
+        said = lambda *words: [{"kind": "button", "action": word, "spans": [{"text": word}]} for word in words]
+
+        class Home:
+            origin, revision = "http://localhost", 7
+            shown, coming = said("What your contacts share", "Look again"), []  # the page of the own things
+
+            def ok(self, path, _body=None):
+                if path.endswith("/launch"):
+                    self.coming = [None, said("One moment"), said("What your contacts share", "Bob", "Look again")]
+                    return {"attach_kind": "component", "route": "", "capsule_id": "services"}
+                if self.coming and (page := self.coming.pop(0)):
+                    self.revision, self.shown = self.revision + 1, page
+                return {"revision": self.revision, "nodes": self.shown}
+
+            def until(self, sign, _seconds):
+                return any(sign() for _ in range(9))
+
+            def press(self, _app, _action, revision):
+                assert revision == self.revision and not self.coming, "Home refuses a press on a page from before"
+                self.coming = [None, said("One moment"), said("Bob said yes", "Look again")]
+
+        space = {"json": json, "SHARING": "services", "one_line": str, "NoResult": RuntimeError, "v3home": mock.Mock(LIMIT=1)}
+        exec(compile(code, "path-18", "exec"), space)  # noqa: S102 - this repository's own file
+        app = space["Sharing"](Home(), "people")
+        self.assertIn("Bob", app.buttons())
+        for _ in range(2):
+            self.assertIn("Bob said yes", app.press("Look again", "Look again"))
+
     def test_a_browser_step_without_node_or_library_is_never_a_pass(self):
         """The function of each path that starts the browser, taken out of its file and run with nothing beside it."""
         steps = {8: ("path-08-lock-and-keys.py", "on_the_page", 1), 9: ("path-09-messages-and-web.py", "in_a_browser", 3),

@@ -11,6 +11,7 @@ the pass up for sale is the test: Home cannot do that for an app yet, and the la
 What path 5 tries itself is not tried again: old, foreign and changed proofs, servers that disagree, a slow chain.
 """
 import json
+import re
 import shutil
 import sys
 import time
@@ -72,6 +73,7 @@ with Case("E2E-2") as case:
         hers = {}
 
         def wallet(address):
+            assert re.fullmatch("0x[0-9a-fA-F]{40}", address), f"Wallet gives out {address!r}, which is no address"
             hers["wallet"] = address.lower()
             chain.wallets.append(hers["wallet"])
 

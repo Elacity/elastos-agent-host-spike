@@ -4705,23 +4705,22 @@ async function checkSystemUpdate(page, passkey) {
     assert(signed, message);
     return sameAccount(message);
   };
-  // The account made on the published release is the only one of Home's own, at every stage. Beside it is only the wallet
-  // of another program that the person linked; `made` compares that one.
+  // The accounts made on the published release are the only ones of Home's own, at every stage. Beside them is only the
+  // wallet of another program that the person linked; `made` compares that one. 2.0.2 makes one account, when System asks
+  // for it. Since 2.1.0-rc.4 a new owner has one key for two chains at sign-up, and each chain has a row of its own.
+  const ownChains = SYSTEM_UPDATE_CURRENT.startsWith("2.0.") ? ["eip155:20"] : ["eip155:20", "eip155:8453"];
   const checkWallet = async (name, frame) => {
     const token = await frame.evaluate(() => new URLSearchParams(location.hash.slice(1)).get("home_token"));
-    let { status, body } = await systemWallet(token);
-    // The published release, just signed up, may still start its wallet. Asking again finds the account that the first
-    // question made. After the update Home has to have it at once.
-    for (const end = Date.now() + 60_000; name === "before" && (status >= 500 || body?.available === false) && Date.now() < end;) {
-      await delay(1_000);
-      ({ status, body } = await systemWallet(token));
-    }
+    const { status, body } = await systemWallet(token);
     const linked = (row) => row.connector_id === "wallet-metamask" && row.address?.toLowerCase() === made.walletAddress;
-    const [account, ...others] = (body?.accounts || []).filter((row) => !linked(row));
-    assert(status === 200 && body.available === true && account?.address && !others.length,
-      `Home did not show its one wallet account at ${name}`, { status, available: body?.available, accounts: body?.accounts?.length });
+    const own = (body?.accounts || []).filter((row) => !linked(row))
+      .sort((one, other) => String(one.chain_namespace).localeCompare(String(other.chain_namespace)));
+    const chains = own.map((row) => row.chain_namespace), addresses = new Set(own.map((row) => row.address)).size;
+    // Only the chains and the counts are told, never an address.
+    assert(status === 200 && body.available === true && chains.join() === ownChains.join() && own[0].address && addresses === 1,
+      `Home did not show its own wallet accounts at ${name}, seen ` + JSON.stringify({ status, available: body?.available, chains, addresses }));
     const found = createHash("sha256").update(JSON.stringify(
-      [account.account_id, account.chain_namespace, account.address, account.linked_at])).digest("hex");
+      own.map((row) => [row.account_id, row.chain_namespace, row.address, row.linked_at]))).digest("hex");
     wallet_account_sha256 ??= found;
     assert(found === wallet_account_sha256, `Home changed the wallet account at ${name}`);
     return token;

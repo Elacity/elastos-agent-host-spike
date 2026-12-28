@@ -3,6 +3,8 @@
 `homes-of-2.1.0-rc.4.tar.gz` holds small Homes that the code of 2.1.0-rc.4 (commit
 `b73bc648f1`) wrote itself. Nothing in them was written by hand. The tests open them with
 `HomeOf21` in `src/home_of_2_1.rs`. All keys in them were made for a test; nobody uses them.
+The published release is 22 commits later (`bfeefa0ff5`). It also gives a new owner the default
+wallet at sign-up: one key, with an account on two chains.
 
 | Home | What it has |
 | --- | --- |

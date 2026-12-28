@@ -2450,9 +2450,10 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
 
 
 # A start that needs no published file: this release, compiled from its own source with its own lock files and packed by
-# its own script. Its publisher is a key that nobody has when the build is over.
+# its own script. Its publisher is a key that nobody has when the build is over. The source is the one that the published
+# release signs: an earlier commit with the same version number made another Home, and the lab saw nothing.
 CLI_SOURCE_RELEASE = {"version": "2.1.0-rc.4", "signer": "did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe", "source": {
-    "commit": "b73bc648f140881a17d2b055d6ed2b5bd770234c", "tree": "30fa5d26a84a613e44a441405d85763352b6b74a"}}
+    "commit": "bfeefa0ff55efa95f86d4a3dda86907ab436bc0d", "tree": "def3514eb3969197276c20587d421e04f3a1c9d0"}}
 CLI_SOURCE_PACK = """set -euo pipefail
 source scripts/publish-release.sh
 for name in "$@"; do

@@ -210,35 +210,38 @@ async function heldSystem(t) {
   };
 }
 
-// One test for each kind of Home, so that each has its own time: together they try every order.
-for (const [home, left, apps] of [["an ordinary Home", null, []], ["a release that leaves parts out", LEFT_OUT, []], ["a Runtime without Agents", null, null]]) test(`System's search in ${home} waits for the summary and for Agents, and then every order of typing, a press and the answers ends right`, async (t) => {
+// One test for each kind of Home and each thing a person does, so that each has its own time on a slow machine:
+// together they try every order, and the last one counts them.
+// The sections in the order of the sidebar, and those that each word finds.
+const all = ["account", "personalization", "shell", "security", "models", "sharing", "agents", "about"];
+const finds = { wallpaper: ["personalization"], contacts: ["sharing"], install: ["agents", "about"], qqq: [] };
+const typing = (words) => ({ words }), pressing = (section) => ({ section });
+const people = [
+  ...["wallpaper", "contacts", "install"].map((words) => ({ steps: [typing(words)] })),
+  { from: "sharing", steps: [typing("wallpaper")] },
+  { from: "agents", steps: [typing("qqq")] },
+  { steps: [typing("contacts"), typing("")] },
+  { steps: [typing("wallpaper"), pressing("shell")] },
+  { steps: [typing("wallpaper"), pressing("personalization")] },
+  { steps: [pressing("shell"), typing("install")] },
+];
+// The two answers and the end of the wait between the steps, in every order. After both answers the wait is over.
+const between = (steps, events) => !steps.length && !events.length ? [[]] : [
+  ...(steps.length ? between(steps.slice(1), events).map((rest) => [steps[0], ...rest]) : []),
+  ...events.flatMap((event) => between(steps, events.filter((other) => other !== event)).map((rest) => [event, ...rest])),
+];
+let tried = 0;
+for (const [home, left, apps] of [["an ordinary Home", null, []], ["a release that leaves parts out", LEFT_OUT, []], ["a Runtime without Agents", null, null]])
+for (const { from = "account", steps } of people)
+test(`System's search in ${home} from ${from}, ${steps.map((step) => step.section ? `press ${step.section}` : `type "${step.words}"`).join(", ")}: every order of it, the summary, Agents and the wait ends right`, async (t) => {
   const open = await heldSystem(t);
-  // The sections in the order of the sidebar, and those that each word finds.
-  const all = ["account", "personalization", "shell", "security", "models", "sharing", "agents", "about"];
-  const finds = { wallpaper: ["personalization"], contacts: ["sharing"], install: ["agents", "about"], qqq: [] };
-  const typing = (words) => ({ words }), pressing = (section) => ({ section });
-  const people = [
-    ...["wallpaper", "contacts", "install"].map((words) => ({ steps: [typing(words)] })),
-    { from: "sharing", steps: [typing("wallpaper")] },
-    { from: "agents", steps: [typing("qqq")] },
-    { steps: [typing("contacts"), typing("")] },
-    { steps: [typing("wallpaper"), pressing("shell")] },
-    { steps: [typing("wallpaper"), pressing("personalization")] },
-    { steps: [pressing("shell"), typing("install")] },
-  ];
-  // The two answers and the end of the wait between the steps, in every order. After both answers the wait is over.
-  const between = (steps, events) => !steps.length && !events.length ? [[]] : [
-    ...(steps.length ? between(steps.slice(1), events).map((rest) => [steps[0], ...rest]) : []),
-    ...events.flatMap((event) => between(steps, events.filter((other) => other !== event)).map((rest) => [event, ...rest])),
-  ];
   const cases = [];
-  for (const { from = "account", steps } of people) {
-    for (const order of [...between(steps, ["summary", "agents"]), ...between(steps, ["summary", "agents", "wait"])]) {
-      const wait = order.indexOf("wait");
-      if (wait < 0 || wait < Math.max(order.indexOf("summary"), order.indexOf("agents"))) cases.push({ from, left, apps, order });
-    }
+  for (const order of [...between(steps, ["summary", "agents"]), ...between(steps, ["summary", "agents", "wait"])]) {
+    const wait = order.indexOf("wait");
+    if (wait < 0 || wait < Math.max(order.indexOf("summary"), order.indexOf("agents"))) cases.push({ from, left, apps, order });
   }
   const total = cases.length, wrong = [];
+  tried += total;
   async function walk({ from, left, apps, order }) {
     const done = [`${left ? "left out" : "ordinary"}, agent apps ${JSON.stringify(apps)}, ${from}`];
     let system;
@@ -279,6 +282,8 @@ for (const [home, left, apps] of [["an ordinary Home", null, []], ["a release th
   await Promise.all(Array.from({ length: 6 }, async () => { while (cases.length) await walk(cases.pop()); }));
   assert.equal(wrong.length, 0, `${wrong.length} of ${total} orders are wrong:\n${wrong.slice(0, 8).join("\n")}`);
 });
+
+test("Every order of System's search was tried", () => assert.equal(tried, 954));
 
 test("The orders in which System's search was wrong before", async (t) => {
   const open = await heldSystem(t);

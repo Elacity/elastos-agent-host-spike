@@ -795,6 +795,7 @@ impl IpfsProvider {
     }
 
     fn handle(&mut self, req: Request) -> Response {
+        self.settle_ended_engine();
         if self.public.is_some() {
             return self.handle_public(req);
         }
@@ -1154,19 +1155,38 @@ impl IpfsProvider {
 
     // ── Ensure Kubo is running ──────────────────────────────────────
 
+    /// Every operation passes here first, so none answers for an engine that
+    /// has ended. An own engine that has ended is waited for, which takes no
+    /// time, also when the record names a newer one of another provider by now.
+    /// A borrowed engine is not this provider's child: its record tells,
+    /// and gives the addresses: another provider can have started a newer one.
+    fn settle_ended_engine(&mut self) {
+        if self.public.is_some() {
+            self.public_running();
+            return;
+        }
+        let ended = match self.runtime.child_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            None => match read_coord_file(&self.data_dir) {
+                Some(coord) if coord.is_current() && is_pid_alive(coord.kubo_pid) => {
+                    self.runtime
+                        .set_ports_if_ready(coord.api_port, coord.gateway_port);
+                    false
+                }
+                _ => self.runtime.is_ready(),
+            },
+        };
+        if ended {
+            self.runtime = KuboRuntime::cold();
+        }
+    }
+
     /// Every Kubo use goes through here, never past it on `state == Ready`:
     /// the idle watcher stops Kubo from another thread and only removes the
     /// coord file, so `Ready` can outlive the daemon. The liveness check
     /// below is what notices that and starts Kubo again.
     fn ensure_kubo(&mut self) -> Result<(), String> {
-        // Reap an owned daemon after the idle watcher or a crash stops it.
-        if self
-            .runtime
-            .child_mut()
-            .is_some_and(|child| child.try_wait().ok().flatten().is_some())
-        {
-            self.runtime.take_child();
-        }
+        self.settle_ended_engine();
         if self.runtime.is_ready() {
             // Verify still alive and offline
             if let Some(coord) = read_coord_file(&self.data_dir) {
@@ -1544,7 +1564,7 @@ impl IpfsProvider {
                         || kubo_runs(coord, &self.repo_dir))
             });
             let Some(coord) = coord else {
-                self.runtime = KuboRuntime::cold();
+                self.runtime.leave_ready();
                 return Err("bounded read backend is not ready".into());
             };
             self.runtime
@@ -2128,8 +2148,12 @@ impl IpfsProvider {
         }
     }
 
-    fn status(&self) -> Response {
+    fn status(&mut self) -> Response {
         let identity = self.kubo_identity();
+        if identity.is_none() {
+            // The engine can have ended during the request.
+            self.settle_ended_engine();
+        }
         Response::ok(serde_json::json!({
             "version": PROVIDER_VERSION,
             "state": self.runtime.wire_state(),
@@ -2139,7 +2163,9 @@ impl IpfsProvider {
             } else {
                 None::<String>
             },
-            "kubo_pid": read_coord_file(&self.data_dir).map(|c| c.kubo_pid),
+            "kubo_pid": read_coord_file(&self.data_dir)
+                .map(|coord| coord.kubo_pid)
+                .filter(|pid| is_pid_alive(*pid)),
             "peer_id": identity.as_ref().map(|(id, _)| id.clone()),
             "swarm_addrs": identity.as_ref().map(|(_, addrs)| addrs.clone()),
         }))
@@ -4532,7 +4558,7 @@ mod tests {
         let started = Instant::now();
         let result = provider.fetch_bytes("release-cid", WHOLE_CONTENT_CEILING);
         let elapsed = started.elapsed();
-        let previous_reaped = !is_pid_alive(previous_pid);
+        let previous_reaped = was_waited_for(previous_pid);
         if let Some(mut replacement) = provider.runtime.take_child() {
             let _ = replacement.kill();
             replacement.wait().unwrap();
@@ -4561,14 +4587,260 @@ mod tests {
         let started = Instant::now();
         let result = provider.reap_previous_kubo();
         let elapsed = started.elapsed();
+        // Before the cleanup below, which waits for a child that is still here.
+        let waited = was_waited_for(previous_pid);
         if let Some(mut remaining) = provider.runtime.take_child() {
             let _ = remaining.kill();
-            remaining.wait().unwrap();
+            let _ = remaining.wait();
         }
         result.unwrap();
         assert!(elapsed >= KUBO_STOP_TIMEOUT);
         assert!(elapsed < KUBO_STOP_TIMEOUT * 2 + LOCKFILE_POLL_INTERVAL);
-        assert!(!is_pid_alive(previous_pid));
+        assert!(waited, "the previous Kubo was let go without a wait");
+    }
+
+    /// Whether this process, its parent, has waited for `pid`. `is_pid_alive` does
+    /// not tell: a finished child that nobody waited for counts as ended there.
+    #[cfg(unix)]
+    fn was_waited_for(pid: u32) -> bool {
+        // SAFETY: a look at one own child; no status is written.
+        unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) == -1 }
+    }
+
+    /// After an idle stop the first request can be a bounded read. It refuses,
+    /// and the engine that this provider started is still waited for: at once
+    /// when it has finished, else before the next one starts.
+    #[test]
+    #[cfg(unix)]
+    fn bounded_read_after_an_idle_stop_leaves_no_engine_unwaited() {
+        for finished in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut provider = cold_fixture_provider(root.path());
+            provider.kubo_binary = Some(if finished {
+                kubo_fixture(root.path())
+            } else {
+                kubo_fixture_ignoring_term(root.path())
+            });
+            let health = answer_fixture_health(provider.repo_dir.clone());
+            provider.ensure_kubo().unwrap();
+            health.join().unwrap();
+            let earlier = provider.runtime.child_pid().unwrap();
+            let coord = read_coord_file(root.path()).unwrap();
+            stop_idle_kubo(&coord, root.path(), &mut IdleRecord::new(HostRole::User));
+            assert!(read_coord_file(root.path()).is_none());
+            let deadline = Instant::now() + KUBO_STOP_TIMEOUT;
+            while finished && is_pid_alive(earlier) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let started = Instant::now();
+            let read =
+                provider.handle(serde_json::from_value(bounded_cat_fixture_request()).unwrap());
+            let elapsed = started.elapsed();
+            let owned = provider.runtime.child_pid();
+            let waited_at_once = was_waited_for(earlier);
+
+            fs::remove_file(provider.repo_dir.with_extension("started")).unwrap();
+            let health = answer_fixture_health(provider.repo_dir.clone());
+            let restarted = provider.ensure_kubo();
+            let waited = was_waited_for(earlier);
+            let now = provider.runtime.child_pid();
+            stop_fixture_daemon(&mut provider);
+            if !waited {
+                signal_pid(earlier, libc::SIGKILL);
+                unsafe { libc::waitpid(earlier as i32, std::ptr::null_mut(), 0) };
+            }
+            restarted.unwrap();
+            health.join().unwrap();
+            assert!(matches!(read, Response::Error { code, .. } if code == "bounded_read_failed"));
+            assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+            assert_eq!(waited_at_once, finished);
+            assert_eq!(owned, (!finished).then_some(earlier));
+            assert!(waited, "finished {finished}: nobody waited for the engine");
+            assert!(now.is_some_and(|pid| pid != earlier));
+        }
+    }
+
+    /// Ends the engine `pid` as a crash does and does not wait for it.
+    #[cfg(unix)]
+    fn end_without_a_wait(pid: u32) {
+        assert!(signal_pid(pid, libc::SIGKILL));
+        let deadline = Instant::now() + KUBO_STOP_TIMEOUT;
+        while is_pid_alive(pid) {
+            assert!(Instant::now() < deadline, "the stand-in did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_cold(status: &Response, engine: Option<u32>, case: &str) {
+        let Response::Ok { data: Some(status) } = status else {
+            panic!("{case}: no status");
+        };
+        assert_eq!(status["state"], "cold", "{case}: {status}");
+        assert!(status["api_endpoint"].is_null(), "{case}: {status}");
+        assert!(status["gateway_endpoint"].is_null(), "{case}: {status}");
+        assert_eq!(status["kubo_pid"], serde_json::json!(engine), "{case}");
+    }
+
+    /// The engine still runs when a bounded read refuses, so the provider keeps
+    /// it. It ends later. The next request, whichever it is, waits for it and
+    /// does not answer for it.
+    #[test]
+    #[cfg(unix)]
+    fn status_after_the_engine_has_ended_is_cold_and_waits_for_it() {
+        for refused_read_first in [true, false] {
+            let case = format!("refused read first: {refused_read_first}");
+            let root = tempfile::tempdir().unwrap();
+            let mut provider = bounded_cat_fixture_provider(root.path(), 1);
+            let own = Command::new("sleep").arg("60").spawn().unwrap();
+            let own_pid = own.id();
+            provider.runtime.set_child_for_test(own);
+            if refused_read_first {
+                remove_coord_file(root.path());
+                let read =
+                    provider.handle(serde_json::from_value(bounded_cat_fixture_request()).unwrap());
+                assert_eq!(error_code(&read), "bounded_read_failed", "{case}");
+                assert_eq!(provider.runtime.child_pid(), Some(own_pid), "{case}");
+            } else {
+                // A crash: the record still names the engine.
+                let mut coord = read_coord_file(root.path()).unwrap();
+                coord.kubo_pid = own_pid;
+                write_coord_file(root.path(), &coord);
+            }
+            end_without_a_wait(own_pid);
+            assert_cold(&provider.handle(Request::Status), None, &case);
+            assert!(was_waited_for(own_pid), "{case}: nobody waited for it");
+        }
+    }
+
+    /// As above, and another provider has started the next engine by then: its
+    /// fresh record does not hide the ended child from a bounded read.
+    #[test]
+    #[cfg(unix)]
+    fn a_newer_engine_of_another_provider_does_not_hide_the_ended_one() {
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = bounded_cat_fixture_provider(root.path(), 1);
+        let coord = read_coord_file(root.path()).unwrap();
+        let own = Command::new("sleep").arg("60").spawn().unwrap();
+        let own_pid = own.id();
+        provider.runtime.set_child_for_test(own);
+        remove_coord_file(root.path());
+        let read = || serde_json::from_value(bounded_cat_fixture_request()).unwrap();
+        let refused = provider.handle(read());
+        assert_eq!(error_code(&refused), "bounded_read_failed");
+        assert_eq!(provider.runtime.child_pid(), Some(own_pid));
+
+        end_without_a_wait(own_pid);
+        fs::create_dir_all(&provider.repo_dir).unwrap();
+        let mut newer = hold_repo_lock_in_another_process(&provider.repo_dir.join("repo.lock"));
+        let newer_pid = newer.id();
+        write_coord_file(
+            root.path(),
+            &CoordFile {
+                kubo_pid: newer_pid,
+                ..coord
+            },
+        );
+        provider.handle(read());
+        let waited = was_waited_for(own_pid);
+        let status = provider.handle(Request::Status);
+        let newer_runs = newer.try_wait().unwrap().is_none();
+        newer.kill().unwrap();
+        newer.wait().unwrap();
+        // Only now: a failure above would leave the newer engine running.
+        assert!(waited, "the newer engine hid the ended one");
+        assert_cold(&status, Some(newer_pid), "newer engine");
+        assert!(newer_runs, "another provider's engine was stopped");
+    }
+
+    /// A borrowed engine is nobody's child here. Its record tells that it ended.
+    #[test]
+    #[cfg(unix)]
+    fn status_after_a_borrowed_engine_has_ended_is_cold() {
+        for record_kept in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut provider = bounded_cat_fixture_provider(root.path(), 1);
+            let mut coord = read_coord_file(root.path()).unwrap();
+            if record_kept {
+                coord.kubo_pid = NO_PID;
+                write_coord_file(root.path(), &coord);
+            } else {
+                remove_coord_file(root.path());
+            }
+            let case = format!("record kept: {record_kept}");
+            assert_cold(&provider.handle(Request::Status), None, &case);
+        }
+    }
+
+    /// Another provider replaced the borrowed engine: the remembered addresses
+    /// are those of the ended one. An engine that is never borrowed gives none.
+    #[test]
+    #[cfg(unix)]
+    fn status_after_a_borrowed_engine_was_replaced_names_the_newer_one() {
+        for offline in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut provider = bounded_cat_fixture_provider(root.path(), 1);
+            let mut coord = read_coord_file(root.path()).unwrap();
+            (coord.api_port, coord.gateway_port, coord.offline) = (2, 3, offline);
+            write_coord_file(root.path(), &coord);
+            let status = provider.handle(Request::Status);
+            if !offline {
+                assert_cold(&status, Some(coord.kubo_pid), "online engine");
+                continue;
+            }
+            let Response::Ok { data: Some(status) } = status else {
+                panic!("no status");
+            };
+            assert_eq!(status["state"], "ready", "{status}");
+            assert_eq!(status["api_endpoint"], "http://127.0.0.1:2", "{status}");
+            assert_eq!(status["gateway_endpoint"], "http://127.0.0.1:3", "{status}");
+            assert_eq!(status["kubo_pid"], coord.kubo_pid, "{status}");
+        }
+    }
+
+    /// The engine runs when `status` begins and ends while it is asked who it is.
+    #[test]
+    #[cfg(unix)]
+    fn status_while_the_engine_ends_is_cold_and_waits_for_it() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut provider = bounded_cat_fixture_provider(root.path(), port);
+        let own = Command::new("sleep").arg("60").spawn().unwrap();
+        let own_pid = own.id();
+        provider.runtime.set_child_for_test(own);
+        let mut coord = read_coord_file(root.path()).unwrap();
+        coord.kubo_pid = own_pid;
+        write_coord_file(root.path(), &coord);
+        let engine = std::thread::spawn(move || {
+            let asked = listener.accept().unwrap();
+            end_without_a_wait(own_pid);
+            drop(asked);
+        });
+        let status = provider.handle(Request::Status);
+        engine.join().unwrap();
+        assert_cold(&status, None, "ended during the request");
+        assert!(was_waited_for(own_pid), "nobody waited for it");
+    }
+
+    /// The public store tells a second Init its state too.
+    #[test]
+    #[cfg(unix)]
+    fn init_after_the_public_engine_has_ended_says_cold() {
+        let root = tempfile::tempdir().unwrap();
+        let config = public_config(root.path(), unshared_port());
+        let mut provider = IpfsProvider::new();
+        provider.init(config.clone());
+        let own = Command::new("sleep").arg("60").spawn().unwrap();
+        let own_pid = own.id();
+        provider.runtime = KuboRuntime::ready(Some(own), 1, 0, None);
+        end_without_a_wait(own_pid);
+        let Response::Ok { data: Some(again) } = provider.handle(Request::Init { config }) else {
+            panic!("the same Init again was refused");
+        };
+        assert_eq!(again["state"], "cold", "{again}");
+        assert!(was_waited_for(own_pid));
     }
 
     /// A Kubo stand-in: `init` writes a config with an identity and the other
@@ -9126,7 +9398,7 @@ mod tests {
             "{output}"
         );
         let pid = fixture_pid(&repo);
-        assert!(!is_pid_alive(pid), "the public Kubo outlived stdin EOF");
+        assert!(was_waited_for(pid), "the public Kubo outlived stdin EOF");
         assert!(provider.runtime.child_pid().is_none());
         assert!(!public_coord_path(root.path()).exists());
         assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
@@ -9771,7 +10043,7 @@ int main(int argc, char **argv) {
             let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 serve(&mut provider, io::Cursor::new(input), &mut output)
             }));
-            let running = is_pid_alive(pid);
+            let running = !was_waited_for(pid);
             let coord = public_coord_path(root.path()).exists();
             stop_fixture_daemon(&mut provider);
             api.finish();
@@ -9895,7 +10167,7 @@ int main(int argc, char **argv) {
         assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         assert!(provider.runtime.child_pid().is_none());
-        assert!(!is_pid_alive(coord.pid), "the child was not reaped");
+        assert!(was_waited_for(coord.pid), "the child was not reaped");
         assert!(!root.path().join(PUBLIC_COORD_FILE).exists());
     }
 
@@ -9920,7 +10192,7 @@ int main(int argc, char **argv) {
             "SIGTERM was not sent: {elapsed:?}"
         );
         assert!(provider.runtime.child_pid().is_none());
-        assert!(!is_pid_alive(pid));
+        assert!(was_waited_for(pid));
         assert!(!public_coord_path(root.path()).exists());
         assert!(
             requests
@@ -9950,7 +10222,7 @@ int main(int argc, char **argv) {
         assert!(matches!(response, Response::Ok { .. }), "{response:?}");
         assert!(elapsed >= PUBLIC_TERM_WAIT, "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(4500), "{elapsed:?}");
-        assert!(!is_pid_alive(pid));
+        assert!(was_waited_for(pid));
         assert!(!public_coord_path(root.path()).exists());
         assert_eq!(requests.len(), 1, "{requests:?}");
     }
@@ -10591,7 +10863,7 @@ int main(int argc, char **argv) {
         );
         if let Ok(pid_str) = fs::read_to_string(repo.with_extension("pid")) {
             if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                assert!(!is_pid_alive(pid), "spawned Kubo pid {pid} must be dead");
+                assert!(was_waited_for(pid), "spawned Kubo pid {pid} must be reaped");
             }
         }
     }
@@ -10624,7 +10896,7 @@ int main(int argc, char **argv) {
         }
         assert!(provider.runtime.child_pid().is_none());
         assert!(
-            !is_pid_alive(old_pid),
+            was_waited_for(old_pid),
             "unhealthy public child pid {old_pid} must be stopped and reaped"
         );
         assert!(
@@ -10684,7 +10956,7 @@ int main(int argc, char **argv) {
         };
         assert!(provider.ensure_kubo().is_err());
         assert!(
-            !is_pid_alive(pid),
+            was_waited_for(pid),
             "ensure_kubo must kill/reap any Unreaped child instead of dropping ownership"
         );
         assert!(provider.runtime.child_pid().is_none());
@@ -10715,7 +10987,7 @@ int main(int argc, char **argv) {
             // Drop without calling `.commit_ready(...)`
         }
         assert!(
-            !is_pid_alive(pid),
+            was_waited_for(pid),
             "StartingChild::Drop must kill & reap child"
         );
         assert!(

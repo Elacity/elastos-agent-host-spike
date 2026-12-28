@@ -43,7 +43,10 @@ await journey(screens, async ({ person, step }) => {
     // Home made her address when she set her passphrase.
     const wallet = await maya.open("wallet");
     await wallet.locator("#wallet-receive:enabled").click(WAIT);
-    const address = await wallet.locator(".wallet-qr-address").first().innerText(WAIT);
+    // Until Home has said that it is still here, zeros hold its place, and nothing can be copied.
+    const copy = wallet.locator(".wallet-qr ~ [data-wallet-copy-address]");
+    await copy.waitFor({ state: "visible", ...WAIT });
+    const address = await copy.getAttribute("data-wallet-copy-address");
     await ask("wallet", { address });
     await maya.close("wallet");
     // This chain is on an address that Home does not know. The owner allows it, as System offers it.

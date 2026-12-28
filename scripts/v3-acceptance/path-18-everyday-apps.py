@@ -52,23 +52,27 @@ class Sharing:
 
     def open(self, view):
         """What System's two buttons do. The app has no address, and its token is nowhere in the answer."""
+        # It may run already, and then its last page stands there until it has drawn the one that is asked for.
+        self.before = self.home.ok(f"/api/apps/home/frame?app={SHARING}")["revision"]
         opened = self.home.ok("/api/apps/home/launch",
                               {"target": SHARING, "query": {"home_origin": self.home.origin, "view": view}})
         assert opened["attach_kind"] == "component" and opened["route"] == "" and "home_token" not in json.dumps(opened), \
             f"Sharing opens as something else than a sealed app: {one_line(opened)}"
         assert opened.get("launch_status") in (None, "", "launched"), f"Sharing does not start: {one_line(opened)}"
         self.id = opened["capsule_id"]
+        assert self.id == SHARING, f"Sharing runs under another name: {self.id}"
         return self.read("What you share" if view == "mine" else "What your contacts share")
 
     def read(self, want, seconds=v3home.LIMIT):
-        """The screen once it says `want` and nothing is going on any more."""
+        """The screen once it says `want` and nothing is going on any more. The one from before the last press or opening
+        is no answer to it, whatever it says: a press on it comes too late."""
         seen = []
 
         def there():
             screen = self.home.ok(f"/api/apps/home/frame?app={self.id}")
             self.screen, text = screen, json.dumps(screen["nodes"], ensure_ascii=False)
             seen[:] = [text]
-            return want in text and "One moment" not in text
+            return screen["revision"] > self.before and want in text and "One moment" not in text
 
         if not self.home.until(there, seconds):
             raise NoResult(f"Sharing never says {want!r}: {one_line(seen[0], 1500)}")
@@ -82,7 +86,8 @@ class Sharing:
     def press(self, label, want):
         shown = self.buttons()
         assert label in shown, f"Sharing has no button {label!r}, only {sorted(shown)}"
-        self.home.press(self.id, shown[label], self.screen["revision"])
+        self.before = self.screen["revision"]
+        self.home.press(self.id, shown[label], self.before)
         return self.read(want)
 
 
