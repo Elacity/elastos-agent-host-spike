@@ -4709,11 +4709,17 @@ async function checkSystemUpdate(page, passkey) {
   // of another program that the person linked; `made` compares that one.
   const checkWallet = async (name, frame) => {
     const token = await frame.evaluate(() => new URLSearchParams(location.hash.slice(1)).get("home_token"));
-    const { status, body } = await systemWallet(token);
+    let { status, body } = await systemWallet(token);
+    // The published release, just signed up, may still start its wallet. Asking again finds the account that the first
+    // question made. After the update Home has to have it at once.
+    for (const end = Date.now() + 60_000; name === "before" && (status >= 500 || body?.available === false) && Date.now() < end;) {
+      await delay(1_000);
+      ({ status, body } = await systemWallet(token));
+    }
     const linked = (row) => row.connector_id === "wallet-metamask" && row.address?.toLowerCase() === made.walletAddress;
     const [account, ...others] = (body?.accounts || []).filter((row) => !linked(row));
     assert(status === 200 && body.available === true && account?.address && !others.length,
-      `Home did not show its one wallet account at ${name}`, { status });
+      `Home did not show its one wallet account at ${name}`, { status, available: body?.available, accounts: body?.accounts?.length });
     const found = createHash("sha256").update(JSON.stringify(
       [account.account_id, account.chain_namespace, account.address, account.linked_at])).digest("hex");
     wallet_account_sha256 ??= found;

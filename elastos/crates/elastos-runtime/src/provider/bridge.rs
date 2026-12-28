@@ -6785,6 +6785,19 @@ static int port_of(int argc, char **argv) {
     }
     return -1;
 }
+/* As Kubo does: the port that its config names, on IPv4 and IPv6. */
+static int swarm_port(const char *root) {
+    char path[4096];
+    char config[65536];
+    if (!root || snprintf(path, sizeof(path), "%s/config", root) >= (int)sizeof(path)) return -1;
+    FILE *file = fopen(path, "r");
+    if (!file) return -1;
+    size_t len = fread(config, 1, sizeof(config) - 1, file);
+    fclose(file);
+    config[len] = 0;
+    const char *address = strstr(config, "/ip4/0.0.0.0/tcp/");
+    return address ? atoi(address + strlen("/ip4/0.0.0.0/tcp/")) : -1;
+}
 static int note_confinement(const char *repo_path) {
     if (!repo_path || !repo_path[0]) return 1;
     char home[4096];
@@ -6812,7 +6825,7 @@ static int note_confinement(const char *repo_path) {
     if (fclose(file) != 0) return 1;
     return 0;
 }
-static int serve(int port) {
+static int serve(int port, int swarm) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return 1;
     int yes = 1;
@@ -6835,7 +6848,10 @@ static int serve(int port) {
         }
         char request[1024];
         (void)read(client, request, sizeof(request));
-        const char *body = "{\"ID\":\"stub-peer\",\"Addresses\":[]}";
+        char body[512];
+        (void)snprintf(body, sizeof(body),
+            "{\"ID\":\"stub-peer\",\"Addresses\":[\"/ip4/127.0.0.1/tcp/%d\",\"/ip4/127.0.0.1/udp/%d/quic-v1\","
+            "\"/ip6/::1/tcp/%d\",\"/ip6/::1/udp/%d/quic-v1\"]}", swarm, swarm, swarm, swarm);
         char head[160];
         int n = snprintf(head, sizeof(head),
             "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
@@ -6859,8 +6875,9 @@ int main(int argc, char **argv) {
     }
     if (note_confinement(root) != 0) return 1;
     int port = port_of(argc, argv);
-    if (port <= 0) return 1;
-    return serve(port);
+    int swarm = swarm_port(root);
+    if (port <= 0 || swarm <= 0) return 1;
+    return serve(port, swarm);
 }
 "#;
         let stub_path = public_home.join("kubo-stub.c");

@@ -210,7 +210,8 @@ async function heldSystem(t) {
   };
 }
 
-test("System's search waits for the summary and for Agents, and then every order of typing, a press and the answers ends right", async (t) => {
+// One test for each kind of Home, so that each has its own time: together they try every order.
+for (const [home, left, apps] of [["an ordinary Home", null, []], ["a release that leaves parts out", LEFT_OUT, []], ["a Runtime without Agents", null, null]]) test(`System's search in ${home} waits for the summary and for Agents, and then every order of typing, a press and the answers ends right`, async (t) => {
   const open = await heldSystem(t);
   // The sections in the order of the sidebar, and those that each word finds.
   const all = ["account", "personalization", "shell", "security", "models", "sharing", "agents", "about"];
@@ -231,7 +232,7 @@ test("System's search waits for the summary and for Agents, and then every order
     ...events.flatMap((event) => between(steps, events.filter((other) => other !== event)).map((rest) => [event, ...rest])),
   ];
   const cases = [];
-  for (const [left, apps] of [[null, []], [LEFT_OUT, []], [null, null]]) for (const { from = "account", steps } of people) {
+  for (const { from = "account", steps } of people) {
     for (const order of [...between(steps, ["summary", "agents"]), ...between(steps, ["summary", "agents", "wait"])]) {
       const wait = order.indexOf("wait");
       if (wait < 0 || wait < Math.max(order.indexOf("summary"), order.indexOf("agents"))) cases.push({ from, left, apps, order });

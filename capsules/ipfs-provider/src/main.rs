@@ -7849,7 +7849,7 @@ mod tests {
             assert!(added.status.success(), "{added:?}");
             let model_cid = String::from_utf8(added.stdout).unwrap().trim().to_owned();
             store.ensure_kubo().unwrap();
-            let url = kubo_rpc_url(store.api_port, "refs/local", &[]);
+            let url = kubo_rpc_url(store.runtime.api_port(), "refs/local", &[]);
             // Compare raw block keys with the initial isolated repository.
             let limit = 2 * 1024 * 1024;
             let oversized = io::repeat(0).take(limit + 1);

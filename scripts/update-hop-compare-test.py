@@ -5401,7 +5401,7 @@ function journeyStates() {
 // Home keeps the update from the published updater once it has a passphrase.
 const updaterStates = () => [offer("tampered-binary"), {...kept, status: "Stop Home and start it again, then select Update."}];
 let navigated, loading = false, cutLook = false, cutOff = false, uncounted = 0, aborted = false;
-let locked = false, wallets = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
+let locked = false, wallets = 0, starting = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks, guests = false, returned = false, messages = [];
 const readSystemUpdateState = () => {
   check(!locked, "read System of a locked Home");
@@ -5520,6 +5520,8 @@ async function fetch(path, options) {
     check.equal(options.headers["x-elastos-home-token"], "library");
     check.deepEqual(JSON.parse(options.body), {chain_namespace: "eip155:20"});
     if (locked && corrupt !== "wallet_open") return Response.json({code: "home_locked"}, {status: 423});
+    // The published release may still start its wallet when it is asked for the first time.
+    if (!rows.before && (corrupt === "wallet_never" || corrupt === null && starting < 2 && ++starting)) return Response.json({}, {status: 503});
     wallets++;
     if (rows.before && corrupt === "wallet_closed") return Response.json({available: false, accounts: []});
     const account = {account_id: "wallet:one", chain_namespace: "eip155:20", address: "0xowner", linked_at: 5};
@@ -5589,6 +5591,7 @@ const failures = {app_refused: notOpened("failed", ["runtime launch failed (400"
   app_unanswered: notOpened("unconfirmed", ["launch_unconfirmed"]),
   no_runtime: notOpened("failed", ["managed local runtime could not start"]), contact_lost: /^Home lost the contact at rollback$/, document_lost: /^Library lost the publication of the person's document at rollback$/, message_lost: /^Chat did not show the person's two messages at rollback$/,
   message_changed: /^Chat changed the person's messages at rollback$/, guests_lost: /^Home lost the owner's permission for guests at rollback$/, wallet_changed: /^Home changed the wallet account at rollback$/,
+  wallet_never: /^Home did not show its one wallet account at before$/,
   wallet_closed: /^Home did not show its one wallet account at rollback$/,
   wallet_second: /^Home did not show its one wallet account at rollback$/,
   wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^the passphrase question stayed$/,
@@ -5608,6 +5611,7 @@ const failures = {app_refused: notOpened("failed", ["runtime launch failed (400"
 for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, 0];
   const retry = corrupt !== null;
+  starting = 0;
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
   [phrase, approved, unlocks, locked, wallets, guests, messages] = [null, false, 0, false, 0, false, []];
@@ -5631,7 +5635,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
     check.deepEqual([reads, writes, "rollback" in rows], [retry ? 6 : 4, 1, retry]);
     // The passphrase, the fresh start, the next update, Undo and the crash each leave Home locked. It gives nothing first.
     check.deepEqual([unlocks, refusals, later > 0], retry ? [5, 5, true] : [0, 0, true]);
-    check.equal(wallets, retry ? 12 : 8);
+    check.deepEqual([wallets, starting], retry ? [12, 0] : [8, 2]);
     check.deepEqual([loading, cutLook, cutOff, uncounted, aborted], [false, false, false, 0, false]);
     if (retry) check(phrase && !JSON.stringify(rows).includes(phrase));
     check.deepEqual(trusted, retry ? ["asked", "closed"] : []);
