@@ -284,8 +284,13 @@ async fn nothing_is_copied_out_without_the_persons_confirmation() {
 
     reader.confirm();
     let told = extract(everything("documents")).await;
-    // The entry that points out of the archive is counted, and not copied.
-    let done = json!({"folder": "Documents", "written": 2, "skipped": 0, "blocked": 1});
+    // The entry that points out of the archive is counted and named, and not copied.
+    let first = &told["data"]["first_blocked"];
+    assert!(first["reason"].as_str().is_some_and(|why| !why.is_empty()));
+    let done = json!({
+        "folder": "Documents", "written": 2, "skipped": 0, "blocked": 1,
+        "first_blocked": {"path": "../c.txt", "reason": first["reason"]},
+    });
     assert_eq!(told["data"], done, "{told}");
     let mut names = reader.names(&documents).await;
     names.sort();

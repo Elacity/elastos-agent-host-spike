@@ -177,6 +177,12 @@ pub async fn provider_proxy(
 
     enforce_capability(&state, &session, &headers, &resource, required_action).await?;
     if scheme.eq_ignore_ascii_case("localhost") {
+        if elastos_common::localhost::is_closed_to_apps(&resource) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                elastos_common::localhost::CLOSED_FOLDER.into(),
+            ));
+        }
         if let Some(sentence) = crate::local_apps::await_local_apps_decision(&state.data_dir).await
         {
             return Err((
@@ -444,6 +450,53 @@ mod tests {
     use elastos_runtime::session::SessionType;
     use tokio::sync::Mutex;
     use tower::ServiceExt;
+
+    /// A folder that an app of an older Home could use answers in plain words
+    /// on both ways to the localhost helper, and the helper is not asked.
+    #[tokio::test]
+    async fn a_closed_system_folder_says_that_its_files_are_still_there() {
+        let _guard = crate::local_apps::lock_local_apps_for_test();
+        let home = tempfile::tempdir().unwrap();
+        let provider = Arc::new(CapturingSchemeProvider::new("localhost"));
+        let registry = Arc::new(ProviderRegistry::new());
+        crate::provider_claims::replace_builtin(&registry, "localhost", provider.clone())
+            .await
+            .expect("test provider claim");
+        let session = Extension(Session::new(SessionType::Shell, None));
+        let sentence = elastos_common::localhost::CLOSED_FOLDER;
+        for op in ["read", "write", "list", "delete"] {
+            let refused = provider_proxy(
+                State(ProviderProxyState {
+                    registry: registry.clone(),
+                    capability_manager: None,
+                    data_dir: home.path().to_path_buf(),
+                }),
+                session.clone(),
+                Path(("localhost".to_string(), op.to_string())),
+                HeaderMap::new(),
+                r#"{"path":"localhost://ElastOS/Notes/a.txt","content":[]}"#.to_string(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(refused, (StatusCode::FORBIDDEN, sentence.to_string()));
+        }
+        let read = crate::api::handlers::storage::read_file(
+            State(crate::api::handlers::storage::ProviderStorageState {
+                registry,
+                capability_manager: None,
+                audit_log: None,
+                storage_quota_mb: 0,
+                data_dir: home.path().to_path_buf(),
+            }),
+            session,
+            HeaderMap::new(),
+            Path("ElastOS/Notes/a.txt".to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{read:?}").contains(sentence), "{read:?}");
+        assert!(provider.requests.lock().await.is_empty());
+    }
 
     #[tokio::test]
     async fn a_localhost_refusal_is_503_when_the_public_tree_is_not_the_home() {

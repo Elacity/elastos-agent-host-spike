@@ -78,7 +78,7 @@ function usage() {
 Options:
   --out-dir <dir>                 Default: <data-dir>/config
   --vm-supervisor <path>          Default: <data-dir>/bin/browser-vm-engine-supervisor
-  --vm-control-socket <path>      Default: /tmp/elastos-browser-<platform>-<data-dir-hash>-vm-control.sock
+  --vm-control-socket <path>      Default: /tmp/elastos-ipc-<data-dir-hash>/elastos-browser-<platform>-vm-control.sock
   --vm-control-launcher <path>    Optional launcher used to auto-start the VM control socket.
                                   Linux default: <data-dir>/bin/browser-vz-engine-supervisor
                                   Darwin default: <data-dir>/bin/browser-vz-engine-supervisor
@@ -158,6 +158,12 @@ function validateAbsolute(label, value) {
 function runtimeSocketPath(args, role) {
   // Keep Runtime IPC stable and short even for long data dirs with spaces.
   const scope = createHash("sha256").update(path.resolve(args.dataDir)).digest("hex").slice(0, 16);
+  if (role === "exit-relay" || role === "wc-relay") {
+    return `/tmp/elastos-browser-${args.platform}-${scope}-${role}/relay.sock`;
+  }
+  if (role === "vm-control") {
+    return `/tmp/elastos-ipc-${scope}/elastos-browser-${args.platform}-${role}.sock`;
+  }
   return `/tmp/elastos-browser-${args.platform}-${scope}-${role}.sock`;
 }
 
@@ -398,11 +404,12 @@ function writeJson(file, value) {
 
 function writeOwnerOnlyJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  // A new file gets this mode at once; an older one would keep its own.
+  fs.rmSync(file, { force: true });
   fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
   });
-  fs.chmodSync(file, 0o600);
 }
 
 function boundedIntegerEnv(env, name, fallback, minimum, maximum) {

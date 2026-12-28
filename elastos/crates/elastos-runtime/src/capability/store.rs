@@ -15,6 +15,17 @@ use tokio::sync::RwLock;
 
 use super::token::TokenId;
 
+/// How often each limited token was used, and whether that was its last use.
+type UseCounts = HashMap<TokenId, (u32, bool)>;
+
+/// Why a use of a limited token was not counted. Nothing may follow it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TryUseFailure {
+    Revoked,
+    LimitExceeded(u32),
+    PersistenceFailed(String),
+}
+
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 #[cfg(unix)]
 const LIST_WAIT: Duration = Duration::from_secs(30);
@@ -134,10 +145,11 @@ pub struct CapabilityStore {
     /// Revocation epoch — all tokens with epoch < this value are rejected.
     epoch: AtomicU64,
 
-    /// Per-token use counts
-    use_counts: RwLock<HashMap<TokenId, u32>>,
+    /// Per-token use counts. Locked after `revoked_tokens`.
+    use_counts: RwLock<UseCounts>,
 
-    /// Individually revoked token IDs
+    /// Individually revoked token IDs. A token with no use left is not one of
+    /// them, though the saved list names it too.
     revoked_tokens: RwLock<HashSet<TokenId>>,
 
     /// Path for persistence (optional)
@@ -157,16 +169,12 @@ impl CapabilityStore {
 
     /// Create a capability store with persistence
     pub async fn with_persistence(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        let path = path.as_ref().to_path_buf();
-
         // Create directory if needed
         fs::create_dir_all(&path)?;
 
         let store = Self {
-            epoch: AtomicU64::new(0),
-            use_counts: RwLock::new(HashMap::new()),
-            revoked_tokens: RwLock::new(HashSet::new()),
-            storage_path: Some(path.clone()),
+            storage_path: Some(path.as_ref().to_path_buf()),
+            ..Self::new()
         };
 
         // Load persisted state
@@ -235,7 +243,7 @@ impl CapabilityStore {
     /// Get the use count for a token
     pub async fn get_use_count(&self, token_id: &TokenId) -> u32 {
         let counts = self.use_counts.read().await;
-        counts.get(token_id).copied().unwrap_or(0)
+        counts.get(token_id).map_or(0, |(used, _)| *used)
     }
 
     /// Increment the use count for a token
@@ -244,9 +252,9 @@ impl CapabilityStore {
     #[cfg(test)]
     pub async fn increment_use_count(&self, token_id: &TokenId) -> u32 {
         let mut counts = self.use_counts.write().await;
-        let count = counts.entry(*token_id).or_insert(0);
-        *count += 1;
-        *count
+        let (used, _) = counts.entry(*token_id).or_default();
+        *used += 1;
+        *used
     }
 
     /// Check if a token has exceeded its use limit
@@ -254,33 +262,69 @@ impl CapabilityStore {
         self.get_use_count(token_id).await >= max_uses
     }
 
-    /// Atomically check-and-increment: if current count < max_uses, increment and
-    /// return Ok(new_count). Otherwise return Err(current_count).
+    /// Atomically check-and-increment: a use counts only when its count is
+    /// saved, so a token has no more uses after a restart than before it.
     ///
-    /// This prevents the TOCTOU race in separate read-then-write use-count checks.
-    pub async fn try_use_token(&self, token_id: &TokenId, max_uses: u32) -> Result<u32, u32> {
+    /// The last use goes into the saved revocation list first. A Home of an
+    /// older version reads only that list, and a stop between the two saves
+    /// then leaves the token without a use, never with one more.
+    pub(crate) async fn try_use_token_durable(
+        &self,
+        token_id: &TokenId,
+        max_uses: u32,
+    ) -> Result<u32, TryUseFailure> {
+        let failed = |error: io::Error| {
+            tracing::warn!(%error, "the use of a limited permission could not be saved and is refused");
+            TryUseFailure::PersistenceFailed(error.to_string())
+        };
+        let left = |counts: &UseCounts| match counts.get(token_id).map_or(0, |(used, _)| *used) {
+            used if used >= max_uses => Err(TryUseFailure::LimitExceeded(used)),
+            used => Ok(used),
+        };
+        let mut revoked = self.revoked_tokens.write().await;
         let mut counts = self.use_counts.write().await;
-        let count = counts.entry(*token_id).or_insert(0);
-        if *count >= max_uses {
-            return Err(*count);
+        left(&counts)?;
+        let folder = self.open_lists(&mut revoked, &mut counts).map_err(failed)?;
+        let used = left(&counts)?;
+        // Also one that was revoked, here or by another store, a moment ago.
+        if revoked.contains(token_id) {
+            return Err(TryUseFailure::Revoked);
         }
-        *count += 1;
-        Ok(*count)
+        let last = used + 1 >= max_uses;
+        counts.insert(*token_id, (used + 1, last));
+        if let Some(folder) = folder {
+            let listed = match last {
+                true => folder.persist_revoked_tokens(&revoked, &counts),
+                false => Ok(()),
+            };
+            let kept = last && listed.is_ok();
+            if let Err(error) = listed.and_then(|()| folder.persist_use_counts(&counts)) {
+                // The list has the last use by now, so it stays used here too.
+                if !kept {
+                    counts.insert(*token_id, (used, false));
+                }
+                return Err(failed(error));
+            }
+        }
+        Ok(used + 1)
     }
 
     /// Revoke a specific token
     pub async fn revoke_token(&self, token_id: TokenId) -> std::io::Result<()> {
         let mut revoked = self.revoked_tokens.write().await;
+        let mut counts = self.use_counts.write().await;
         revoked.insert(token_id);
         // Serialize the snapshot and its replacement under the same lock.
         // An I/O error still leaves the token revoked in this process.
-        self.persist_revoked_tokens(&mut revoked)
+        match self.open_lists(&mut revoked, &mut counts)? {
+            Some(folder) => folder.persist_revoked_tokens(&revoked, &counts),
+            None => Ok(()),
+        }
     }
 
     /// Check if a specific token is revoked
     pub async fn is_token_revoked(&self, token_id: &TokenId) -> bool {
-        let revoked = self.revoked_tokens.read().await;
-        revoked.contains(token_id)
+        self.revoked_tokens.read().await.contains(token_id)
     }
 
     /// Persist state to disk
@@ -289,8 +333,13 @@ impl CapabilityStore {
             // Persist epoch
             self.save_epoch(path, false)?;
 
-            // Persist revoked tokens
-            self.persist_revoked_tokens(&mut *self.revoked_tokens.write().await)?;
+            // Persist revoked tokens and use counts
+            let mut revoked = self.revoked_tokens.write().await;
+            let mut counts = self.use_counts.write().await;
+            if let Some(folder) = self.open_lists(&mut revoked, &mut counts)? {
+                folder.persist_revoked_tokens(&revoked, &counts)?;
+                folder.persist_use_counts(&counts)?;
+            }
         }
         Ok(())
     }
@@ -298,48 +347,93 @@ impl CapabilityStore {
     /// The epoch saved in the store folder `path`, when the next start can load
     /// everything there. It reads only; a folder that is not there counts as new.
     pub fn check_saved(path: &Path) -> io::Result<u64> {
-        read_saved(path).map(|(epoch, _)| epoch)
+        read_saved(path).map(|(epoch, _, _)| epoch)
     }
 
     /// Load state from disk
     async fn load_state(&self) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
-            let (epoch, revoked) = read_saved(path)?;
+            let (epoch, revoked, counts) = read_saved(path)?;
             self.set_epoch(epoch);
             *self.revoked_tokens.write().await = revoked;
+            *self.use_counts.write().await = counts;
         }
         Ok(())
     }
 
-    /// Persist revoked tokens to disk (atomic write via temp + rename). A
-    /// revocation is never taken back, so the tokens that another store saved in
-    /// the meantime stay in the list, and count here too.
-    fn persist_revoked_tokens(&self, revoked: &mut HashSet<TokenId>) -> std::io::Result<()> {
-        if let Some(path) = &self.storage_path {
-            let revoked_path = path.join("revoked_tokens");
-            let tmp_path = path.join("revoked_tokens.tmp");
-            check_state_path(&revoked_path).and_then(|()| check_state_path(&tmp_path))?;
+    /// The saved lists, held for one save; `None` for a store in memory. What
+    /// another store saved in the meantime is never taken back, so it stays in
+    /// the lists, and counts here too.
+    fn open_lists(
+        &self,
+        revoked: &mut HashSet<TokenId>,
+        counts: &mut UseCounts,
+    ) -> io::Result<Option<SavedLists<'_>>> {
+        let Some(path) = &self.storage_path else {
+            return Ok(None);
+        };
+        let folder = SavedLists {
+            path,
             #[cfg(unix)]
-            let folder = open_store_dir(path)?;
-            revoked.extend(read_revoked(path)?);
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut file = options.open(&tmp_path)?;
-            for id in revoked.iter() {
-                writeln!(file, "{}", hex::encode(id.0))?;
-            }
-            file.sync_all()?;
-            fs::rename(&tmp_path, &revoked_path)?;
-            #[cfg(not(unix))]
-            let folder = fs::File::open(path)?;
-            folder.sync_all()?;
+            dir: open_store_dir(path)?,
+        };
+        read_lists(path, revoked, counts)?;
+        Ok(Some(folder))
+    }
+}
+
+/// The store folder, locked while its lists are read and replaced.
+struct SavedLists<'a> {
+    path: &'a Path,
+    #[cfg(unix)]
+    dir: fs::File,
+}
+
+impl SavedLists<'_> {
+    /// The revoked tokens, and those with no use left: one ID in hex per line.
+    fn persist_revoked_tokens(
+        &self,
+        revoked: &HashSet<TokenId>,
+        counts: &UseCounts,
+    ) -> io::Result<()> {
+        let spent = counts.iter().filter(|(_, (_, last))| *last);
+        let spent = spent.map(|(id, _)| id).filter(|id| !revoked.contains(id));
+        let ids = revoked.iter().chain(spent);
+        let lines = ids.map(|id| hex::encode(id.0) + "\n");
+        self.replace("revoked_tokens", lines.collect())
+    }
+
+    /// One line for each counted token: its ID in hex, its uses, and 1 after
+    /// the last one, with a colon between them.
+    fn persist_use_counts(&self, counts: &UseCounts) -> io::Result<()> {
+        let used = counts.iter().filter(|(_, (used, _))| *used > 0);
+        let line = |(id, (used, last)): (&TokenId, &(u32, bool))| {
+            format!("{}:{used}:{}\n", hex::encode(id.0), u8::from(*last))
+        };
+        self.replace("use_counts", used.map(line).collect())
+    }
+
+    /// Atomic write via temp + rename.
+    fn replace(&self, name: &str, body: String) -> io::Result<()> {
+        let path = self.path.join(name);
+        let tmp_path = self.path.join(format!("{name}.tmp"));
+        check_state_path(&path).and_then(|()| check_state_path(&tmp_path))?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        Ok(())
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, &path)?;
+        #[cfg(unix)]
+        let dir = &self.dir;
+        #[cfg(not(unix))]
+        let dir = fs::File::open(self.path)?;
+        dir.sync_all()
     }
 }
 
@@ -350,11 +444,11 @@ fn bad(path: &Path, why: impl std::fmt::Display) -> io::Error {
 
 /// The one way to read a saved store, for a start and for the check before a
 /// rotation. A folder that is not there is a new store; a link in its place is refused.
-fn read_saved(path: &Path) -> io::Result<(u64, HashSet<TokenId>)> {
+fn read_saved(path: &Path) -> io::Result<(u64, HashSet<TokenId>, UseCounts)> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_dir() => (),
         Ok(_) => return Err(bad(path, "a link or no folder")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, HashSet::new())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e),
     }
     let epoch = read_epoch(path).map_err(|e| match e.kind() {
@@ -362,21 +456,48 @@ fn read_saved(path: &Path) -> io::Result<(u64, HashSet<TokenId>)> {
             "Invalid capability epoch. Keep Home stopped and restore the latest verified epoch for this Home."),
         _ => e,
     })?;
-    Ok((epoch, read_revoked(path)?))
+    let (mut revoked, mut counts) = Default::default();
+    read_lists(path, &mut revoked, &mut counts)?;
+    Ok((epoch, revoked, counts))
 }
 
-fn read_revoked(path: &Path) -> io::Result<HashSet<TokenId>> {
+/// Adds the saved lists to `revoked` and `counts`. The higher count is the
+/// newer one. A token with no use left is told as that, not as revoked.
+fn read_lists(
+    path: &Path,
+    revoked: &mut HashSet<TokenId>,
+    counts: &mut UseCounts,
+) -> io::Result<()> {
+    let list = path.join("use_counts");
+    for line in read_state_file(&list)?.iter().flat_map(|body| body.lines()) {
+        let (id, used, last) = read_use(line).ok_or_else(|| bad(&list, "malformed use count"))?;
+        let known = counts.entry(id).or_default();
+        *known = (known.0.max(used), known.1 || last);
+    }
     let list = path.join("revoked_tokens");
-    let mut revoked = HashSet::new();
     for line in read_state_file(&list)?.iter().flat_map(|body| body.lines()) {
         let line = line.trim();
         let fault = ["malformed token id", "blank line"][line.is_empty() as usize];
-        revoked.insert(TokenId::from_hex(line).map_err(|_| bad(&list, fault))?);
+        let id = TokenId::from_hex(line).map_err(|_| bad(&list, fault))?;
+        if !counts.get(&id).is_some_and(|(_, last)| *last) {
+            revoked.insert(id);
+        }
     }
-    Ok(revoked)
+    Ok(())
 }
 
-/// The store folder, locked for one save of the revocation list.
+fn read_use(line: &str) -> Option<(TokenId, u32, bool)> {
+    let mut parts = line.trim().splitn(3, ':');
+    let id = TokenId::from_hex(parts.next()?).ok()?;
+    let used = parts.next()?.parse().ok()?;
+    match parts.next() {
+        Some("1") => Some((id, used, true)),
+        Some("0") | None => Some((id, used, false)),
+        Some(_) => None,
+    }
+}
+
+/// The store folder, locked for one save of its lists.
 #[cfg(unix)]
 fn open_store_dir(dir: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -587,6 +708,172 @@ mod tests {
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
+    async fn test_use_counts_persist_across_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || CapabilityStore::with_persistence(dir.path());
+        let (once, twice) = (TokenId([7; 16]), TokenId([8; 16]));
+        let store = open().await.unwrap();
+        assert_eq!(store.try_use_token_durable(&once, 1).await, Ok(1));
+        assert_eq!(store.try_use_token_durable(&twice, 2).await, Ok(1));
+        let over = |used| Err(TryUseFailure::LimitExceeded(used));
+        assert_eq!(store.try_use_token_durable(&once, 1).await, over(1));
+
+        let reloaded = open().await.unwrap();
+        assert_eq!(reloaded.get_use_count(&once).await, 1);
+        assert!(reloaded.has_exceeded_uses(&once, 1).await);
+        // It is used up, and nobody took it back.
+        assert!(!reloaded.is_token_revoked(&once).await);
+        assert_eq!(reloaded.try_use_token_durable(&once, 1).await, over(1));
+        assert_eq!(reloaded.try_use_token_durable(&twice, 2).await, Ok(2));
+        assert_eq!(reloaded.try_use_token_durable(&twice, 2).await, over(2));
+        assert_eq!(
+            open().await.unwrap().try_use_token_durable(&twice, 2).await,
+            over(2)
+        );
+    }
+
+    /// The saved form is also the one of the 2.1 line. A Home of an older version
+    /// reads only the revocation list, so a token with no use left is in it.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn saved_use_counts_have_one_form_and_the_last_use_is_listed_for_an_older_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+        let (once, twice) = (TokenId([0x0b; 16]), TokenId([0x0c; 16]));
+        let (once_hex, twice_hex) = ("0b".repeat(16), "0c".repeat(16));
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        store.try_use_token_durable(&twice, 2).await.unwrap();
+        assert_eq!(read("use_counts"), format!("{twice_hex}:1:0\n"));
+        assert!(!dir.path().join("revoked_tokens").exists());
+        store.try_use_token_durable(&once, 1).await.unwrap();
+        assert_eq!(read("revoked_tokens"), format!("{once_hex}\n"));
+        assert!(read("use_counts").contains(&format!("{once_hex}:1:1\n")));
+        // A later save, also one by a store that opened it, keeps both.
+        store.persist().await.unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        store.revoke_token(TokenId([0x0d; 16])).await.unwrap();
+        assert!(read("revoked_tokens").contains(&once_hex));
+        assert!(!store.is_token_revoked(&once).await);
+        // The mark of the last use may be missing.
+        fs::write(
+            dir.path().join("use_counts"),
+            format!("{twice_hex}:1\n{once_hex}:1:1\n"),
+        )
+        .unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert_eq!(store.get_use_count(&twice).await, 1);
+        assert_eq!(store.get_use_count(&once).await, 1);
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_malformed_use_counts() {
+        let (dir, id) = (tempfile::tempdir().unwrap(), "aa".repeat(16));
+        for body in [
+            "\n".into(),
+            id.clone(),
+            format!("{id}00:1:0"),
+            format!("{id}:x:0"),
+            format!("{id}:4294967296:0"),
+            format!("{id}:-1:0"),
+            format!("{id}:1:2"),
+            format!("{id}:1:0:0"),
+        ] {
+            fs::write(dir.path().join("use_counts"), &body).unwrap();
+            let text = refusal(dir.path()).await;
+            assert!(
+                text.contains("use_counts: malformed use count"),
+                "{body} {text}"
+            );
+            assert!(CapabilityStore::check_saved(dir.path()).is_err());
+        }
+    }
+
+    /// A folder in the place of a file being written makes that one save fail.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn test_try_use_token_fails_closed_when_use_counts_target_is_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("use_counts.tmp");
+        let refused = |answer| matches!(answer, Err(TryUseFailure::PersistenceFailed(_)));
+        let (once, twice) = (TokenId([9; 16]), TokenId([10; 16]));
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        fs::create_dir(&blocked).unwrap();
+        // A use that could not be counted is refused, and it can be tried again.
+        assert!(refused(store.try_use_token_durable(&twice, 2).await));
+        assert_eq!(store.get_use_count(&twice).await, 0);
+        // The last use is in the revocation list first, so it stays used.
+        assert!(refused(store.try_use_token_durable(&once, 1).await));
+        let list = fs::read_to_string(dir.path().join("revoked_tokens")).unwrap();
+        assert_eq!(list, format!("{}\n", "09".repeat(16)));
+        assert_eq!(
+            store.try_use_token_durable(&once, 1).await,
+            Err(TryUseFailure::LimitExceeded(1))
+        );
+        let reloaded = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        assert!(reloaded.is_token_revoked(&once).await);
+
+        // Without that list the last use is not counted either.
+        fs::remove_dir(&blocked).unwrap();
+        let blocked = dir.path().join("revoked_tokens.tmp");
+        fs::create_dir(&blocked).unwrap();
+        let other = TokenId([11; 16]);
+        assert!(refused(store.try_use_token_durable(&other, 1).await));
+        assert_eq!(store.get_use_count(&other).await, 0);
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(store.try_use_token_durable(&other, 1).await, Ok(1));
+        assert_eq!(store.try_use_token_durable(&twice, 2).await, Ok(1));
+    }
+
+    /// Two processes can have one store open. Each counts what the other saved.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn separate_stores_count_the_uses_of_one_token_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || CapabilityStore::with_persistence(dir.path());
+        let (first, second) = (open().await.unwrap(), open().await.unwrap());
+        let (token, other) = (TokenId([3; 16]), TokenId([4; 16]));
+        assert_eq!(first.try_use_token_durable(&token, 2).await, Ok(1));
+        assert_eq!(second.try_use_token_durable(&other, 5).await, Ok(1));
+        assert_eq!(second.try_use_token_durable(&token, 2).await, Ok(2));
+        assert_eq!(
+            first.try_use_token_durable(&token, 2).await,
+            Err(TryUseFailure::LimitExceeded(2))
+        );
+        first.persist().await.unwrap();
+        let reloaded = open().await.unwrap();
+        assert_eq!(reloaded.get_use_count(&token).await, 2);
+        assert_eq!(reloaded.get_use_count(&other).await, 1);
+    }
+
+    /// A right that was taken back is not used once more, whoever took it back.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn a_use_is_refused_once_any_store_has_saved_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || CapabilityStore::with_persistence(dir.path());
+        let (first, second) = (open().await.unwrap(), open().await.unwrap());
+        let ended = Err(TryUseFailure::Revoked);
+        let (revoked, spent) = (TokenId([5; 16]), TokenId([6; 16]));
+        second.revoke_token(revoked).await.unwrap();
+        assert!(!first.is_token_revoked(&revoked).await);
+        assert_eq!(first.try_use_token_durable(&revoked, 2).await, ended);
+        assert_eq!(first.get_use_count(&revoked).await, 0);
+
+        // The other store stopped between the two saves of a last use.
+        let blocked = dir.path().join("use_counts.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(second.try_use_token_durable(&spent, 1).await.is_err());
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(first.try_use_token_durable(&spent, 1).await, ended);
+
+        // A store in memory has the same rule.
+        let memory = CapabilityStore::new();
+        memory.revoke_token(revoked).await.unwrap();
+        assert_eq!(memory.try_use_token_durable(&revoked, 2).await, ended);
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
     async fn state_links_and_folders_are_refused_and_left_alone() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
@@ -594,7 +881,7 @@ mod tests {
         let store = CapabilityStore::with_persistence(path).await.unwrap();
         let target = path.join("target");
         fs::write(&target, "7").unwrap();
-        for name in ["epoch", "revoked_tokens"] {
+        for name in ["epoch", "revoked_tokens", "use_counts"] {
             let state = path.join(name);
             symlink(&target, &state).unwrap();
             let text = refusal(path).await;
@@ -649,7 +936,7 @@ mod tests {
             return assert!(ended.is_some_and(|status| status.success()), "{ended:?}");
         }
         let dir = tempfile::tempdir().unwrap();
-        for name in ["epoch", "revoked_tokens"] {
+        for name in ["epoch", "revoked_tokens", "use_counts"] {
             let state = dir.path().join(name);
             let pipe = std::ffi::CString::new(state.as_os_str().as_encoded_bytes()).unwrap();
             // SAFETY: the path is a live, NUL-terminated string.

@@ -4,10 +4,11 @@
 use super::StagedDirectory;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Cursor, Read};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,32 @@ fn private_file(meta: &Metadata, size: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// A folder this provider only passes through. The handle can open children and
+/// be measured, and it cannot list the folder, so no right to list is needed.
+#[cfg(target_os = "linux")]
+const PASS_THROUGH: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+#[cfg(target_os = "macos")]
+const PASS_THROUGH: libc::c_int = libc::O_SEARCH;
+
+pub(super) fn enter(path: &Path) -> io::Result<File> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid("invalid folder"))?;
+    let fd = unsafe { libc::open(path.as_ptr(), PASS_THROUGH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) fn enter_at(dir: &File, name: &str) -> io::Result<File> {
+    let name = CString::new(name).map_err(|_| invalid("invalid staged name"))?;
+    let flags = PASS_THROUGH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 pub(super) fn open_at(dir: &File, name: &str, directory: bool) -> io::Result<File> {
     let name = CString::new(name).map_err(|_| invalid("invalid staged name"))?;
     let flags = libc::O_RDONLY
@@ -137,14 +164,11 @@ fn open_root_with_mode(path: &Path, mode: RootMode, data_root: &Path) -> io::Res
     {
         return Err(invalid("invalid staged root"));
     }
-    let mut dir = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open("/")?;
+    let mut dir = enter(Path::new("/"))?;
     let mut current = PathBuf::from("/");
     for (index, name) in parts.iter().enumerate() {
         current.push(name);
-        dir = open_at(&dir, name, true)?;
+        dir = enter_at(&dir, name)?;
         let meta = dir.metadata()?;
         if index + 1 == parts.len() {
             match mode {
@@ -602,7 +626,11 @@ pub(super) fn seal_backend_repository(repo: &Path) -> io::Result<()> {
     if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
         return Err(invalid("unsafe backend repository directory"));
     }
-    fs::set_permissions(repo, fs::Permissions::from_mode(0o700))?;
+    // Home makes this folder owner-only. Its confinement on Linux refuses a
+    // mode change, so change only a folder that is not.
+    if meta.mode() & 0o7777 != 0o700 {
+        fs::set_permissions(repo, fs::Permissions::from_mode(0o700))?;
+    }
     let sealed = fs::symlink_metadata(repo)?;
     if sealed.file_type().is_symlink()
         || !sealed.is_dir()
@@ -688,7 +716,12 @@ fn capacity_datastore_spec() -> serde_json::Value {
 }
 
 fn validate_capacity_datastore(response: &serde_json::Value) -> io::Result<()> {
-    if response["Key"] != "Datastore.Spec" || response["Value"] != capacity_datastore_spec() {
+    let default = capacity_datastore_spec();
+    // Home starts Kubo with synced block files. A daemon that an earlier
+    // release started still answers with Kubo's default.
+    let mut synced = default.clone();
+    super::sync_block_files(&mut synced);
+    if response["Key"] != "Datastore.Spec" || ![default, synced].contains(&response["Value"]) {
         return Err(invalid("unsupported backend datastore layout"));
     }
     Ok(())
@@ -857,7 +890,7 @@ fn hash_directory_with_timeout(
 mod tests {
     use super::*;
     use crate::{IpfsProvider, KuboState, StagedFile};
-    use std::fs::{self, File};
+    use std::fs::{self, File, OpenOptions};
     use std::io::{BufRead, Read, Write};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::Path;
@@ -1093,7 +1126,12 @@ mod tests {
                 && fs::symlink_metadata(&provider_binary).unwrap().is_file()
         );
         let root = tempfile::tempdir().unwrap();
-        let repo = root.path().canonicalize().unwrap().join("repo");
+        // Where the provider of this data folder keeps its repo. It takes over a running
+        // Kubo only when that one says that it serves this repo.
+        let child_data = root.path().canonicalize().unwrap().join("provider-data");
+        fs::create_dir(&child_data).unwrap();
+        fs::set_permissions(&child_data, fs::Permissions::from_mode(0o700)).unwrap();
+        let repo = child_data.join("ipfs-repo");
         let fixture = KuboFixture {
             binary,
             root,
@@ -1261,8 +1299,7 @@ mod tests {
             "distinct imported payload blocks"
         );
         let received = fixture.root.path().join("received");
-        let child_data = fixture.root.path().join("provider-data");
-        for path in [&received, &child_data, &received.join("notices")] {
+        for path in [&received, &received.join("notices")] {
             fs::create_dir(path).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -1321,6 +1358,7 @@ mod tests {
                 started_at: 1,
                 last_used: 1,
                 offline: true,
+                synced: true,
             },
         );
         assert_eq!(
@@ -1342,10 +1380,16 @@ mod tests {
         let total = capacity["data"]["capacity_bytes"].as_u64().unwrap();
         let available = capacity["data"]["available_bytes"].as_u64().unwrap();
         assert!(total > 0 && available <= total && available >= 1);
-        assert!(
-            !child_data.join("ipfs-repo").exists(),
-            "capacity must observe the daemon's repo, not the child's default"
-        );
+        // A Kubo of the provider's own would have put its number and port in the record.
+        let still_the_daemon = || {
+            let coord = crate::read_coord_file(&child_data).expect("the daemon's record");
+            assert_eq!(
+                (coord.kubo_pid, coord.api_port),
+                (daemon.0.id(), port),
+                "capacity must observe the daemon's repo, not one that the provider started"
+            );
+        };
+        still_the_daemon();
         let transfer_started = Instant::now();
         let mut transferred = 0u64;
         let mut digests = Vec::new();
@@ -1425,6 +1469,7 @@ mod tests {
             serde_json::json!({"status":"ok","data":{"cid":golden}})
         );
         let hash_elapsed = hash_started.elapsed();
+        still_the_daemon();
         call(serde_json::json!({"op":"shutdown"}));
         let expected_calls = 5 + descriptor
             .files
@@ -1487,6 +1532,7 @@ mod tests {
                 started_at: 1,
                 last_used: 1,
                 offline: true,
+                synced: true,
             },
         );
         let ready =
@@ -1650,7 +1696,12 @@ mod tests {
     fn private_capacity_rejects_redirected_datastore_specs_and_volumes() {
         let valid = serde_json::json!({"Key":"Datastore.Spec","Value":capacity_datastore_spec()});
         validate_capacity_datastore(&valid).unwrap();
+        // As Home's own start writes it.
+        let mut synced = valid.clone();
+        *synced.pointer_mut("/Value/mounts/0/sync").unwrap() = serde_json::json!(true);
+        validate_capacity_datastore(&synced).unwrap();
         for (pointer, value) in [
+            ("/Value/mounts/0/sync", serde_json::json!("true")),
             ("/Key", serde_json::json!("Other.Spec")),
             ("/Value", serde_json::Value::Null),
             ("/Value/type", serde_json::json!("pebbleds")),
@@ -1857,6 +1908,8 @@ mod tests {
         let repo = repo.canonicalize().unwrap();
         for name in ["blocks", "datastore"] {
             fs::create_dir(repo.join(name)).unwrap();
+            // The machine's own default may let a group write.
+            fs::set_permissions(repo.join(name), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let stat = serde_json::json!({"RepoPath":repo,"RepoSize":0}).to_string();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1873,6 +1926,7 @@ mod tests {
                 started_at: 1,
                 last_used: crate::now_unix_secs(),
                 offline: true,
+                synced: true,
             },
         );
         // One check every 500 ms, as a download does per window, for three idle limits.
@@ -1913,8 +1967,11 @@ mod tests {
         let kept = kubo.try_wait().unwrap().is_none();
         // Without use, the existing idle stop still ends the daemon.
         let deadline = Instant::now() + Duration::from_secs(crate::IDLE_TIMEOUT_SECS + 3);
+        // The watcher takes the record away after the daemon has ended.
+        let mut ended = false;
         let stopped = loop {
-            if kubo.try_wait().unwrap().is_some() {
+            ended = ended || kubo.try_wait().unwrap().is_some();
+            if ended && crate::read_coord_file(root.path()).is_none() {
                 break true;
             }
             if Instant::now() >= deadline {
@@ -1922,13 +1979,13 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        if !stopped {
+        if !ended {
             let _ = kubo.kill();
             kubo.wait().unwrap();
         }
         assert!(kept, "idle stop ended kubo during capacity checks");
-        assert!(stopped, "idle stop no longer ends unused kubo");
-        assert!(crate::read_coord_file(root.path()).is_none());
+        assert!(ended, "idle stop no longer ends unused kubo");
+        assert!(stopped, "the record of an ended kubo stayed");
     }
 
     #[test]

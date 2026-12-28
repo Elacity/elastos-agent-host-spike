@@ -437,6 +437,7 @@ impl Library<'_> {
             "entries": rows,
             "truncated": truncated,
             "folders": folders,
+            "note": listed["note"],
         }))
     }
 
@@ -527,6 +528,7 @@ impl Library<'_> {
             "written": count("written_entries"),
             "skipped": count("skipped_entries"),
             "blocked": count("blocked_entries"),
+            "first_blocked": copied["blocked"][0],
         }))
     }
 }

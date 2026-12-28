@@ -19,6 +19,7 @@ import {
   liveContentChoice,
   clearBackendReports,
 } from "./agent-live.js";
+import { wholeCharacters } from "./agent-context.js";
 import { recoverStalePersistedTurn } from "./agent-stream-qos.js";
 import { scheduleAgentWorkspacePersist } from "./harness-host.js";
 import { validModelCid } from "./model-selection.js";
@@ -158,7 +159,7 @@ export function getAgentWorkspaceSnapshot() {
     ...(active?.composerDraft ?? originalDocument.composerDraft),
     ...(sessionMode === "studio" ? active?.composerDraft || { text: "", parts: [] } : serializeComposerDraft(store.getComposerDraft?.()) || { text: "", parts: [] }),
   };
-  const snapshot = cloneWorkspace({
+  const document = {
     ...originalDocument,
     v: AGENT_WORKSPACE_V,
     activeSessionId: store.getActiveSessionId(),
@@ -179,7 +180,10 @@ export function getAgentWorkspaceSnapshot() {
       .getSessions()
       .map(serializeSessionForPersist),
     composerDraft,
-  });
+  };
+  // One half of a character anywhere would make Home refuse the whole save.
+  const snapshot = JSON.parse(JSON.stringify(document,
+    (_, value) => typeof value === "string" ? wholeCharacters(value) : value));
   if (!validWorkspace(snapshot)) {
     store.setWorkspaceHydrated(false);
     return null;

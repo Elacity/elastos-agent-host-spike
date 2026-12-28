@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::Mutex;
 
 use anyhow::{bail, ensure, Context, Result};
-use elastos_bundle_identity::{Budget, CheckedBundle, LabCid};
+use elastos_bundle_identity::{Budget, CheckedBundle, LabCid, MANIFEST_FILE};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -69,18 +69,53 @@ impl PublishedCapsuleStore {
     /// What [`Self::record`] would refuse about this app, before it is stored.
     pub(crate) fn has_room_for(data_dir: &Path, bundle: &CheckedBundle) -> Result<()> {
         check_paths(bundle)?;
-        let cids = Self::load(data_dir)?.cids;
-        ensure!(
-            cids.len() < MAX_PUBLISHED || cids.contains(&bundle.cid().to_string()),
-            "published capsule store is full"
-        );
-        Ok(())
+        let name = app_name(bundle);
+        Self::load(data_dir)?.offer_in_place(data_dir, bundle.cid().to_string(), name)
+    }
+
+    /// Take a withdrawn app off the list, so that its place is free.
+    pub(crate) fn remove(data_dir: &Path, cid: &LabCid) -> Result<()> {
+        let cid = cid.to_string();
+        // A list that Home cannot read offers nothing, and stops no withdrawal.
+        if !Self::load(data_dir).is_ok_and(|store| store.cids.contains(&cid)) {
+            return Ok(());
+        }
+        Self::edit(data_dir, |store| {
+            store.cids.retain(|other| *other != cid);
+            Ok(())
+        })
     }
 
     pub(crate) fn record(data_dir: &Path, cid: &LabCid) -> Result<()> {
+        snapshot(data_dir, cid)?;
+        let cid = cid.to_string();
+        let name = notice(data_dir, &cid).map(|offer| offer.payload.name);
+        Self::edit(data_dir, |store| store.offer_in_place(data_dir, cid, name))
+    }
+
+    /// An app has one place: a version that is offered takes the place of the
+    /// version before it, so Home never offers that one again by itself.
+    fn offer_in_place(&mut self, data_dir: &Path, cid: String, name: Option<String>) -> Result<()> {
+        if let Some(name) = name {
+            self.cids.retain(|other| {
+                *other == cid || notice(data_dir, other).is_none_or(|n| n.payload.name != name)
+            });
+        }
+        if !self.cids.contains(&cid) {
+            if self.cids.len() >= MAX_PUBLISHED {
+                let Some(place) = spare_place(data_dir, &self.cids) else {
+                    bail!("published capsule store is full");
+                };
+                self.cids.remove(place);
+            }
+            self.cids.push(cid);
+        }
+        Ok(())
+    }
+
+    fn edit(data_dir: &Path, change: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         use crate::auth_state_files::{home_mutex, HomeMutexes};
         static LOCKS: HomeMutexes = HomeMutexes::new();
-        snapshot(data_dir, cid)?;
         // Order: Home mutex, then its file lock (2 s). Only the index update is serialized.
         let _guard = home_mutex(&LOCKS, data_dir)
             .lock()
@@ -98,15 +133,24 @@ impl PublishedCapsuleStore {
             crate::host_lock::FileLock::exclusive_within(file, std::time::Duration::from_secs(2))
                 .context("published capsule store is busy")?;
         let mut store = Self::load(data_dir)?;
-        let printed = cid.to_string();
-        if !store.cids.contains(&printed) {
-            if store.cids.len() >= MAX_PUBLISHED {
-                bail!("published capsule store is full");
-            }
-            store.cids.push(printed);
-        }
+        change(&mut store)?;
         write_store(data_dir, &store)
     }
+}
+
+fn app_name(bundle: &CheckedBundle) -> Option<String> {
+    let manifest = bundle.entry(MANIFEST_FILE)?;
+    let manifest: serde_json::Value = serde_json::from_slice(manifest).ok()?;
+    Some(manifest["name"].as_str()?.to_owned())
+}
+
+/// What this Home says to others about an app that it stored.
+fn notice(home: &Path, id: &str) -> Option<super::CapsuleAnnouncementV1> {
+    let path = home.join(format!("marketplace-published/{id}.notice"));
+    let file = open_local(&path, LocalOpen::Pinned).ok()?;
+    let bytes = read_limited(file, 65536, "announcement").ok()?;
+    let notice: super::CapsuleAnnouncementV1 = serde_json::from_slice(&bytes).ok()?;
+    (notice.payload.bundle_cid == id).then_some(notice)
 }
 
 enum LocalOpen {
@@ -590,16 +634,43 @@ pub(super) fn restore(home: &Path) -> Vec<super::CapsuleAnnouncementV1> {
     let Ok(key) = crate::publisher_key::open_publisher_key(home) else {
         return vec![];
     };
-    let read = |id: String| {
-        let path = home.join(format!("marketplace-published/{id}.notice"));
-        let file = open_local(&path, LocalOpen::Pinned).ok()?;
-        let bytes = read_limited(file, 65536, "announcement").ok()?;
-        let n: CapsuleAnnouncementV1 = serde_json::from_slice(&bytes).ok()?;
-        (n.payload.bundle_cid == id).then(|| renew_notice(&key, n).ok())?
-    };
-    // Only the newest version of an app, or an old one could take its place.
-    let mut newest: Vec<CapsuleAnnouncementV1> = Vec::new();
-    for notice in store.cids.into_iter().filter_map(read) {
+    let renewed = notices(home, &store.cids).into_iter();
+    newest(renewed.filter_map(|n| renew_notice(&key, n).ok()))
+}
+
+/// The names of the apps this Home offers now.
+pub(crate) fn offered_names(home: &Path) -> Vec<String> {
+    let cids = offered(home);
+    let apps = newest(notices(home, &cids).into_iter()).into_iter();
+    apps.map(|n| n.payload.name).collect()
+}
+
+/// The place that a full list gives to another app. An earlier release of Home
+/// kept withdrawn apps and replaced versions on the list: the place of a
+/// withdrawn one goes first, then that of the oldest replaced one. Its files stay.
+fn spare_place(home: &Path, cids: &[String]) -> Option<usize> {
+    let withdrawn = crate::app_catalog::withdrawn_ids(home).unwrap_or_default();
+    let kept = notices(home, cids);
+    let id = |n: &super::CapsuleAnnouncementV1| n.payload.bundle_cid.clone();
+    let mut replaced: HashSet<_> = kept.iter().map(id).collect();
+    for current in newest(kept.into_iter()) {
+        replaced.remove(&current.payload.bundle_cid);
+    }
+    let first = |spare: &HashSet<String>| cids.iter().position(|cid| spare.contains(cid));
+    first(&withdrawn).or_else(|| first(&replaced))
+}
+
+/// The kept notices of these apps. One that cannot be read is left out.
+fn notices(home: &Path, cids: &[String]) -> Vec<super::CapsuleAnnouncementV1> {
+    cids.iter().filter_map(|id| notice(home, id)).collect()
+}
+
+/// Only the newest version of an app, or an old one could take its place.
+fn newest(
+    notices: impl Iterator<Item = super::CapsuleAnnouncementV1>,
+) -> Vec<super::CapsuleAnnouncementV1> {
+    let mut newest: Vec<super::CapsuleAnnouncementV1> = Vec::new();
+    for notice in notices {
         let offer = &notice.payload;
         match newest.iter_mut().find(|n| n.payload.name == offer.name) {
             Some(old) => {
@@ -791,6 +862,26 @@ mod tests {
         });
         let store = PublishedCapsuleStore::load(root).unwrap();
         assert!(cids.iter().all(|cid| store.cids.contains(&cid.to_string())));
+    }
+
+    #[test]
+    fn a_withdrawn_app_gives_its_place_back() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let (kept, gone) = (slot(root, "kept", b"x"), slot(root, "gone", b"x"));
+        for cid in [&kept, &gone] {
+            PublishedCapsuleStore::record(root, cid).unwrap();
+        }
+        // The same withdrawal can come again.
+        for _ in 0..2 {
+            PublishedCapsuleStore::remove(root, &gone).unwrap();
+            let left = PublishedCapsuleStore::load(root).unwrap().cids;
+            assert_eq!(left, [kept.to_string()]);
+        }
+        // A Home that never offered an app gets no list from it.
+        let other = tempfile::tempdir().unwrap();
+        PublishedCapsuleStore::remove(other.path(), &gone).unwrap();
+        assert!(fs::read_dir(other.path()).unwrap().next().is_none());
     }
 
     #[cfg(unix)]

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {pressSeen} from './lib/home-pages-fixture.mjs';
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
 import {signinFixture, installSigninProviders, evmAddress, bitcoinAddress, sampleMethod} from './lib/wallet-signin-fixture.mjs';
@@ -106,7 +107,7 @@ for (const engine of ['chromium', 'webkit']) for (const target of ['system']) {
           const choice = chooser.locator('.connection-option').filter({hasText:'MetaMask'});
           await choice.waitFor({state:'visible'});
           counts.chooser++; group.chooser++;
-          await choice.click();
+          await pressSeen(choice);
           const connector = chooser.getByRole('button',{name:'Sign message',exact:true});
           await connector.waitFor({state:'visible'});
           counts.connector++; group.connector++;
@@ -310,7 +311,12 @@ for (const engine of ['chromium', 'webkit']) {
             await page.keyboard.up(key);
           }
           else if (ending === 'outside') {await page.mouse.move(2,2);await page.mouse.up();}
-          else if (ending === 'blur') {await frame.locator('body').evaluate(()=>window.dispatchEvent(new Event('blur')));await page.mouse.up();}
+          else if (ending === 'blur') {
+            await frame.locator('body').evaluate(()=>window.dispatchEvent(new Event('blur')));
+            // The list is drawn anew first. Until then the held button is still there and takes the release.
+            await frame.getByText(label,{exact:true}).waitFor();
+            await page.mouse.up();
+          }
           else if (ending === 'pointercancel' || ending === 'lostpointercapture') {
             await control.evaluate((node,type)=>node.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerId:Number(node.dataset.fixturePointerId)})),ending);
             // Prove this handler drains the wait before any real release.
@@ -357,7 +363,7 @@ for (const engine of ['chromium', 'webkit']) {
           await frame.getByRole('button',{name:'Add wallet',exact:true}).click();
           const chooser=page.locator('.signin-dialog');
           const choice=chooser.locator('.connection-option').filter({hasText:name});
-          await choice.click();
+          await pressSeen(choice);
           if (method === 'walletconnect') await page.locator('.signin-dialog[data-state=pairing]').waitFor();
           else await chooser.getByRole('button',{name:'Sign message',exact:true}).waitFor();
           console.log(`ADD_METHOD ${engine} ${target} ${method} PASS`);assert.deepEqual(errors,[]);

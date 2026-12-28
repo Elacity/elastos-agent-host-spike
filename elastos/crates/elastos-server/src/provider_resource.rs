@@ -211,7 +211,11 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
         "messaging" => matches!(op, "send" | "next_event").then_some(Action::Message),
         "people" => match op {
             "summary" => Some(Action::Read),
-            "profile" | "public" | "refresh" | "request" | "add" | "remove" => Some(Action::Write),
+            // `look` changes nothing. It belongs to adding somebody, and who may only
+            // read asks nobody about an ID.
+            "profile" | "public" | "refresh" | "request" | "look" | "add" | "remove" => {
+                Some(Action::Write)
+            }
             _ => None,
         },
         "tunnel" => {

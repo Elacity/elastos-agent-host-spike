@@ -17,7 +17,7 @@ import v3home
 from app_workers import lasting
 from notes_app import NOTES_APP
 from two_homes import fixed_home, join_homes
-from v3home import ROOT, Case, NoResult, NotConnected, confined, edit_manifest, one_line
+from v3home import ROOT, Case, NoResult, NotConnected, Outside, confined, edit_manifest, one_line
 
 APPS = {"library": "Library", "marketplace": "Marketplace", "assistant": "Assistant", "system": "System"}
 SHARING, NAME = "services", "localhost://services/offers"
@@ -131,13 +131,7 @@ def another_app_cannot(home):
     """An app that another person made asks for the same list. Home says no at once, and nobody finds a card for it."""
     home.run("capsule", "init", STRANGER)
     project = home.folder / STRANGER
-    try:
-        from app_interfaces import whole_interface  # the starter pins the interface packages one by one since BUS-1
-    except ImportError:
-        pass
-    else:
-        whole_interface(project)
-    code = NOTES_APP
+    code = NOTES_APP  # it speaks the interface packages one by one, as the starter does
     for name, value in (("NOTE", NAME), ("ACTION", "read"), ("PARAMS", "{}"), ("VERSION", "stranger")):
         code = code.replace(name, value)
     (project / "src/lib.rs").write_text(code)
@@ -174,7 +168,7 @@ def inbox_action(home, kind, what):
 
 def become_contacts(alice, bob):
     """Alice adds Bob in People, and Bob accepts in Inbox."""
-    people_app.People(alice).add(people_app.People(bob).own_id(), "Request sent.")
+    people_app.People(alice).ask(people_app.People(bob).own_id())
     inbox_action(bob, "contact-accept-request", "Alice's wish to be a contact")
     for home in (alice, bob):
         if not home.until(lambda: people_app.connected(home)):
@@ -205,7 +199,7 @@ def in_the_page(home):
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
     node = v3home.browser_node()
     if not node:
-        raise NoResult("this machine has no browser for tests, so nobody looked at Home's page")
+        raise Outside("tool", "this machine has no browser for tests, so nobody looked at Home's page")
     key = subprocess.run(["openssl", "pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in", str(home.passkey.path)],
                          check=True, capture_output=True).stdout
     home.passkey.count += 1000
@@ -218,7 +212,7 @@ def in_the_page(home):
     home.record(home.running, "Home's page in a browser")
     home.passkey.count += 1000
     if "BROWSER DID NOT START" in done.stderr:
-        raise NoResult(f"the browser for tests did not start: {one_line(done.stderr)}")
+        raise Outside("tool", f"the browser for tests did not start: {one_line(done.stderr)}")
     assert done.returncode == 0, f"Home's page: {one_line(done.stderr, 1500)}"
     assert done.stdout.count("PASS ") == 2, f"not every size was tried: {one_line(done.stdout)}"
 

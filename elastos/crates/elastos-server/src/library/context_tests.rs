@@ -728,6 +728,7 @@ fn seed_mutation_targets(data_dir: &Path) -> (String, PathBuf) {
             trashed_at: 1,
             left_links: Vec::new(),
             restored_to: None,
+            folder: None,
         })
         .unwrap(),
     );
@@ -1314,6 +1315,8 @@ fn last_event_op(data_dir: &Path, context: &LibraryContext<'_>) -> String {
 
 thread_local! {
     static WRITES_BEFORE_THE_STOP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What the operating system says when a write is refused.
+    static SYSTEM_REFUSAL: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Serves like `ExplicitStore` but refuses every content write, after the ones
@@ -1360,6 +1363,9 @@ impl LibraryObjectStore for WriteRefusingStore {
     ) -> anyhow::Result<()> {
         let left = WRITES_BEFORE_THE_STOP.get();
         if left == 0 {
+            if let Some(code) = SYSTEM_REFUSAL.get() {
+                return Err(std::io::Error::from_raw_os_error(code).into());
+            }
             bail!("the store refused the write");
         }
         WRITES_BEFORE_THE_STOP.set(left - 1);
@@ -1432,6 +1438,76 @@ fn a_delete_that_stopped_anywhere_can_be_restored() {
     assert!(stops_with_photos_in_trash > 0, "no stop in the middle");
 }
 
+/// A delete on a full disk says so, and what helps. The file stays.
+#[test]
+fn a_delete_on_a_full_disk_says_what_helps() {
+    let (dir, context) = archive_fixture();
+    let uri = format!("{}/Documents/film.mp4", context.root());
+    let film = seed(dir.path(), &uri, b"film");
+    let full = LibraryContext {
+        authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+        store: &WriteRefusingStore,
+    };
+    let trash = json!({"op":"trash", "uri":uri});
+    // The note about the old place, then the film itself.
+    for writes in [0, 1] {
+        for (code, said) in [
+            (libc::ENOSPC, TRASH_ON_A_FULL_DISK_MESSAGE),
+            (libc::EDQUOT, TRASH_ON_A_FULL_DISK_MESSAGE),
+            (libc::EIO, LIBRARY_INTERNAL_ERROR_MESSAGE),
+        ] {
+            WRITES_BEFORE_THE_STOP.set(writes);
+            SYSTEM_REFUSAL.set(Some(code));
+            let refused = try_run(dir.path(), &full, trash.clone()).unwrap_err();
+            WRITES_BEFORE_THE_STOP.set(0);
+            SYSTEM_REFUSAL.set(None);
+            let answer = provider_error_from_for_test(&refused);
+            assert_eq!(answer["message"], said, "{refused:#}");
+            assert_eq!(std::fs::read(&film).unwrap(), b"film");
+        }
+    }
+    run(dir.path(), &context, trash);
+}
+
+/// Only a delete speaks of Trash. Saving, copying, compressing, extracting and
+/// restoring say that the disk is full. Every file stays as it was.
+#[test]
+fn a_full_disk_speaks_of_trash_only_for_a_delete() {
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    let pack = format!("{documents}/Pack.zip");
+    let note = format!("{documents}/note.txt");
+    seed(dir.path(), &pack, &zip_of(&[("sea.jpg", b"sea")]));
+    seed(dir.path(), &note, b"mine");
+    seed(dir.path(), &format!("{documents}/film.mp4"), b"film");
+    let film = json!({"op":"trash", "uri":format!("{documents}/film.mp4")});
+    let film = run(dir.path(), &context, film)["object"]["uri"].clone();
+    let full = LibraryContext {
+        authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+        store: &WriteRefusingStore,
+    };
+    let before = snapshot(dir.path());
+    for request in [
+        json!({"op":"write", "uri":note, "data":"bmV3"}),
+        json!({"op":"copy", "uri":note, "target_parent_uri":documents}),
+        json!({"op":"compress_archive", "uri":note}),
+        json!({"op":"archive_extract_entries", "uri":pack, "destination_uri":documents,
+               "entries":["/"], "conflict_policy":"replace"}),
+        json!({"op":"restore", "uri":film}),
+    ] {
+        SYSTEM_REFUSAL.set(Some(libc::ENOSPC));
+        let refused = try_run(dir.path(), &full, request.clone());
+        SYSTEM_REFUSAL.set(None);
+        let answer = provider_error_from_for_test(&refused.unwrap_err());
+        let said = "The disk of this Home is full. Make room on it, then try again.";
+        assert_eq!(answer["message"], said, "{request}");
+        let after = snapshot(dir.path());
+        for (path, bytes) in &before {
+            assert_eq!(after.get(path), Some(bytes), "{request}: {path:?}");
+        }
+    }
+}
+
 /// A thing in Trash whose old place Home does not know is restored too: it goes
 /// to Documents and replaces nothing there.
 #[test]
@@ -1490,6 +1566,29 @@ fn row_4a2_r10_folder_download_archives_under_the_admitted_root_without_auth() {
         assert_eq!(refused.to_string(), DOWNLOAD_TOO_LARGE);
     }
     assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+/// A file keeps its name in a downloaded or compressed folder. Only the archive
+/// itself is not named after the dot.
+#[test]
+fn an_archive_keeps_names_with_a_dot_at_their_ends() {
+    let (dir, context) = archive_fixture();
+    let folder = format!("{}/Documents/.site", context.root());
+    let names = [".site/.env", ".site/env", ".site/.git/etc.", ".site/a b"];
+    let expected = names.map(|name| (name, name.as_bytes()));
+    for (name, bytes) in expected {
+        let uri = format!("{}/Documents/{name}", context.root());
+        seed(dir.path(), &uri, bytes);
+    }
+    for (format, filename) in [
+        (LibraryArchiveFormat::TarGz, "site.tar.gz"),
+        (LibraryArchiveFormat::Zip, "site.zip"),
+    ] {
+        let (_, named, bytes) =
+            library_download_object_in_context(dir.path(), &context, &folder, format).unwrap();
+        assert_eq!(named, filename);
+        assert_eq!(archive_files(&bytes, format), files(&expected));
+    }
 }
 
 #[test]
@@ -1635,6 +1734,206 @@ fn row_4a2_r14_extract_selected_entries_writes_only_through_the_store() {
         "archive_extract_entries"
     );
     assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+/// "Replace existing file" keeps the old file until the new one is there, and
+/// replaces files only: a folder or a link with that name stays.
+#[test]
+fn replacing_from_an_archive_takes_nothing_away_before_the_new_file_is_there() {
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    let uri = format!("{documents}/Pack.zip");
+    let names = ["a.txt", "Holiday", "way", "b.txt"];
+    seed(
+        dir.path(),
+        &uri,
+        &zip_of(&names.map(|name| (name, &b"new"[..]))),
+    );
+    let out = format!("{documents}/Out");
+    let old = seed(dir.path(), &format!("{out}/a.txt"), b"old");
+    let photo = seed(dir.path(), &format!("{out}/Holiday/sea.jpg"), b"sea");
+    let way = old.with_file_name("way");
+    std::os::unix::fs::symlink("a.txt", &way).unwrap();
+    let replace = json!({"op":"archive_extract_entries", "uri":uri, "destination_uri":out,
+                         "entries":["/"], "conflict_policy":"replace"});
+
+    let stopping = LibraryContext {
+        authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+        store: &WriteRefusingStore,
+    };
+    assert!(try_run(dir.path(), &stopping, replace.clone()).is_err());
+    assert_eq!(std::fs::read(&old).unwrap(), b"old");
+
+    let replaced = run(dir.path(), &context, replace);
+    assert_eq!(std::fs::read(&old).unwrap(), b"new");
+    assert_eq!(std::fs::read(old.with_file_name("b.txt")).unwrap(), b"new");
+    assert_eq!(std::fs::read(&photo).unwrap(), b"sea");
+    assert_eq!(std::fs::read_link(&way).unwrap(), Path::new("a.txt"));
+    let receipt = &replaced["receipt"];
+    assert_eq!(receipt["status"], "completed_with_blocked_entries");
+    assert_eq!(receipt["progress"]["written_entries"], 2, "{replaced}");
+    let reason = "A folder or a link has this name and stays as it is";
+    assert_eq!(
+        replaced["blocked"],
+        json!([
+            { "path": "Holiday", "reason": reason },
+            { "path": "way", "reason": reason },
+        ])
+    );
+}
+
+/// Chosen entries stay out of Home's own folders as those of a whole archive
+/// do, whatever the letters, the kind of entry and the choice for old files.
+#[test]
+fn a_chosen_entry_does_not_go_into_homes_own_folders() {
+    let (dir, context) = archive_fixture();
+    let root = context.root().to_string();
+    let uri = format!("{root}/Documents/Pack.zip");
+    let own = [
+        ".AppData/ElastOS/Chat/direct-messages.json",
+        ".appdata/elastos/New/notes.json",
+        ".Trash/sea.jpg",
+        ".TRASH",
+    ];
+    let mut entries = own.map(|name| (name, &b"from the archive"[..])).to_vec();
+    entries.push(("sea.jpg", b"from the archive"));
+    seed(dir.path(), &uri, &zip_of(&entries));
+    let messages = seed(dir.path(), &format!("{root}/{}", own[0]), b"mine");
+    for policy in ["replace", "keep_both", "skip"] {
+        // A folder that is chosen brings what is in it.
+        for chosen in [&own[..], &[".AppData", ".appdata", ".Trash", ".TRASH"]] {
+            let mut chosen = chosen.to_vec();
+            chosen.push("sea.jpg");
+            let answer = run(
+                dir.path(),
+                &context,
+                json!({"op":"archive_extract_entries", "uri":uri, "destination_uri":root,
+                       "entries":chosen, "conflict_policy":policy}),
+            );
+            let blocked = answer["blocked"].as_array().unwrap();
+            let paths: Vec<_> = blocked.iter().map(|entry| &entry["path"]).collect();
+            assert_eq!(paths, own, "{policy}");
+            for entry in blocked {
+                assert_eq!(
+                    entry["reason"],
+                    "Archive entries do not go into Home's own folders"
+                );
+            }
+            assert_eq!(std::fs::read(&messages).unwrap(), b"mine", "{policy}");
+            let folder = messages.parent().unwrap();
+            assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1, "{policy}");
+        }
+    }
+    // Anywhere else those names are the person's own.
+    let elsewhere = run(
+        dir.path(),
+        &context,
+        json!({"op":"archive_extract_entries", "uri":uri,
+               "destination_uri":format!("{root}/Documents/Old"), "entries":own}),
+    );
+    assert_eq!(elsewhere["blocked"], json!([]));
+    assert_eq!(elsewhere["receipt"]["progress"]["written_entries"], 4);
+}
+
+/// A file beside Home's own folders stays too when "Replace existing file" is
+/// chosen, and is named, whether it was chosen itself or with its folder.
+#[test]
+fn a_chosen_entry_replaces_nothing_beside_homes_own_folders() {
+    let (dir, context) = archive_fixture();
+    let root = context.root().to_string();
+    let uri = format!("{root}/Documents/Pack.zip");
+    let note = ".AppData/notes.txt";
+    let entries = [note, "sea.jpg"].map(|name| (name, &b"from the archive"[..]));
+    seed(dir.path(), &uri, &zip_of(&entries));
+    let mine = seed(dir.path(), &format!("{root}/{note}"), b"mine");
+    let sea = seed(dir.path(), &format!("{root}/sea.jpg"), b"old");
+    for chosen in [note, ".AppData"] {
+        let answer = run(
+            dir.path(),
+            &context,
+            json!({"op":"archive_extract_entries", "uri":uri, "destination_uri":root,
+                   "entries":[chosen, "sea.jpg"], "conflict_policy":"replace"}),
+        );
+        assert_eq!(std::fs::read(&mine).unwrap(), b"mine", "{chosen}");
+        assert_eq!(std::fs::read(&sea).unwrap(), b"from the archive");
+        let reason = "What is beside Home's own folders stays as it is";
+        assert_eq!(
+            answer["blocked"],
+            json!([{ "path": note, "reason": reason }])
+        );
+    }
+}
+
+/// The contents of every file that Library lists in `folder` and opens there.
+fn opened(data_dir: &Path, context: &LibraryContext<'_>, folder: &str) -> Vec<String> {
+    let mut contents = Vec::new();
+    let listed = run(data_dir, context, json!({"op":"list", "uri":folder}));
+    for object in listed["objects"].as_array().unwrap() {
+        let uri = object["uri"].as_str().unwrap();
+        if object["kind"] == "directory" {
+            contents.extend(opened(data_dir, context, uri));
+        } else {
+            let read = try_run(data_dir, context, json!({"op":"read", "uri":uri}));
+            let read = read.map(|read| String::from_utf8(decoded(&read)).unwrap());
+            contents.push(read.unwrap_or_else(|error| format!("{uri}: {error}")));
+        }
+    }
+    contents.sort();
+    contents
+}
+
+/// A disk that takes "Readme.txt" for "README.txt" keeps every file of an
+/// archive too, and each one opens where Library shows it.
+#[test]
+fn files_of_an_archive_whose_names_differ_only_in_capital_letters_all_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let principal = "person:local:library-capital-letters";
+    crate::auth::store_test_human_principal(dir.path(), principal);
+    crate::auth::store_test_principal_root_protection(dir.path(), principal);
+    let context = LibraryContext::existing(dir.path(), principal).unwrap();
+    let documents = format!("{}/Documents", context.root());
+    let save = |uri: &str, bytes: &[u8]| {
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        run(
+            dir.path(),
+            &context,
+            json!({"op":"write", "uri":uri, "data":data}),
+        );
+    };
+    let uri = format!("{documents}/Pack.zip");
+    let names = [
+        "README.txt",
+        "Readme.txt",
+        "Photos/sea.jpg",
+        "photos/Sea.jpg",
+        "photos/hill.jpg",
+        "Photos/hill.jpg",
+    ];
+    save(&uri, &zip_of(&names.map(|name| (name, name.as_bytes()))));
+    let mut all = names.map(str::to_string).to_vec();
+    all.sort();
+
+    let whole = run(
+        dir.path(),
+        &context,
+        json!({"op":"extract_archive", "uri":uri}),
+    );
+    let whole = whole["object"]["uri"].as_str().unwrap();
+    assert_eq!(opened(dir.path(), &context, whole), all);
+
+    all.push("the person's own".to_string());
+    for policy in ["keep_both", "replace"] {
+        let out = format!("{documents}/{policy}");
+        save(&format!("{out}/readme.TXT"), b"the person's own");
+        let selected = run(
+            dir.path(),
+            &context,
+            json!({"op":"archive_extract_entries", "uri":uri, "destination_uri":out,
+                   "entries":["/"], "conflict_policy":policy}),
+        );
+        assert_eq!(selected["receipt"]["progress"]["written_entries"], 6);
+        assert_eq!(opened(dir.path(), &context, &out), all, "{policy}");
+    }
 }
 
 #[test]
@@ -2642,4 +2941,214 @@ fn object_child_write_shares_both_lifecycles() -> anyhow::Result<()> {
         .is::<crate::auth::ProtectedRecordKeptElsewhere>());
     let _released = crate::auth::lock_principal_root_lifecycle(child.path())?;
     Ok(())
+}
+
+/// Reads like `ExplicitStore` and counts the file bodies.
+#[derive(Default)]
+struct CountingStore(std::sync::atomic::AtomicUsize);
+
+impl CountingStore {
+    fn taken(&self) -> usize {
+        self.0.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl LibraryObjectStore for CountingStore {
+    fn guard_target(&self, d: &Path, a: &ObjectAuthorityV1) -> anyhow::Result<()> {
+        ExplicitStore.guard_target(d, a)
+    }
+
+    fn guard_mutation(&self, a: &ObjectAuthorityV1) -> anyhow::Result<()> {
+        ExplicitStore.guard_mutation(a)
+    }
+
+    fn read_file(
+        &self,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ExplicitStore.read_file(d, a, uri, p)
+    }
+
+    fn read(
+        &self,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+    ) -> anyhow::Result<Vec<u8>> {
+        ExplicitStore.read(d, a, uri, p)
+    }
+
+    fn write(
+        &self,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+        bytes: &[u8],
+        create_only: bool,
+    ) -> anyhow::Result<()> {
+        ExplicitStore.write(d, a, uri, p, bytes, create_only)
+    }
+
+    fn protection_key_id(&self, d: &Path, a: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
+        ExplicitStore.protection_key_id(d, a)
+    }
+
+    fn content_bound(
+        &self,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+        key: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        ExplicitStore.content_bound(d, a, uri, p, key)
+    }
+}
+
+/// The disk's own clock has moved on, so the next change has another time, and
+/// for Library the last one is long past.
+#[cfg(unix)]
+fn until_settled(dir: &Path, path: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+    let changed = |path: &Path| {
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.ctime(), metadata.ctime_nsec())
+    };
+    let (last, probe) = (changed(path), dir.join("clock"));
+    loop {
+        std::fs::write(&probe, b"tick").unwrap();
+        if changed(&probe) > last {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    listed_files::later_for_test(std::time::Duration::from_secs(60));
+}
+
+/// A folder that did not change is listed without reading a file again. A
+/// changed file is read, also when its size and its shown time stay the same.
+#[cfg(unix)]
+#[test]
+fn a_second_listing_reads_only_the_files_that_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CountingStore::default();
+    let context = LibraryContext {
+        authority: supplied("person:local:lists", "localhost://Users/lists").authority,
+        store: &store,
+    };
+    let folder = format!("{}/Pictures", context.root());
+    let paths: Vec<_> = (0..5)
+        .map(|n| seed(dir.path(), &format!("{folder}/{n}.jpg"), b"picture"))
+        .collect();
+    until_settled(dir.path(), paths.last().unwrap());
+    let list = || run(dir.path(), &context, json!({"op":"list","uri":folder}));
+    let first = list();
+    assert_eq!(store.taken(), 5);
+    let second = list();
+    assert_eq!(store.taken(), 0, "the second listing read a file");
+    assert_eq!(first, second);
+
+    let shown_time = std::fs::metadata(&paths[2]).unwrap().modified().unwrap();
+    std::fs::write(&paths[2], b"Picture").unwrap();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&paths[2])
+        .unwrap();
+    file.set_modified(shown_time).unwrap();
+    let third = list();
+    assert_eq!(store.taken(), 1, "only the changed file is read");
+    assert_ne!(
+        third["objects"][2]["revision"],
+        second["objects"][2]["revision"]
+    );
+    assert_eq!(third["objects"][1], second["objects"][1]);
+
+    // Everything else than a listing still looks into the file itself.
+    let uri = format!("{folder}/0.jpg");
+    run(dir.path(), &context, json!({"op":"stat","uri":uri}));
+    assert_eq!(store.taken(), 1);
+}
+
+/// A folder is listed again while its files stay as they are: none is read
+/// again. A file that changed in any way is.
+#[cfg(unix)]
+#[test]
+fn a_second_list_of_a_persons_own_folder_reads_only_what_changed() {
+    use crate::object_store::take_protected_read_bytes;
+    let dir = tempfile::tempdir().unwrap();
+    let person = "did:key:z6MkSecondList";
+    let root = crate::auth::store_test_principal_root_protection(dir.path(), person).localhost_root;
+    let ask = |mut request: Value| {
+        request["principal_id"] = json!(person);
+        let answer = admitted_local_request(dir.path(), &request);
+        assert_eq!(answer["status"], "ok", "{answer}");
+        answer["data"].clone()
+    };
+    let photo = |name: &str| format!("{root}/Pictures/{name}");
+    let on_disk = |name: &str| rooted_localhost_fs_path(dir.path(), &photo(name)).unwrap();
+    // As old as a photo is.
+    let long_ago = SystemTime::now() - std::time::Duration::from_secs(3_600);
+    let set_old = |name: &str| {
+        let file = std::fs::File::options().write(true).open(on_disk(name));
+        file.unwrap().set_modified(long_ago).unwrap();
+    };
+    let save = |name: &str, bytes: &[u8]| {
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        ask(json!({"op": "write", "uri": photo(name), "data": data}));
+        set_old(name);
+    };
+    let list = || {
+        take_protected_read_bytes();
+        let listed = ask(json!({"op": "list", "uri": format!("{root}/Pictures")}));
+        (listed["objects"].clone(), take_protected_read_bytes())
+    };
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        save(name, name.repeat(1_000).as_bytes());
+    }
+    // Only a file of this very moment is read once more.
+    let settled = |name: &str| until_settled(dir.path(), &on_disk(name));
+    settled("c.jpg");
+    let (first, read) = list();
+    assert!(read > 15_000, "{read}");
+    let (second, read) = list();
+    assert_eq!((&second, read), (&first, 0));
+    assert_eq!(first[1]["size"], 5_000);
+
+    // Another photo of the same length and age, put in its place.
+    let one = std::fs::metadata(on_disk("b.jpg")).unwrap().len();
+    save("b.jpg", "B.JPG".repeat(1_000).as_bytes());
+    settled("b.jpg");
+    let (third, read) = list();
+    assert_eq!(read, one, "one file is read again");
+    assert_ne!(third[1]["revision"], first[1]["revision"]);
+    assert_ne!(third[1]["content_cid"], first[1]["content_cid"]);
+    assert_eq!((&third[0], &third[2]), (&first[0], &first[2]));
+    assert_eq!(list().1, 0);
+
+    // Damage inside a file, at its old size and time, is still seen.
+    let mut bytes = std::fs::read(on_disk("c.jpg")).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] = if bytes[middle] == b'A' { b'B' } else { b'A' };
+    let mut file = std::fs::File::options()
+        .write(true)
+        .open(on_disk("c.jpg"))
+        .unwrap();
+    std::io::Write::write_all(&mut file, &bytes).unwrap();
+    drop(file);
+    set_old("c.jpg");
+    let (damaged, _) = list();
+    assert_eq!(
+        damaged[2]["blocked_reason"],
+        "protected_principal_root_object_damaged"
+    );
+    // What acts on a file reads it, however well it is known.
+    take_protected_read_bytes();
+    ask(json!({"op": "stat", "uri": photo("a.jpg")}));
+    assert!(take_protected_read_bytes() > 0);
 }

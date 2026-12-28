@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 const CONFIG_ENV: &str = "ELASTOS_BROWSER_VM_CONTROL_BRIDGE_CONFIG";
 const VM_LOG_DIR: &str = "/var/log/elastos";
 const MAX_CONTROL_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_CONTROL_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// A file for a website is 16 MiB at most. It travels as base64 inside JSON, so
+/// this is what the gateway takes from Browser (`BROWSER_INPUT_BODY_MAX_BYTES`).
+const MAX_CONTROL_HTTP_BODY_BYTES: usize = (16 * 1024 * 1024_usize).div_ceil(3) * 4 + 64 * 1024;
 const MAX_CONTROL_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CONTROL_SOCKET_READY_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_CONTROL_REQUEST_TIMEOUT_MS: u64 = 90_000;
@@ -773,6 +775,65 @@ mod tests {
             .expect("read error response");
         assert!(response.starts_with("HTTP/1.1 503 Service Unavailable"));
         assert!(response.contains("Browser VM guest control HTTP response timed out"));
+    }
+
+    #[test]
+    fn a_file_of_16_mib_for_a_website_reaches_the_guest_whole() {
+        // The largest file a website may get, as Browser sends it.
+        let file = "QUJD".repeat((16 * 1024 * 1024_usize).div_ceil(3));
+        let body = format!(
+            r#"{{"type":"file_upload","request_id":"file-chooser:1","name":"film.mp4","content_base64":"{file}"}}"#
+        );
+        let request = format!(
+            "POST /pages/page-1/input HTTP/1.1\r\nHost: browser-vm\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}";
+        let (mut host_client, host_bridge) = UnixStream::pair().expect("host pair");
+        let (guest_bridge, mut guest_control) = UnixStream::pair().expect("guest pair");
+        let bridge = thread::spawn(move || {
+            proxy_http_control_request(
+                1,
+                DuplexStream::Unix(host_bridge),
+                DuplexStream::Unix(guest_bridge),
+                64 * 1024,
+                Duration::from_secs(60),
+            )
+        });
+        let expected = request.clone();
+        let guest = thread::spawn(move || {
+            let mut arrived = vec![0; expected.len()];
+            guest_control.read_exact(&mut arrived).expect("the file");
+            assert!(arrived == expected.as_bytes(), "the file changed");
+            guest_control.write_all(answer).expect("answer");
+        });
+        // A bridge that refuses closes early; what it said then is read below.
+        let _ = host_client.write_all(request.as_bytes());
+        let mut response = Vec::new();
+        let _ = host_client.read_to_end(&mut response);
+        assert_eq!(bridge.join().unwrap(), Ok(()));
+        guest.join().unwrap();
+        assert_eq!(response, answer);
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_refused_before_it_is_read() {
+        let (mut host_client, host_bridge) = UnixStream::pair().expect("host pair");
+        let (guest_bridge, _guest_control) = UnixStream::pair().expect("guest pair");
+        let length = MAX_CONTROL_HTTP_BODY_BYTES + 1;
+        write!(
+            host_client,
+            "POST /pages HTTP/1.1\r\nContent-Length: {length}\r\n\r\n"
+        )
+        .expect("write request");
+        let refused = proxy_http_control_request(
+            1,
+            DuplexStream::Unix(host_bridge),
+            DuplexStream::Unix(guest_bridge),
+            1024,
+            Duration::from_secs(60),
+        );
+        assert!(refused.unwrap_err().contains("body is too large"));
     }
 
     #[test]

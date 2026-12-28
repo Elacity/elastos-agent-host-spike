@@ -54,6 +54,7 @@ What exists today:
   - activation snapshots live under `localhost://ElastOS/SystemServices/Edge/SiteHistory/...`
   - active site heads now carry an immutable site bundle CID
   - active site heads may also carry the friendly release and channel name that were activated
+  - a site head that is there but not readable answers 503 for the whole site; the working folder is served only while nothing was activated. `elastos site activate` writes the head again, whole
   - the gateway now exposes `/.well-known/elastos/site-head.json` for the current bound site root
 - explicit gateway modes
   - local
@@ -73,6 +74,8 @@ So the current contract is:
   - `localhost://MyWebSite`
 - explicit public exposure
   - chosen per serve mode
+- Linux only for `elastos site serve`
+  - `site-provider`, `tunnel-provider` and `cloudflared` are not there for a Mac
 - stable signed content identity
   - `elastos://<cid>` for share flows and now also for CID-backed site bundles
 
@@ -94,6 +97,9 @@ Examples:
 Reverse-proxy requirements for the public gateway:
 
 - TLS/front-door only; object/site authority stays in `elastos gateway`
+- the proxy adds the visitor's address to `X-Forwarded-For`, and Home knows the
+  proxy by `gateway_trusted_proxy`; see the
+  [command guide](COMMAND_MATRIX.md#local-administration-and-release)
 - body-size limits must allow bounded Library upload chunks through
   `/api/provider/object/upload/:upload_id/chunk`; large files use Runtime
   upload sessions instead of a single giant `PUT /api/provider/object/upload`

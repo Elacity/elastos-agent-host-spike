@@ -11,15 +11,19 @@ const needs = [
   { host: "btc.example", purpose: "balances", network: "btc-mainnet" },
   { host: "prices.example", purpose: "prices" },
 ];
+// The person reads what leaves this Home, and when, before they say yes.
+const sendsAddresses = " Each time you open Wallet, it sends your wallet addresses there to check balances.";
 // Words people should not have to know.
 const jargon = /network|internet|carrier|\brpc\b|\bdid\b|chain/i;
 
 test("Wallet asks only for the balances it was refused, and names each address", () => {
   const one = wallet({ needs, can_allow: true }, new Set(["base-mainnet"]));
   assert.deepEqual(one.hosts, ["base.example", "prices.example"]);
-  assert.equal(one.text, "Wallet needs your permission to check balances at base.example, and to show prices from prices.example.");
+  assert.deepEqual([one.title, one.text], ["See when money arrives", `Wallet looks up your balance and prices on the web.${sendsAddresses}`]);
+  assert.equal(one.where, "Balance: base.example. Prices: prices.example.");
   const two = wallet({ needs: needs.slice(0, 2), can_allow: true }, new Set(["base-mainnet", "btc-mainnet"]));
-  assert.equal(two.text, "Wallet needs your permission to check balances at base.example and btc.example.");
+  assert.equal(two.text, `Wallet looks up your balance on the web.${sendsAddresses}`);
+  assert.equal(two.where, "Balance: base.example and btc.example.");
   assert.equal(wallet({ needs: needs.slice(0, 2), can_allow: true }, new Set()), null);
   assert.equal(wallet({ needs: [], can_allow: true }, new Set(["base-mainnet"])), null);
   assert.equal(wallet(null, new Set(["base-mainnet"])), null);
@@ -85,7 +89,8 @@ test("Marketplace names the address of each thing it cannot do", () => {
   const all = [{ host: "index.example", purpose: "items" }, { host: "a.example", purpose: "purchases" }, { host: "b.example", purpose: "purchases" }];
   const request = market({ needs: all, can_allow: true });
   assert.deepEqual(request.hosts, ["index.example", "a.example", "b.example"]);
-  assert.equal(request.text, "Marketplace needs your permission to show other people's items from index.example, and to check prices and purchases at a.example and b.example.");
+  assert.equal(request.text, "Marketplace needs your permission to show other people's items from index.example, and to check prices and purchases at a.example and b.example."
+    + " Homes that offer these items, and the ElastOS publisher's server, can see which ones you look at.");
   assert.equal(market({ needs: [{ host: "apps.example", purpose: "apps" }], can_allow: true }).text,
     "Marketplace needs your permission to get apps from apps.example.");
   assert.equal(market({ needs: [], can_allow: true }), null);
@@ -99,13 +104,14 @@ test("a guest reads who can help and gets no button", () => {
   ]) {
     assert.equal(request.canAllow, false);
     assert.match(request.text, /An owner of this Home can allow it/);
-    assert.doesNotMatch(request.text, /example/);
+    assert.doesNotMatch(`${request.text} ${request.title} ${request.where}`, /example/);
   }
 });
 
 test("the sentences use ordinary words", () => {
   for (const canAllow of [true, false]) {
-    assert.doesNotMatch(wallet({ needs, can_allow: canAllow }, new Set(["base-mainnet"])).text, jargon);
+    const { title, text, where } = wallet({ needs, can_allow: canAllow }, new Set(["base-mainnet"]));
+    assert.doesNotMatch(`${title} ${text} ${where}`, jargon);
     assert.doesNotMatch(market({ needs: [{ host: "index.example", purpose: "items" }], can_allow: canAllow }).text, jargon);
   }
 });
@@ -121,6 +127,7 @@ test("Wallet tells a refused balance from one that failed", async () => {
   assert.equal((await load({ status: "error", code: "upstream_unreachable" })).refused, false);
 });
 
+// Wallet's question is short. The addresses stand small below it.
 test("the sentence names every address the button allows, and no other", () => {
   const hosts = ["one.example", "two.example", "three.example", "four.example"];
   const purposes = ["balances", "prices", "items", "purchases", "apps"];
@@ -129,7 +136,7 @@ test("the sentence names every address the button allows, and no other", () => {
     const request = ask({ needs: all, can_allow: true }, networks);
     if (!request) continue;
     assert.deepEqual(request.hosts, hosts);
-    assert.deepEqual(request.text.match(/[a-z]+\.example/g), hosts, purpose);
+    assert.deepEqual((request.where ?? request.text).match(/[a-z]+\.example/g), hosts, purpose);
   }
 });
 
@@ -179,12 +186,14 @@ test("a full list is named, instead of asking for the passkey again", () => {
 
 test("old prices ask for permission too", () => {
   const prices = [{ host: "prices.example", purpose: "prices" }];
-  assert.equal(wallet({ needs: prices, can_allow: true }, new Set(), true).text,
-    "Wallet needs your permission to get new prices from prices.example.");
+  const { title, text, where } = wallet({ needs: prices, can_allow: true }, new Set(), true);
+  assert.deepEqual([title, text, where], ["Get new prices", "Wallet looks up prices on the web.", "Prices: prices.example."]);
+  assert.equal(wallet({ needs: prices, can_allow: true }, new Set()).title, "See prices");
 });
 
+
 test("Wallet asks Home whenever prices are old, not only when there are none", async () => {
-  const parts = { p: {}, button: { addEventListener() {} } };
+  const parts = { strong: {}, p: {}, small: {}, button: { addEventListener() {} } };
   const section = { querySelector: (name) => parts[name] };
   let reads = 0;
   const access = bindWebAccess({ section, shellHeaders: () => ({}), fetchJson: async () => {
@@ -198,11 +207,12 @@ test("Wallet asks Home whenever prices are old, not only when there are none", a
   assert.equal(reads, 1);
   assert.equal(section.hidden, false);
   assert.equal(parts.button.hidden, false);
-  assert.match(parts.p.textContent, /get new prices from prices\.example/);
+  assert.equal(parts.strong.textContent, "Get new prices");
+  assert.equal(parts.small.textContent, "Prices: prices.example.");
 });
 
 test("Wallet's old request is gone once Home saved the yes, even if nothing answers after it", async () => {
-  const parts = { p: {}, button: { addEventListener: (_, listener) => { parts.press = listener; } } };
+  const parts = { strong: {}, p: {}, small: {}, button: { addEventListener: (_, listener) => { parts.press = listener; } } };
   const section = { querySelector: (name) => parts[name] };
   const said = [];
   const answer = { needs: [{ host: "prices.example", purpose: "prices" }], can_allow: true };

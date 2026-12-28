@@ -210,7 +210,7 @@ impl ToolFixture {
 
         let ffprobe_path = tools.join("ffprobe.sh");
         let ffmpeg_path = tools.join("ffmpeg.sh");
-        fs::write(
+        write_tool(
             &ffprobe_path,
             format!(
                 "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" > '{pid}'\n: > '{args}'\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\" >> '{args}'\ndone\nmode=\"$(tr -d '\\n' < '{mode}')\"\ncat '{stdout}'\nif [ -s '{stderr}' ]; then\n  cat '{stderr}' >&2\nfi\nif [ \"$mode\" = 'hang_after_output' ]; then\n  while :; do sleep 1; done\nfi\n",
@@ -220,12 +220,11 @@ impl ToolFixture {
                 stderr = ffprobe_stderr.display(),
                 mode = ffprobe_mode.display(),
             ),
-        )
-        .unwrap();
+        );
         // Like real ffmpeg, the mock never creates the `$RepresentationID$`
         // directories: `cp` into a missing `./0/segments` fails the run. Stream 0
         // is the video rendition when there is one, otherwise the audio one.
-        fs::write(
+        write_tool(
             &ffmpeg_path,
             format!(
                 "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" > '{pid}'\n: > '{args}'\nmanifest=''\nfor arg in \"$@\"; do\n  manifest=\"$arg\"\n  printf '%s\\n' \"$arg\" >> '{args}'\ndone\nmode=\"$(tr -d '\\n' < '{mode}')\"\nif [ -s '{stderr}' ]; then\n  cat '{stderr}' >&2\nfi\n\
@@ -247,10 +246,7 @@ case \"$mode\" in\n  success)\n    video0\n    cp '{audio_init_src}' ./1/init.mp
                 seg_prefixed = dash_prefixed_segment_fixture.display(),
                 seg_double = two_fragment_segment_fixture.display(),
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&ffprobe_path, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&ffmpeg_path, fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         Self {
             _root: root,
@@ -604,6 +600,29 @@ fn read_lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Writes a stand-in tool from a child process. A file that this process holds
+/// open for writing is also open in every program another test starts at that
+/// moment, and until that program runs its own code Linux refuses to start the
+/// tool (Text file busy).
+fn write_tool(path: &Path, script: String) {
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = writer.stdin.take().unwrap();
+    input.write_all(script.as_bytes()).unwrap();
+    drop(input);
+    assert!(writer.wait().unwrap().success());
+}
+
+/// Copies a program in a child, for the same reason.
+fn copy_program(from: &Path, to: &Path) {
+    let status = Command::new("/bin/cp").args([from, to]).status().unwrap();
+    assert!(status.success());
+}
+
 fn read_pid(path: &Path) -> u32 {
     fs::read_to_string(path).unwrap().trim().parse().unwrap()
 }
@@ -856,7 +875,7 @@ fn process_prepare_runs_the_tools_beside_it() {
     fixture.prepare_operation();
     let private = tempfile::tempdir().unwrap();
     let program = private.path().join("provider");
-    fs::copy(env!("CARGO_BIN_EXE_media-provider"), &program).unwrap();
+    copy_program(Path::new(env!("CARGO_BIN_EXE_media-provider")), &program);
     let configured = tempfile::tempdir().unwrap();
     let ran = configured.path().join("ran");
     let mut init = fixture.init_request(InitRequestConfig::default());
@@ -864,14 +883,12 @@ fn process_prepare_runs_the_tools_beside_it() {
         ("ffmpeg", &fixture.ffmpeg_path),
         ("ffprobe", &fixture.ffprobe_path),
     ] {
-        fs::copy(checked, private.path().join(name)).unwrap();
+        copy_program(checked, &private.path().join(name));
         let other = configured.path().join(name);
-        fs::write(
+        write_tool(
             &other,
             format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", ran.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         init["config"]["extra"][format!("{name}_path")] = json!(other);
     }
 

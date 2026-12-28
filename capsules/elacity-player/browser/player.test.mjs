@@ -1739,6 +1739,96 @@ test("a v2 seek into an evicted range reopens and reads from that segment on the
   assert.equal(world.sources().length, 1, "the same media source plays on");
 });
 
+// Four parts of 1000 s, played until every part was read. The new session
+// answers for the parts that the person needs again.
+async function playedToTheLastPart() {
+  const renditions = [{ ...VIDEO_V2, segment_count: 4 }];
+  const parts = ["v0", "v1", "v2", "v3"];
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openDataV2({ renditions }) } },
+      partReply("vinit"),
+      ...parts.map((part) => partReply(part)),
+      { payload: { status: "ok", data: {} } }, // the old session is handed back
+      { payload: { status: "ok", data: openDataV2({ renditions, viewer_session_handle: RENEWED }) } },
+      ...parts.map((part) => partReplyFor(part, RENEWED)),
+    ],
+  });
+  const video = world.elements.get("player-video");
+  video.duration = 4000;
+  await within(world.controller.startPlayback());
+  const [buffer] = world.sources()[0].sourceBuffers;
+  return {
+    world,
+    holds(...stretches) {
+      buffer.buffered = {
+        length: stretches.length,
+        start: (index) => stretches[index][0],
+        end: (index) => stretches[index][1],
+      };
+    },
+    async goTo(time) {
+      video.currentTime = time;
+      for (const handler of video.listeners.seeking) handler();
+      await turns(48);
+    },
+    async end() {
+      video.currentTime = 4000;
+      for (const handler of video.listeners.ended) handler();
+      await turns(8);
+    },
+    again: () => readsOf(world).filter(([, handle]) => handle === RENEWED).map(([part]) => part),
+  };
+}
+
+test("going back reads on also while a later stretch is still held", async () => {
+  const { world, holds, goTo, again } = await playedToTheLastPart();
+  holds([3000, 4000]);
+  await goTo(1500);
+  assert.deepEqual(again(), [0, 1, 2, 3], "the later stretch does not count as what comes next");
+  assert.equal(world.elements.get("player-overlay").hidden, true, "playing");
+  assert.equal(world.controller.getState().failed, false);
+});
+
+test("going back into a held stretch that ends early reads what comes after it", async () => {
+  const { world, holds, goTo, again } = await playedToTheLastPart();
+  holds([1000, 2000], [3000, 4000]);
+  await goTo(3500);
+  assert.deepEqual(again(), [], "the last stretch goes on to the end");
+  await goTo(1500);
+  assert.equal(world.elements.get("player-overlay").hidden, true, "what is held plays on");
+  assert.deepEqual(again(), [], "the end of the stretch is far");
+  const video = world.elements.get("player-video");
+  video.currentTime = 1980;
+  for (const handler of video.listeners.timeupdate) handler();
+  await turns(48);
+  assert.deepEqual(again(), [1, 2, 3]);
+});
+
+test("a film that ended plays again on a new session", async () => {
+  const { world, holds, goTo, end, again } = await playedToTheLastPart();
+  holds([3000, 4000]);
+  await end();
+  assert.equal(closesOf(world).length, 1, "the end hands the session back");
+  assert.equal(world.controller.getState().closed, true);
+  await goTo(0);
+  assert.equal(opensOf(world).length, 2);
+  assert.equal(closesOf(world).length, 1, "it is handed back once");
+  assert.deepEqual(again(), [0, 1, 2, 3]);
+  assert.equal(world.elements.get("player-overlay").hidden, true, "playing");
+  assert.deepEqual([world.controller.getState().closed, world.controller.getState().failed], [false, false]);
+});
+
+test("a short film that is still held plays again without another request", async () => {
+  const { world, holds, goTo, end } = await playedToTheLastPart();
+  // The first picture of many films comes a moment after 0.
+  holds([0.083, 4000]);
+  await end();
+  const asked = world.requests.length;
+  await goTo(0);
+  assert.equal(world.requests.length, asked);
+});
+
 test("a v2 seek interrupts a stalled read and starts the target on one new session", async () => {
   const world = harness({
     replies: [

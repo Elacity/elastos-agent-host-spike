@@ -66,14 +66,7 @@ cleanup() {
 trap cleanup EXIT
 
 free_port() {
-    python3 - <<'PY2'
-import socket
-
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY2
+    python3 "$ROOT/scripts/fixture_port.py"
 }
 
 discover_source_bootstrap() {
@@ -172,7 +165,7 @@ MEDIA_TOOLS_ARCHIVE=$(
 export MEDIA_TOOLS_ARCHIVE
 
 rustup target add wasm32-unknown-unknown
-for sealed in documents services people archive-manager home-cli; do
+for sealed in documents helper services people archive-manager home-cli; do
     "${ROOT}/scripts/build-component-capsule.sh" "${ROOT}/capsules/${sealed}"
     test ! -e "${ROOT}/capsules/${sealed}/browser"
 done
@@ -328,6 +321,7 @@ browser_capsules = {
     "marketplace": pathlib.Path(os.environ["MARKETPLACE_CAPSULE_DIR"]),
     "archive-manager": pathlib.Path(os.environ["ARCHIVE_MANAGER_CAPSULE_DIR"]),
     "assistant": components_src.parent / "capsules/assistant",
+    "helper": components_src.parent / "capsules/helper",
     "chat-room": components_src.parent / "capsules/chat-room",
     "wallet": pathlib.Path(os.environ["WALLET_CAPSULE_DIR"]),
     "wallet-metamask": pathlib.Path(os.environ["WALLET_METAMASK_CAPSULE_DIR"]),
@@ -475,6 +469,7 @@ for installed in \
     "$HOME_DIR/xdg-data/elastos/capsules/browser/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/documents/documents.component.wasm" \
     "$HOME_DIR/xdg-data/elastos/capsules/services/services.component.wasm" \
+    "$HOME_DIR/xdg-data/elastos/capsules/helper/helper.component.wasm" \
     "$HOME_DIR/xdg-data/elastos/capsules/inbox/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/library/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/library/browser/library.css" \

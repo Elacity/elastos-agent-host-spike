@@ -55,6 +55,10 @@ fn only_the_home_that_started_the_helper_gets_an_answer() {
         Command::new(env!("CARGO_BIN_EXE_browser-local-exit"))
             .env("ELASTOS_BROWSER_LOCAL_EXIT_CONFIG", config)
             .env("ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF", "1")
+            .env(
+                "ELASTOS_BROWSER_LOCAL_EXIT_HOME",
+                std::process::id().to_string(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

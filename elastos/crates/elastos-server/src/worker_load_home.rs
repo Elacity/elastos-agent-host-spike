@@ -27,7 +27,7 @@ use elastos_compute::providers::{
 };
 use elastos_runtime::provider::{
     bridge::{BridgeError, WorkerChannel},
-    CheckedExecutable, ProviderBridge,
+    CheckedExecutable, Confined, ProviderBridge,
 };
 use futures_util::future::Either;
 use rand::RngCore;
@@ -78,6 +78,8 @@ pub(super) fn resident_result(result: Completion) -> std::result::Result<Outcome
 
 const WORKER: &str = "elastos-component-worker";
 
+mod begun;
+
 /// The provider each of this Home's Runtimes uses for its apps.
 pub fn app_provider(home: &Path) -> ComponentProvider {
     Arc::new(Workers::new(home)).provider()
@@ -116,6 +118,8 @@ pub(super) struct Workers {
     /// Each with the folder it was prepared for, or none yet after a press that
     /// came before the preparing.
     pub kept: Mutex<Vec<(Option<PathBuf>, Arc<Made>)>>,
+    /// The worker that a press has begun.
+    begun: Arc<begun::Begun>,
     /// The one checked copy of the worker that these workers start from.
     #[cfg(target_os = "macos")]
     copy: Arc<elastos_runtime::provider::CheckedCopy>,
@@ -159,6 +163,7 @@ impl Workers {
             home: home.to_path_buf(),
             preview: false,
             kept: Mutex::default(),
+            begun: Arc::default(),
             #[cfg(target_os = "macos")]
             copy,
         }
@@ -169,6 +174,7 @@ impl Workers {
             home: home.to_path_buf(),
             preview: true,
             kept: Mutex::default(),
+            begun: Arc::default(),
             #[cfg(target_os = "macos")]
             copy: Arc::default(),
         }
@@ -176,6 +182,16 @@ impl Workers {
 
     pub fn provider(self: Arc<Self>) -> ComponentProvider {
         ComponentProvider::in_workers(self.launcher()).preparing(self)
+    }
+
+    #[cfg(all(test, not(elastos_unsupported_os_check)))]
+    pub fn has_begun_worker(&self) -> bool {
+        self.begun.waits()
+    }
+
+    #[cfg(all(test, not(elastos_unsupported_os_check)))]
+    pub async fn begun_of(&self, pin: &str) -> Option<Confined> {
+        self.begun.claim()?.ready(pin).await
     }
 
     /// Every app of this Home runs in a process this returns. The worker is
@@ -196,6 +212,7 @@ impl Workers {
                     ));
                 }
                 let worker = workers.worker().await?;
+                let begun = workers.begun.claim();
                 let start: WorkerStart = Box::new(move |job: WorkerJob| {
                     Box::pin(async move {
                         let resident = Resident {
@@ -211,7 +228,8 @@ impl Workers {
                             #[cfg(test)]
                             run_sent: None,
                         };
-                        resident_result(workers.run_app(&worker, job.bytes, resident).await)
+                        let run = workers.run_app(begun, &worker, job.bytes, resident);
+                        resident_result(run.await)
                     })
                 });
                 Ok(start)
@@ -273,6 +291,7 @@ impl Workers {
     /// app runs, only the digest of its program stays here.
     pub(super) async fn run_app(
         &self,
+        begun: Option<begun::Claimed>,
         worker: &(CheckedExecutable, String),
         app: Vec<u8>,
         mut resident: Resident,
@@ -313,7 +332,8 @@ impl Workers {
         let program = made.program.clone();
         drop(made);
         let work = Work::Run(Box::new(resident));
-        let end = spawn(&self.home, &worker.0, program, work).await;
+        let begun = begun.map(|begun| (begun, worker.1.as_str()));
+        let end = spawn_in(begun, &self.home, &worker.0, program, work).await;
         if end.as_ref().is_err_and(|err| !err.is::<StartFailure>()) {
             // It may be the program's fault. The next press compiles again.
             let mut kept = self.kept.lock().expect("prepared apps");
@@ -359,6 +379,15 @@ impl AppPreparer for Workers {
     fn keep(&self, folder: &dyn Fn(Option<&Path>) -> bool) {
         let mut kept = self.kept.lock().expect("prepared apps");
         kept.retain(|(path, _)| folder(path.as_deref()));
+    }
+
+    fn expect(self: Arc<Self>) -> Option<Box<dyn Send + Sync>> {
+        let begun = self.begun.clone();
+        let start = async move {
+            let (worker, pin) = self.worker().await.map_err(anyhow::Error::msg)?;
+            Ok((confined(&self.home, &worker).await?, pin))
+        };
+        begun.begin(start)
     }
 }
 
@@ -596,7 +625,44 @@ impl From<Option<Resident>> for Work {
     }
 }
 
+/// Starts one worker: checked, confined, ready, and with nothing in it.
+async fn confined(home: &Path, executable: &CheckedExecutable) -> Result<Confined> {
+    // No storage, no engine, no capability: nothing for a guest to reach.
+    let authority = ProviderAuthority {
+        reason: "Runs one app in a separate process".into(),
+        capabilities: Vec::new(),
+        audit_events: Vec::new(),
+        rights: Vec::new(),
+        engine_rights: Vec::new(),
+    };
+    ProviderBridge::spawn_path_allow(
+        "elastos-component-worker",
+        &authority,
+        executable,
+        home,
+        Default::default(),
+    )
+    .await
+    .map_err(|why| match why {
+        // Missing or not the signed bytes. One that merely died says
+        // so itself, and another press may help.
+        BridgeError::Refused(why) => anyhow::anyhow!("app_worker_unavailable: {why}"),
+        why => why.into(),
+    })
+}
+
 pub(super) async fn spawn(
+    home: &Path,
+    executable: &CheckedExecutable,
+    bytes: Vec<u8>,
+    work: impl Into<Work>,
+) -> Completion {
+    spawn_in(None, home, executable, bytes, work).await
+}
+
+/// The same in a worker that a press has begun, if that one has this pin.
+async fn spawn_in(
+    begun: Option<(begun::Claimed, &str)>,
     home: &Path,
     executable: &CheckedExecutable,
     bytes: Vec<u8>,
@@ -625,28 +691,14 @@ pub(super) async fn spawn(
     if let Some(request) = resident.filter(|r| !r.stop.is_empty()) {
         return Err(request.stopped_before_run());
     }
-    // No storage, no engine, no capability: nothing for a guest to reach.
-    let authority = ProviderAuthority {
-        reason: "Runs one app in a separate process".into(),
-        capabilities: Vec::new(),
-        audit_events: Vec::new(),
-        rights: Vec::new(),
-        engine_rights: Vec::new(),
+    let begun = match begun {
+        Some((begun, pin)) => begun.ready(pin).await,
+        None => None,
     };
-    let confined = ProviderBridge::spawn_path_allow(
-        "elastos-component-worker",
-        &authority,
-        executable,
-        home,
-        Default::default(),
-    )
-    .await
-    .map_err(|why| match why {
-        // Missing or not the signed bytes. One that merely died says
-        // so itself, and another press may help.
-        BridgeError::Refused(why) => anyhow::anyhow!("app_worker_unavailable: {why}"),
-        why => why.into(),
-    })?;
+    let confined = match begun {
+        Some(worker) => worker,
+        None => confined(home, executable).await?,
+    };
     let exit = confined.bridge().clone_exit_watch().await;
     let supervised = resident.is_some();
     if exit.is_none() {

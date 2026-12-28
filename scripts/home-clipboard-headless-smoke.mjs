@@ -274,7 +274,7 @@ const server = createServer((req, res) => {
       send(res, 200, "text/html; charset=utf-8", childDocument());
       return;
     }
-    if (["/home-clipboard-host.js", "/home-top-question.js"].includes(url.pathname)) {
+    if (["/home-clipboard-host.js", "/home-top-question.js", "/home-focus.js"].includes(url.pathname)) {
       send(
         res,
         200,
@@ -352,6 +352,10 @@ try {
     ],
   });
   const context = await browser.newContext();
+  // This check is about Home's question. It stands in every browser that does
+  // not tell which window was pressed, as Safari and Firefox do not, so this
+  // one is made not to tell. home-copy-just-copies.test.mjs has the other half.
+  await context.addInitScript(() => { delete MessageEvent.prototype.userActivation; });
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
   const page = await context.newPage();
   const pageErrors = [];

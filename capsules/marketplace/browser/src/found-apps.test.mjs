@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { foundAction, foundApps, installFoundApp, readFoundApps, removeInstalledApp } from "./found-apps.js";
+import { askForPublisher, foundAction, foundApps, installFoundApp, readFoundApps, removeInstalledApp } from "./found-apps.js";
 
 const row = {
   bundle_cid: "bafynotes", name: "notes", version: "0.1.0", description: null,
@@ -46,9 +46,35 @@ test("Install sends the publisher's own announcement and waits for the owner", a
   };
   const waiting = await installFoundApp({ fetch, token: "t", app });
   assert.equal(waiting.waiting, true);
+  // Only this page starts the install after the owner agrees.
+  assert.match(waiting.message, /Keep Marketplace open\.$/);
   assert.equal(sent.url, "/api/apps/marketplace/capsules/install");
   assert.deepEqual(JSON.parse(sent.body), row.announcement);
   assert.equal(sent.headers["x-elastos-home-token"], "t");
+});
+
+test("an installed app asks Home again for the approval of its publisher", async () => {
+  const app = { publisher_did: row.publisher_did, app_name: "notes", install_number: 3 };
+  let sent;
+  const fetch = async (url, options) => { sent = { url, ...options }; return { ok: true, status: 200, json: async () => ({ asked: "notes" }) }; };
+  assert.deepEqual(await askForPublisher({ fetch, token: "t", app }),
+    { done: true, message: "Home asks if you trust this publisher. The app opens again when you agree." });
+  assert.equal(sent.url, "/api/apps/marketplace/capsules/ask-publisher");
+  assert.deepEqual(JSON.parse(sent.body), { publisher_did: row.publisher_did, app_name: "notes" });
+  assert.equal(sent.headers["x-elastos-home-token"], "t");
+  for (const [status, words] of [[400, /could not ask/], [403, /Only the owner/]]) {
+    const refused = await askForPublisher({ fetch: answer(status, {}), token: "t", app });
+    assert.equal(refused.failed, true);
+    assert.match(refused.message, words);
+  }
+});
+
+test("a Home that has just started says that it is still looking", async () => {
+  const read = (body) => readFoundApps({ fetch: answer(200, body), token: "t" });
+  assert.deepEqual(await read({ capsules: [], looking: true }), { apps: [], looking: true });
+  const found = await read({ capsules: [row], looking: false });
+  assert.deepEqual([found.apps.length, found.looking], [1, false]);
+  assert.equal((await read({ capsules: [] })).looking, false);
 });
 
 test("every answer has a plain sentence, and a refusal never looks like success", async () => {
@@ -65,6 +91,7 @@ test("every answer has a plain sentence, and a refusal never looks like success"
     [400, { code: "publisher_busy", message: null }, /is busy/],
     [400, { code: "transfer_failed", message: null }, /did not arrive completely/],
     [400, { code: "app_requires_bus_v2", message: null }, /older version of Home/],
+    [400, { code: "resident_name_reserved", message: null }, /every name that starts with “home” or “wallet”/],
     [400, { code: "something_new", message: null }, /Something went wrong on this Home/],
     [400, { code: "something_new", message: "Get the app again from the publisher with the key ab12." }, /with the key ab12/],
     [403, {}, /Only the owner/],
@@ -78,4 +105,16 @@ test("every answer has a plain sentence, and a refusal never looks like success"
   assert.equal((await removeInstalledApp({ fetch: answer(200, { message: kept }), token: "t", app: {} })).message, kept);
   assert.equal((await removeInstalledApp({ fetch: answer(400, {}), token: "t", app: {} })).failed, true);
   await assert.rejects(readFoundApps({ fetch: answer(503, null), token: "t" }));
+});
+
+test("an owner who signed in with a wallet reads to use the passkey, not that somebody else owns this Home", async () => {
+  const [app] = foundApps({ capsules: [row] });
+  const message = "Sign in with your passkey to do this.";
+  const wallet = answer(403, { code: "passkey_sign_in", message });
+  assert.deepEqual(await installFoundApp({ fetch: wallet, token: "t", app }), { failed: true, message });
+  assert.deepEqual(await removeInstalledApp({ fetch: wallet, token: "t", app: {} }), { failed: true, message });
+  // A guest still reads who can do it, whatever else the refusal says.
+  const guest = answer(403, { code: "guest_save_refused", message: "Guests cannot save on this Home." });
+  assert.match((await installFoundApp({ fetch: guest, token: "t", app })).message, /^Only the owner/);
+  assert.match((await removeInstalledApp({ fetch: guest, token: "t", app: {} })).message, /^Only the owner/);
 });

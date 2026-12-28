@@ -168,9 +168,7 @@ def prove(home, add_app, changed_file, person_start_refused, refusal, tool_refus
 
     def names(apps):
         rows = running(home, digests)
-        # What the stand-in for kubo runs is the test's own: a shell and its sleep.
-        strange = {name for name, _, _ in rows if name not in digests and name != "elastos"
-                   and "/bin/kubo " not in name and not re.search(r"\bsleep 86400$", name)}
+        strange = {name for name, _, _ in rows if name not in digests and name != "elastos"}
         assert not strange, f"Home runs programs that its signed list does not name: {sorted(strange)}"
         return {name for name, _, for_apps in rows if for_apps == apps} & set(digests)
 

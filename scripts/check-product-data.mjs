@@ -210,11 +210,12 @@ export function validateContracts(manifests) {
   same(manifests["gba-nonogram"].viewer, "gba-emulator", "Nonogram viewer");
   // These are the published contracts. Installed manifests may still use old names.
   for (const manifest of Object.values(manifests)) {
-    const { name, provides, capabilities, permissions, authority, interfaces } = manifest;
+    const { name, provides, capabilities, permissions, authority, interfaces, asks } = manifest;
     const names = [
       ...(provides === undefined ? [] : [provides]), ...(capabilities ?? []), ...(permissions?.storage ?? []),
       ...(authority?.capabilities ?? []).map(c => c.resource),
       ...(interfaces ?? []).flatMap(i => i.methods.map(method => method.resource)),
+      ...(asks ?? []).map(ask => ask.resource),
     ];
     for (const uri of names) {
       assert(resource(uri), `${name}: invalid resource URI`);
@@ -252,7 +253,7 @@ export function parsePublishData(shellSource, rustSource) {
     return body.replace(/\/\/[^\n]*/g, "").split(",").map((entry) => entry.trim()).filter(Boolean).map((entry) => JSON.parse(entry));
   };
   const lists = {
-    shellDefault: shell("DEFAULT_CAPSULES"), shellRequired: shell("REQUIRED_SUPPORTED_CAPSULES"),
+    shellDefault: shell("DEFAULT_CAPSULES"), shellRequired: shell("REQUIRED_SUPPORTED_CAPSULES"), shellUniversal: shell("UNIVERSAL_APPS"),
     rustHome: rust("HOME_PUBLISH_CAPSULES"),
   };
   for (const [name, values] of Object.entries(lists)) {
@@ -271,6 +272,29 @@ export function validatePublishData(components, manifests, lists) {
   for (const [name, values] of Object.entries(lists)) {
     unique(values, `${name}: publish capsules`);
     for (const capsule of values) assert(Object.hasOwn(manifests, capsule) && !obsolete.includes(capsule), `${name}: unknown or retired publish capsule ${capsule}`);
+  }
+  // The signer refuses a release in which a marked app is missing, and that shows only after all builds.
+  for (const name of agentApps(components)) assert(lists.shellUniversal.includes(name), `shellUniversal: no script packs ${name}, an app for agents, so no release could be signed`);
+  same([...lists.shellUniversal].sort(), Object.keys(components.external).filter((name) => Object.hasOwn(components.external[name].platforms, "*")).sort(),
+    "shellUniversal: a release packs exactly the apps that components.json lists once for all systems");
+}
+
+const agentApps = (components) => Object.keys(components.external).filter((name) => components.external[name].agent_app !== undefined);
+
+// The test installs of the whole Home, each with a list of its own of the apps that it packs. The other test installs that
+// sign a release name their few parts themselves, or take the marked apps from components.json.
+export const testInstalls = {
+  "scripts/setup-source-home.sh": /^APP_CAPSULES=\(\n([\s\S]*?)^\)/m,
+  "scripts/home-frontdoor-smoke.sh": /^browser_capsules = \{\n([\s\S]*?)^\}/m,
+  "scripts/local-carrier-setup-smoke.sh": /^browser_capsules = \{\n([\s\S]*?)^\}/m,
+};
+export function validateTestInstalls(components, read) {
+  const apps = components.profiles.home.components.filter((name) => Object.hasOwn(components.external[name]?.platforms ?? {}, "*"));
+  for (const [path, list] of Object.entries(testInstalls)) {
+    const body = read(path).match(list)?.[1];
+    assert(body !== undefined, `${path}: missing declared list of apps`);
+    const packed = new Set([...body.matchAll(/^    "?([a-z0-9-]+)"?(?::.*)?$/gm)].map((found) => found[1]));
+    for (const name of new Set([...apps, ...agentApps(components)])) assert(packed.has(name), `${path}: does not pack ${name}, which every Home has`);
   }
 }
 
@@ -307,6 +331,8 @@ export function validateComponents(components, manifests) {
   const localAi = home.filter((name) => name === "llama-server" || (name.startsWith("model-") && name !== "model-provider"));
   assert(localAi.length === 0, `Home: local AI installs on demand, found ${localAi.join(", ")}`);
   for (const [name, component] of Object.entries(components.external)) {
+    // The signer of a release reads this mark, and System offers only a marked app for agents.
+    same(component.agent_app, manifests[name]?.agent === undefined ? undefined : true, `${name}: the mark of an app for agents`);
     // A capsule record is keyed by (name, release_path) and names one platform,
     // so one file cannot serve two platform rows.
     const rowsByPath = new Map();
@@ -409,6 +435,38 @@ export function validateConnectionDisclosures(repoRoot = root) {
   assert.equal(findings.length,0,findings.join('\n'));
 }
 
+// An app calls what its manifest names, so its own source uses the same names. A line that takes both spellings is fine:
+// it reads what an older manifest says. Services answer to both, and are not looked at.
+export function validateLocalNames(manifests, repoRoot = root) {
+  const table = readFileSync(resolve(repoRoot, "elastos/crates/elastos-common/src/localhost.rs"), "utf8")
+    .match(/pub const LOCAL_SERVICE_NAMES: &\[&str\] = &\[([^\]]*)\];/)?.[1];
+  const names = new Set([...(table ?? "").matchAll(/"([^"]+)"/g)].map((found) => found[1]));
+  assert(names.size > 0, "the product's list of local services is missing");
+  for (const [, name] of JSON.stringify(manifests).matchAll(/"localhost:\/\/([^/"*]+)/g)) names.add(name);
+  const findings = [];
+  const walk = (directory) => {
+    for (const entry of readdirSync(resolve(repoRoot, directory), { withFileTypes: true })) {
+      if (["vendor", "target", "node_modules", "tests"].includes(entry.name) || /(?:^|[._])tests?\.\w+$/.test(entry.name)) continue;
+      const path = `${directory}/${entry.name}`;
+      if (entry.isDirectory()) walk(path);
+      else if (/\.(?:rs|[cm]?js|html)$/.test(entry.name)) {
+        readFileSync(resolve(repoRoot, path), "utf8").split("\n").forEach((line, index) => {
+          for (const [, name] of line.matchAll(/["'`]elastos:\/\/([a-z-]+)/g)) {
+            if (names.has(name) && !line.includes(`localhost://${name}`)) findings.push(`${path}:${index + 1}: use localhost:// for ${name}`);
+          }
+        });
+      }
+    }
+  };
+  for (const entry of readdirSync(resolve(repoRoot, "capsules"), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const manifest = resolve(repoRoot, "capsules", entry.name, "capsule.json");
+    if (existsSync(manifest) && JSON.parse(readFileSync(manifest, "utf8")).role === "provider") continue;
+    walk(`capsules/${entry.name}`);
+  }
+  assert.equal(findings.length, 0, findings.join("\n"));
+}
+
 export function checkProductData(repoRoot = root) {
   validateConnectionDisclosures(repoRoot);
   validateProductWording(repoRoot);
@@ -442,6 +500,7 @@ export function checkProductData(repoRoot = root) {
     }
   }
   validateContracts(manifests);
+  validateLocalNames(manifests, repoRoot);
   validateWalletViewAssets(repoRoot);
   const components = json("components.json");
   validateComponents(components, manifests);
@@ -449,6 +508,7 @@ export function checkProductData(repoRoot = root) {
     readFileSync(resolve(repoRoot, "scripts/publish-release.sh"), "utf8"),
     readFileSync(resolve(repoRoot, "elastos/crates/elastos-server/src/publish.rs"), "utf8"),
   ));
+  validateTestInstalls(components, (path) => readFileSync(resolve(repoRoot, path), "utf8"));
   const pwa = json("capsules/home/browser/manifest.webmanifest");
   same(pwa.display, "standalone", "Home PWA display");
   for (const size of [192, 512]) {

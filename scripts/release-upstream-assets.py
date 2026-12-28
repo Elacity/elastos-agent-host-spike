@@ -49,13 +49,24 @@ def resolved_recipe(original, llama_arm64_bundle=None, llama_amd64_bundle=None):
     return recipe
 
 
+def fetch(recipes, cache):
+    """All inputs before the first compile: a busy server shows in the first minutes, not after an hour."""
+    for recipe in recipes:
+        upstream.fetch_inputs(recipe, cache)
+
+
 def prepare(platform, cache, output, llama_arm64_bundle=None, llama_amd64_bundle=None):
-    recipes = selected_recipes(platform)
+    originals = selected_recipes(platform)
     output = upstream.directory(output)
     external, receipts = {}, []
-    for original in recipes:
-        recipe = resolved_recipe(original, llama_arm64_bundle, llama_amd64_bundle)
-        receipt = upstream.package(recipe, cache, output)
+    recipes = [upstream.validate_recipe(resolved_recipe(original, llama_arm64_bundle, llama_amd64_bundle))
+               for original in originals]
+    fetch(recipes, cache)
+    for original, recipe in zip(originals, recipes):
+        # `published` names the package of an earlier release that this release ships again.
+        # CI still builds the engine from `source`, and tests that.
+        package = upstream.published_package if "published" in recipe else upstream.package
+        receipt = package(recipe, cache, output)
         fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum")
         info = {key: receipt[key] for key in fields if key in receipt}
         metadata = receipt["capsule_metadata"]
@@ -81,10 +92,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=("linux-amd64", "linux-arm64", "darwin-arm64"), required=True)
     parser.add_argument("--cache", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    work = parser.add_mutually_exclusive_group(required=True)
+    work.add_argument("--output", type=Path)
+    work.add_argument("--fetch-only", action="store_true",
+                      help="only bring the platform's inputs into the cache, or check them there")
     parser.add_argument("--llama-arm64-bundle", type=Path)
     parser.add_argument("--llama-amd64-bundle", type=Path)
     args = parser.parse_args()
+    if args.fetch_only:
+        fetch(selected_recipes(args.platform), args.cache)
+        print(f"every upstream input of {args.platform} is in the cache and has its recorded checksum")
+        return
     # The caller captures stdout as JSON. Source builds (configure, make) inherit
     # file descriptors, so point fd 1 at stderr while building and write the
     # result to the saved original stdout.

@@ -27,6 +27,9 @@ mod error;
 #[cfg(target_os = "macos")]
 pub mod first_check;
 mod free_space;
+#[cfg(target_os = "linux")]
+pub mod handed_socket;
+pub mod held_child;
 pub mod held_path;
 pub mod host_memory;
 pub mod local_engine;

@@ -380,6 +380,9 @@ offer descriptors at `init`; `ProviderInitExtra::validate` in
 `LocalLlamaEngines::with_runtime_sockets` and its ensure path in
 `src/local_llama.rs`. It sends ensure and inference requests over the
 Runtime broker's Unix socket with the Runtime-selected alias.
+On Linux the started provider may open no socket and no connection of its own.
+`src/runtime_socket.rs` asks for each connection on the channel that `init`
+names in `runtime_connections`, and Runtime hands the open one over.
 
 Runtime's `engine_plan.rs` grants the engine its executable, weight reads,
 and private socket bind. Runtime's `engine_owner.rs` verifies admission and
@@ -564,7 +567,7 @@ The model's Linux half is the model caller of the shared seccomp journey in
 `linux_model_journey_runs_under_the_seccomp_allow_list` drives all nine model
 operations under the model allow list: `init` and `status` first, then
 `offers_list`, `runs_create`, `runs_get`, `runs_events`, `runs_cancel`, one
-unsupported operation and `shutdown` last. Like the current Linux launcher,
+unsupported operation and `shutdown` last. Unlike Runtime,
 this test omits `runtime_hosted_socket` from init. The provider refuses
 hosted dispatch before it opens a socket, so
 `runs_create` stores a run that answers `terminal.error` `context_rejected`

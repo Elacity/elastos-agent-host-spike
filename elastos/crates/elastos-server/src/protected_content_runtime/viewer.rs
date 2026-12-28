@@ -4382,8 +4382,8 @@ async fn persist_runtime_play_receipt(
     .await?
 }
 
-// A retained receipt is immutable. At capacity, existing plays can recover;
-// new plays wait for the operator to export and remove accepted evidence.
+// A retained receipt is immutable. At capacity, existing plays can recover, and
+// the receipts of plays that are over make room by moving to the archive.
 #[cfg(unix)]
 pub(super) const MAX_RUNTIME_PLAY_RECEIPTS: usize = 4096;
 #[cfg(unix)]
@@ -4534,6 +4534,10 @@ pub(super) fn with_runtime_play_receipt_storage(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    // One play has one receipt, also after that receipt was archived.
+    let archive = root.with_extension("archive");
+    let archived = archive.join(path.file_name().unwrap_or_default());
+    anyhow::ensure!(!archived.try_exists()?, "play_receipt_conflict");
     let mut count = 0;
     for entry in fs::read_dir(root)? {
         let metadata = fs::symlink_metadata(entry?.path())?;
@@ -4542,11 +4546,14 @@ pub(super) fn with_runtime_play_receipt_storage(
             "play_receipt_unavailable"
         );
         count += 1;
-        anyhow::ensure!(
-            count < MAX_RUNTIME_PLAY_RECEIPTS,
-            "play_receipt_unavailable"
-        );
     }
+    if count >= MAX_RUNTIME_PLAY_RECEIPTS {
+        count -= archive_finished_play_receipts(root, &archive, crate::auth::now_ts())?;
+    }
+    anyhow::ensure!(
+        count < MAX_RUNTIME_PLAY_RECEIPTS,
+        "play_receipt_unavailable"
+    );
     let bytes = prepare(existing)?.ok_or_else(|| anyhow::anyhow!("play_receipt_unavailable"))?;
     anyhow::ensure!(
         bytes.len() as u64 <= MAX_RUNTIME_PLAY_RECEIPT_BYTES,
@@ -4555,6 +4562,30 @@ pub(super) fn with_runtime_play_receipt_storage(
     write_owner_only_bytes(path, &bytes)?;
     directory.sync_all()?;
     Ok(())
+}
+
+/// Moves the receipts of plays that are over, and says how many. The caller
+/// holds the folder lock. A receipt keeps its name and its bytes. One that a
+/// play may still need, or that cannot be read, stays where it is.
+#[cfg(unix)]
+fn archive_finished_play_receipts(root: &Path, archive: &Path, now: u64) -> anyhow::Result<usize> {
+    use crate::protected_content_play_receipt::SignedPlayReceipt;
+    ensure_owner_only_runtime_storage_parent(archive)?;
+    let mut moved = 0;
+    for entry in fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()? {
+        let over = serde_json::from_slice::<SignedPlayReceipt>(&fs::read(entry.path())?)
+            .is_ok_and(|receipt| receipt.payload.window_end <= now);
+        let kept = archive.join(entry.file_name());
+        if over && !kept.try_exists()? {
+            fs::rename(entry.path(), kept)?;
+            moved += 1;
+        }
+    }
+    sync_runtime_storage_parent(archive)?;
+    if let Some(parent) = archive.parent() {
+        sync_runtime_storage_parent(parent)?;
+    }
+    Ok(moved)
 }
 
 #[cfg(not(unix))]

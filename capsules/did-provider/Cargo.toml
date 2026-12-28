@@ -24,6 +24,7 @@ hex = "0.4"
 zeroize = "1"
 
 [dev-dependencies]
+elastos-common = { path = "../../elastos/crates/elastos-common", features = ["test-hooks"] }
 tempfile = "3"
 
 [profile.release]

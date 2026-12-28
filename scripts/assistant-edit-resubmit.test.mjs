@@ -21,9 +21,17 @@ const until = async (predicate, label) => {
 
 /** Run N answers "Reply N"; `firstReply` holds run 1's events until it resolves.
     `eventsPage(after_sequence)`, when given, serves every run's events pages instead.
-    `offers`, when given, are Home's models; `offersReady` holds the list back. */
-async function openAssistant(t, { firstReply = null, eventsPage = null, offers = null, offersReady = null } = {}) {
-  let stored = { schema, revision: 0, document: { v: 1, liveOfferId: offerId, sessions: [] } };
+    `offers`, when given, are Home's models; `offersReady` holds the list back.
+    `chosen` is the model the person has chosen before, "" when they never did.
+    `catalogReady()`, when given, holds the second half of each look at the models.
+    `catalog` is what that half says; `keep(cid)` answers when Home keeps a model of it.
+    `refused(path)` is true while Home cannot answer there. `first`, when given, is what
+    the page has read before the other gets its answer: "models" or "chats". */
+async function openAssistant(t, { firstReply = null, eventsPage = null, offers = null, offersReady = null, chosen = offerId, catalogReady = null,
+  catalog = { schema: "elastos.capsules.catalog/v1", capsules: [] }, keep = null, refused = () => false, first = null } = {}) {
+  const read = {}, wasRead = {};
+  for (const what of ["models", "chats"]) wasRead[what] = new Promise(done => { read[what] = done; });
+  let stored = { schema, revision: 0, document: { v: 1, liveOfferId: chosen, sessions: [] } };
   const creates = [], errors = [], cancels = [];
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
@@ -45,24 +53,34 @@ async function openAssistant(t, { firstReply = null, eventsPage = null, offers =
       if (url.pathname.startsWith("/api/")) {
         const chunks = []; for await (const chunk of req) chunks.push(chunk);
         const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : null;
+        if (refused(url.pathname)) { res.writeHead(503, headers); res.end(); return; }
         if (url.pathname === "/api/apps/assistant/workspace-v2") {
           if (req.method === "PUT") {
             assert.equal(body.if_revision, stored.revision);
             stored = { schema, revision: stored.revision + 1, document: body.document };
-          }
+          } else if (first === "models") await wasRead.models;
           json(stored); return;
         }
         if (url.pathname === "/api/provider/model/offers_list") {
           await offersReady;
+          if (first === "chats") await wasRead.chats;
           json({ offers: offers ?? [{ id: offerId, title: "Edit fixture", operation: "text.generate",
             context: { context_window_tokens: 8192, max_output_tokens: 1024 },
             input_modalities: ["text/plain"], output_modalities: ["text/plain"] }] }); return;
         }
-        if (url.pathname === "/api/capsules/catalog") { json({ schema: "elastos.capsules.catalog/v1", capsules: [] }); return; }
+        if (url.pathname === "/api/capsules/catalog") { await catalogReady?.(); json(catalog); return; }
+        if (keep && url.pathname === "/api/capsules/interfaces/invoke") {
+          const kept = await keep(body.input.cid);
+          json({ schema: "elastos.capsules.invoke-result/v1", status: kept ? "ok" : "error", capsule: body.capsule, interface: body.interface,
+            method: body.method, request_id: body.request_id, output: { cid: body.input.cid, kept, admitted: kept } }); return;
+        }
         if (url.pathname === "/api/provider/model/runs_create") {
           creates.push(body);
           json({ status: "ok", data: { schema: "elastos.model.run/v1", run_id: `run:sha256:${String(creates.length).repeat(64)}`,
             offer_id: offerId, operation: "text.generate", status: "running", sequence_cursor: 0 } }); return;
+        }
+        if (url.pathname === "/api/provider/model/runs_get") {
+          json({ status: "ok", data: { schema: "elastos.model.run/v1", run_id: body.run_id, status: "running" } }); return;
         }
         if (url.pathname === "/api/provider/model/runs_cancel") {
           cancels.push(body);
@@ -104,6 +122,12 @@ async function openAssistant(t, { firstReply = null, eventsPage = null, offers =
   });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   page.on("pageerror", error => errors.push(String(error)));
+  // Each event comes right after the page has taken over what it read.
+  await page.exposeFunction("fixtureRead", what => read[what]());
+  await page.addInitScript(() => {
+    addEventListener("assistant:model-offers", () => window.fixtureRead("models"));
+    addEventListener("assistant:session-selected", () => window.fixtureRead("chats"));
+  });
   page.on("dialog", dialog => { errors.push(`browser dialog: ${dialog.message()}`); void dialog.dismiss(); });
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
   const frame = page.frameLocator("iframe");
@@ -216,8 +240,8 @@ test("Edit on a queued follow-up sent in this view resubmits that message", asyn
   t.after(() => release());
   await app.send("First question");
   await until(() => app.creates.length === 1, "first run created");
-  // While a reply streams the composer's Enter is Stop, so the composer cannot
-  // queue; queue through the capsule's own module instance instead.
+  // Queue through the capsule's own module instance; Enter in the composer is
+  // covered in assistant-asks-and-keeps.test.mjs.
   const capsule = app.page.frames().find(frame => frame.url().includes("/apps/assistant/"));
   await capsule.evaluate(async () => (await import("/apps/assistant/agent-stream.js"))
     .enqueueFollowUp("Second question", { displayText: "Second question" }));
@@ -600,8 +624,417 @@ test("Until Home knows the chosen model, a new chat does not say that it is priv
   t.after(() => release());
   await emptyLine(app).waitFor({ state: "attached", timeout: 5000 });
   assert.equal(await emptyLine(app).textContent(), "");
+  const picker = app.frame.locator("#agent-model-picker");
+  assert.equal(await picker.getAttribute("aria-label"), CHECKING, "not read yet is not the same as no model");
+  assert.equal(await picker.locator(".agent-model-name").textContent(), CHECKING);
+  assert.equal(await app.frame.locator("#agent-composer-send").getAttribute("title"), CHECKING);
   release();
   await emptyLine(app).getByText(KINDS[1].says, { exact: true }).waitFor({ timeout: 5000 });
+  assert.deepEqual(app.errors, []);
+});
+
+test("Without a choice Assistant takes a model on this Home, never one that sends messages away", async t => {
+  const [here, ...away] = KINDS.map(kind => kind.offer);
+  const offers = [...away, here];
+  const app = await openAssistant(t, { offers, chosen: "" });
+  const picker = app.frame.locator("#agent-model-picker");
+  const send = app.frame.locator("#agent-composer-send");
+  await emptyLine(app).getByText("Private on this Home", { exact: true }).waitFor({ timeout: 5000 });
+  await app.send("Question 1", "Reply 1");
+  assert.equal(app.creates[0].offer_id, here.id, "the model on this Home answers, also when others stand before it");
+
+  // The model on this Home goes away in the middle of the chat.
+  offers.pop();
+  await picker.click();
+  await app.frame.locator('#agent-model-menu [data-model-action="refresh-models"]').click();
+  await app.frame.locator('#agent-model-picker[aria-label="Choose a model"]').waitFor({ timeout: 5000 });
+  assert.equal((await picker.locator(".agent-model-name").textContent()).trim(), "Choose a model");
+  await picker.click();
+  await app.composer.fill("Question 2");
+  assert.equal(await send.isDisabled(), true);
+  assert.equal(await send.getAttribute("title"), "Choose a model");
+  await app.composer.press("Enter");
+  const edit = await app.startEdit(0);
+  await edit.locator("textarea").fill("Question 1 again");
+  await edit.getByRole("button", { name: "Save & submit" }).click();
+  await app.frame.locator("[data-agent-stream-status]").getByText("Choose a model to send this.", { exact: true }).waitFor({ timeout: 5000 });
+  assert.equal(app.creates.length, 1, "nothing goes to a model that the person did not choose");
+
+  await chooseModel(app, "Online model");
+  await app.send("Question 2", "Reply 2");
+  assert.equal(app.creates[1].offer_id, away[0].id, "the person's own choice answers");
+  assert.deepEqual(app.errors, []);
+});
+
+const word = app => app.frame.locator("[data-agent-stream-status]");
+const CHOOSE = "Choose a model to send this.";
+const CHECKING = "Checking models on this Home…";
+const KEEPING = "Keeping this model on this Home…";
+const UNREAD = "Could not read the models. Try again.";
+const KEEP_FAILED = "Could not keep this model on this Home. Select it again to retry.";
+const noModel = app => app.frame.locator('#agent-model-picker[aria-label="Choose a model"]').waitFor({ timeout: 5000 });
+const lookAgain = async app => {
+  const picker = app.frame.locator("#agent-model-picker");
+  await picker.click();
+  await app.frame.locator('#agent-model-menu [data-model-action="refresh-models"]').click();
+  await picker.click(); // The menu stays open after Refresh.
+};
+
+test("A model chosen while Home still reads the list answers the question sent to it", async t => {
+  let held = null, looks = 0, release;
+  const app = await openAssistant(t, { offers: [KINDS[1].offer, KINDS[2].offer], chosen: "",
+    catalogReady: () => { looks += 1; return held; } });
+  t.after(() => release?.());
+  await noModel(app);
+  held = new Promise(done => { release = done; });
+  const before = looks;
+  await lookAgain(app);
+  await until(() => looks > before, "Home reads the list again");
+  // Another app hands over a model that is not there: the button follows at once.
+  await app.page.evaluate(() => document.querySelector("iframe").contentWindow
+    .postMessage({ type: "home-agent:open", query: { offer_id: "offer:gone" } }, "*"));
+  await app.frame.locator(".agent-model-name").getByText("Chosen model unavailable", { exact: true }).waitFor({ timeout: 5000 });
+  await chooseModel(app, "Online model");
+  await app.send("Question 1");
+  await until(() => app.creates.length === 1, "the question is sent while the list is still being read");
+  assert.equal(app.creates[0].offer_id, KINDS[1].offer.id);
+  await app.replies.filter({ hasText: "Reply 1" }).waitFor();
+  release();
+  assert.deepEqual(app.errors, []);
+});
+
+test("The first question after opening Assistant is answered while Home still reads the list", async t => {
+  let release;
+  const held = new Promise(done => { release = done; });
+  t.after(() => release());
+  const app = await openAssistant(t, { offers: [KINDS[0].offer], chosen: "", catalogReady: () => held, first: "models" });
+  await emptyLine(app).getByText(KINDS[0].says, { exact: true }).waitFor({ timeout: 5000 });
+  await app.send("Question 1");
+  await until(() => app.creates.length === 1, "the question is sent");
+  assert.equal(app.creates[0].offer_id, KINDS[0].offer.id);
+  await app.replies.filter({ hasText: "Reply 1" }).waitFor();
+  assert.deepEqual(app.errors, []);
+});
+
+test("Before Assistant knows a model the first question stays in the field, and is answered after that", async t => {
+  let release;
+  const held = new Promise(done => { release = done; });
+  t.after(() => release());
+  const app = await openAssistant(t, { offers: [KINDS[0].offer], chosen: "", catalogReady: () => held, first: "chats" });
+  await app.send("Question 1");
+  assert.equal(await app.composer.inputValue(), "Question 1");
+  assert.equal(await app.frame.locator("#agent-composer-send").getAttribute("title"), CHECKING);
+  release();
+  await emptyLine(app).getByText(KINDS[0].says, { exact: true }).waitFor({ timeout: 5000 });
+  assert.equal(app.creates.length, 0, "nothing goes out by itself");
+  await app.composer.press("Enter");
+  await app.replies.filter({ hasText: "Reply 1" }).waitFor();
+  assert.deepEqual(app.errors, []);
+});
+
+test("An edit without a model takes nothing away, and is sent once the person says so again", async t => {
+  const [here, away] = KINDS.map(kind => kind.offer);
+  const offers = [away, here];
+  const app = await openAssistant(t, { offers, chosen: "" });
+  await app.send("Question 1", "Reply 1");
+  await app.send("Question 2", "Reply 2");
+  offers.pop();
+  await lookAgain(app);
+  await noModel(app);
+  const edit = await app.startEdit(0);
+  await edit.locator("textarea").fill("Question 1 again");
+  const submit = edit.getByRole("button", { name: /^Save & submit/ });
+  await submit.click();
+  await word(app).getByText(CHOOSE, { exact: true }).waitFor({ timeout: 5000 });
+  assert.equal(await edit.locator("textarea").inputValue(), "Question 1 again", "the editor stays open");
+  assert.deepEqual(await app.replyTexts(), ["Reply 1", "Reply 2"], "nothing is removed for what is not sent");
+  await app.savedTranscript([["user", "Question 1"], ["agent", "Reply 1"], ["user", "Question 2"], ["agent", "Reply 2"]]);
+  // The same holds for writing an answer anew.
+  const last = app.frame.locator(".agent-msg-agent").filter({ hasText: "Reply 2" });
+  await last.hover();
+  await last.getByRole("button", { name: "Regenerate reply" }).click();
+  assert.deepEqual(await app.replyTexts(), ["Reply 1", "Reply 2"]);
+
+  // The model is there again: the word goes, and nothing goes out by itself.
+  offers.push(here);
+  await lookAgain(app);
+  await word(app).waitFor({ state: "hidden", timeout: 5000 });
+  assert.equal(app.creates.length, 2);
+  await submit.click();
+  await app.replies.filter({ hasText: "Reply 3" }).waitFor();
+  assert.equal(app.creates[2].offer_id, here.id);
+  assert.deepEqual(await app.userTexts(), ["Question 1 again"]);
+  assert.deepEqual(app.errors, []);
+});
+
+test("A waiting question whose model goes away returns to the field", async t => {
+  const [here, away] = KINDS.map(kind => kind.offer);
+  const offers = [away, here];
+  let release;
+  const app = await openAssistant(t, { offers, chosen: "", firstReply: new Promise(done => { release = done; }) });
+  t.after(() => release());
+  await app.send("Question 1");
+  await until(() => app.creates.length === 1, "the first question is sent");
+  await app.send("Question 2");
+  await app.frame.locator(".agent-queue-item-text").getByText("Question 2").waitFor();
+  offers.pop();
+  await lookAgain(app);
+  await noModel(app);
+  release();
+  await word(app).getByText(CHOOSE, { exact: true }).waitFor({ timeout: 5000 });
+  assert.equal(await app.composer.inputValue(), "Question 2");
+  assert.equal(await app.frame.locator(".agent-queue-item").count(), 0);
+  assert.deepEqual(await app.userTexts(), ["Question 1"], "nothing stands in the chat that was not sent");
+  await chooseModel(app, "Online model");
+  await word(app).waitFor({ state: "hidden", timeout: 5000 });
+  assert.equal(app.creates.length, 1, "only the person sends it to another model");
+  await app.composer.press("Enter");
+  await app.replies.filter({ hasText: "Reply 2" }).waitFor();
+  assert.equal(app.creates[1].offer_id, away.id);
+  assert.deepEqual(app.errors, []);
+});
+
+test("An edit never gets the answer to the words that stood there before", async t => {
+  let readable = true;
+  const app = await openAssistant(t, { eventsPage: async () => !readable ? { next_cursor: "unreadable" } : { next_cursor: 2, has_more: false,
+    events: [{ sequence: 1, kind: "text_delta", data: { text: `Answer ${app.creates.length}` } },
+      { sequence: 2, kind: "completed", terminal: true, data: {} }] } });
+  await app.send("First question", "Answer 1");
+  readable = false;
+  await app.send("Old question");
+  const check = word(app).getByRole("button", { name: "Check status" });
+  await check.waitFor();
+  readable = true;
+  // Nor does an earlier question get it, when its answer is to be written anew.
+  const first = app.frame.locator(".agent-msg-agent").filter({ hasText: "Answer 1" });
+  await first.hover();
+  await first.getByRole("button", { name: "Regenerate reply" }).click();
+  assert.equal(await first.locator("[data-delete-confirm-bar]").count(), 0, "nothing is offered that cannot be done now");
+  const edit = await app.startEdit(1);
+  await edit.locator("textarea").fill("New question");
+  await edit.getByRole("button", { name: "Save & submit" }).click();
+  await check.waitFor();
+  assert.equal(await edit.locator("textarea").inputValue(), "New question", "the editor stays open while the old answer is open");
+  assert.deepEqual(await app.replyTexts(), ["Answer 1"]);
+  await check.click();
+  await app.replies.filter({ hasText: "Answer 2" }).waitFor();
+  await edit.getByRole("button", { name: "Save & submit" }).click();
+  await app.replies.filter({ hasText: "Answer 3" }).waitFor();
+  assert.ok(app.creates[2].input.prompt.includes("New question"));
+  assert.deepEqual(await app.replyTexts(), ["Answer 1", "Answer 3"]);
+  assert.deepEqual(app.errors, []);
+});
+
+for (const kept of [true, false]) {
+  test(`Nothing goes to the old model while Home ${kept ? "keeps the one just chosen" : "tries in vain to keep another"}`, async t => {
+    const cid = `bafybei${"a".repeat(52)}`;
+    const here = textModel(`model:${"a".repeat(64)}`, "raw name", { context });
+    let answer;
+    const answered = new Promise(done => { answer = done; });
+    const app = await openAssistant(t, { offers: [KINDS[1].offer, here], chosen: KINDS[1].offer.id, keep: () => answered,
+      catalog: { schema: "elastos.capsules.catalog/v1", model_catalog_state: "verified", capsules: [{ source: "signed-model-catalog", role: "content",
+        installed: false, launchable: false, cid, title: "Kept model", signature_state: "catalog-signature-verified",
+        model_runtime: { admitted: true, dispatch_ready: true, offer_id: here.id } }] } });
+    t.after(() => answer(false));
+    const send = app.frame.locator("#agent-composer-send");
+    await emptyLine(app).getByText(KINDS[1].says, { exact: true }).waitFor({ timeout: 5000 });
+    await app.frame.locator("#agent-model-picker").click();
+    await app.frame.locator("#agent-model-menu .agent-model-option").filter({ hasText: "Kept model" }).click();
+    // The person goes on without waiting for Home.
+    await app.page.keyboard.press("Escape");
+    await app.frame.locator("#agent-model-menu").waitFor({ state: "hidden", timeout: 5000 });
+    await app.composer.click();
+    await app.composer.fill("Only for this Home");
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(await send.getAttribute("title"), "Keeping this model on this Home…");
+    assert.equal(await emptyLine(app).textContent(), "", "where it goes is not known yet");
+    await app.composer.press("Enter");
+    assert.equal(await app.composer.inputValue(), "Only for this Home");
+    answer(kept);
+    if (kept) await emptyLine(app).getByText("Private on this Home", { exact: true }).waitFor({ timeout: 5000 });
+    else await word(app).getByText("Could not keep this model on this Home. Select it again to retry.", { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(app.creates.length, 0);
+    assert.equal(await send.isEnabled(), true);
+    await app.composer.press("Enter");
+    await app.replies.filter({ hasText: "Reply 1" }).waitFor();
+    assert.equal(app.creates[0].offer_id, kept ? here.id : KINDS[1].offer.id, "the model that the button names");
+    assert.deepEqual(app.errors, []);
+  });
+}
+
+/** Home with one online model and one that it has to keep before it is used. */
+const keptCid = `bafybei${"a".repeat(52)}`;
+const keptOffer = textModel(`model:${"a".repeat(64)}`, "raw name", { context });
+const keepable = () => ({ chosen: KINDS[1].offer.id, offers: [KINDS[1].offer, keptOffer],
+  catalog: { schema: "elastos.capsules.catalog/v1", model_catalog_state: "verified", capsules: [{ source: "signed-model-catalog", role: "content",
+    installed: false, launchable: false, cid: keptCid, title: "Kept model", signature_state: "catalog-signature-verified",
+    model_runtime: { admitted: true, dispatch_ready: true, offer_id: keptOffer.id } }] } });
+const modelName = (app, name) => app.frame.locator(".agent-model-name").getByText(name, { exact: true }).waitFor({ timeout: 5000 });
+const menu = app => app.frame.locator("#agent-model-menu");
+/** Asks Home to keep the model and closes the menu without waiting for it. */
+const askToKeep = async (app, opener = "#agent-model-picker") => {
+  await app.frame.locator(opener).click();
+  await menu(app).locator(".agent-model-option").filter({ hasText: "Kept model" }).click();
+  await app.page.keyboard.press("Escape");
+  await menu(app).waitFor({ state: "hidden", timeout: 5000 });
+};
+
+test("A model that Home could not keep is named so also when no other model is there", async t => {
+  const home = keepable(), answers = [];
+  const app = await openAssistant(t, { ...home, keep: () => new Promise(done => { answers.push(done); }) });
+  t.after(() => answers.forEach(done => done(false)));
+  await emptyLine(app).getByText(KINDS[1].says, { exact: true }).waitFor({ timeout: 5000 });
+  await app.send("Question 1", "Reply 1");
+  home.offers.shift();
+  await lookAgain(app);
+  await modelName(app, "Chosen model unavailable");
+  const edit = await app.startEdit(0);
+  await edit.locator("textarea").fill("Question 1 again");
+  const submit = edit.getByRole("button", { name: /^Save & submit/ });
+  await submit.click();
+  await word(app).getByText(CHOOSE, { exact: true }).waitFor({ timeout: 5000 });
+  await askToKeep(app);
+  await until(() => answers.length === 1, "Home is asked to keep the model");
+  assert.equal(await word(app).textContent(), KEEPING, "a model is chosen, so nothing asks for one");
+  await submit.click();
+  assert.equal(await word(app).textContent(), KEEPING);
+  answers[0](false);
+  await word(app).getByText(KEEP_FAILED, { exact: true }).waitFor({ timeout: 5000 });
+  await modelName(app, "Chosen model unavailable");
+  // The word is still true after another look at the models.
+  await lookAgain(app);
+  await app.frame.locator("#agent-model-picker").click();
+  assert.equal(await menu(app).getByRole("alert").textContent(), KEEP_FAILED);
+  await app.page.keyboard.press("Escape");
+  assert.equal(await word(app).textContent(), KEEP_FAILED);
+
+  await askToKeep(app);
+  await until(() => answers.length === 2, "Home is asked again");
+  assert.equal(await word(app).textContent(), KEEPING);
+  answers[1](true);
+  await word(app).waitFor({ state: "hidden", timeout: 5000 });
+  assert.equal(app.creates.length, 1);
+  await submit.click();
+  await app.replies.filter({ hasText: "Reply 2" }).waitFor();
+  assert.equal(app.creates[1].offer_id, keptOffer.id);
+  assert.deepEqual(await app.userTexts(), ["Question 1 again"]);
+  assert.deepEqual(app.errors, []);
+});
+
+test("A newer choice ends the wait for a model that Home is still asked to keep", async t => {
+  const home = keepable(), answers = [];
+  home.offers.push(KINDS[2].offer);
+  const app = await openAssistant(t, { ...home, keep: () => new Promise(done => { answers.push(done); }) });
+  t.after(() => answers.forEach(done => done(false)));
+  await emptyLine(app).getByText(KINDS[1].says, { exact: true }).waitFor({ timeout: 5000 });
+  await askToKeep(app);
+  await until(() => answers.length === 1, "Home is asked to keep the model");
+  await modelName(app, KEEPING);
+  // Another app of Home hands over a model.
+  await app.page.evaluate(id => document.querySelector("iframe").contentWindow
+    .postMessage({ type: "home-agent:open", query: { offer_id: id } }, "*"), KINDS[2].offer.id);
+  await emptyLine(app).getByText(KINDS[2].says, { exact: true }).waitFor({ timeout: 5000 });
+  await app.frame.locator("#agent-model-picker").click();
+  assert.equal(await menu(app).getByText(KEEPING).count(), 0, "Home keeps nothing for this choice");
+  await menu(app).locator(".agent-model-option").filter({ hasText: "Online model" }).first().click({ timeout: 5000 });
+  await emptyLine(app).getByText(KINDS[1].says, { exact: true }).waitFor({ timeout: 5000 });
+  answers[0](false);
+  await app.send("Question 1", "Reply 1");
+  assert.equal(app.creates[0].offer_id, KINDS[1].offer.id);
+  assert.equal(await word(app).isHidden(), true, "the late answer says nothing about the newer choice");
+  assert.deepEqual(app.errors, []);
+});
+
+for (const half of ["/api/provider/model/offers_list", "/api/capsules/catalog"]) {
+  test(`When Home cannot read its models Assistant says so and asks for no choice: ${half}`, async t => {
+    let away = "";
+    const app = await openAssistant(t, { ...keepable(), keep: () => true, refused: path => path === away });
+    await emptyLine(app).getByText(KINDS[1].says, { exact: true }).waitFor({ timeout: 5000 });
+    await chooseModel(app, "Kept model");
+    await app.send("Question 1", "Reply 1");
+    away = half;
+    await lookAgain(app);
+    await modelName(app, UNREAD);
+    const send = app.frame.locator("#agent-composer-send");
+    assert.equal(await app.frame.locator("#agent-model-picker").getAttribute("aria-label"), UNREAD);
+    await app.composer.fill("Question 2");
+    assert.equal(await send.getAttribute("title"), UNREAD);
+    if (half.endsWith("offers_list")) {
+      await app.frame.locator("#agent-model-picker").click();
+      assert.equal(await menu(app).locator(".agent-model-menu-empty").textContent(), UNREAD);
+      await app.page.keyboard.press("Escape");
+    }
+    const edit = await app.startEdit(0);
+    await edit.locator("textarea").fill("Question 1 again");
+    const submit = edit.getByRole("button", { name: /^Save & submit/ });
+    await submit.click();
+    await word(app).getByText(UNREAD, { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(await edit.locator("textarea").inputValue(), "Question 1 again");
+    away = "";
+    await lookAgain(app);
+    await word(app).waitFor({ state: "hidden", timeout: 5000 });
+    await modelName(app, "Kept model");
+    assert.equal(app.creates.length, 1);
+    await submit.click();
+    await app.replies.filter({ hasText: "Reply 2" }).waitFor();
+    assert.equal(app.creates[1].offer_id, keptOffer.id);
+    assert.equal(await app.composer.inputValue(), "Question 2");
+    assert.deepEqual(app.errors, []);
+  });
+}
+
+test("A model that is ready before Home offers it is still being looked for, not missing", async t => {
+  const home = keepable(), later = home.offers.splice(0);
+  let looks = 0;
+  const app = await openAssistant(t, { ...home, chosen: "", catalogReady: () => { looks += 1; } });
+  // Assistant looks again by itself, once it has read that the model is ready and not offered.
+  await until(() => looks > 1, "Assistant looks again");
+  await modelName(app, CHECKING);
+  assert.equal(await emptyLine(app).textContent(), "");
+  assert.equal(await app.frame.locator("[data-agent-get-model]").count(), 0, "nobody is sent for a model that is there");
+  await app.frame.locator("#agent-model-picker").click();
+  assert.equal(await menu(app).locator(".agent-model-menu-empty").textContent(), CHECKING);
+  await app.page.keyboard.press("Escape");
+  home.offers.push(later[1]);
+  await lookAgain(app);
+  await modelName(app, "Kept model");
+  assert.deepEqual(app.errors, []);
+});
+
+test("Settings names the model that the button names, also while Home is asked to keep one", async t => {
+  let answer;
+  const home = keepable();
+  const app = await openAssistant(t, { ...home, keep: () => new Promise(done => { answer = done; }) });
+  t.after(() => answer?.(false));
+  await emptyLine(app).getByText(KINDS[1].says, { exact: true }).waitFor({ timeout: 5000 });
+  await app.frame.locator('[data-sidebar-nav="configure"]').click();
+  await app.frame.locator('[data-configure-section="models"]').click();
+  const label = app.frame.locator("[data-current-model-label]");
+  const facts = app.frame.locator("[data-model-selection-facts]");
+  await label.getByText("Online model", { exact: true }).waitFor({ timeout: 5000 });
+  assert.equal(await facts.isVisible(), true);
+  await askToKeep(app, "[data-model-picker-open]");
+  await modelName(app, KEEPING);
+  assert.equal(await label.textContent(), KEEPING);
+  assert.equal(await facts.isHidden(), true, "the facts of the earlier model go with its name");
+  await until(() => answer, "Home is asked to keep the model");
+  answer(false);
+  await label.getByText("Online model", { exact: true }).waitFor({ timeout: 5000 });
+  assert.equal(await facts.isVisible(), true);
+  // A model of this Home has the name that the menu and the button give it.
+  answer = null;
+  await askToKeep(app, "[data-model-picker-open]");
+  await until(() => answer, "Home is asked again");
+  answer(true);
+  await modelName(app, "Kept model");
+  assert.equal(await label.textContent(), "Kept model");
+  await app.frame.locator("[data-model-picker-open]").click();
+  await menu(app).locator(".agent-model-option").filter({ hasText: "Online model" }).first().click({ timeout: 5000 });
+  await label.getByText("Online model", { exact: true }).waitFor({ timeout: 5000 });
+  home.offers.shift();
+  await lookAgain(app);
+  await modelName(app, "Chosen model unavailable");
+  assert.equal(await label.textContent(), "Chosen model unavailable", "a model was chosen, it is only not there");
   assert.deepEqual(app.errors, []);
 });
 

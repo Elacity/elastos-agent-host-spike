@@ -116,54 +116,87 @@ fn apply_payload_timing(command: &mut Command) {
 }
 
 pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, String> {
-    let root = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(spec.root.path)
-        .map_err(|error| error.to_string())?;
-    let meta = root.metadata().map_err(|error| error.to_string())?;
-    if (meta.dev(), meta.ino()) != (spec.root.dev, spec.root.ino) {
-        return Err(
-            "child start refused: the reopened storage root is not the checked directory".into(),
-        );
-    }
     let prepared = spec.executable.verify_at_spawn()?;
     let binary = std::fs::canonicalize(prepared.exec_path()).map_err(|error| error.to_string())?;
-    let storage = std::fs::canonicalize(spec.root.path).map_err(|error| error.to_string())?;
-    let current = std::fs::metadata(&storage).map_err(|error| error.to_string())?;
-    if (current.dev(), current.ino()) != (meta.dev(), meta.ino()) {
-        return Err("child start refused: held storage root path changed".into());
-    }
-    let parent = storage.parent().ok_or("child storage root has no parent")?;
-    let profile = match spec.engine {
-        Some((authority, inputs, staged, _weight_fd)) => {
-            let inputs = super::super::engine_plan::with_copy(
-                inputs,
-                &binary,
-                binary
-                    .parent()
-                    .ok_or("engine start refused: copy parent unavailable")?,
-                staged,
-            )?;
-            super::super::engine_plan::render_macos(authority, &inputs, &inputs.weight)?
+    let helper_env = spec
+        .helper
+        .as_ref()
+        .map(|helper| helper.env.clone())
+        .unwrap_or_default();
+    let opened_root;
+    let storage = if let Some(helper) = spec.helper.as_ref() {
+        helper.confirm_pins()?;
+        opened_root = None;
+        None
+    } else {
+        let root = spec
+            .root
+            .as_ref()
+            .ok_or("child start refused: storage root unavailable")?;
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(root.path)
+            .map_err(|error| error.to_string())?;
+        let meta = opened.metadata().map_err(|error| error.to_string())?;
+        if (meta.dev(), meta.ino()) != (root.dev, root.ino) {
+            return Err(
+                "child start refused: the reopened storage root is not the checked directory"
+                    .into(),
+            );
         }
-        None => match spec.model {
-            Some(inputs) => inputs.render(&binary)?,
-            None => {
-                super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted)
+        let storage = std::fs::canonicalize(root.path).map_err(|error| error.to_string())?;
+        let current = std::fs::metadata(&storage).map_err(|error| error.to_string())?;
+        if (current.dev(), current.ino()) != (meta.dev(), meta.ino()) {
+            return Err("child start refused: held storage root path changed".into());
+        }
+        let parent = storage
+            .parent()
+            .ok_or("child storage root has no parent")?
+            .to_path_buf();
+        opened_root = Some(opened);
+        Some((storage, parent))
+    };
+    let profile = if let Some(helper) = spec.helper.as_ref() {
+        super::super::helper_plan::seatbelt(helper, &binary)?
+    } else {
+        match spec.engine {
+            Some((authority, inputs, staged, _weight_fd)) => {
+                let inputs = super::super::engine_plan::with_copy(
+                    inputs,
+                    &binary,
+                    binary
+                        .parent()
+                        .ok_or("engine start refused: copy parent unavailable")?,
+                    staged,
+                )?;
+                super::super::engine_plan::render_macos(authority, &inputs, &inputs.weight)?
             }
-        },
+            None => match spec.model {
+                Some(inputs) => inputs.render(&binary)?,
+                None => {
+                    super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted)
+                }
+            },
+        }
     };
     let args: Vec<&CStr> = spec.args.iter().map(CString::as_c_str).collect();
+    let define_storage;
+    let define_refs: &[(&str, &Path)] = if let Some((ref held, ref parent)) = storage {
+        define_storage = [
+            ("STORAGE_ROOT", held.as_path()),
+            ("STORAGE_PARENT", parent.as_path()),
+            ("PROVIDER_EXECUTABLE", binary.as_path()),
+        ];
+        &define_storage
+    } else {
+        &[]
+    };
     let engine = os_entry::macos_sandbox_command(
         Path::new("/usr/bin/sandbox-exec"),
         &profile,
         &binary,
-        &[
-            ("STORAGE_ROOT", &storage),
-            ("STORAGE_PARENT", parent),
-            ("PROVIDER_EXECUTABLE", &binary),
-        ],
+        define_refs,
         None,
         &args,
     )?;
@@ -207,6 +240,14 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         serde_json::to_string(&(report_fd, input_fd, output_fd, engine_args, watch_profile))
             .map_err(|error| error.to_string())?,
     );
+    if !helper_env.is_empty() {
+        let encoded = serde_json::to_string(&helper_env).map_err(|error| error.to_string())?;
+        let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+        if arg_max <= 0 || encoded.len() > (arg_max as usize) / 2 {
+            return Err("child watcher refused: helper environment exceeds argument limit".into());
+        }
+        command.env("ELASTOS_CHILD_WATCH_ENV", encoded);
+    }
     configure_test_watch(&mut command);
     let limit = i32::try_from(os_entry::macos_maxfilesperproc()?)
         .ok()
@@ -298,6 +339,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     }
     let pid = watcher.id() as i32;
     drop(watcher); // ForkChild alone takes waitpid after this successful handoff.
+    drop(opened_root);
     Ok(Started {
         launched: Launched {
             pid,
@@ -387,6 +429,34 @@ mod r24_tests {
         );
         assert!(!server_test_harness_path(Path::new("elastos")));
         assert!(!server_test_harness_path(Path::new("elastos-provider")));
+        for name in [
+            "elastos-",
+            "elastos-foo",
+            "ELASTOS-904b4fcf976f3d08",
+            "elastos_server",
+        ] {
+            assert!(!server_test_harness_path(Path::new(name)), "{name}");
+        }
+    }
+    #[test]
+    fn helper_watch_env_refuses_non_unicode() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let error = helper_watch_env(Err(std::env::VarError::NotUnicode(OsString::from_vec(
+            vec![0xff],
+        ))))
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "child watcher refused: helper environment is not unicode"
+        );
+        assert!(helper_watch_env(Err(std::env::VarError::NotPresent))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            helper_watch_env(Ok("[[\"HELPER_PROBE\",\"ok\"]]".into())).unwrap(),
+            vec![("HELPER_PROBE".into(), "ok".into())]
+        );
     }
     #[test]
     fn r25_descriptor_sweep_keeps_open_fds_above_lowered_soft_limit() {
@@ -586,15 +656,24 @@ fn install_watch_profile(profile: &CStr) -> Result<(), String> {
     Ok(())
 }
 
-extern "C" fn child_exited(_: libc::c_int) {}
+fn helper_watch_env(
+    value: Result<String, std::env::VarError>,
+) -> Result<Vec<(String, String)>, String> {
+    match value {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|error| error.to_string()),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("child watcher refused: helper environment is not unicode".into())
+        }
+    }
+}
 
 pub(super) fn watch() -> Result<(), String> {
     let mut command = Command::new("/usr/bin/sandbox-exec");
+    let watch = std::env::var("ELASTOS_CHILD_WATCH").map_err(|error| error.to_string())?;
+    let helper_env = helper_watch_env(std::env::var("ELASTOS_CHILD_WATCH_ENV"))?;
     let (report, input, output, args, profile): (i32, i32, i32, Vec<Vec<u8>>, String) =
-        serde_json::from_str(
-            &std::env::var("ELASTOS_CHILD_WATCH").map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
+        serde_json::from_str(&watch).map_err(|error| error.to_string())?;
     if report < 5
         || input < 5
         || output < 5
@@ -613,6 +692,9 @@ pub(super) fn watch() -> Result<(), String> {
     }
     command.args(args.iter().map(|arg| std::ffi::OsStr::from_bytes(arg)));
     apply_payload_timing(&mut command);
+    for (key, value) in &helper_env {
+        command.env(key, value);
+    }
     let limit = i32::try_from(os_entry::macos_maxfilesperproc()?)
         .ok()
         .filter(|limit| *limit > 4)
@@ -664,15 +746,9 @@ pub(super) fn watch() -> Result<(), String> {
     }
     let mut gate = std::fs::File::from(gate_write);
     let outcome = (|| {
-        // Only the watcher parent handles SIGCHLD. Interrupt poll as soon as
-        // its payload exits; the gated child retains its original disposition.
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = child_exited as *const () as usize;
-        action.sa_flags = libc::SA_NOCLDSTOP;
-        unsafe { libc::sigemptyset(&mut action.sa_mask) };
-        if unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) } < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        // Listens from before the first wait, so no end is missed.
+        let mut ends = elastos_provider_fence::ChildAndOwner::watch(pid, 0)
+            .map_err(|error| error.to_string())?;
         install_watch_profile(&profile)?;
         let birth = process_birth(pid as u32).ok_or("child watcher refused: birth unavailable")?;
         let mut report = unsafe { std::fs::File::from_raw_fd(3) };
@@ -688,9 +764,11 @@ pub(super) fn watch() -> Result<(), String> {
             libc::close(4);
         }
         loop {
-            let mut status = 0;
-            let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-            if waited == pid {
+            if ends.child_ended().map_err(|error| error.to_string())? {
+                let mut status = 0;
+                if unsafe { libc::waitpid(pid, &mut status, 0) } != pid {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
                 let code = if libc::WIFEXITED(status) {
                     libc::WEXITSTATUS(status)
                 } else {
@@ -698,30 +776,12 @@ pub(super) fn watch() -> Result<(), String> {
                 };
                 std::process::exit(code);
             }
-            if waited < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            match std::io::stdin().read(&mut byte) {
+                Ok(0) => return Ok(()),
+                Err(error) if error.kind() != std::io::ErrorKind::Interrupted => {
+                    return Err(error.to_string());
                 }
-                return Err(error.to_string());
-            }
-            let mut poll = libc::pollfd {
-                fd: 0,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut poll, 1, 2) };
-            if ready > 0 {
-                match std::io::stdin().read(&mut byte) {
-                    Ok(0) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error.to_string()),
-                    _ => continue,
-                }
-                return Ok(());
-            }
-            if ready < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return Err(std::io::Error::last_os_error().to_string());
+                _ => {}
             }
         }
     })();
@@ -889,6 +949,37 @@ mod tests {
         assert_eq!(unsafe { libc::kill(std::process::id() as i32, 0) }, 0);
     }
 
+    /// The wait has no time limit, so an end that comes before it must be seen
+    /// by it: the payload's exit, and the owner's.
+    #[test]
+    fn an_end_before_the_wait_is_seen_by_the_wait() {
+        let end = |owner: i32, pid: u32| {
+            let (told, seen) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let ends = elastos_provider_fence::ChildAndOwner::watch(pid as i32, owner);
+                let _ = told.send(ends.and_then(|mut ends| ends.child_ended()).ok());
+            });
+            seen.recv_timeout(Duration::from_secs(30))
+        };
+        let (owner_read, owner_write) = pipe().unwrap();
+        let mut ended = Command::new("/usr/bin/true").spawn().unwrap();
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // Wait for the exit and leave the payload for its one reap.
+        let options = libc::WEXITED | libc::WNOWAIT;
+        let left = unsafe { libc::waitid(libc::P_PID, ended.id(), info.as_mut_ptr(), options) };
+        assert_eq!(left, 0);
+        let exit = end(owner_read.as_raw_fd(), ended.id());
+        assert!(ended.wait().unwrap().success());
+        assert_eq!(exit, Ok(Some(true)));
+
+        let mut alive = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        drop(owner_write);
+        let owner = end(owner_read.as_raw_fd(), alive.id());
+        alive.kill().unwrap();
+        alive.wait().unwrap();
+        assert_eq!(owner, Ok(Some(false)));
+    }
+
     #[test]
     fn watcher_profile_owns_only_post_fork_lifetime() {
         let profile =
@@ -904,14 +995,14 @@ mod tests {
         let fixture = super::super::tests::Fixture::new();
         let mut spec = fixture.spec();
         let home = std::fs::canonicalize(spec.executable.home_data_dir().unwrap()).unwrap();
-        let nested = spec.root.path.join("nested");
+        let nested = spec.root.as_ref().unwrap().path.join("nested");
         std::fs::create_dir(&nested).unwrap();
         let meta = nested.metadata().unwrap();
-        spec.root = os_entry::CheckedDirectory {
+        spec.root = Some(os_entry::CheckedDirectory {
             path: &nested,
             dev: meta.dev(),
             ino: meta.ino(),
-        };
+        });
         TEST_REPORT.with(|report| report.set(Some("eof")));
         let result = macos_start(spec);
         TEST_REPORT.with(|report| report.set(None));
@@ -1377,7 +1468,7 @@ int main(int argc, char **argv) {
         let (null_dev, null_ino) = identity(null.as_raw_fd());
         let fixture = super::super::tests::Fixture::new();
         let mut spec = fixture.spec();
-        let base = spec.root.path.parent().unwrap();
+        let base = spec.root.as_ref().unwrap().path.parent().unwrap();
         let config = super::super::super::bridge::ProviderConfig {
             base_path: base.to_str().unwrap().into(),
             extra: serde_json::json!({"journal_dir": base.join("providers/model-provider/journal")}),
@@ -1386,7 +1477,7 @@ int main(int argc, char **argv) {
         let inputs = super::super::super::model_plan::ModelInputs::new(&config, vec![]).unwrap();
         if model_provider {
             spec.model = Some(&inputs);
-            spec.root = inputs.root();
+            spec.root = Some(inputs.root());
             spec.provider = RuntimeProviderId::Model;
             spec.admitted = super::super::super::rights::admit_runtime_grant(spec.provider);
         }

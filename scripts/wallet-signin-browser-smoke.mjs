@@ -225,19 +225,22 @@ async function exercise(engine,width,theme) {
 
     fixture.state.methods=[];fixture.state.connected=[{account_id:'phone',connector_id:'wallet-walletconnect',address:walletconnectAddress,chain_namespace:'eip155:20',proof_type:'siwe'}];await refreshSystem();await system.locator('[data-wallet-method]').waitFor({state:'detached'});
     await startAdd();
-    const sdkBefore=fixture.state.calls.filter(c=>c.path==='/api/fixture-sdk'&&c.body.method==='personal_sign').length;
+    const signRequests=()=>fixture.state.calls.filter(c=>c.path==='/api/fixture-sdk'&&c.body.method==='personal_sign').length,sdkBefore=signRequests();
+    // The window says "Continue in ..." a moment before it asks the phone. What stops earlier than that stops nothing.
+    const phoneAsked=async times=>{for(const end=Date.now()+30000;signRequests()-sdkBefore<times;await page.waitForTimeout(20))assert(Date.now()<end,'the phone was asked for a signature');};
     fixture.state.holdSignature=true;await choose('WalletConnect').click();await signAdd();
-    const phone=page.frameLocator('iframe[title=wallet-walletconnect]');await phone.locator('.connection-status').filter({hasText:/Continue in .*\./}).waitFor();await capture('17-existing-phone-session');
+    const phone=page.frameLocator('iframe[title=wallet-walletconnect]');await phone.locator('.connection-status').filter({hasText:/Continue in .*\./}).waitFor();await capture('17-existing-phone-session');await phoneAsked(1);
     await page.locator('iframe[title=wallet-walletconnect]').evaluate(f=>f.contentWindow.postMessage({type:'home:wallet-signin-effect',homeToken:'fixture-wallet-walletconnect',requestId:'fixture-stop',operation:'stop'},'*'));
     await addState('error');await capture('17b-phone-stopped');await cancelAdd();assert.equal(fixture.state.methods.length,0);
     await page.locator('iframe[title=wallet-walletconnect]').waitFor({state:'detached'});
     await showSystem();
     await startAdd();await choose('WalletConnect').click();await signAdd();
+    await phoneAsked(2);
     await phone.getByRole('button',{name:'Stop waiting',exact:true}).click();await addState('error');await cancelAdd();assert.equal(fixture.state.methods.length,0);
     await page.locator('iframe[title=wallet-walletconnect]').waitFor({state:'detached'});fixture.state.holdSignature=false;
     await startAdd();await choose('WalletConnect').click();await signAdd();await approveAdd();await addDone();
     await system.locator('[data-wallet-method]').getByRole('button',{name:'Remove from sign-in',exact:true}).waitFor();assert.equal(fixture.state.methods[0].sign_in_enabled,true);
-    assert.equal(fixture.state.calls.filter(c=>c.path==='/api/fixture-sdk'&&c.body.method==='personal_sign').length-sdkBefore,3);
+    assert.equal(signRequests()-sdkBefore,3);
     assert.equal(await page.locator('iframe[title="WalletConnect"]').count(),0);await page.locator('iframe[title=wallet-walletconnect]').waitFor({state:'detached'});
     checks.push(`${engine}/${width}/${theme}: connected phone uses connector; Home stop and Stop waiting preserve payment connection; new attempt succeeds`);
 

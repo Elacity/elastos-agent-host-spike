@@ -194,8 +194,8 @@ OPENS = {
     "scripts/discover-source-bootstrap.py": "asks where a running node is now",
     "scripts/release-signer.py": "the custodian's tool says that GitHub is unavailable, and is started again by hand",
     "scripts/app-worker-acceptance.py": OWN, "scripts/ci-installed-journeys.py": OWN, "scripts/ci-two-nat-network.py": OWN,
-    "scripts/holder-idle-ci.py": OWN, "scripts/installed-engine-box.py": OWN, "scripts/v3-acceptance/app_journey.py": OWN,
-    "scripts/v3-acceptance/v3home.py": OWN,
+    "scripts/helper-box-acceptance.py": OWN, "scripts/holder-idle-ci.py": OWN, "scripts/installed-engine-box.py": OWN,
+    "scripts/v3-acceptance/app_journey.py": OWN, "scripts/v3-acceptance/v3home.py": OWN,
 }
 
 

@@ -24,9 +24,11 @@ from pathlib import Path
 import people_app
 import v3home
 from app_interfaces import whole_interface
+from two_homes import DIRECT, fixed_address, fixed_home, join_homes
 from v3home import ROOT, Case, NoResult, NotConnected, Passkey, edit_manifest, one_line, script
 
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library")))  # people keep their files in Library
+KIT_PASSWORD = "a password only for the kit"  # the release note tells people to give the Recovery Kit one
 AGENTS, SUBMIT = "/api/apps/system/agents", "elastos://inspect/submit_agent_plan"
 PERSON, DOCUMENTS = "localhost://people/self/identity", "localhost://Users/self/Documents"
 PICTURES = "localhost://Users/self/Pictures/*"  # what the app may be given files from
@@ -243,8 +245,10 @@ def build(home, name, agent):
     return project / "dist/bundle"
 
 
-def install(home):
-    """A Home whose signed release holds one more package, the agent's program, signed by the same publisher."""
+def install(home, more=None):
+    """A Home whose signed release holds one more package, the agent's program, signed by the same publisher.
+
+    `more(home, manifest)` adds what else a test needs."""
     def add_program(home):
         shutil.copytree(build(home, "agent-probe", True), home.data / "capsules/agent-probe")
         rows = home.data / "components.json"
@@ -252,8 +256,11 @@ def install(home):
         manifest["external"]["agent-probe"] = {"install_path": "capsules/agent-probe", "platforms": {"*": {}}}
         shutil.copytree(build(home, SHARED, False), home.data / "capsules" / SHARED)
         manifest["external"][SHARED] = {"install_path": f"capsules/{SHARED}", "platforms": {home.platform_key(): {}}}
+        if more:
+            more(home, manifest)
         rows.write_text(json.dumps(manifest, sort_keys=True) + "\n")
         people_app.lay_out(home)
+        fixed_address(home)
 
     def sign_release():
         signer, helper = script("holder-canary-fixture"), script("release-fixture-records")
@@ -497,6 +504,22 @@ def enrol_to_recover(home):
     return done
 
 
+def of_path_9():
+    """How two people become contacts in the test of path 9, without its journeys."""
+    text = Path(__file__).with_name("path-09-messages-and-web.py").read_text().split("\nwith Case(")[0]
+    names = {"__name__": "path_9"}
+    exec(compile(text, "path-09-messages-and-web.py", "exec"), names)
+    return names
+
+
+def what_they_have(home):
+    """The address of the person's Wallet account, which Home makes when there is none, and whom they have as contacts."""
+    account = home.app("/api/apps/system/wallet/managed", {"chain_namespace": "eip155:20"})
+    assert account.status == 200, f"the person's Wallet account does not open: {account}"
+    return [row["address"] for row in account.json["accounts"]], [
+        (row["display_name"], row["contact_id"]) for row in of_path_9()["contacts_of"](home)]
+
+
 def person_half(case, home, done, bundle, look):
     """The person's identity, from sign-in to the app that they open."""
     computer, person = computer_of(home), person_of(home)
@@ -556,13 +579,20 @@ def person_half(case, home, done, bundle, look):
     system = home.open_app("system")
     status = home.app("/api/auth/recovery/status", token=system)
     assert status.status == 200, f"System does not say how this person can recover: {status}"
-    kit = {"principal_id": status.json["principal_id"], "localhost_root": status.json["localhost_root"],
-           "label": "Recovery Kit"}
-    proof = home.step_up("auth.full-recovery-bundle.export", dict(kit, download_password=None), app_token=system)
+    kit = {"principal_id": status.json["principal_id"], "localhost_root": status.json["localhost_root"]}
+    theirs = what_they_have(home)
+    assert len(theirs[0]) == len(theirs[1]) == 1, f"the person has no Wallet account or no contact to bring: {theirs}"
+    wanted = dict(kit, label="Recovery Kit", download_password=KIT_PASSWORD)
+    proof = home.step_up("auth.full-recovery-bundle.export", wanted, app_token=system)
     saved = home.app("/api/auth/recovery/full-export", dict(
-        kit, schema="elastos.full-recovery-bundle.export.request/v1", step_up_token=proof), token=system)
-    assert saved.status == 200, f"the person cannot save their Recovery Kit: {saved}"
-    other = case.home("other").install().start()
+        wanted, schema="elastos.full-recovery-bundle.export.request/v1", step_up_token=proof), token=system)
+    assert saved.status == 200, f"the person cannot save their Recovery Kit: {saved.status}"
+    look("a kit with a password can only be read with it",
+         (saved.json["schema"], "wallet_recovery_keys" in saved.text, person in saved.text),
+         ("elastos.full-recovery-bundle.package/v1", False, False))
+    other = case.home("other").install()
+    shutil.copy(home.data / "collaboration-network-v1.json", other.data)  # every Home of a release has the same community
+    other.start(env=DIRECT)
     signed_in = enrol_to_recover(other)
     look("before they have a Profile there, they have no identity",
          (signed_in.get("principal_did"), in_token(other.token).get("principal_did")), (None, None))
@@ -574,20 +604,22 @@ def person_half(case, home, done, bundle, look):
     system = other.open_app("system")
     here = other.app("/api/auth/recovery/status", token=system)
     assert here.status == 200, f"System does not say who recovers here: {here}"
-    moved = other.app("/api/auth/recovery/full-import", {
-        "schema": "elastos.full-recovery-bundle.import.request/v1", "principal_id": here.json["principal_id"],
+    wrong, moved = (other.import_kit({
+        "principal_id": here.json["principal_id"],
         "localhost_root": here.json["localhost_root"], "reassign_to_current_principal": True,
-        "bundle": saved.json.get("bundle") or saved.json}, token=system)
+        "package": saved.json, "password": password}, token=system) for password in ("not this password", KIT_PASSWORD))
+    look("with a wrong password the kit brings nothing", (400 <= wrong.status < 500, "home_token" in wrong.text), (True, False))
     assert moved.status == 200, f"the Recovery Kit is refused on another Home: {moved}"
     other.token, other.system_token, other.principal = (moved.json[key] for key in (
         "home_token", "system_token", "principal_id"))
-    theirs = computer_of(other)
-    look("the other Home is another computer", theirs != computer, True)
+    device = computer_of(other)
+    look("the other Home is another computer", device != computer, True)
     look("the same person has the same identity there", in_token(other.token).get("principal_did"), person)
+    look("and the same Wallet account and contact", what_they_have(other), theirs)
     _, before, after, _ = open_probe(other, bundle, "asks", "approve")
     look("before they say yes, an app there does not learn who they are", before["identity"], "none", of_identity=True)
     look("after they say yes, it learns the same person", after["identity"], person, of_identity=True)
-    look("and the other computer's identity", after["device"], theirs)
+    look("and the other computer's identity", after["device"], device)
     none_yet = other.app(f"{AGENTS}/apps")
 
     # Their Profile is damaged there. Home and System still open, so that they can bring it back.
@@ -601,7 +633,7 @@ def person_half(case, home, done, bundle, look):
          (other.get("/api/apps/home/summary").status, opened.get("launch_status") == "failed",
           other.app("/api/auth/recovery/status", token=token).status), (200, False, 200))
     other.stop()
-    return computer, person, none_yet, guest, dict(kit, bundle=saved.json.get("bundle") or saved.json)
+    return computer, person, none_yet, guest, dict(kit, package=saved.json, password=KIT_PASSWORD)
 
 
 def bound(plan):
@@ -627,9 +659,7 @@ def second_owner(home, guest, kit):
     agent = made.json["agent_id"]
     answer = guest.app(f"{AGENTS}/activate", {"agent_id": agent, "active": True}, token=own)
     assert answer.status == 200, f"the second owner cannot turn their agent on: {answer}"
-    back = home.app("/api/auth/recovery/full-import", dict(
-        {name: kit[name] for name in ("principal_id", "localhost_root", "bundle")},
-        schema="elastos.full-recovery-bundle.import.request/v1", reassign_to_current_principal=False), token=system)
+    back = home.import_kit(dict(kit, reassign_to_current_principal=False), token=system)
     assert back.status == 200, f"the first owner cannot bring their Recovery Kit back: {back}"
     started = start_agent(guest, agent)
     return started.status if started.status == 200 else str(started)
@@ -757,8 +787,13 @@ with Case("ID-1") as case:
                   file=sys.stderr, flush=True)
             if seen != want:
                 wrong.append((what, seen))
-        install(home).start()
+        friend = fixed_home(case, "friend", people_app.lay_out)
+        people_app.record(friend)
+        join_homes(install(home), friend)
         done = home.enrol()
+        friend.enrol("Friend")
+        of_path_9()["become_contacts"](home, friend)
+        friend.stop()
         computer, person, *rest = person_half(case, home, done, build(home, "person-probe", False), look)
         assert not wrong, f"a person's identity: {'; '.join(what for what, _ in wrong)}"
         agent_half(home, computer, person, *rest, look)
@@ -766,7 +801,8 @@ with Case("ID-1") as case:
         if later:
             raise NotConnected("; ".join(later) + ": not yet")
         proven("a person and an agent each have an identity of their own, apart from the computer's: an app learns the "
-               "person's only while they allow it, it is the same on another Home, the agent signs its plan with its "
+               "person's only while they allow it; a Recovery Kit with a password brings it, the Wallet account and the "
+               "contact to another Home, and with a wrong password it brings nothing; the agent signs its plan with its "
                "own, a plan with another signature or of an unknown agent is not approved, and an older or missing "
                "agent record and a retired agent are refused; a picked file belongs to the person who picked it, a bare "
                "grant is refused, and another owner's agent survives the first owner's Recovery Kit")

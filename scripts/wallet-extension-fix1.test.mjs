@@ -17,7 +17,7 @@ const breaks = {
   X3:s=>s.replace("'Switch to the connected account before approving.', ", ""),
   'stop-copy':s=>s.replace("'transaction-cancelled' : 'request-cancelled'", "'transaction-cancelled' : 'request-late-ignored'"),
   saved:s=>s.replace('const rows = address ? row ? [row] : [] : candidates;', 'const rows = address ? row ? [row] : [] : [];'),
-  read:s=>s.replace("else { if (['request-unsendable','link-error'].includes(preflightFailure)) preflightFailure = null; void refresh(); }", "else { void perform({kind:'link'}); }"),
+  read:s=>s.replace("else { if (['request-unsendable','link-error'].includes(preflightFailure)) preflightFailure = null; if (!refreshing) void refresh(); }", "else { void perform({kind:'link'}); }"),
   disconnect:s=>s.replace('if (data.value.length) disconnected = false;',''),
   'link-request':s=>s.replace('if (next?.id !== selected?.id) preflightFailure = null;',''),
   'read-event':s=>s.replace('stage = chooseStage(); }', "stage = 'wallet-unavailable'; }"),
@@ -354,6 +354,23 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
       }
     }finally{await f.close();}
   }finally{await browser.close();}
+});
+
+for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`${engine} ${kind}: a request that arrives while the window reads is shown right after`,windowTestOptions(engine,20000),async()=>{
+  const browser=await playwright[engine].launch({headless:true});
+  try{const f=await fixture(browser,kind,{saved:true});try{
+    await f.state('linked');
+    let started,answer,looks=0;const reading=new Promise(now=>started=now),held=new Promise(now=>answer=now);
+    await f.context.route('**/wallet/approvals',async route=>{looks+=1;if(looks>1)return route.fallback();started();await held;await route.fulfill({json:{approval_requests:[]}});});
+    const focus=()=>f.frame.evaluate(()=>dispatchEvent(new Event('focus')));
+    await focus();await reading;
+    // The answer without the request is on its way when the request arrives.
+    await f.top.evaluate(kind=>{testState.requests=[{request_id:'arrived',capsule_id:'browser',connector_id:'wallet-'+kind,intent:kind==='metamask'?'browser_personal_sign':'bitcoin_bip322_proof',proof_type:kind==='metamask'?'siwe':'bip322_simple',address:testState.address,chain_namespace:kind==='metamask'?'eip155:1':'bip122:000000000019d6689c085ae165831e93',status:'pending',reason:'Arrived while the window read',expires_at:Math.floor(Date.now()/1000)+300}];},kind);
+    await focus();await focus();answer();
+    await f.state('request-waiting');
+    assert.equal(looks,2,'one more look for all that came meanwhile');
+    await f.assertShared();
+  }finally{await f.close();}}finally{await browser.close();}
 });
 
 for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`${engine} ${kind}: an already queued request cannot erase the consumed cause`,{timeout:15000,skip:engineSkip(engine)},async()=>{

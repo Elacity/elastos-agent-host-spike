@@ -80,25 +80,29 @@ pub(super) async fn append_inbox_requests(
     // Legacy hosted-route prompts in the store are superseded by the owner's
     // private decisions.
     #[cfg(unix)]
-    {
-        notifications.entries.retain(|entry| {
-            !entry.action_ref.as_ref().is_some_and(|action| {
-                action
-                    .action_id
-                    .starts_with(crate::api::model_provider_egress_decision::APPROVE_PREFIX)
-            })
-        });
-        notifications.unread_count = notifications
+    notifications.entries.retain(|entry| {
+        !entry.action_ref.as_ref().is_some_and(|action| {
+            action
+                .action_id
+                .starts_with(crate::api::model_provider_egress_decision::APPROVE_PREFIX)
+        })
+    });
+    // News of Community begin once the person has answered its question there.
+    if super::gateway_collaboration_presence::community_question_is_open(state, context) {
+        notifications
             .entries
-            .iter()
-            .filter(|entry| !entry.read)
-            .count();
-        notifications.attention_count = notifications
-            .entries
-            .iter()
-            .filter(|entry| entry.severity == "attention")
-            .count();
+            .retain(|entry| entry.kind != crate::notifications::COMMUNITY_MESSAGE_KIND);
     }
+    notifications.unread_count = notifications
+        .entries
+        .iter()
+        .filter(|entry| !entry.read)
+        .count();
+    notifications.attention_count = notifications
+        .entries
+        .iter()
+        .filter(|entry| entry.severity == "attention")
+        .count();
     append_home_service_access_notifications(&state.data_dir, context, notifications);
     append_custody_request_notifications(&state.data_dir, context, notifications);
     super::gateway_public_ipfs::append_public_metadata_notifications(state, context, notifications);
@@ -107,13 +111,13 @@ pub(super) async fn append_inbox_requests(
             state, context,
         )
     {
-        notifications.unread_count += 1;
-        notifications.attention_count += 1;
         notifications.entries.push(card);
     }
     if let Some(card) = gateway_browser_internet::notification(state, context).await {
-        notifications.unread_count += usize::from(!card.read);
-        notifications.attention_count += usize::from(card.severity == "attention");
+        if card.asked_in.is_none() {
+            notifications.unread_count += usize::from(!card.read);
+            notifications.attention_count += usize::from(card.severity == "attention");
+        }
         notifications.entries.push(card);
     }
     if let Some(card) = gateway_walletconnect::notification(state, context).await {
@@ -192,7 +196,18 @@ pub(super) async fn append_inbox_requests(
             notifications.attention_count += 1;
             Vec::new()
         });
+        let mut withdrawals = None;
         for app in apps {
+            if app.pending_update.is_none() {
+                continue;
+            }
+            // Without a readable list the card stays. A Yes is checked again.
+            let withdrawn = withdrawals.get_or_insert_with(|| {
+                crate::bundle_admission::store_revocations(&state.data_dir).unwrap_or_default()
+            });
+            if app.update_withdrawn(withdrawn) {
+                continue;
+            }
             let Some(update) = app.pending_update else {
                 continue;
             };
@@ -340,6 +355,11 @@ pub(super) async fn append_inbox_requests(
         append_inspect_action_notifications(notifications, inspect_requests);
     }
 }
+
+const PLAN_APPROVED: &str = "Approved. Home does the steps one after another. System > Agents shows how far it is, and Stop there ends it.";
+const PLAN_STEP_APPROVED: &str = "Approved. Home does this step and then asks you about the next one. Stop in System > Agents ends the plan.";
+const PLAN_LAST_STEP_APPROVED: &str =
+    "Approved. Home does this step, the last one of the plan. Stop in System > Agents ends it.";
 
 /// Test-only: the entries `append_inbox_requests` gives `principal_id` on a
 /// Home with no ports, as (id, kind, body).
@@ -573,7 +593,7 @@ async fn cached_shell(
 async fn read_pending(
     coords: &crate::runtime_control::RuntimeCoords,
 ) -> anyhow::Result<Vec<RuntimeCapabilityPendingRequest>> {
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(2))
         .build()?;
     let mut shell = cached_shell(&client, coords).await?;
@@ -741,15 +761,17 @@ fn agent_ask_location<'a>(
 }
 
 fn ask_sentence(agent: &OwnedAgent, ask: &RuntimeCapabilityPendingRequest) -> Option<String> {
-    let word = match ask.action.as_str() {
-        "read" | "write" | "execute" => ask.action.as_str(),
-        _ => "use",
-    };
+    let word = crate::capability_summary::action_word(&ask.action);
     let own = agent_ask_location(agent, ask).ok()?;
     let place = if let AgentAsk::File(path) = own {
-        match path.rsplit_once('/') {
+        let folder = match path.rsplit_once('/') {
             Some((dir, _)) if !dir.is_empty() => format!("{dir} in its own folder"),
             _ => "its own folder".to_string(),
+        };
+        // The folder is named, not the file, so nobody reads that all of it goes.
+        match ask.action.as_str() {
+            "read" | "write" => folder,
+            _ => format!("something in {folder}"),
         }
     } else {
         ask.resource.clone()
@@ -833,27 +855,56 @@ fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
             ask.action, ask.resource
         );
     }
-    let who = asking_name(asking);
+    let (asks, word, place) = asked_for(ask);
+    format!("{} {asks} to {word} {place}.", asking_name(asking))
+}
+
+/// How a card says it, with the thing that is asked for in plain words.
+fn asked_for(ask: &RuntimeCapabilityPendingRequest) -> (&'static str, String, String) {
     let conversations = crate::provider_resource::ASSISTANT_WORKSPACE;
     let talks = crate::principal_did::covers(&ask.resource, conversations);
     let word = match ask.action.as_str() {
-        "read" => "read",
-        "write" if talks => "change",
-        "write" => "write",
-        _ => "use",
+        "write" if talks => "change".into(),
+        action => crate::capability_summary::action_word(action),
     };
     let service = elastos_common::localhost::service_name(&ask.resource);
-    let place = match (asking.place.as_str(), service) {
+    let place = match (ask.asking.place.as_str(), service) {
         ("", _) if talks => {
-            return format!(
-                "{who} wants to {word} your conversations with Assistant, with your drafts and notes."
-            );
+            let talks = "your conversations with Assistant, with your drafts and notes";
+            return ("wants", word, talks.into());
         }
         ("", Some("object")) => format!("{:?} in your Library", ask.resource),
         ("", _) => format!("{:?}", ask.resource),
         (place, _) => place.into(),
     };
-    format!("{who} asks to {word} {place}.")
+    ("asks", word, place)
+}
+
+/// The right in the words of System, for the person who may take it back.
+#[cfg(unix)]
+fn right_words(ask: &RuntimeCapabilityPendingRequest) -> super::super::home_door::Words {
+    let does = match ask.resource.as_str() {
+        crate::principal_did::MESSAGING_SEND => "send messages to your contacts as you".into(),
+        crate::principal_did::MESSAGING_NEXT_EVENT => {
+            "read messages that your contacts send to your apps".into()
+        }
+        who if crate::principal_did::is_the_question(who) => "ask Home who you are".into(),
+        _ => {
+            let (_, word, place) = asked_for(ask);
+            let word = match ask.action.as_str() {
+                "admin" => "manage".into(),
+                "buy" => "spend your money on".into(),
+                _ => word,
+            };
+            format!("{word} {place}")
+        }
+    };
+    // Without a name, System knows the app by the record of its opening.
+    let app = match ask.asking.app.as_str() {
+        "" => String::new(),
+        _ => asking_name(&ask.asking),
+    };
+    super::super::home_door::Words { app, does }
 }
 
 fn not_owner(caller: &str, name: &str) -> String {
@@ -980,11 +1031,21 @@ fn identity_question(request: &RuntimeCapabilityPendingRequest) -> Option<String
     crate::principal_did::is_the_question(&request.resource).then(|| {
         format!(
             "{} wants to know your public identity. It is the same in every app and on every \
-             Home, so apps that know it can tell that you are the same person.",
+             Home, so apps that know it can tell that you are the same person. Apps on this \
+             Home can already tell that it is the same account.",
             asking_name(&request.asking)
         )
     })
 }
+
+/// How long a yes in Inbox holds: `decide_capability` gives it for the run of
+/// the app. The Inbox page knows this sentence as Home's own words.
+const YES_LASTS: &str = "This lasts until you take it back in System under Security, the app ends, Home locks or you sign out everywhere. Closing its window does not end it.";
+
+/// An app asks for a right that was taken back from it. The Inbox page knows
+/// this sentence too.
+#[cfg(unix)]
+const TAKEN_BACK: &str = "This right was taken back, so the app cannot do this now.";
 
 pub(super) fn append_runtime_capability_notifications(
     notifications: &mut HomeNotificationsSummary,
@@ -993,9 +1054,18 @@ pub(super) fn append_runtime_capability_notifications(
     capability_requests: Vec<RuntimeCapabilityPendingRequest>,
 ) {
     for request in capability_requests {
-        let Some(body) = capability_request_body(data_dir, principal_id, &request) else {
+        let Some(mut body) = capability_request_body(data_dir, principal_id, &request) else {
             continue;
         };
+        // An app keeps what it learned about the person, so that card names no end.
+        let learns = crate::principal_did::is_the_question(&request.resource);
+        #[cfg(unix)]
+        if super::super::home_door::was_taken_back(data_dir, &card_request(&request)) {
+            body = format!("{body} {TAKEN_BACK}");
+        }
+        if !request.asking.app.is_empty() && !learns {
+            body = format!("{body} {YES_LASTS}");
+        }
         push_capability_card(
             notifications,
             format!("capability-request:{}", request.request_id),
@@ -1017,15 +1087,14 @@ fn card_request(request: &RuntimeCapabilityPendingRequest) -> super::super::home
     }
 }
 
-/// Refuses an answer to a request that is not shown to this person, as the
-/// child lists that request now.
+/// The right that this person answers about, as the child lists the request
+/// now. Refuses a request that is not shown to them.
 #[cfg(unix)]
-async fn ensure_shown(
+async fn card_to_answer(
     data_dir: &std::path::Path,
     principal_id: &str,
     request_id: &str,
-) -> anyhow::Result<()> {
-    use super::super::home_door::{show_card, Shown};
+) -> anyhow::Result<super::super::home_door::Given> {
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
@@ -1034,12 +1103,12 @@ async fn ensure_shown(
         .iter()
         .find(|request| request.request_id == request_id)
         .ok_or_else(|| anyhow::anyhow!("This request is no longer open."))?;
-    let shown = show_card(data_dir, principal_id, &card_request(request));
-    anyhow::ensure!(
-        !matches!(shown, Shown::Hidden),
-        "This request can only be answered by the person it is shown to, as Inbox shows it."
-    );
-    Ok(())
+    let (card, words) = (card_request(request), right_words(request));
+    super::super::home_door::take_card(data_dir, principal_id, &card, words).ok_or_else(|| {
+        anyhow::anyhow!(
+            "This request can only be answered by the person it is shown to, as Inbox shows it."
+        )
+    })
 }
 
 /// What the card says. An app that was opened by its bundle is named from
@@ -1057,18 +1126,22 @@ fn capability_request_body(
                 if let Some(question) = identity_question(request) {
                     return Some(question);
                 }
+                // An app of a signed bundle is named with its publisher.
+                let who = match request.asking.app.as_str() {
+                    "" => app,
+                    _ => asking_name(&request.asking),
+                };
                 return Some(match request.resource.as_str() {
                     crate::principal_did::MESSAGING_SEND => {
-                        format!("{app} wants to send messages to your contacts as you.")
+                        format!("{who} wants to send messages to your contacts as you.")
                     }
                     crate::principal_did::MESSAGING_NEXT_EVENT => {
                         format!(
-                            "{app} wants to read messages that your contacts send to your apps."
+                            "{who} wants to read messages that your contacts send to your apps."
                         )
                     }
-                    // An app of a signed bundle is named with its publisher.
                     _ if !request.asking.app.is_empty() => app_ask_sentence(request),
-                    resource => format!("{app} requests {} access to {resource}.", request.action),
+                    resource => format!("{who} requests {} access to {resource}.", request.action),
                 });
             }
             Shown::Hidden => return None,
@@ -1088,6 +1161,7 @@ fn capability_request_title(action: &str) -> String {
         "delete" => "Delete access request".to_string(),
         "message" => "Message access request".to_string(),
         "admin" => "Admin access request".to_string(),
+        "buy" => "Buy access request".to_string(),
         _ => "Capability request".to_string(),
     }
 }
@@ -1495,23 +1569,30 @@ async fn dispatch_inbox_action(
         {
             return answer_agent_ask(data_dir, context.principal_id(), id, approve).await;
         }
+        // One answer at a time: two to one request would each see it open.
+        // The card is taken before the answer: once the child has it, the
+        // request is no longer open. An approval counts here first, because
+        // the app can use it at once.
         #[cfg(unix)]
-        ensure_shown(data_dir, context.principal_id(), request_id).await?;
-        // Taken before the answer: once the child has it, the request is no
-        // longer open, and another look at Inbox forgets the card. An approval
-        // counts here first, because the app can use it at once.
+        let _one = grant_answer_gate().lock().await;
         #[cfg(unix)]
-        let person = context.principal_id();
-        #[cfg(unix)]
-        let card = super::super::home_door::take_card(data_dir, person, request_id)
-            .filter(|card| approve && super::super::home_door::allow(data_dir, card));
+        let given = Some(card_to_answer(data_dir, context.principal_id(), request_id).await?)
+            .filter(|_| approve)
+            .inspect(|given| super::super::home_door::allow(data_dir, given));
         let answered = match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
             false => deny_runtime_capability_request(data_dir, request_id).await,
         };
+        // The grant can be there although its answer is lost. Then it is ended
+        // here, or it stays in System until somebody ends it.
         #[cfg(unix)]
-        if let (Err(_), Some(card)) = (&answered, &card) {
-            super::super::home_door::disallow(data_dir, card);
+        if let (Err(error), Some(given)) = (&answered, &given) {
+            super::super::home_door::doubt(data_dir, given);
+            let grant = [request_id.to_string()];
+            let ended = withdraw_app_grants(data_dir, &grant).await;
+            if ended.is_ok_and(|ended| ended || plane_refused(error)) {
+                super::super::home_door::confirm_gone(data_dir, &grant);
+            }
         }
         let answered = answered?;
         return Ok(answered);
@@ -1567,10 +1648,44 @@ async fn dispatch_inbox_action(
             card,
             action.step_up_token.as_deref(),
         )?;
+        if let Some(plan) = super::gateway_inspect_actions::plan_of_step(data_dir, request_id) {
+            let asks_next = super::gateway_inspect_actions::begin_agent_plan(
+                data_dir,
+                context.principal_id(),
+                &plan,
+            )?;
+            let said = if asks_next {
+                PLAN_STEP_APPROVED
+            } else {
+                PLAN_LAST_STEP_APPROVED
+            };
+            return Ok(said.to_string());
+        }
         return super::gateway_inspect_actions::dispatch_approved_agent_plan(
             state, context, request_id,
         )
         .await;
+    }
+    if let Some(request_id) = action_id.strip_prefix("agent-plan-approve-all:") {
+        if state.provider_registry.is_none() {
+            anyhow::bail!("agent plan provider registry unavailable");
+        }
+        let cards = action
+            .request_binding
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("agent plan approval requires the card binding"))?;
+        super::gateway_inspect_actions::approve_whole_agent_plan(
+            state,
+            launch,
+            context,
+            request_id,
+            cards,
+            action.step_up_token.as_deref(),
+        )?;
+        let plan = super::gateway_inspect_actions::plan_of_step(data_dir, request_id)
+            .ok_or_else(|| anyhow::anyhow!("this agent plan is gone"))?;
+        super::gateway_inspect_actions::begin_agent_plan(data_dir, context.principal_id(), &plan)?;
+        return Ok(PLAN_APPROVED.to_string());
     }
     if let Some(request_id) = action_id.strip_prefix("inspect-approve-request:") {
         let Some(step_up_token) = action.step_up_token.as_deref() else {
@@ -1584,17 +1699,17 @@ async fn dispatch_inbox_action(
     }
     if action_id == WALLET_PRICE_HTTP_APPROVE_ACTION_ID {
         ensure_admin_context(data_dir, context)?;
-        let approved_at = now_ts();
-        store_wallet_price_http_policy(data_dir, context.principal_id(), approved_at)?;
+        // Only a page from before an update has this button. A yes to it allows
+        // nothing: Wallet asks for its address itself, with the passkey.
         let _ = crate::notifications::mark_acted_for_action(data_dir, None, action_id);
         append_wallet_price_policy_audit(
             data_dir,
             context.principal_id(),
             context.session_id(),
-            "approved",
-            "Approved Wallet market-price HTTP source through Inbox",
+            "dismissed",
+            "Put the older Wallet market-price question in Inbox away",
         )?;
-        return Ok("Approved Wallet market-price source.".to_string());
+        return Ok("Open Wallet to allow market prices.".to_string());
     }
     if action_id == CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID {
         ensure_admin_context(data_dir, context)?;
@@ -1680,6 +1795,8 @@ async fn dispatch_inbox_action(
         let _decision = crate::api::model_provider_egress_decision::transition_gate(data_dir)
             .lock_owned()
             .await;
+        // The wait can be long, and an owner can lose the role meanwhile.
+        ensure_admin_context(data_dir, context)?;
         let _offer_id = crate::api::model_provider_egress_decision::endable_decision_offer_id(
             data_dir, request_id, proof,
         )?;
@@ -1703,6 +1820,7 @@ async fn dispatch_inbox_action(
         let _decision = crate::api::model_provider_egress_decision::transition_gate(data_dir)
             .lock_owned()
             .await;
+        ensure_admin_context(data_dir, context)?;
         let proof = _approving_passkey.as_deref().unwrap_or(proof);
         crate::api::model_provider_egress_decision::approve(data_dir, request_id, proof)?;
         let _ = crate::notifications::mark_acted_for_action(data_dir, None, action_id);
@@ -1721,6 +1839,7 @@ async fn dispatch_inbox_action(
         let _decision = crate::api::model_provider_egress_decision::transition_gate(data_dir)
             .lock_owned()
             .await;
+        ensure_admin_context(data_dir, context)?;
         crate::api::model_provider_egress_decision::deny(data_dir, request_id, proof)?;
         let _ = crate::notifications::dismiss_external_http_request(data_dir, request_id);
         return Ok("Denied this hosted access.".to_string());
@@ -1851,7 +1970,7 @@ async fn release_preview_shell(coords: &crate::runtime_control::RuntimeCoords) {
     let Some(token) = token else {
         return;
     };
-    if let Ok(client) = crate::tls_provider::reqwest_client_builder()
+    if let Ok(client) = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -1869,7 +1988,7 @@ async fn decide_capability(
     request_id: &str,
     approve: bool,
 ) -> anyhow::Result<String> {
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(3))
         .build()?;
     let (path, body, done) = if approve {
@@ -2163,12 +2282,51 @@ fn sign_agent_grant(
     )
 }
 
-/// Withdraws a grant in the Runtime behind `coords`. Only agents use it. Home
-/// also remembers what a person allowed an app it opened, in `home_door`. A
-/// route that withdraws such an app's grant must end it there too, or the app
-/// keeps using messages: `home_door` has to learn that call first.
+/// Withdraws grants of an app in the Runtime that runs apps. The caller has
+/// ended the right in `home_door` first. A grant that is gone already is no
+/// error. `true` when the Runtime ended every one of them now.
+#[cfg(unix)]
+pub(super) async fn withdraw_app_grants(
+    data_dir: &std::path::Path,
+    request_ids: &[String],
+) -> anyhow::Result<bool> {
+    let coords = load_live_runtime_coords(data_dir)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let shell = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
+    let mut ended = Ok(true);
+    for id in request_ids {
+        let mut url = reqwest::Url::parse(&coords.api_url)?;
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("local runtime has no address"))?
+            .extend(["api", "capability", id]);
+        // Without an answer the others would wait for theirs in vain too.
+        let answer = client
+            .delete(url)
+            .header(AUTHORIZATION, format!("Bearer {shell}"))
+            .send()
+            .await?;
+        // The Runtime answers 404 for one it does not know and 400 for one
+        // that is not granted any more.
+        match answer.status() {
+            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST => ended = ended.map(|_| false),
+            _ => {
+                if let Err(error) = answer.error_for_status() {
+                    ended = Err(error.into());
+                }
+            }
+        }
+    }
+    ended
+}
+
+/// Withdraws an agent's grant in the Runtime behind `coords`. An app's right
+/// is also on record in `home_door`; `gateway_app_rights` ends both.
 async fn revoke_capability(coords: &crate::runtime_control::RuntimeCoords, request_id: &str) {
-    let Ok(client) = crate::tls_provider::reqwest_client_builder()
+    let Ok(client) = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     else {
@@ -2458,6 +2616,61 @@ mod tests {
         );
     }
 
+    /// The person says yes to what the card says, so it says what the right
+    /// allows: every action that Home knows, for an app and for an agent.
+    #[test]
+    fn a_card_says_what_the_app_or_agent_may_do() {
+        use elastos_runtime::capability::Action;
+        let place = "localhost://notes/all";
+        let talks = crate::provider_resource::ASSISTANT_WORKSPACE;
+        for (action, word, title) in [
+            (Action::Read, "read", "Read access request"),
+            (Action::Write, "write", "Write access request"),
+            (Action::Execute, "run", "Execute access request"),
+            (Action::Message, "message", "Message access request"),
+            (Action::Delete, "delete", "Delete access request"),
+            (Action::Admin, "administer", "Admin access request"),
+            (Action::Buy, "buy through", "Buy access request"),
+        ] {
+            let action = action.to_string();
+            assert_eq!(capability_request_title(&action), title);
+            let of_app = |resource: &str| {
+                let mut request = ask(resource, &action);
+                request.asking.app = "notes".into();
+                app_ask_sentence(&request)
+            };
+            assert_eq!(
+                of_app(place),
+                format!("\"notes\" asks to {word} \"{place}\".")
+            );
+            let word_for_talks = if word == "write" { "change" } else { word };
+            assert_eq!(
+                of_app(talks),
+                format!("\"notes\" wants to {word_for_talks} your conversations with Assistant, with your drafts and notes.")
+            );
+            let of_agent =
+                |resource: &str| ask_sentence(&agent("owner-a"), &ask(resource, &action)).unwrap();
+            let own = of_agent("localhost://UsersAI/notes/plans/july.txt");
+            let what = match word {
+                "read" | "write" => "",
+                _ => "something in ",
+            };
+            assert!(
+                own.starts_with(&format!(
+                    "Notes asks to {word} {what}plans in its own folder. "
+                )),
+                "{own}"
+            );
+            let service = of_agent("localhost://did/get_did");
+            assert!(
+                service.starts_with(&format!(
+                    "Notes (agent-1) asks to {word} localhost://did/get_did. "
+                )),
+                "{service}"
+            );
+        }
+    }
+
     fn ask(resource: &str, action: &str) -> RuntimeCapabilityPendingRequest {
         RuntimeCapabilityPendingRequest {
             request_id: "req-1".into(),
@@ -2734,6 +2947,9 @@ mod tests {
             let body = says(&wants);
             let who = format!(r#""notes\" your public" (publisher key {key}) wants to know your"#);
             assert!(body.starts_with(&who), "{body}");
+            // An app knows the account without asking, so a no does not hide it.
+            let account = "Apps on this Home can already tell that it is the same account.";
+            assert!(body.ends_with(account), "{body}");
         }
         // No other way to write it reaches an administrator.
         for odd in crate::principal_did::odd_spellings() {

@@ -402,6 +402,7 @@ function eventFixture() {
     refreshShellSummary: async () => { summaries++; return state.currentSummary; },
     fetchJson: async (url, init) => { reads.push({ url, ...init }); return { schema: "elastos.home.events/v1", cursor: "same-session", events: [] }; },
     isHomeAuthError: error => error.status === 401 || error.status === 403,
+    leaveLockedHome: error => error.status === 423,
     clearHomeAuthorityToken: () => { clears++; state.currentSummary = null; },
     showHostAuthGate: async () => { prompts++; },
     postToActiveShell: message => broadcasts.push(message),

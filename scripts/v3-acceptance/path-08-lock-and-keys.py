@@ -20,7 +20,7 @@ import terminal_view
 import v3home
 from app_workers import lasting, workers
 from on_disk import Disk, holds, made_of, windows
-from v3home import LIMIT, ROOT, Case, NoResult, Passkey, one_line, said, script
+from v3home import LIMIT, ROOT, Case, NoResult, Outside, Passkey, one_line, said, script
 
 PHRASE = b"a long home passphrase\n"
 KEY_FILES = ("recovery-archive.key", "wallet-key.hex")
@@ -287,6 +287,8 @@ def on_the_page(home):
                            PHRASE.decode().strip()], capture_output=True, text=True, timeout=LIMIT,
                           env=dict(os.environ, HOME=real))
     print(done.stderr, file=sys.stderr)  # for the private log: what the page showed and which answers it got
+    if "BROWSER DID NOT START" in done.stderr:
+        raise Outside("tool", f"the browser for tests did not start: {one_line(done.stderr)}")
     told = " ".join(line.strip() for line in (done.stderr or done.stdout).splitlines()[:8])
     return (done.returncode == 0 and done.stdout.startswith("sets the passphrase"),
             told.replace("AssertionError [ERR_ASSERTION]: ", "").replace("Expected values to be strictly equal: ", ""))
@@ -613,9 +615,9 @@ with Case("SEC-NSU") as case:
             expect("recovery alone does not unlock Home", home.get("/api/apps/home/state").status == 423)
             code, _, err = approved_command(home, "security", "unlock", stdin=PHRASE)
             expect("the new passkey and the passphrase unlock Home", code == 0, said(err))
-            restored = home.app("/api/auth/recovery/full-import", {
-                "schema": "elastos.full-recovery-bundle.import.request/v1", "principal_id": done.json["principal_id"],
-                "localhost_root": home.root, "bundle": kit.json, "reassign_to_current_principal": True})
+            restored = home.import_kit({
+                "principal_id": done.json["principal_id"], "localhost_root": home.root,
+                "bundle": kit.json, "reassign_to_current_principal": True})
             expect("the Recovery Kit restores the rest", restored.status == 200, f"it answered {restored.status}")
             # The import ends the first session of the new passkey, so Home's page goes on with the one it returns.
             home.token = restored.json.get("home_token") or home.token
@@ -814,4 +816,7 @@ with Case("SEC-NSU") as case:
             f"Works: {'; '.join(good) or 'nothing'}"
         if unsure:
             raise NoResult(f"no answer: {unsure[0]}. Works so far: {'; '.join(good)}")
+        if not engine_inputs():  # said last, so that it hides nothing that went wrong
+            raise Outside("tool", "the AI engine or its small model is not on this machine, so nobody saw the lock end an "
+                                  "answer; set V3_ENGINE_ARCHIVE and V3_ENGINE_MODEL")
         proven("; ".join(good))

@@ -705,6 +705,9 @@ pub(crate) async fn provider_lifecycle_for_start_test(
         "{}",
         String::from_utf8_lossy(&bytes)
     );
+    // This page may name a request or a removed service, so it hears of no removal.
+    let answer: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(answer["message"], Value::Null, "{answer}");
 }
 
 #[tokio::test]

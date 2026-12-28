@@ -119,10 +119,8 @@ async fn ask_home(data_dir: &Path, did: &str, app_name: &str) -> anyhow::Result<
     let url = home_page_base(&coords)?.join("/api/home/publisher-trust/request")?;
     // Same 5 s bound as the other Home attach calls. The command asks once
     // and does not wait for the owner's decision.
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(ASK_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
         .build()?;
     let response = match client
         .post(url)

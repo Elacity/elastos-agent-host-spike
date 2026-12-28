@@ -75,7 +75,7 @@ test('Home and System load the current sign-in module graph after an update',asy
   assert.equal(loadsFrame(stale(homePage), host), false);
   assert.equal(loadsFrame(homePage, stale(host)), false);
   assert.match(host,/shell-auth\.js\?v=home-sixth-1/);
-  assert.match(systemPage,/system\.js\?v=home-sixth-1/);
+  assert.match(systemPage,/system\.js\?v=kit-saved-1/);
 });
 
 test('the browser fixture replaces the current Home entry module',async()=>{

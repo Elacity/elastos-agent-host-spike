@@ -1763,7 +1763,7 @@ pub(crate) fn remote_plane_coords(
 
 #[cfg(unix)]
 async fn health_probes(url: &str, attempts: usize, mut keep_trying: impl FnMut() -> bool) -> bool {
-    let Ok(client) = crate::tls_provider::reqwest_client_builder()
+    let Ok(client) = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(2))
         .build()
     else {

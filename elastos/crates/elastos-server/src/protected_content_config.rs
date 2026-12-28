@@ -1471,6 +1471,84 @@ pub(crate) fn ensure_owner_only_dir(path: &Path, label: &str) -> anyhow::Result<
     validate_owner_only_directory(path, label)
 }
 
+/// Where one provisioning run works. The provider prepares a new root beside
+/// its final name, so it gets a fresh folder of its own for that and never
+/// sees the folder that holds the other roots. Home moves the result.
+#[cfg(unix)]
+struct ProvisionFolder {
+    fresh: Option<tempfile::TempDir>,
+    root: PathBuf,
+}
+
+#[cfg(unix)]
+impl ProvisionFolder {
+    fn prepare(root: &Path) -> anyhow::Result<Self> {
+        // An existing root is only read back and compared.
+        if std::fs::symlink_metadata(root).is_ok() {
+            return Ok(Self {
+                fresh: None,
+                root: root.to_path_buf(),
+            });
+        }
+        let parent = root
+            .parent()
+            .context("custody provider state root has no parent directory")?;
+        let fresh = tempfile::Builder::new()
+            .prefix(".custody-provider-stage-")
+            // The confinement plan grants only a folder that is owner-only.
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in(parent)
+            .context("custody provider state provisioning failed")?;
+        Ok(Self {
+            root: fresh.path().join("root"),
+            fresh: Some(fresh),
+        })
+    }
+
+    /// The only folder the provider may write.
+    fn granted(&self) -> &Path {
+        self.fresh.as_ref().map_or(&self.root, |fresh| fresh.path())
+    }
+
+    fn finish(self, root: &Path) -> anyhow::Result<()> {
+        if self.fresh.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            std::fs::symlink_metadata(root).is_err(),
+            "custody provider state root appeared during provisioning"
+        );
+        std::fs::rename(&self.root, root)
+            .and_then(|()| std::fs::File::open(root.parent().unwrap_or(root))?.sync_all())
+            .context("custody provider state provisioning failed")
+    }
+}
+
+/// The provider writes only the folder of this provisioning run.
+#[cfg(unix)]
+fn provision_command(
+    prepared: &crate::setup::verified_executable::VerifiedExecutable,
+    data_dir: &Path,
+    inactive_root: &Path,
+) -> anyhow::Result<tokio::process::Command> {
+    let plan = elastos_runtime::provider::FencePlan::custody(
+        data_dir.to_path_buf(),
+        inactive_root.to_path_buf(),
+        None,
+    )
+    .map_err(anyhow::Error::msg)?;
+    Ok(prepared.confined_command(plan)?.into())
+}
+
+#[cfg(windows)]
+fn provision_command(
+    _prepared: &crate::setup::verified_executable::VerifiedExecutable,
+    _data_dir: &Path,
+    _inactive_root: &Path,
+) -> anyhow::Result<tokio::process::Command> {
+    anyhow::bail!("custody provisioning is refused: Windows has no confined helper launcher")
+}
+
 async fn provision_custody_node_with_installed_provider(
     data_dir: &Path,
     inactive_root: &Path,
@@ -1497,18 +1575,23 @@ async fn provision_custody_node_with_installed_provider(
         crate::setup::verify_installed_component_start(data_dir, "custody-provider", &binary)?;
     prepared.signed_checksum()?;
     let issuer_hex = format!("0x{}", hex::encode(issuer.as_bytes()));
-    let mut command = tokio::process::Command::new(prepared.exec_path());
+    #[cfg(unix)]
+    let folder = ProvisionFolder::prepare(inactive_root)?;
+    #[cfg(unix)]
+    let (granted, base) = (folder.granted(), folder.root.as_path());
+    #[cfg(windows)]
+    let (granted, base) = (inactive_root, inactive_root);
+    let mut command = provision_command(&prepared, data_dir, granted)?;
     command
         .arg("provision")
         .arg("--base-path")
-        .arg(inactive_root)
+        .arg(base)
         .arg("--trusted-runtime-issuer")
         .arg(&issuer_hex)
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    prepared.attach_tokio(&mut command, false)?;
     let mut child = command
         .spawn()
         .map_err(|_| anyhow::anyhow!("verified custody provider binary is unavailable"))?;
@@ -1556,14 +1639,18 @@ async fn provision_custody_node_with_installed_provider(
     }
     let value: serde_json::Value = serde_json::from_slice(&stdout)
         .map_err(|_| anyhow::anyhow!("custody provider provisioning output is invalid"))?;
-    parse_and_verify_provisioning_output(&value, issuer).map_err(|error| match error {
-        ProvisioningOutputError::InvalidOutput => {
-            anyhow::anyhow!("custody provider provisioning output is invalid")
-        }
-        ProvisioningOutputError::InvalidReceipt => {
-            anyhow::anyhow!("custody provider provisioning receipt is invalid")
-        }
-    })
+    let keys =
+        parse_and_verify_provisioning_output(&value, issuer).map_err(|error| match error {
+            ProvisioningOutputError::InvalidOutput => {
+                anyhow::anyhow!("custody provider provisioning output is invalid")
+            }
+            ProvisioningOutputError::InvalidReceipt => {
+                anyhow::anyhow!("custody provider provisioning receipt is invalid")
+            }
+        })?;
+    #[cfg(unix)]
+    folder.finish(inactive_root)?;
+    Ok(keys)
 }
 
 async fn terminate_provision_child(child: &mut tokio::process::Child) {
@@ -1737,16 +1824,14 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    fn provisioned_template(
-        dir: &Path,
+    /// The three state files a provisioning run writes, and what it reports.
+    fn provisioned_state(
         issuer_hex: &str,
         seed: u8,
-    ) -> (PathBuf, serde_json::Value) {
+    ) -> ([(&'static str, String); 3], serde_json::Value) {
         use x_wing::kem::Decapsulator as _;
         use x_wing::KeyExport as _;
 
-        let template_root = dir.join(format!("template-{seed}"));
-        owner_only_dir(&template_root);
         let issuer = parse_runtime_issuer_hex(issuer_hex).unwrap();
         let node_signing_key = SigningKey::from_bytes(&[seed; 32]);
         let node_public_key =
@@ -1774,37 +1859,29 @@ pub(crate) mod tests {
                 "receipt": format!("0x{}", hex::encode(receipt)),
             }
         });
-        std::fs::write(
-            template_root.join("trusted-runtime-issuer"),
-            format!("0x{}\n", hex::encode(issuer.as_bytes())),
-        )
-        .unwrap();
-        std::fs::write(
-            template_root.join("node-signing-key"),
-            format!("0x{}\n", hex::encode(node_signing_key.to_bytes())),
-        )
-        .unwrap();
-        std::fs::write(
-            template_root.join("node-custody-secret"),
-            format!("0x{}\n", hex::encode(node_custody_secret)),
-        )
-        .unwrap();
-        owner_only_dir(&template_root.join("data"));
-        (template_root, output)
+        let files = [
+            ("trusted-runtime-issuer", hex::encode(issuer.as_bytes())),
+            ("node-signing-key", hex::encode(node_signing_key.to_bytes())),
+            ("node-custody-secret", hex::encode(node_custody_secret)),
+        ];
+        (files, output)
     }
 
     #[cfg(unix)]
     pub(crate) fn install_successful_provision_script(
-        dir: &Path,
         data_dir: &Path,
         issuer_hex: &str,
         seed: u8,
     ) -> serde_json::Value {
-        let (template_root, output) = provisioned_template(dir, issuer_hex, seed);
+        let (files, output) = provisioned_state(issuer_hex, seed);
         let output_json = serde_json::to_string(&output).unwrap();
+        // The script writes only the folder it is given, as the real program does.
+        let writes: String = files
+            .iter()
+            .map(|(name, hex)| format!("printf '0x%s\\n' '{hex}' > \"$3/{name}\"\n"))
+            .collect();
         let script = format!(
-            "#!/bin/sh\nset -eu\nif [ \"$#\" -ne 5 ] || [ \"$1\" != \"provision\" ] || [ \"$2\" != \"--base-path\" ] || [ \"$4\" != \"--trusted-runtime-issuer\" ] || [ \"$5\" != \"{issuer_hex}\" ]; then\n  exit 73\nfi\nmkdir -p \"$3\"\ncp -R '{template_root}/.' \"$3/\"\nchmod 700 \"$3\" \"$3/data\"\nchmod 600 \"$3/trusted-runtime-issuer\" \"$3/node-signing-key\" \"$3/node-custody-secret\"\nprintf '%s\\n' '{output_json}'\n",
-            template_root = template_root.display(),
+            "#!/bin/sh\nset -eu\nif [ \"$#\" -ne 5 ] || [ \"$1\" != \"provision\" ] || [ \"$2\" != \"--base-path\" ] || [ \"$4\" != \"--trusted-runtime-issuer\" ] || [ \"$5\" != \"{issuer_hex}\" ]; then\n  exit 73\nfi\numask 077\nfor folder in \"$3\" \"$3/data\"; do [ -d \"$folder\" ] || mkdir \"$folder\"; done\n{writes}printf '%s\\n' '{output_json}'\n",
         );
         install_verified_custody_provider(data_dir, script.as_bytes());
         output
@@ -1877,6 +1954,28 @@ pub(crate) mod tests {
         descriptor_path
     }
 
+    /// The shipped program, not a stand-in: its setup works when its box lets
+    /// it write only its own state folder.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_real_custody_program_provisions_inside_its_box() {
+        let binary = std::env::var_os("ELASTOS_TEST_CUSTODY_PROVIDER_BIN")
+            .expect("missing test binary env: ELASTOS_TEST_CUSTODY_PROVIDER_BIN");
+        let dir = safe_ancestor_tempdir();
+        let data_dir = dir.path().join("data");
+        owner_only_dir(&data_dir);
+        install_verified_custody_provider(&data_dir, &std::fs::read(binary).unwrap());
+        run_provision_custody_node_for_test(
+            data_dir.clone(),
+            dir.path().join("node.descriptor.json"),
+            test_runtime_issuer_hex(),
+        )
+        .await
+        .unwrap();
+        let state = data_dir.join("protected-content/custody-provider/inactive");
+        assert!(state.join("node-custody-secret").is_file());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn provision_custody_node_provisions_inactive_root_and_writes_descriptor() {
@@ -1885,12 +1984,8 @@ pub(crate) mod tests {
         let dir = safe_ancestor_tempdir();
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
-        let expected = install_successful_provision_script(
-            dir.path(),
-            &data_dir,
-            &test_runtime_issuer_hex(),
-            0x41,
-        );
+        let expected =
+            install_successful_provision_script(&data_dir, &test_runtime_issuer_hex(), 0x41);
         let descriptor_path = dir.path().join("node-a.descriptor.json");
         let out = run_provision_custody_node_for_test(
             data_dir.clone(),
@@ -1952,12 +2047,7 @@ pub(crate) mod tests {
         let data_dir = dir.path().join("data");
         std::fs::create_dir(&data_dir).unwrap();
         std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        install_successful_provision_script(
-            dir.path(),
-            &data_dir,
-            &test_runtime_issuer_hex(),
-            0x42,
-        );
+        install_successful_provision_script(&data_dir, &test_runtime_issuer_hex(), 0x42);
 
         run_provision_custody_node_for_test(
             data_dir.clone(),
@@ -1979,7 +2069,7 @@ pub(crate) mod tests {
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
         let issuer = test_runtime_issuer_hex();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x43);
+        install_successful_provision_script(&data_dir, &issuer, 0x43);
 
         let first_out = run_provision_custody_node_for_test(
             data_dir.clone(),
@@ -2011,7 +2101,7 @@ pub(crate) mod tests {
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
         let issuer = test_runtime_issuer_hex();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x44);
+        install_successful_provision_script(&data_dir, &issuer, 0x44);
         let peer_did = test_peer_did(7);
         let provision_route = |operator: &str, output: &str, transport_peer_did: Option<String>| {
             ProtectedContentConfigCommand::ProvisionCustodyNode {
@@ -2231,8 +2321,7 @@ pub(crate) mod tests {
             "custody provider provisioning output is invalid"
         );
 
-        let (_, mut wrong_receipt) =
-            provisioned_template(dir.path(), &test_runtime_issuer_hex(), 0x44);
+        let (_, mut wrong_receipt) = provisioned_state(&test_runtime_issuer_hex(), 0x44);
         wrong_receipt["data"]["receipt"] =
             serde_json::json!(format!("0x{}", hex::encode([0x66; 32])));
         let wrong_receipt_json = serde_json::to_string(&wrong_receipt).unwrap();
@@ -2260,7 +2349,7 @@ pub(crate) mod tests {
 
         install_verified_custody_provider(
             &data_dir,
-            b"#!/bin/sh\nawk 'BEGIN { printf \"{\\\"status\\\":\\\"ok\\\",\\\"data\\\":\\\"\"; for (i = 0; i < 9000; i++) printf \"a\"; printf \"\\\"}\" }'\n",
+            b"#!/bin/sh\nprintf '{\"status\":\"ok\",\"data\":\"'\ni=0\nwhile [ $i -lt 9000 ]; do printf a; i=$((i+1)); done\nprintf '\"}'\n",
         );
         let oversized_error = run_provision_custody_node_for_test(
             data_dir.clone(),
@@ -2274,7 +2363,10 @@ pub(crate) mod tests {
             "custody provider provisioning output is invalid"
         );
 
-        let pid_path = dir.path().join("timeout.pid");
+        // The run's own folder is gone after a refusal, so this note is kept
+        // in a scratch folder that the test script names.
+        let scratch = tempfile::tempdir().unwrap();
+        let pid_path = scratch.path().canonicalize().unwrap().join("timeout.pid");
         let timeout_script = format!(
             "#!/bin/sh\nprintf '%s' $$ > '{}'\nexec sleep 30\n",
             pid_path.display()

@@ -17,25 +17,32 @@ import {
   abortLiveChatStream,
   detachLiveChatStream,
   selectedLiveOffer,
+  keepingModel,
+  modelKeepWord,
+  modelUnknownWord,
+  KEEPING_MODEL_STATUS,
+  KEEP_FAILED_STATUS,
+  CHECKING_MODELS_STATUS,
+  MODELS_UNREAD_STATUS,
+  MODEL_NOT_READY_STATUS,
   liveDownloadingModel,
   unresolvedModelTurn,
 } from "./agent-live.js";
-import { stampMessageNode, contentHash, newTurnId, createTurnManifest, turnStorePut, turnStorePatch, turnStoreGet, TurnState, cheapTurnSnapshot, resolveReasoningPolicy } from "./agent-context.js";
-import { setAgentComposerProcessing } from "./agent-shelf.js?v=download-progress-20261112";
+import { stampMessageNode, contentHash, cutText, newTurnId, createTurnManifest, turnStorePut, turnStorePatch, turnStoreGet, TurnState, cheapTurnSnapshot, resolveReasoningPolicy } from "./agent-context.js";
+import { setAgentComposerProcessing, UNREADABLE_FILE } from "./agent-shelf.js?v=download-progress-20261112";
 import { renderHarnessPage } from "./agent-configure.js";
 import { postToHome, openInboxFromAgent, openModelsFromAgent } from "./harness-host.js";
 import {
   createProgressController,
+  isStep,
   snapshotProgress,
   ProgressPhase,
   progressGlyph,
   PROGRESS_REVEAL_DELAY_MS,
   MEANINGFUL_ANSWER_THRESHOLD,
+  THOUGHT_LABEL,
 } from "./agent-progress.js";
 import { createStreamQos } from "./agent-stream-qos.js";
-/* Vendored, self-hosted (no CDN — Principle: capsules are self-contained).
-   Static asset: stable URL, immutable, cached forever. */
-import { renderToString as renderMathToString } from "./vendor/katex/katex.mjs";
 
 /** @type {null | object} */
 let ctx = null;
@@ -216,33 +223,6 @@ const STREAM_TRACE_LIMIT = 48;
 /** One-shot markdown+KaTeX above this freezes Brave. Stream freeze slices stay ~800. */
 const RICH_MARKDOWN_MAX_CHARS = 8_000;
 const LONG_TASK_TRACE_LIMIT = 24;
-let streamGraphemeSegmenter = null;
-
-function streamGraphemeTrim(text, maxGraphemes) {
-  const source = String(text || "").trim();
-  if (!source) {
-    return "";
-  }
-  try {
-    streamGraphemeSegmenter ||= new Intl.Segmenter(undefined, {
-      granularity: "grapheme",
-    });
-    let out = "";
-    let n = 0;
-    for (const { segment } of streamGraphemeSegmenter.segment(source)) {
-      if (n >= maxGraphemes) {
-        return `${out.trim()}…`;
-      }
-      out += segment;
-      n += 1;
-    }
-    return out;
-  } catch {
-    return source.length > maxGraphemes
-      ? `${source.slice(0, maxGraphemes - 1).trim()}…`
-      : source;
-  }
-}
 
 function streamPrefersReducedMotion() {
   return window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
@@ -296,7 +276,7 @@ export function titleFromPrompt(prompt) {
   }
   const sentence = cleaned.split(/(?<=[.!?])\s+/)[0] || cleaned;
   cleaned = sentence.length > 8 && sentence.length <= 64 ? sentence : cleaned;
-  return cleaned.length > 42 ? `${cleaned.slice(0, 41)}…` : cleaned;
+  return cleaned.length > 42 ? `${cutText(cleaned, 41)}…` : cleaned;
 }
 
 export function escapeHtml(text) {
@@ -323,9 +303,38 @@ function unescapeForMath(tex) {
    unique formula is re-typeset every paint (the expensive part of the freeze). */
 const MATH_CACHE_LIMIT = 400;
 const mathCache = new Map();
+
+/* KaTeX is half of all bytes of this page, and most answers hold no formula, so
+   the first formula fetches it. A formula that waits for it shows its own text,
+   and is typeset in its place when KaTeX is there.
+   Vendored, self-hosted (no CDN — Principle: capsules are self-contained). */
+let renderMathToString = null;
+let mathOnItsWay = null;
+const waitingMath = new Map();
+export function fetchMath() {
+  mathOnItsWay ||= import("./vendor/katex/katex.mjs").then((math) => {
+    renderMathToString = math.renderToString;
+    for (const node of globalThis.document?.querySelectorAll("[data-math-waiting]") ?? []) {
+      const { tex, displayMode } = waitingMath.get(node.dataset.mathWaiting);
+      node.outerHTML = renderMath(tex, displayMode);
+    }
+    waitingMath.clear();
+  }).catch((error) => {
+    mathOnItsWay = null; // the next formula tries again
+    console.warn("agent-stream: formulas stay plain text", error);
+  });
+  return mathOnItsWay;
+}
+
 function renderMath(tex, displayMode, sourceKind) {
   if (sourceKind === "reasoning") {
     throw new Error("Reasoning entered KaTeX path");
+  }
+  if (!renderMathToString) {
+    const number = String(waitingMath.size);
+    waitingMath.set(number, { tex, displayMode });
+    void fetchMath();
+    return `<code class="agent-md-math-raw" data-math-waiting="${number}">${escapeHtml(unescapeForMath(tex))}</code>`;
   }
   const key = `${displayMode ? "D" : "I"}:${tex}`;
   const hit = mathCache.get(key);
@@ -419,65 +428,6 @@ function thinkingBodyRaw(body) {
   return String(body?.dataset?.mdSource || body?.textContent || "");
 }
 
-function syncThinkingHeader(details, { streaming = false, fromText = "" } = {}) {
-  if (!details) {
-    return;
-  }
-  const label = details.querySelector(".agent-thinking-label");
-  if (!streaming || !label || details.classList.contains("is-complete")) {
-    return;
-  }
-  /* Show latest activity as the header while streaming: prefer markdown headers
-     (##, ###), else bold lines (**Analyzing…**). Convert to verb form. */
-  const raw = String(
-    fromText ||
-      details.querySelector(".agent-thinking-body")?.dataset?.mdSource ||
-      "",
-  );
-  if (!raw) {
-    label.textContent = "Thinking";
-    return;
-  }
-  let activity = "";
-  const lines = raw.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i].trim();
-    const md = line.match(/^#{1,6}\s+(.+)$/);
-    if (md) {
-      activity = md[1];
-      break;
-    }
-    const bold = line.match(/^\*\*(.+?)\*\*/);
-    if (bold) {
-      activity = bold[1];
-      break;
-    }
-  }
-  if (!activity) {
-    activity = "Thinking";
-  }
-  /* Verbify: “Analyze” → “Analyzing”, “Draft” → “Drafting”, etc. */
-  activity = activity.replace(/^([A-Z][a-z]+)\s/, (m, verb) => {
-    const lower = verb.toLowerCase();
-    const map = {
-      analyze: "Analyzing", draft: "Drafting", translate: "Translating",
-      deconstruct: "Deconstructing", construct: "Constructing", build: "Building",
-      create: "Creating", generate: "Generating", write: "Writing",
-      structure: "Structuring", plan: "Planning", review: "Reviewing",
-      check: "Checking", verify: "Verifying", validate: "Validating",
-      process: "Processing", parse: "Parsing", read: "Reading",
-      think: "Thinking", consider: "Considering", evaluate: "Evaluating",
-      summarize: "Summarizing", outline: "Outlining", sketch: "Sketching",
-      design: "Designing", implement: "Implementing", fix: "Fixing",
-      debug: "Debugging", test: "Testing", refine: "Refining",
-      polish: "Polishing", finalize: "Finalizing", complete: "Completing",
-    };
-    return (map[lower] || verb + "ing") + " ";
-  });
-  /* Trim to ~48 graphemes so it stays one line (emoji/CJK ≠ 1 JS char). */
-  label.textContent = streamGraphemeTrim(activity, 48);
-}
-
 function paintTurnUsageMeta(row, turn) {
   if (!row || !turn) {
     return;
@@ -535,6 +485,11 @@ function startsMarkdownBlock(line) {
    nested list inside the current item. An ordered list says how many digits
    its widest number has, so its gutter fits "10." as well as "9.". Returns
    the html and the next line. */
+/* Marks, a quote's bar and columns stand on the side where the text begins. */
+function sideOf(text) {
+  return /^[^\p{L}]*[\p{sc=Hebrew}\p{sc=Arabic}\p{sc=Syriac}\p{sc=Thaana}\p{sc=Nko}]/u.test(text) ? ' dir="rtl"' : "";
+}
+
 function renderMarkdownList(lines, start) {
   const first = MD_LIST_ITEM.exec(lines[start]);
   const indent = first[1].length;
@@ -610,7 +565,7 @@ function renderMarkdownList(lines, start) {
     }
   }
   const digits = ordered ? Math.min(String(number + items - 1).length, 4) : 1;
-  const attrs = `${number !== 1 ? ` start="${number}"` : ""}${digits > 1 ? ` data-marker-digits="${digits}"` : ""}`;
+  const attrs = `${sideOf(first[3])}${number !== 1 ? ` start="${number}"` : ""}${digits > 1 ? ` data-marker-digits="${digits}"` : ""}`;
   return { html: `<${tag} class="agent-md-list"${attrs}>${html}</${tag}>`, next: j };
 }
 
@@ -656,7 +611,7 @@ function renderMarkdownBlocks(raw) {
             .split("|")
             .map((c) => formatInlineMarkdown(escapeHtml(c.trim())));
         const head = cells(rows[0]);
-        html += `<div class="agent-md-table-wrap"><table class="agent-md-table"><thead><tr>${head
+        html += `<div class="agent-md-table-wrap"><table class="agent-md-table"${sideOf(rows[0])}><thead><tr>${head
           .map((c) => `<th>${c}</th>`)
           .join("")}</tr></thead><tbody>`;
         for (const row of rows.slice(1)) {
@@ -729,7 +684,7 @@ function renderMarkdownBlocks(raw) {
         quote.push(lines[i].replace(/^\s*>\s?/, ""));
         i += 1;
       }
-      html += `<blockquote class="agent-md-quote">${formatInlineMarkdown(
+      html += `<blockquote class="agent-md-quote"${sideOf(quote.join("\n"))}>${formatInlineMarkdown(
         escapeHtml(quote.join("\n")),
       ).replaceAll("\n", "<br>")}</blockquote>`;
       continue;
@@ -762,6 +717,8 @@ export const CARRIER_WWW_UNAVAILABLE_MESSAGE =
 
 const HOME_LOCKED_STATUS = "This answer ended because Home was locked.";
 
+const WAITING_STATUS = "Another answer is running. Yours starts when it ends.";
+
 export function formatStreamError(err) {
   const code = err?.code || "";
   if (code === "home_locked") {
@@ -774,6 +731,12 @@ export function formatStreamError(err) {
   if (code === "approval_denied") {
     return "This hosted connection was denied in Inbox. Your prompt is saved here; choose another model to send it.";
   }
+  if (code === "hosted_run_admin_only") {
+    return "Hosted AI on this Home is for admins. Local models are still available.";
+  }
+  if (code === "message_too_long") {
+    return "This message is too long for this model. Shorten it, or choose another model.";
+  }
   if (code === "carrier_www_unavailable") {
     return CARRIER_WWW_UNAVAILABLE_MESSAGE;
   }
@@ -784,14 +747,14 @@ export function formatStreamError(err) {
     return "Run status unavailable.";
   }
   if (code === "run_not_found") {
-    return "Run record is unavailable. Start a new chat.";
+    return "Run record is unavailable. Home keeps an unread answer for one hour. Continue this chat or start a new chat.";
   }
   if (code === "run_acceptance_unknown") {
     return "Run acceptance is unknown. Start a new chat.";
   }
   if (["model_invocation_refused", "remote_model_invocation_refused"].includes(code)
       && err?.reason === "request_expired" && err?.preDispatchRefusal === true) {
-    return "This request is no longer valid. Check your device's clock, then try again.";
+    return "This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.";
   }
   if (["model_invocation_refused", "remote_model_invocation_refused"].includes(code)
       && err?.reason === "authority_timeout" && err?.preDispatchRefusal === true) {
@@ -801,17 +764,17 @@ export function formatStreamError(err) {
     return "Request refused. This attempt stopped before provider dispatch. Review service access before a new request.";
   }
   if (code === "missing-home-launch-token") {
-    return "Live unavailable — Home launch token missing (unlock Home and reopen Agent)";
+    return "Assistant is not connected to Home. Close Assistant and open it again.";
   }
   if (code === "upstream_http") {
     const status = err?.status ? ` (${err.status})` : "";
-    return `Live upstream error${status} — check the model offer backend, then retry`;
+    return `The model did not answer${status}. Try again, or choose another model.`;
   }
   if (code === "no_body") {
-    return "Live stream had no body — gateway or upstream misconfigured";
+    return "The model sent no answer. Try again, or choose another model.";
   }
   if (String(err?.name || "") === "TimeoutError" || /timeout/i.test(String(err?.message || ""))) {
-    return "Live timed out — retry, or check the offer backend";
+    return "The model took too long. Try again, or choose another model.";
   }
   if (code === "no_model_offers") {
     return NO_MODEL_OFFER_STATUS;
@@ -873,6 +836,22 @@ function showRunSettlement(turn, detail = turn?.error === "run_not_found"
     button.disabled = true;
     void startLiveTurnForPrompt("", { resumeTurn: turn });
   });
+  if (turn.error === "run_not_found") {
+    /* Only the person ends a turn whose answer Home no longer has. */
+    const go = document.createElement("button");
+    go.type = "button";
+    go.textContent = "Continue this chat";
+    go.addEventListener("click", () => {
+      if (generation !== ctx.streamGeneration || sessionId !== ctx.activeSessionId) return;
+      const session = ctx.sessions.find((item) => item.id === sessionId);
+      session.lastTurn = cheapTurnSnapshot({ ...turn, completedAt: Date.now() });
+      keepReplaced(session);
+      host.persistAgentWorkspaceSoon?.();
+      setStreamStatus("");
+      drainFollowUpQueue();
+    });
+    el.append(" ", go);
+  }
   el.append(" ", button);
 }
 
@@ -902,7 +881,7 @@ function showApprovalReview(turn) {
   resume.addEventListener("click", () => {
     if (sessionId !== ctx.activeSessionId || ctx.turnBusy) return;
     const session = ctx.sessions.find((item) => item.id === sessionId);
-    const lastUser = [...(session?.messages || [])].reverse().find((message) => message.role === "user");
+    const lastUser = askedMessage(session);
     if (!turn?.approvalOfferId || session?.lastTurn?.turnId !== turn.turnId
         || selectedLiveOffer()?.offerId !== turn.approvalOfferId
         || !lastUser || approvalPromptHash(lastUser) !== turn.approvalPromptHash) {
@@ -970,6 +949,7 @@ function commitAgentReply(session, answer, thinking = "", { partial = false, qui
   if (!text) {
     return;
   }
+  while (session.messages.at(-1)?.replaced) session.messages.pop();
   const last = session.messages[session.messages.length - 1];
   const payload = thinking
     ? { role: "agent", text, thinking, ...(partial ? { partial: true } : {}) }
@@ -1079,8 +1059,8 @@ export function renderFollowUpQueue() {
     row.dataset.queueId = item.id;
     const text = document.createElement("span");
     text.className = "agent-queue-item-text";
-    text.textContent = item.text;
-    text.title = item.text;
+    text.textContent = item.displayText || item.parts?.[0]?.name || item.text;
+    text.title = text.textContent;
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "agent-queue-item-remove";
@@ -1105,9 +1085,26 @@ export function enqueueFollowUp(text, opts = {}) {
   renderFollowUpQueue();
 }
 
+/** The draft with the waiting messages in front. Only this page sends what
+    waits, and only in the chat it shows. What is saved, and what a chat keeps
+    when the person leaves it, is a draft that the person sends. */
+export function draftWithWaiting(draft, waiting) {
+  if (!waiting.length) return draft;
+  const typed = waiting.map((item) => item.displayText || (item.parts?.length ? "" : item.text));
+  return {
+    ...draft,
+    text: [...typed, draft.text].filter((text) => String(text || "").trim()).join("\n\n"),
+    parts: [...waiting.flatMap((item) => item.parts || []).filter((part) => part.kind !== "text"), ...draft.parts],
+  };
+}
+
 export function drainFollowUpQueue() {
   const session = ctx.sessions.find((item) => item.id === ctx.activeSessionId);
   if (!ctx.followUpQueue.length || !ctx.active || session?.lastTurn?.error === "approval_required") {
+    return;
+  }
+  if (!modelReady()) {
+    host.waitingToDraft?.();
     return;
   }
   const next = ctx.followUpQueue.shift();
@@ -1140,7 +1137,7 @@ function messagesGoTo(offer) {
  * read, or a chosen model that is unavailable beside others, keeps the usual
  * hero and the model menu path. */
 function paintEmptyModelHint(empty) {
-  const noModel = getLiveInferenceState().endpointState === "no-model-offers" && !liveDownloadingModel();
+  const noModel = getLiveInferenceState().endpointState === "no-model-offers" && !liveDownloadingModel() && !modelUnknownWord();
   empty.querySelector(".agent-harness-empty-sub").textContent = noModel ? NO_MODEL_STATUS : messagesGoTo(selectedLiveOffer());
   let get = empty.querySelector("[data-agent-get-model]");
   if (noModel && !get) {
@@ -1156,8 +1153,11 @@ function paintEmptyModelHint(empty) {
   }
 }
 
-/** The harness calls this when the model list changes. */
+/** The harness calls this when the model list or the choice changes. A word
+    about the model follows it; with a model it goes, and what waited stands ready. */
 export function refreshEmptyModelHint() {
+  const word = document.querySelector("[data-agent-stream-status]")?.textContent;
+  if (MODEL_WORDS.includes(word) && !(word === KEEP_FAILED_STATUS && modelKeepWord() === word)) sayModelWord();
   const empty = document.querySelector(".agent-harness-empty");
   if (empty) paintEmptyModelHint(empty);
 }
@@ -1189,6 +1189,8 @@ export function showEmptyState() {
 }
 
 function clearVisibleTranscript() {
+  repliesToFormat?.disconnect();
+  repliesToFormat = null;
   streamFollowCleanup?.();
   transcriptFollow?.reset();
   host.clearEmptyState?.();
@@ -1209,7 +1211,92 @@ function clearVisibleTranscript() {
   }
 }
 
-export function renderActiveSession() {
+/* To know where the end is, the browser lays out all messages. While a saved
+   conversation is drawn, that is done once, after its last message. */
+let drawingConversation = false;
+
+function showEndOfTranscript() {
+  if (drawingConversation) return;
+  host.scrollStreamToEnd();
+  updateJumpToLatestVisibility();
+}
+
+/* In a long conversation the replies far above its end keep their plain text
+   until the reader comes near them. */
+const REPLIES_FORMATTED_AT_ONCE = 100;
+const NEAR_THE_READER = "1500px 0px";
+let repliesToFormat = null;
+
+function formatWhenNear(row) {
+  repliesToFormat ||= new IntersectionObserver((seen, observer) => {
+    for (const { isIntersecting, target } of seen) {
+      if (!isIntersecting) continue;
+      observer.unobserve(target);
+      const body = target.querySelector(".agent-msg-body");
+      paintAgentMessageBody(body, body.dataset.mdSource);
+    }
+  }, { root: host.streamScrollEl(), rootMargin: NEAR_THE_READER });
+  repliesToFormat.observe(row);
+}
+
+function drawMessage(msg, index, { newest = true, plain = false } = {}) {
+  if (msg.role === "grant") {
+    // Historical grant records are visible records, with authority retained
+    // by Runtime. Rendering them does not recreate an approval action.
+    appendMessage("grant", msg.text || JSON.stringify(msg, null, 2), {msgIndex: index});
+  } else {
+    const { progress = null, thinking = "" } = msg.role === "agent" ? msg : {};
+    const steps = (progress?.milestones || []).filter(isStep);
+    const stopped = progress?.phase === ProgressPhase.STOPPED;
+    if (steps.length || stopped || thinking) {
+      // The page hides this block while the person does not show reasoning.
+      paintProgressView(appendProgressBlock(), {
+        revealed: true,
+        secondary: true,
+        phase: "done",
+        currentText: ((steps.length || stopped) && progress.label) || THOUGHT_LABEL,
+        current: null,
+        milestones: steps,
+      }, { reasoning: thinking || "", reasoningVisible: true });
+    }
+    appendMessage(msg.role, msg.text || msg.modelText || "", {
+      msgIndex: index,
+      parts: msg.parts,
+      modelText: msg.modelText,
+      modelGot: msg.modelGot,
+      newest,
+      plain,
+    });
+  }
+}
+
+/* Regenerate marks what the new reply replaces (`replaced`) and keeps it until
+   that reply has text. The model never gets a marked message. */
+export function keepReplaced(session) {
+  for (const message of session?.messages || []) delete message.replaced;
+}
+
+/** The last message to answer. */
+function askedMessage(session) {
+  return (session?.messages || []).filter((message) => message.role === "user" && !message.replaced).at(-1);
+}
+
+/** Without a new text the old messages stand again. While a text can still
+    come, for an open run or an approval, they keep their mark. */
+function showReplacedAgain(session) {
+  const marked = (session?.messages || []).filter((message) => message.replaced);
+  if (!marked.length) return;
+  if (!unresolvedModelTurn(session.lastTurn) && session.lastTurn?.error !== "approval_required") {
+    keepReplaced(session);
+    host.persistAgentWorkspaceSoon?.();
+  }
+  for (const message of marked) {
+    const index = session.messages.indexOf(message);
+    if (!host.streamEl()?.querySelector(`.agent-msg[data-msg-index="${index}"]`)) drawMessage(message, index);
+  }
+}
+
+export function renderActiveSession({ hideReplaced = false } = {}) {
   const session = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
   const stream = host.streamEl();
   if (!stream) {
@@ -1228,43 +1315,25 @@ export function renderActiveSession() {
     return;
   }
   host.clearEmptyState();
-  session.messages.forEach((msg, index) => {
-    if (msg.role === "grant") {
-      // Historical grant records are visible records, with authority retained
-      // by Runtime. Rendering them does not recreate an approval action.
-      appendMessage("grant", msg.text || JSON.stringify(msg, null, 2), {msgIndex: index});
-    } else {
-      if (msg.role === "agent" && (msg.progress?.milestones?.length || msg.thinking)) {
-        if (msg.progress?.milestones?.length) {
-          const progressEl = appendProgressBlock();
-          paintProgressView(progressEl, {
-            revealed: true,
-            secondary: true,
-            phase: "done",
-            currentText: msg.progress.label || `✓ ${msg.progress.milestones.length} steps`,
-            current: null,
-            milestones: msg.progress.milestones,
-          }, { reasoning: msg.thinking, reasoningVisible: ctx.reasoningVisible });
-        } else {
-          const think = appendThinkingBlock(msg.thinking, {
-            streaming: false,
-            open: false,
-          });
-          if (think) {
-            finishThinkingBlock(think, Number(msg.updatedAt) || Date.now());
-          }
-        }
-      }
-      appendMessage(msg.role, msg.text || msg.modelText || "", {
-        msgIndex: index,
-        parts: msg.parts,
-        modelText: msg.modelText,
+  const { messages } = session;
+  const drawn = (msg) => !hideReplaced || !msg.replaced;
+  const newestReply = messages.findLastIndex((msg) => msg.role === "agent" && drawn(msg));
+  drawingConversation = true;
+  try {
+    messages.forEach((msg, index) => {
+      if (!drawn(msg)) return;
+      drawMessage(msg, index, {
+        newest: index === newestReply,
+        plain: index < messages.length - REPLIES_FORMATTED_AT_ONCE,
       });
-    }
-  });
+    });
+  } finally {
+    drawingConversation = false;
+  }
+  showEndOfTranscript();
+  if (!hideReplaced) showReplacedAgain(session);
   host.syncTruthStrip?.();
   setStreamStatus("");
-  updateJumpToLatestVisibility();
   if (!ctx.turnBusy && unresolvedModelTurn(session.lastTurn)) {
     void startLiveTurnForPrompt("", { resumeTurn: session.lastTurn });
   } else if (session.lastTurn?.state === TurnState.SETTLEMENT_UNKNOWN) {
@@ -1274,55 +1343,6 @@ export function renderActiveSession() {
   } else if (session.lastTurn?.outputRetained === false) {
     showOutputUnretained(session.lastTurn);
   }
-}
-
-export function appendThinkingBlock(text, { streaming = false, open = false } = {}) {
-  const stream = host.streamEl();
-  if (!stream) {
-    return null;
-  }
-  host.clearEmptyState();
-  const details = document.createElement("details");
-  details.className = `agent-thinking${streaming ? " is-streaming" : ""}`;
-  details.dataset.block = "thinking";
-  details.dataset.startedAt = String(Date.now());
-  /* Collapsed by default — shimmer header stays live; expand for full stream. */
-  if (open && ctx.reasoningVisible) {
-    details.open = true;
-  }
-  const summary = document.createElement("summary");
-  summary.className = "agent-thinking-summary";
-  summary.title = "Show full thinking";
-  summary.innerHTML =
-    `<span class="agent-thinking-chevron" aria-hidden="true"></span>` +
-    `<span class="agent-thinking-label">Thinking</span>`;
-  const bodyWrap = document.createElement("div");
-  bodyWrap.className = "agent-thinking-body-wrap";
-  const body = document.createElement("div");
-  body.className = "agent-thinking-body";
-  body.dataset.mdSource = String(text ?? "");
-  if (streaming) {
-    body.textContent = "";
-  }
-  bodyWrap.append(body);
-  details.append(summary, bodyWrap);
-  if (!streaming && text) {
-    details.addEventListener("toggle", () => {
-      if (!details.open || body.dataset.mdPainted === "1") {
-        return;
-      }
-      const raw = String(body.dataset.mdSource || "");
-      if (!raw) {
-        return;
-      }
-      body.textContent = raw;
-      delete body.dataset.mdPainted;
-    });
-  }
-  syncThinkingHeader(details, { streaming });
-  stream.append(details);
-  host.scrollStreamToEnd();
-  return details;
 }
 
 export function appendProgressBlock() {
@@ -1488,7 +1508,9 @@ function paintUserMessageBody(body, text, { parts = null, modelText = "" } = {})
             ? "Image"
             : part.uri
               ? "Desktop"
-              : "File";
+              : part.text || !part.size
+                ? "File"
+                : UNREADABLE_FILE;
       chip.append(name, meta);
       row.append(chip);
     }
@@ -1500,6 +1522,19 @@ function paintUserMessageBody(body, text, { parts = null, modelText = "" } = {})
     block.className = "agent-msg-user-text";
     block.textContent = prose;
     body.append(block);
+  }
+}
+
+/** Under a question with which the model got only a part of a long text: of an
+    earlier one, or of the one in this message. */
+function paintModelGot(row, got) {
+  row?.querySelectorAll(".agent-msg-got").forEach((note) => note.remove());
+  for (const [who, part] of [["From your earlier long texts, the model", got?.earlier], ["The model", got]]) {
+    if (!row || !part?.of) continue;
+    const note = document.createElement("div");
+    note.className = "agent-msg-stopped agent-msg-got";
+    note.textContent = `${who} got ${Number(part.sent).toLocaleString()} of ${Number(part.of).toLocaleString()} characters.`;
+    row.append(note);
   }
 }
 
@@ -1542,10 +1577,11 @@ function settleStreamedReply(row, session) {
   if (session?.messages?.[index]?.role !== "agent") {
     return;
   }
-  /* A resumed partial was drawn before this row; the message now holds this
-     row's text, so the stale row would answer to the same index. */
-  for (const stale of host.streamEl()?.querySelectorAll(`.agent-msg[data-msg-index="${index}"]`) || []) {
-    if (stale !== row) stale.remove();
+  /* A resumed partial, or what this reply replaces, was drawn before this row;
+     the message now holds this row's text, so a stale row would answer to an
+     index that is another message or none. */
+  for (const stale of host.streamEl()?.querySelectorAll(".agent-msg[data-msg-index]") || []) {
+    if (stale !== row && Number(stale.dataset.msgIndex) >= index) stale.remove();
   }
   row.dataset.msgIndex = String(index);
   const actions = row.querySelector(".agent-msg-actions");
@@ -1591,7 +1627,9 @@ function discardAgentRow(row) {
 export function appendMessage(
   role,
   text,
-  { streaming = false, msgIndex = null, parts = null, modelText = "" } = {},
+  {
+    streaming = false, msgIndex = null, parts = null, modelText = "", modelGot = null, newest = true, plain = false,
+  } = {},
 ) {
   const stream = host.streamEl();
   if (!stream) {
@@ -1602,7 +1640,7 @@ export function appendMessage(
   const row = document.createElement("div");
   row.className = `agent-msg agent-msg-${role}${streaming ? " is-streaming" : ""}`;
   row.dataset.role = role;
-  if (role === "agent") {
+  if (role === "agent" && newest) {
     for (const prior of stream.querySelectorAll(".agent-msg-agent.is-newest-reply")) {
       if (transcriptFollow?.atEnd) prior.classList.remove("is-newest-reply");
     }
@@ -1618,7 +1656,11 @@ export function appendMessage(
   }
   const body = document.createElement("div");
   body.className = "agent-msg-body";
-  if (role === "agent") {
+  if (role === "agent" && plain) {
+    body.dataset.mdSource = String(text ?? "");
+    body.textContent = body.dataset.mdSource;
+    formatWhenNear(row);
+  } else if (role === "agent") {
     paintAgentMessageBody(body, text, { streaming });
   } else {
     paintUserMessageBody(body, text, { parts, modelText });
@@ -1649,9 +1691,9 @@ export function appendMessage(
     row.classList.add("agent-msg-enter");
   }
   row.append(body, actions);
+  paintModelGot(row, modelGot);
   stream.append(row);
-  host.scrollStreamToEnd();
-  updateJumpToLatestVisibility();
+  showEndOfTranscript();
   return row;
 }
 
@@ -1695,9 +1737,13 @@ export function openCodeArtifact(code, lang = "") {
   });
 }
 
-/* Delete asks in the row: the Runtime serves app documents without
-   allow-modals, so window.confirm() is ignored and returns false. */
 export function beginDeleteMessage(msgIndex) {
+  return askInRow(msgIndex, "Delete this message?", "Delete", "deleteConfirm");
+}
+
+/* The row itself asks: the Runtime serves app documents without allow-modals,
+   so window.confirm() is ignored and returns false. */
+function askInRow(msgIndex, text, label, confirmKey) {
   const row = host.streamEl()?.querySelector(`.agent-msg[data-msg-index="${Number(msgIndex)}"]`);
   const actions = row?.querySelector(".agent-msg-actions");
   if (!row || !actions || ctx.turnBusy || row.querySelector("[data-delete-confirm-bar]")) {
@@ -1708,9 +1754,9 @@ export function beginDeleteMessage(msgIndex) {
   bar.className = "agent-msg-edit-bar agent-msg-delete-confirm";
   bar.dataset.deleteConfirmBar = "1";
   bar.setAttribute("role", "group");
-  bar.setAttribute("aria-label", "Delete this message?");
+  bar.setAttribute("aria-label", text);
   const question = document.createElement("span");
-  question.textContent = "Delete this message?";
+  question.textContent = text;
   const cancel = document.createElement("button");
   cancel.type = "button";
   cancel.className = "agent-msg-edit-cancel";
@@ -1719,15 +1765,15 @@ export function beginDeleteMessage(msgIndex) {
   const confirm = document.createElement("button");
   confirm.type = "button";
   confirm.className = "agent-msg-edit-send";
-  confirm.dataset.deleteConfirm = "1";
-  confirm.textContent = "Delete";
+  confirm.dataset[confirmKey] = "1";
+  confirm.textContent = label;
   bar.append(question, cancel, confirm);
   row.append(bar);
   cancel.focus({ preventScroll: true });
   return true;
 }
 
-/** Close any open Delete question; true when one was open. */
+/** Close any open question in a row; true when one was open. */
 export function cancelDeleteMessage() {
   const bars = host.streamEl()?.querySelectorAll("[data-delete-confirm-bar]") || [];
   for (const bar of bars) {
@@ -1798,7 +1844,9 @@ export function beginEditUserMessage(msgIndex) {
   const save = document.createElement("button");
   save.type = "submit";
   save.className = "agent-msg-edit-send";
-  save.textContent = "Save & submit";
+  /* The reply to this message is written anew; the messages after it go. */
+  const later = session.messages.length - index - 1 - (session.messages[index + 1]?.role === "agent" ? 1 : 0);
+  save.textContent = later ? `Save & submit (removes ${laterMessages(later)})` : "Save & submit";
   bar.append(cancel, save);
   form.append(ta, bar);
   body.replaceWith(form);
@@ -1806,6 +1854,8 @@ export function beginEditUserMessage(msgIndex) {
   ta.setSelectionRange(ta.value.length, ta.value.length);
   return true;
 }
+
+const laterMessages = (count) => `${count} later message${count === 1 ? "" : "s"}`;
 
 export function cancelEditUserMessage(msgIndex) {
   renderActiveSession();
@@ -1820,9 +1870,11 @@ export function submitEditUserMessage(msgIndex, nextText) {
   }
   const index = Number(msgIndex);
   const msg = session.messages[index];
-  if (!msg || msg.role !== "user") {
+  // Until this can be sent, the chat and the open editor stay as they are.
+  if (!msg || msg.role !== "user" || !canSubmitNewTurn() || !modelReady()) {
     return false;
   }
+  keepReplaced(session);
   session.messages = session.messages.slice(0, index);
   session.messages.push(
     stampMessageNode({ role: "user", text, modelText: text }, { session }),
@@ -1842,33 +1894,36 @@ export function submitEditUserMessage(msgIndex, nextText) {
   return true;
 }
 
-/** Drop trailing agent turns after the last user message, then restream. */
-export function regenerateLastAgentTurn() {
+/** Write the reply at this index anew. The messages after it go as well, which
+    the row says first. A row without an index is the last one. */
+export function regenerateAgentTurn(msgIndex, { confirmed = false } = {}) {
   const session = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
   if (!session || ctx.turnBusy) {
     return false;
   }
-  let lastUser = -1;
-  for (let i = session.messages.length - 1; i >= 0; i -= 1) {
-    if (session.messages[i].role === "user") {
-      lastUser = i;
-      break;
-    }
-  }
-  if (lastUser < 0) {
+  const reply = msgIndex === undefined ? session.messages.length : Number(msgIndex);
+  const asked = session.messages.findLastIndex((message, index) => index < reply && message.role === "user");
+  if (asked < 0 || !canSubmitNewTurn() || !modelReady()) {
     return false;
   }
-  const prompt = session.messages[lastUser].modelText || session.messages[lastUser].text;
-  session.messages = session.messages.slice(0, lastUser + 1);
+  const later = session.messages.length - reply - 1;
+  if (later > 0 && !confirmed) {
+    askInRow(reply, `Regenerate this reply? This removes ${laterMessages(later)}.`, "Regenerate", "regenerateConfirm");
+    return false;
+  }
+  const prompt = session.messages[asked].modelText || session.messages[asked].text;
+  keepReplaced(session);
+  for (const message of session.messages.slice(asked + 1)) message.replaced = true;
   session.updatedAt = Date.now();
   host.renderSessions?.();
-  renderActiveSession();
+  renderActiveSession({ hideReplaced: true });
   try {
     host.persistAgentWorkspaceSoon?.();
   } catch {
     /* optional */
   }
   startTurnForPrompt(prompt);
+  if (!ctx.turnBusy) showReplacedAgain(session);
   return true;
 }
 
@@ -1966,12 +2021,38 @@ export function stopAgentStream({ keepPartial = true, drainQueue = false, cancel
 export const NO_MODEL_STATUS = "Get a model to start. Models run on this Home.";
 export const NO_MODEL_OFFER_STATUS =
   "No model on this Home yet. Open Marketplace → Models to get one.";
+export const CHOOSE_MODEL_STATUS = "Choose a model to send this.";
 export const STOPPED_STATUS = "Stopped.";
 
 export function canSubmitNewTurn() {
   const turn = ctx.sessions.find((s) => s.id === ctx.activeSessionId)?.lastTurn;
   if (!unresolvedModelTurn(turn)) return true;
   showRunSettlement(turn);
+  return false;
+}
+
+const MODEL_WORDS = [NO_MODEL_OFFER_STATUS, CHOOSE_MODEL_STATUS, KEEPING_MODEL_STATUS, KEEP_FAILED_STATUS,
+  CHECKING_MODELS_STATUS, MODELS_UNREAD_STATUS, MODEL_NOT_READY_STATUS];
+
+/** Says above the field why no message can go now, or takes such a word away. */
+function sayModelWord() {
+  const { live, endpointState } = getLiveInferenceState();
+  const word = live ? "" : modelUnknownWord() || (endpointState === "no-model-offers" ? NO_MODEL_OFFER_STATUS : CHOOSE_MODEL_STATUS);
+  setStreamStatus(word, { tone: ["", KEEPING_MODEL_STATUS, CHECKING_MODELS_STATUS].includes(word) ? "idle" : "error" });
+}
+
+/** Whoever closed the menu before Home answered reads it above the field,
+    unless a word about something else stands there. */
+export function sayKeepFailed() {
+  const word = document.querySelector("[data-agent-stream-status]")?.textContent;
+  if (!word || MODEL_WORDS.includes(word)) setStreamStatus(KEEP_FAILED_STATUS, { tone: "error" });
+}
+
+/** Asked before anything is taken from the person. */
+function modelReady() {
+  if (getLiveInferenceState().live) return true;
+  sayModelWord();
+  if (!keepingModel()) void probeLiveInference({ force: true });
   return false;
 }
 
@@ -1983,16 +2064,7 @@ export function startTurnForPrompt(userText) {
     if (!ctx.turnBusy) void startLiveTurnForPrompt("", { resumeTurn: session.lastTurn });
     return;
   }
-  if (getLiveInferenceState().live) {
-    void startLiveTurnForPrompt(userText);
-    return;
-  }
-  setStreamStatus(NO_MODEL_OFFER_STATUS, { tone: "error" });
-  void probeLiveInference({ force: true }).then(() => {
-    if (getLiveInferenceState().live) {
-      setStreamStatus("");
-    }
-  });
+  if (modelReady()) void startLiveTurnForPrompt(userText);
 }
 
 /** Live-turn renderer: tokens buffer independently of DOM.
@@ -2659,7 +2731,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
   };
 
   try {
-    const lastUser = [...(session?.messages || [])].reverse().find((m) => m.role === "user");
+    const lastUser = askedMessage(session);
     const turnId = resumeTurn?.turnId || newTurnId();
     const reasoning = resolveReasoningPolicy(ctx.reasoningEffort || "medium");
     let turn = turnStorePut(
@@ -2699,6 +2771,11 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
           maxTokens: ctx.maxTokens,
           debug: host.debug === true,
         });
+        if (lastUser) {
+          lastUser.modelGot = compiled.manifest.modelGot;
+          paintModelGot(host.streamEl()?.querySelector(
+            `.agent-msg-user[data-msg-index="${session.messages.indexOf(lastUser)}"]`), lastUser.modelGot);
+        }
         persistTurn(
           turnStorePatch(turnId, {
             state: TurnState.READY,
@@ -2720,6 +2797,12 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
       );
       throw err;
     }
+    let waitingShown = false;
+    const showWaiting = (waiting) => {
+      if (generation !== ctx.streamGeneration || (!waiting && !waitingShown)) return;
+      waitingShown = waiting;
+      setStreamStatus(waiting ? WAITING_STATUS : "");
+    };
     const result = await streamChatViaContract(compiled.messages, {
       maxTokens: ctx.maxTokens,
       requestedEffort: ctx.reasoningEffort || "medium",
@@ -2729,11 +2812,16 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
       onState: (next) => {
         persistTurn(next);
         if (generation !== ctx.streamGeneration) return;
-        if (next.state === TurnState.CANCEL_PENDING) setStreamStatus("Cancel requested. Waiting for Runtime.");
+        if (next.state === TurnState.CANCEL_PENDING) {
+          waitingShown = false;
+          setStreamStatus("Cancel requested. Waiting for Runtime.");
+        }
         if (next.state === TurnState.SETTLEMENT_UNKNOWN) showRunSettlement(next);
         if (next.state === TurnState.FAILED) showRunFailure(next);
       },
+      onWaiting: showWaiting,
       onAccepted: ({ run_id } = {}) => {
+          showWaiting(false);
           persistTurn(turnStoreGet(turnId));
           if (!timings.t1) {
             timings.t1 = Date.now();
@@ -2941,7 +3029,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
       reasoningVisible: ctx.reasoningVisible,
     });
     const progressSnap = snapshotProgress(progress.getState());
-    if (progressEl && !progressSnap?.milestones?.length && !thinking) {
+    if (progressEl && !stoppedEarly && !progressSnap?.milestones?.length && !thinking) {
       progressEl.remove();
       progressEl = null;
     }
@@ -3115,7 +3203,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
     }
     progress.dispatch({ type: "GENERATION_ERROR", text: honest });
     if (err?.code === "approval_required") {
-      const lastUser = [...(session?.messages || [])].reverse().find((message) => message.role === "user");
+      const lastUser = askedMessage(session);
       if (liveTurn?.turnId && lastUser) {
         const pending = turnStorePatch(liveTurn.turnId, {
           approvalPromptHash: approvalPromptHash(lastUser),
@@ -3193,6 +3281,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
     if (generation === ctx.streamGeneration) {
       ctx.turnBusy = false;
       setAgentComposerProcessing(false);
+      showReplacedAgain(session);
       const status = document.querySelector("[data-agent-stream-status]")?.textContent || "";
       if (status === "Generating…" || status === "Thinking…" || status === "Connecting…") {
         setStreamStatus("");

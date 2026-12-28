@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import test from "node:test";
+import { runtimePageOwner, sameRuntimePageOwner } from "../capsules/browser/browser/browser-page-cleanup.js";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const browser = read("capsules/browser/browser/browser.js");
@@ -70,23 +71,33 @@ test("a reused chooser serial on a new page opens a distinct request", () => {
   assert.equal(f.context.libraryPickerRequest.pageId, "page-2");
 });
 
-test("late upload response does not update a replacement page", async () => {
-  const f = client();
-  let respond;
-  let projections = 0;
-  Object.assign(f.context, {
-    currentDisplayMode: "fixture", fetchJson: async () => new Promise((resolve) => { respond = resolve; }),
-    recoverMissingRuntimePage: () => false,
-    handleFileChooserFromStatus: () => { projections += 1; }, syncViewFromResponse: () => { projections += 1; },
+const runtimePage = (id) => ({ page_id: id, runtime_cleanup: { schema: "elastos.browser.cleanup-handle/v1", id: `cleanup-${id}` } });
+for (const replaced of ["page", "chooser"]) {
+  test(`late upload response does not update a replacement ${replaced}`, async () => {
+    const f = client();
+    let respond;
+    let projections = 0;
+    Object.assign(f.context, {
+      currentPage: runtimePage("page-1"), currentPageGeneration: 1, runtimePageOwner, sameRuntimePageOwner,
+      browserInputQueue: null, MAX_PENDING_BROWSER_INPUTS: 128, awaitDatachannelInputSettled: async () => {},
+      currentDisplayMode: "fixture", fetchJson: async () => new Promise((resolve) => { respond = resolve; }),
+      recoverMissingRuntimePage: () => false,
+      handleFileChooserFromStatus: () => { projections += 1; }, syncViewFromResponse: () => { projections += 1; },
+    });
+    for (const name of ["currentRuntimePageOwner", "dispatchBrowserInput", "sendBrowserInput"]) vm.runInContext(fn(browser, name), f.context);
+    const pending = f.context.sendBrowserInput({ type: "file_upload", request_id: "file-chooser:1" });
+    await new Promise(setImmediate);
+    if (replaced === "page") f.context.currentPage = runtimePage("page-2");
+    else f.context.libraryPickerRequest = { requestId: "file-chooser:2", pageId: "page-1" };
+    const { currentPage } = f.context;
+    respond({ accepted: true, actual_url: "https://old.example/", file_upload: { request_id: "file-chooser:1" } });
+    // A new page hears nothing of the old one, so the picker is not told "accepted".
+    if (replaced === "page") assert.equal(await pending, undefined);
+    else await assert.rejects(pending, /file request changed/);
+    assert.equal(projections, 0);
+    assert.equal(f.context.currentPage, currentPage);
   });
-  vm.runInContext(fn(browser, "sendBrowserInput"), f.context);
-  const pending = f.context.sendBrowserInput({ type: "file_upload", request_id: "file-chooser:1" });
-  f.context.currentPage = { page_id: "page-2" };
-  respond({ accepted: true, actual_url: "https://old.example/", file_upload: { request_id: "file-chooser:1" } });
-  await assert.rejects(pending, /file request changed/);
-  assert.equal(projections, 0);
-  assert.deepEqual(f.context.currentPage, { page_id: "page-2" });
-});
+}
 
 function backend(onCommand = () => {}) {
   const calls = [];
@@ -150,4 +161,6 @@ test("an uncertain failed upload cannot replay an effect on the same chooser", a
   assert.equal(f.calls.filter((call) => call.method === "DOM.setFileInputFiles").length, 1);
 });
 
-assert(read("elastos/crates/elastos-server/src/api/gateway_browser.rs").includes("pub(super) event: serde_json::Value"), "existing Runtime event forwarding retains the chooser field");
+const forwards = "existing Runtime event forwarding retains the chooser field";
+assert.match(read("elastos/crates/elastos-common/src/browser_protocol.rs"), /pub struct BrowserInputRequest \{[^}]*pub event: Value,\n\}/, forwards);
+assert(read("elastos/crates/elastos-server/src/api/gateway_browser.rs").includes("Json(input): Json<BrowserInputRequest>"), forwards);

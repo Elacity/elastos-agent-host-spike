@@ -19,7 +19,7 @@ async function windowFor(credentials,label){
  page.on('response',r=>{const u=new URL(r.url());if(u.origin===origin&&/auth|system\/summary/.test(u.pathname))traffic.push({label,path:u.pathname,status:r.status(),frame:r.frame().url().split('?')[0]});});
  await page.goto(origin+'/home/');await page.locator('#home-unlock-person').click();await page.waitForFunction(()=>document.body.dataset.homeAuthority==='signed'&&document.body.dataset.homeStatus==='ready');
  const frame=async target=>{for(let n=0;n<150;n++){for(const f of page.frames().filter(f=>f.url().includes('/apps/'+target+'/')).reverse())if(await(await f.frameElement()).isVisible())return f;await page.waitForTimeout(100);}throw Error('Missing '+target);};
- const system=async()=>{const gui=await frame('home-gui');if(await gui.locator('#setup-sheet').isVisible())await gui.locator('#setup-sheet-close').click();await gui.locator('#toolbar-home').click();await gui.locator('#identity-menu-system').click();const sys=await frame('system');await sys.getByRole('button',{name:'Accounts',exact:true}).click();return sys;};
+ const system=async()=>{const gui=await frame('home-gui');await gui.locator('body[data-home-status="ready"]').waitFor();if(await gui.locator('#setup-sheet').isVisible())await gui.locator('#setup-sheet-close').click();await gui.locator('#toolbar-home').click();await gui.locator('#identity-menu-system').click();const sys=await frame('system');await sys.getByRole('button',{name:'Accounts',exact:true}).click();return sys;};
  return {page,context,cdp,authenticatorId,system,frame};
 }
 try{

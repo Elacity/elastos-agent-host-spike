@@ -34,6 +34,8 @@ export function createLibraryDialog({
   let pendingDialogResolve = null;
   // Item URIs a decision dialog acts on; it never confirms once any is hidden (#441).
   let decisionTargetUris = [];
+  // Where the keyboard was when a question opened.
+  let askedFrom = null;
   const propertyCopyResetTimers = new WeakMap();
 
   // General shows what a person can read or act on, omitting a row rather
@@ -57,6 +59,9 @@ export function createLibraryDialog({
     if (object.created_at) generalRows.push(["Created", formatTime(object.created_at)]);
     if (file && !trashed && !blocked && !isWebSpaceUri(object.uri)) {
       generalRows.push(["Sharing", sharingValue(object)]);
+    }
+    if (isWebSpaceUri(object.uri)) {
+      generalRows.push(["Seen by", "Everybody on this Home. What is in a Space is not encrypted."]);
     }
     if (object.metadata?.readonly === true || object.metadata?.access_policy === "read-only") {
       generalRows.push(["Access", badgeValue("Read-only", "readonly")]);
@@ -114,6 +119,9 @@ export function createLibraryDialog({
     }
     if (object.published) {
       return badgeValue("Shared with your contacts", "public");
+    }
+    if (object.published_document) {
+      return badgeValue("Published", "public", "Unpublish from the item menu");
     }
     return badgeValue(
       "Private",
@@ -419,7 +427,7 @@ export function createLibraryDialog({
           <p class="subtitle">Availability and sharing</p>
         </div>
         <div class="details">
-          <div><strong>Stored</strong><br>${object.published ? "Published" : "On this device"}</div>
+          <div><strong>Stored</strong><br>${object.published ? "Published" : "On this Home"}</div>
           <div><strong>Shared</strong><br>${object.shared ? "Yes" : "No"}</div>
         </div>
         <details class="details-json">
@@ -696,11 +704,11 @@ export function createLibraryDialog({
     return new Promise((resolve) => {
       pendingDialogResolve = resolve;
       dialog.innerHTML = `
-        <div class="dialog-card">
+        <div class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="library-question" aria-describedby="library-question-text">
           <div>
             ${eyebrow ? `<p class="eyebrow">${escapeHtml(eyebrow)}</p>` : ""}
-            <h2>${titleHtml || escapeHtml(elastosSheet.clean(title))}</h2>
-            <p class="subtitle">${messageHtml ?? escapeHtml(elastosSheet.clean(message))}</p>
+            <h2 id="library-question">${titleHtml || escapeHtml(elastosSheet.clean(title))}</h2>
+            <p class="subtitle" id="library-question-text">${messageHtml ?? escapeHtml(elastosSheet.clean(message))}</p>
             ${lines.map(({ text, html, attribute }) => `<p class="subtitle" ${attribute}>${html ?? escapeHtml(elastosSheet.clean(text))}</p>`).join("")}
           </div>
           <div class="button-row">
@@ -711,6 +719,9 @@ export function createLibraryDialog({
         </div>
       `;
       dialog.classList.remove("hidden");
+      // The keyboard starts on Cancel and goes back to the list with the answer.
+      askedFrom = dialog.ownerDocument.activeElement;
+      dialog.querySelector("[data-dialog-close]").focus();
     });
   }
 
@@ -725,9 +736,12 @@ export function createLibraryDialog({
 
   function hideDialog() {
     onBeforeClose();
+    const back = askedFrom && dialog.contains(dialog.ownerDocument.activeElement) ? askedFrom : null;
+    askedFrom = null;
     delete dialog.dataset.previewUri;
     dialog.classList.add("hidden");
     dialog.innerHTML = "";
+    if (back?.isConnected) back.focus({ preventScroll: true });
     resolveDialogDecision(false);
   }
 

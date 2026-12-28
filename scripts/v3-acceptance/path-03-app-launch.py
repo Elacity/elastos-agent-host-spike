@@ -19,7 +19,7 @@ import urllib.parse
 import v3home
 from app_interfaces import whole_interface
 from app_workers import WORKER, Watch, apps, workers
-from v3home import ROOT, Case, NoResult, NotConnected, confined
+from v3home import ROOT, Case, NoResult, NotConnected, Outside, confined, no_root
 
 facts = runpy.run_path(str(Path(__file__).resolve().parents[1] / "app_worker_facts.py"))
 
@@ -61,6 +61,16 @@ def one_new(home, known):
     fresh = set(workers(home)) - set(known)
     assert len(fresh) == 1, f"one more app has {len(fresh)} more worker processes"
     return fresh.pop()
+
+
+def look(what, *asked):
+    """What app_worker_facts.py finds out about the live workers. What it could not see is no result."""
+    if no_root():
+        raise Outside("tool", "only root may look into an app's worker, and this user is not root without a password")
+    try:
+        return facts[what](*asked)
+    except facts["NotSeen"] as unseen:
+        raise NoResult(f"not seen: {unseen}") from unseen
 
 
 def pinned_app(home, name):
@@ -178,7 +188,8 @@ with Case("CORE-3") as case:
             return later
 
         # Nobody prepared this app. One worker compiles it and ends, and another runs it.
-        with Watch(home) as early:
+        starts = facts["Starts"](home.process.pid)  # sees the rules of each worker's box, which only its start shows
+        with starts, Watch(home) as early:
             first, last_screen = start(cid)
         compiler, running = early.split()
         if not workers(home):
@@ -198,7 +209,8 @@ with Case("CORE-3") as case:
         stop, = running
         os.kill(stop, signal.SIGKILL)
         assert home.until(lambda: stop not in dict(home.children()), 60), "the third app's worker is still there"
-        second, screen = start(pinned)
+        with starts:
+            second, screen = start(pinned)
         kept = one_new(home, (lost,))
         assert first != second, "the second launch gave the first app again"
         titles = [[title for title in (WHOLE_TITLE, PINNED_TITLE) if title in json.dumps(shown["nodes"])]
@@ -208,18 +220,13 @@ with Case("CORE-3") as case:
         digest = hashlib.sha256((home.data / "bin" / WORKER).read_bytes()).hexdigest()
         for pid in (lost, kept):
             assert confined(pid) is True, "an app's worker process is not confined by the operating system"
-        try:
-            seen = facts["look"]({"the first app": lost, "the second app": kept}, home.data, digest)
-        except facts["NotSeen"] as unseen:
-            raise NoResult(f"not seen: {unseen}") from unseen
+        seen = look("look", {"the first app": lost, "the second app": kept}, home.data, digest)
         # A box by name is not enough: what each worker must not do is tried, or asked of the system, one by one.
         home.ok("/api/apps/home/state", {"layout": {"note": "the owner's own"}})
         kept_note = next((home.data / "Users").rglob("browser-state.json"))
         other_program = home.data / "capsules/documents/documents.component.wasm"
-        try:
-            denied = facts["refusals"]({"the first app": lost, "the second app": kept}, home.data, kept_note, other_program)
-        except facts["NotSeen"] as unseen:
-            raise NoResult(f"not seen: {unseen}") from unseen
+        denied = look("refusals", {"the first app": lost, "the second app": kept}, home.data, kept_note, other_program,
+                      starts)
         assert set(workers(home)) == {lost, kept}, "a worker ended or came while it was asked what it may do"
         screen = press(second, screen, "Presses: 2")
 

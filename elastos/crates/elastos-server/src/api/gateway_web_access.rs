@@ -59,7 +59,7 @@ async fn needs(state: &GatewayState, app: &str) -> Vec<Need> {
                 add(Some(host), "balances", Some(network));
             }
         }
-        if validate_wallet_price_source(home).is_ok() {
+        if validate_wallet_price_source().is_ok() {
             add(host(WALLET_PRICE_API_URL), "prices", None);
         }
     } else {
@@ -192,6 +192,12 @@ pub(super) fn prepare(home: &FsPath) {
     // An older version saved the owner's list without the signed gateways.
     if let Err(error) = crate::carrier_www::sign_allowed_gateways(home) {
         tracing::warn!(%error, "the web gateway list was not updated");
+    }
+    // An older version asked for prices in Inbox. Wallet asks for them itself.
+    if let Err(error) =
+        crate::notifications::dismiss_external_http_request(home, WALLET_PRICE_HTTP_REQUEST_ID)
+    {
+        tracing::warn!(%error, "the older price question was not put away");
     }
 }
 

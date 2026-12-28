@@ -145,11 +145,18 @@ const DEFAULT_PROFILE_DISK_MIB: u64 = 2048;
 const UNIX_SOCKET_PATH_BUDGET: usize = 100;
 const EGRESS_COPY_BUFFER_BYTES: usize = 256 * 1024;
 const MAX_CONTROL_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_CONTROL_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// A file for a website is 16 MiB at most. It travels as base64 inside JSON, so
+/// this is what the gateway takes from Browser (`BROWSER_INPUT_BODY_MAX_BYTES`).
+const MAX_CONTROL_HTTP_BODY_BYTES: usize = (16 * 1024 * 1024_usize).div_ceil(3) * 4 + 64 * 1024;
 const MAX_CONTROL_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GUEST_CONTROL_ERROR_CHARS: usize = 512;
 const MAX_SETTLEMENT_MESSAGE_CHARS: usize = 2 * 1024;
 const DEFAULT_CONTROL_PROXY_REQUEST_TIMEOUT_MS: u32 = 120_000;
+/// How long a side that takes nothing may keep a bridge session once the other side
+/// has ended: as long as Browser's machine may be silent during one request.
+/// A reader that only pauses still gets the last bytes.
+const BRIDGE_LAST_BYTES_LIMIT: Duration =
+    Duration::from_millis(DEFAULT_CONTROL_PROXY_REQUEST_TIMEOUT_MS as u64);
 const DEFAULT_PROFILE_FLUSH_TIMEOUT_MS: u32 = 30_000;
 const DISPLAY_MODE_BOOT_ARG: &str = "elastos.browser_display_mode";
 const DISPLAY_WIDTH_BOOT_ARG: &str = "elastos.browser_width";
@@ -2608,13 +2615,33 @@ struct LaunchRoots {
 
 impl LaunchRoots {
     fn from_env() -> Self {
-        let path = |key, default: &str| env_path(key).unwrap_or_else(|| PathBuf::from(default));
+        // A Home's saved settings can name the common folder too.
+        let path = |key, common: &str| match env_path(key) {
+            Some(chosen) if chosen != Path::new(common) => chosen,
+            _ => launch_root_of_user(Path::new(common), unsafe { libc::geteuid() }),
+        };
         Self {
             state: env_path("ELASTOS_BROWSER_VM_STATE_DIR")
                 .unwrap_or_else(|| browser_data_dir().join("vz-browser")),
             session: path("ELASTOS_BROWSER_VM_ROOT", "/tmp/evzs"),
             socket: path("ELASTOS_BROWSER_VM_SOCKET_ROOT", "/tmp/evzrc"),
         }
+    }
+}
+
+/// A launch folder below the computer's temporary folder is private to one
+/// account and stays there. When the common name belongs to another account,
+/// this one has a folder with its user number, as the stream folders have.
+fn launch_root_of_user(common: &Path, uid: u32) -> PathBuf {
+    let owner = |folder: &Path| fs::symlink_metadata(folder).map(|found| found.uid()).ok();
+    let mut numbered = common.as_os_str().to_owned();
+    numbered.push(format!("-{uid}"));
+    let numbered = PathBuf::from(numbered);
+    let taken = owner(common).is_some_and(|owner| owner != uid);
+    if taken || owner(&numbered) == Some(uid) {
+        numbered
+    } else {
+        common.to_owned()
     }
 }
 
@@ -2721,35 +2748,18 @@ async fn settle_ended_launch(
 /// Ends the TURN process that was started with exactly this launch's
 /// configuration file. True only when the process list shows none.
 async fn end_left_turn(config: &Path, deadline: Instant) -> bool {
-    let argument = format!(" -c {}", config.display());
     loop {
-        let mut list = process::Command::new("/bin/ps");
-        list.args(["-axww", "-o", "pid=,pgid=,command="]);
-        let Ok(output) = system_tool_answer(&mut list, deadline) else {
+        let Some(left) = processes_with_config(config, deadline) else {
             return false;
         };
-        if !output.status.success() {
-            return false;
-        }
-        let mut found = false;
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let mut fields = line.split_whitespace();
-            let pid = fields.next().and_then(|value| value.parse::<i32>().ok());
-            let group = fields.next().and_then(|value| value.parse::<i32>().ok());
-            let (Some(pid), Some(group)) = (pid, group) else {
-                continue;
-            };
-            if !line.trim_end().ends_with(&argument) || pid <= 1 {
-                continue;
-            }
-            found = true;
-            if group == pid {
-                signal_owned_turn_process_group(pid, libc::SIGKILL);
+        for pid in &left {
+            if unsafe { libc::getpgid(*pid) } == *pid {
+                signal_owned_turn_process_group(*pid, libc::SIGKILL);
             } else {
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+                unsafe { libc::kill(*pid, libc::SIGKILL) };
             }
         }
-        if !found {
+        if left.is_empty() {
             return true;
         }
         if Instant::now() >= deadline {
@@ -2757,6 +2767,101 @@ async fn end_left_turn(config: &Path, deadline: Instant) -> bool {
         }
         tokio::time::sleep(TURN_PORT_ABSENCE_POLL).await;
     }
+}
+
+/// The processes whose command ends with `-c` and this file. `None` when that
+/// cannot be told.
+#[cfg(not(target_os = "macos"))]
+fn processes_with_config(config: &Path, deadline: Instant) -> Option<Vec<i32>> {
+    let argument = format!(" -c {}", config.display());
+    let mut list = process::Command::new("/bin/ps");
+    list.args(["-axww", "-o", "pid=,command="]);
+    let output = system_tool_answer(&mut list, deadline).ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let pid = |line: &str| line.split_whitespace().next()?.parse::<i32>().ok();
+    let ours = |line: &&str| line.trim_end().ends_with(&argument);
+    let found = text.lines().filter(ours).filter_map(pid);
+    output
+        .status
+        .success()
+        .then(|| found.filter(|pid| *pid > 1).collect())
+}
+
+/// This program runs in a box, and in a box macOS starts no `ps`, so the system
+/// is asked itself, about the processes of this user.
+#[cfg(target_os = "macos")]
+fn processes_with_config(config: &Path, _deadline: Instant) -> Option<Vec<i32>> {
+    use std::os::unix::ffi::OsStrExt;
+    // PROC_UID_ONLY from the SDK's sys/proc_info.h; libc exports the API.
+    const PROC_UID_ONLY: u32 = 4;
+    let last: [&[u8]; 2] = [b"-c", config.as_os_str().as_bytes()];
+    // SAFETY: a buffer of `size` bytes, or none when only the size is asked for.
+    let list = |pids: *mut libc::pid_t, size: usize| unsafe {
+        let user = libc::geteuid();
+        libc::proc_listpids(PROC_UID_ONLY, user, pids.cast(), size as libc::c_int).max(0) as usize
+    };
+    // Room for processes that start between the two questions.
+    let mut pids = vec![0; list(std::ptr::null_mut(), 0) / size_of::<libc::pid_t>() + 1024];
+    let size = std::mem::size_of_val(pids.as_slice());
+    let count = list(pids.as_mut_ptr(), size) / size_of::<libc::pid_t>();
+    if count == 0 || count == pids.len() {
+        return None;
+    }
+    let mut text = vec![0; 1 << 20]; // the longest command that macOS starts
+    let mut found = Vec::new();
+    for pid in pids[..count].iter().copied().filter(|pid| *pid > 1) {
+        let mut tries = 0;
+        let length = loop {
+            if let Some(length) = command_text(pid, &mut text) {
+                break length;
+            }
+            if elastos_common::process_identity::is_ending(pid as u32) {
+                break 0;
+            }
+            tries += 1;
+            if tries == 5 {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10)); // it is just starting a program
+        };
+        if command_words(&text[..length]).ends_with(&last) {
+            found.push(pid);
+        }
+    }
+    Some(found)
+}
+
+/// What macOS keeps of a running command: the number of its words, its file,
+/// and the words. The length of that, or `None` when it cannot be read.
+#[cfg(target_os = "macos")]
+fn command_text(pid: i32, text: &mut [u8]) -> Option<usize> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut length = text.len();
+    // SAFETY: `name` holds three numbers and `text` is writable for `length` bytes.
+    let answer = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            name.len() as u32,
+            text.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (answer == 0).then_some(length)
+}
+
+#[cfg(target_os = "macos")]
+fn command_words(text: &[u8]) -> Vec<&[u8]> {
+    let Some((count, rest)) = text.split_first_chunk::<4>() else {
+        return Vec::new();
+    };
+    let file = rest.iter().position(|byte| *byte == 0);
+    let rest = &rest[file.unwrap_or(rest.len())..];
+    let padding = rest.iter().position(|byte| *byte != 0);
+    let rest = &rest[padding.unwrap_or(rest.len())..];
+    let count = i32::from_ne_bytes(*count).max(0) as usize;
+    rest.split(|byte| *byte == 0).take(count).collect()
 }
 
 /// What a system tool answers. When it does not end in time, says too much or
@@ -3159,6 +3264,7 @@ struct TurnPeerGuard {
     scope: TurnPeerScope,
     pending: Vec<u8>,
     forwarded: usize,
+    refused: bool,
 }
 
 impl TurnPeerGuard {
@@ -3167,11 +3273,13 @@ impl TurnPeerGuard {
             scope,
             pending: Vec::new(),
             forwarded: 0,
+            refused: false,
         }
     }
 
     /// Returns the complete, admitted frames; a partial frame waits for more.
     fn admit(&mut self, bytes: &[u8]) -> Result<&[u8], String> {
+        self.refused = true; // until every frame has passed
         self.pending.drain(..self.forwarded);
         self.pending.extend_from_slice(bytes);
         let mut end = 0;
@@ -3180,6 +3288,7 @@ impl TurnPeerGuard {
             end += len;
         }
         self.forwarded = end;
+        self.refused = false;
         Ok(&self.pending[..end])
     }
 
@@ -3684,6 +3793,17 @@ fn recheck_verified_rootfs(paths: &LaunchPaths) -> Result<(), String> {
         .check(&paths.rootfs_path)
 }
 
+/// The seed is the admitted one before `copy` reads it and still after, so the
+/// launch gets the admitted bytes.
+fn copy_verified_rootfs(
+    paths: &LaunchPaths,
+    copy: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    recheck_verified_rootfs(paths)?;
+    copy()?;
+    recheck_verified_rootfs(paths)
+}
+
 fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, String> {
     // Every Linux launch boots an overlay, so no guest can write the seed.
     #[cfg(target_os = "linux")]
@@ -3705,14 +3825,15 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
             });
         }
         let launch_rootfs = paths.session_dir.join("rootfs.ext4");
-        recheck_verified_rootfs(paths)?;
-        clone_or_copy_writable_rootfs(&paths.rootfs_path, &launch_rootfs).map_err(|err| {
-            format!(
-                "failed to prepare per-launch Browser VM rootfs {} from {}: {}",
-                launch_rootfs.display(),
-                paths.rootfs_path.display(),
-                err
-            )
+        copy_verified_rootfs(paths, || {
+            clone_or_copy_writable_rootfs(&paths.rootfs_path, &launch_rootfs).map_err(|err| {
+                format!(
+                    "failed to prepare per-launch Browser VM rootfs {} from {}: {}",
+                    launch_rootfs.display(),
+                    paths.rootfs_path.display(),
+                    err
+                )
+            })
         })?;
         // The Mac overlay is separately shipped and remains part of that
         // host's closure; Linux consumes the admitted guest's baked service.
@@ -3789,9 +3910,10 @@ fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRo
         _lock: Some(lock),
         overlay: true,
     };
-    recheck_verified_rootfs(paths)?;
-    linux::create_rootfs_overlay(&linux::crosvm_binary()?, &paths.rootfs_path, &prepared.path)
-        .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))?;
+    copy_verified_rootfs(paths, || {
+        linux::create_rootfs_overlay(&linux::crosvm_binary()?, &paths.rootfs_path, &prepared.path)
+            .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))
+    })?;
     Ok(prepared)
 }
 
@@ -5198,12 +5320,9 @@ fn proxy_http_control_request(
     mut guest_stream: File,
     request_timeout: Duration,
 ) -> Result<(), String> {
-    host_stream
-        .set_read_timeout(Some(request_timeout))
-        .map_err(|error| error.to_string())?;
-    host_stream
-        .set_write_timeout(Some(request_timeout))
-        .map_err(|error| error.to_string())?;
+    // Home may have sent its request and closed while the machine was being reached.
+    unless_peer_closed(host_stream.set_read_timeout(Some(request_timeout)))?;
+    unless_peer_closed(host_stream.set_write_timeout(Some(request_timeout)))?;
     set_file_read_timeout(&guest_stream, request_timeout)?;
     set_file_write_timeout(&guest_stream, request_timeout)?;
     let request = read_one_http_request(&mut host_stream)?;
@@ -5549,20 +5668,47 @@ impl DuplexStream {
 
     fn set_read_timeout(&self, timeout: Duration) -> Result<(), String> {
         match self {
-            Self::Unix(stream) => stream
-                .set_read_timeout(Some(timeout))
-                .map_err(|err| err.to_string()),
+            Self::Unix(stream) => unless_peer_closed(stream.set_read_timeout(Some(timeout))),
             Self::File(file) => set_file_read_timeout(file, timeout),
         }
     }
     fn set_write_timeout(&self, timeout: Duration) -> Result<(), String> {
         match self {
-            Self::Unix(stream) => stream
-                .set_write_timeout(Some(timeout))
-                .map_err(|error| error.to_string()),
+            Self::Unix(stream) => unless_peer_closed(stream.set_write_timeout(Some(timeout))),
             Self::File(file) => set_file_write_timeout(file, timeout),
         }
     }
+}
+
+/// A Mac takes no time limit for a socket whose other end has closed (EINVAL, only when
+/// neither direction is open). Nothing waits there any more, and what was sent before
+/// the end can still be read.
+fn unless_peer_closed(limit: std::io::Result<()>) -> Result<(), String> {
+    match limit {
+        // A limit that is itself wrong has no system error, or EDOM.
+        Err(error)
+            if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EINVAL) =>
+        {
+            Ok(())
+        }
+        limit => limit.map_err(|error| error.to_string()),
+    }
+}
+
+/// Whether the other end of this socket sends nothing more, also while bytes of it wait here.
+fn peer_has_ended(socket: RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    const END: libc::c_short = libc::POLLRDHUP;
+    #[cfg(not(target_os = "linux"))]
+    const END: libc::c_short = libc::POLLHUP;
+    let mut poll_fd = libc::pollfd {
+        fd: socket,
+        events: libc::POLLIN | END,
+        revents: 0,
+    };
+    // SAFETY: `poll_fd` is one valid pollfd for the duration of the call, which does not wait.
+    let ready = unsafe { libc::poll(&mut poll_fd, 1, 0) };
+    ready > 0 && poll_fd.revents & (END | libc::POLLHUP | libc::POLLERR) != 0
 }
 
 fn shutdown_file_write(file: &File) -> Result<(), String> {
@@ -5604,9 +5750,18 @@ fn set_file_socket_timeout(
         )
     };
     if result < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return unless_peer_closed(Err(std::io::Error::last_os_error()));
     }
     Ok(())
+}
+
+impl AsRawFd for DuplexStream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Unix(stream) => stream.as_raw_fd(),
+            Self::File(file) => file.as_raw_fd(),
+        }
+    }
 }
 
 impl Read for DuplexStream {
@@ -5635,11 +5790,22 @@ impl Write for DuplexStream {
 }
 
 /// Copies both directions; `guard` checks the left-to-right (guest) stream.
+/// The end or failure of one direction never takes bytes from the other one.
 fn forward_pair(
     left: DuplexStream,
     right: DuplexStream,
     shutdown: Arc<AtomicBool>,
+    guard: Option<TurnPeerGuard>,
+) -> Result<(u64, u64), String> {
+    forward_pair_within(left, right, shutdown, guard, BRIDGE_LAST_BYTES_LIMIT)
+}
+
+fn forward_pair_within(
+    left: DuplexStream,
+    right: DuplexStream,
+    shutdown: Arc<AtomicBool>,
     mut guard: Option<TurnPeerGuard>,
+    last_bytes: Duration,
 ) -> Result<(u64, u64), String> {
     let mut left_to_right_in = left.try_clone()?;
     let mut right_to_left_out = left;
@@ -5659,10 +5825,12 @@ fn forward_pair(
             &done_to_right,
             &shutdown_to_right,
             guard.as_mut(),
+            last_bytes,
         );
         done_to_right.store(true, Ordering::Relaxed);
         // A refused guest frame closes the whole stream.
-        if shutdown_to_right.load(Ordering::Relaxed) || result.is_err() {
+        let refused = guard.is_some_and(|guard| guard.refused);
+        if shutdown_to_right.load(Ordering::Relaxed) || refused {
             left_to_right_in.shutdown_both();
             left_to_right_out.shutdown_both();
         } else {
@@ -5676,24 +5844,29 @@ fn forward_pair(
         &done,
         &shutdown,
         None,
+        last_bytes,
     );
+    done.store(true, Ordering::Relaxed);
     if shutdown.load(Ordering::Relaxed) {
         right_to_left_in.shutdown_both();
+        right_to_left_out.shutdown_both();
+    } else {
+        // Closing both ways would throw away what the guest has sent already.
+        right_to_left_out.shutdown_write();
     }
-    done.store(true, Ordering::Relaxed);
-    right_to_left_out.shutdown_both();
     let to_right = to_right
         .join()
         .map_err(|_| "Browser VM bridge worker panicked".to_string())??;
     Ok((to_right, to_left?))
 }
 
-fn copy_stream_until_done<R: Read, W: Write>(
+fn copy_stream_until_done<R: Read + AsRawFd, W: Write>(
     reader: &mut R,
     writer: &mut W,
     done: &AtomicBool,
     shutdown: &AtomicBool,
     mut guard: Option<&mut TurnPeerGuard>,
+    last_bytes: Duration,
 ) -> Result<u64, String> {
     let mut copied = 0_u64;
     let mut buffer = [0_u8; EGRESS_COPY_BUFFER_BYTES];
@@ -5709,6 +5882,8 @@ fn copy_stream_until_done<R: Read, W: Write>(
                     None => &buffer[..read],
                 };
                 let mut offset = 0;
+                // Since when the writer takes nothing although one side has ended.
+                let mut stalled: Option<Instant> = None;
                 while offset < forward.len() {
                     if shutdown.load(Ordering::Relaxed) {
                         return Ok(copied);
@@ -5716,6 +5891,7 @@ fn copy_stream_until_done<R: Read, W: Write>(
                     match writer.write(&forward[offset..]) {
                         Ok(0) => return Err("Browser VM bridge writer closed".to_string()),
                         Ok(written) => {
+                            stalled = None;
                             offset += written;
                             copied = copied.saturating_add(written as u64);
                         }
@@ -5725,7 +5901,16 @@ fn copy_stream_until_done<R: Read, W: Write>(
                                 ErrorKind::WouldBlock
                                     | ErrorKind::TimedOut
                                     | ErrorKind::Interrupted
-                            ) => {}
+                            ) =>
+                        {
+                            if (done.load(Ordering::Relaxed) || peer_has_ended(reader.as_raw_fd()))
+                                && stalled.get_or_insert_with(Instant::now).elapsed() >= last_bytes
+                            {
+                                return Err(
+                                    "Browser VM bridge peer takes no more after the end".to_string()
+                                );
+                            }
+                        }
                         // Shutdown can retire the shared socket during a blocked write.
                         Err(error)
                             if error.kind() == ErrorKind::BrokenPipe
@@ -5906,6 +6091,21 @@ fn parse_delivered_shutdown_signal(buf: [u8; 12]) -> ShutdownWaitReason {
     }
 }
 
+/// The box starts no `ps`, so macOS is asked itself.
+#[cfg(target_os = "macos")]
+fn shutdown_signal_sender_comm(sender_pid: u32) -> String {
+    let mut name = [0u8; 256];
+    // SAFETY: `name` is writable and exactly as long as stated.
+    let length = unsafe {
+        libc::proc_name(sender_pid as i32, name.as_mut_ptr().cast(), name.len() as u32)
+    };
+    match length {
+        1.. if sender_pid != 0 => String::from_utf8_lossy(&name[..length as usize]).into_owned(),
+        _ => "unknown".to_string(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn shutdown_signal_sender_comm(sender_pid: u32) -> String {
     if sender_pid == 0 {
         return "unknown".to_string();
@@ -6353,6 +6553,31 @@ mod tests {
         assert!(error.contains("ELASTOS_BROWSER_VM_HIBERNATION_MAX_ENTRIES"));
         assert!(!paths.session_dir.exists());
         assert!(!paths.socket_dir.exists());
+    }
+
+    #[test]
+    fn every_account_has_launch_folders_of_its_own() {
+        let temporary = tempfile::tempdir().unwrap();
+        let common = temporary.path().join("evzrc");
+        let ours = unsafe { libc::geteuid() };
+        let theirs = ours + 1;
+        let numbered = |uid| temporary.path().join(format!("evzrc-{uid}"));
+        assert_eq!(launch_root_of_user(&common, ours), common, "nobody used it");
+
+        fs::create_dir(&common).unwrap();
+        assert_eq!(launch_root_of_user(&common, ours), common);
+        // The folder belongs to somebody else for the other account.
+        assert_eq!(launch_root_of_user(&common, theirs), numbered(theirs));
+        validate_owner_only_root_if_present("socket", &numbered(theirs)).unwrap();
+
+        // The number stays, also when the common name becomes free.
+        fs::create_dir(numbered(ours)).unwrap();
+        fs::remove_dir(&common).unwrap();
+        assert_eq!(launch_root_of_user(&common, ours), numbered(ours));
+        let control = launch_root_of_user(Path::new("/tmp/evzrc"), u32::MAX)
+            .join("a".repeat(32))
+            .join("c.sock");
+        validate_unix_socket_path_budget("control_socket_path", &control).unwrap();
     }
 
     #[test]
@@ -7574,6 +7799,14 @@ mod tests {
             })
         };
         let mut turn = turn.spawn_gated().unwrap();
+        // Another program of this person never asks about its ended child.
+        let mut careless = Command::new("/usr/bin/perl");
+        let script = "$| = 1; my $child = fork // die; exit if !$child; print $child; sleep 60";
+        careless.args(["-e", script]).stdout(Stdio::piped());
+        let mut careless = careless.spawn_gated().unwrap();
+        let mut said = [0; 16];
+        let length = careless.stdout.as_mut().unwrap().read(&mut said).unwrap();
+        let unasked: u32 = std::str::from_utf8(&said[..length]).unwrap().parse().unwrap();
         let writer = LifetimeFileLock::acquire_disk_sidecar(&disk, "a writer").unwrap();
 
         let settle = |budget| {
@@ -7605,6 +7838,31 @@ mod tests {
         assert!(!session.exists() && !socket.exists());
         assert_eq!(fs::read(&disk).unwrap(), b"kept profile");
         assert_eq!(ended["binding_hash"], transport.authority["binding_hash"]);
+        use elastos_common::process_identity::{has_ended, process_is_absent};
+        assert!(has_ended(unasked) && !process_is_absent(unasked));
+        careless.kill().unwrap();
+        careless.wait().unwrap();
+    }
+
+    /// Home starts this program in the machine's box, so the proofs of a settled
+    /// launch have to be found from in there too.
+    #[test]
+    fn an_ended_launch_is_settled_in_the_machines_box_too() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let plan = elastos_runtime::provider::FencePlan::vm_host(home.path(), vec![], vec![]);
+        let mut command = plan
+            .unwrap()
+            .command(&std::env::current_exe().unwrap())
+            .unwrap();
+        let (_, here) = module_path!().split_once("::").unwrap();
+        let test = format!("{here}::an_ended_launch_is_settled_only_after_its_last_writer");
+        command.args(["--exact", &test, "--nocapture"]);
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        let output = command.stderr(Stdio::piped()).spawn_gated();
+        let output = output.unwrap().wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("1 passed"), "{said}");
     }
 
     /// Asks a stand-in for a system tool about a file that does not exist, and
@@ -8263,10 +8521,33 @@ mod tests {
 
     #[test]
     fn principal_profile_disk_rejects_a_second_vm_owner() {
+        // Once more in the machine's box, with the disk where Home puts it.
+        const IN_THE_BOX: &str = "ELASTOS_TEST_HOME_OF_THE_BOX";
+        let boxed = std::env::var_os(IN_THE_BOX);
+        if boxed.is_none() {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            fs::create_dir(home.path().join("Users")).unwrap();
+            let plan = elastos_runtime::provider::FencePlan::vm_host(home.path(), vec![], vec![]);
+            let program = std::env::current_exe().unwrap();
+            let mut command = plan.unwrap().command(&program).unwrap();
+            fs::create_dir_all(
+                elastos_runtime::provider::browser_disks(home.path()).join("0123456789ab"),
+            )
+            .unwrap();
+            let (_, here) = module_path!().split_once("::").unwrap();
+            let test = format!("{here}::principal_profile_disk_rejects_a_second_vm_owner");
+            command.args(["--exact", &test, "--nocapture"]);
+            let output = command.env(IN_THE_BOX, home.path()).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(said.contains("1 passed"), "{said}");
+        }
         let tmp = tempfile::tempdir().unwrap();
-        let disk_path = tmp
-            .path()
-            .join("Users/0123456789ab/BrowserProfiles/default/profile.ext4");
+        let people = match &boxed {
+            Some(home) => elastos_runtime::provider::browser_disks(Path::new(home)),
+            None => tmp.path().join("Users"),
+        };
+        let disk_path = people.join("0123456789ab/BrowserProfiles/default/profile.ext4");
         let request = json!({
             "profile": {
                 "schema": "elastos.browser.profile/v1",
@@ -8420,14 +8701,22 @@ mod tests {
         ] {
             let shutdown = AtomicBool::new(false);
             let done = AtomicBool::new(peer_done);
-            let mut reader = std::io::Cursor::new(b"payload");
+            let (mut sender, mut reader) = UnixStream::pair().unwrap();
+            sender.write_all(b"payload").unwrap();
             let mut writer = FailingWriter {
                 shutdown: &shutdown,
                 shutdown_during_write,
                 errno,
                 accepted: Vec::new(),
             };
-            let result = copy_stream_until_done(&mut reader, &mut writer, &done, &shutdown, None);
+            let result = copy_stream_until_done(
+                &mut reader,
+                &mut writer,
+                &done,
+                &shutdown,
+                None,
+                BRIDGE_LAST_BYTES_LIMIT,
+            );
             assert_eq!(writer.accepted, b"pa");
             if errno == libc::EPIPE && shutdown_during_write {
                 assert_eq!(result, Ok(2), "cancelled in-flight write: {result:?}");
@@ -8566,6 +8855,55 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_16_mib_for_a_website_goes_through_the_control_proxy_whole() {
+        // The largest file a website may get, as Browser sends it.
+        let file = "QUJD".repeat((16 * 1024 * 1024_usize).div_ceil(3));
+        let body = format!(
+            r#"{{"type":"file_upload","request_id":"file-chooser:1","name":"film.mp4","content_base64":"{file}"}}"#
+        );
+        let request = format!(
+            "POST /pages/page-1/input HTTP/1.1\r\nHost: browser-vm\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{\"accepted\":true}";
+        let (mut host_client, host_proxy) = UnixStream::pair().unwrap();
+        let (guest_proxy, mut guest_control) = UnixStream::pair().unwrap();
+        let guest = unsafe { File::from_raw_fd(guest_proxy.into_raw_fd()) };
+        let proxy = thread::spawn(move || {
+            proxy_http_control_request(host_proxy, guest, Duration::from_secs(60))
+        });
+        let expected = request.clone();
+        let guest = thread::spawn(move || {
+            let mut arrived = vec![0; expected.len()];
+            guest_control.read_exact(&mut arrived).expect("the file");
+            assert!(arrived == expected.as_bytes(), "the file changed");
+            guest_control.write_all(answer).expect("answer");
+        });
+        // A proxy that refuses closes early; the reason is checked first.
+        let _ = host_client.write_all(request.as_bytes());
+        let mut response = Vec::new();
+        let _ = host_client.read_to_end(&mut response);
+        assert_eq!(proxy.join().unwrap(), Ok(()));
+        guest.join().unwrap();
+        assert_eq!(response, answer);
+    }
+
+    #[test]
+    fn the_control_proxy_refuses_a_body_over_its_limit() {
+        let (mut host_client, host_proxy) = UnixStream::pair().unwrap();
+        let (_guest_peer, guest_proxy) = UnixStream::pair().unwrap();
+        let guest = unsafe { File::from_raw_fd(guest_proxy.into_raw_fd()) };
+        let length = MAX_CONTROL_HTTP_BODY_BYTES + 1;
+        write!(
+            host_client,
+            "POST /pages HTTP/1.1\r\nContent-Length: {length}\r\n\r\n"
+        )
+        .unwrap();
+        let refused = proxy_http_control_request(host_proxy, guest, Duration::from_secs(60));
+        assert!(refused.unwrap_err().contains("body is too large"));
+    }
+
+    #[test]
     fn control_proxy_bounds_silent_host_request_by_existing_timeout() {
         let (_host_client, host_proxy) = UnixStream::pair().unwrap();
         let (_guest_peer, guest_proxy) = UnixStream::pair().unwrap();
@@ -8603,14 +8941,16 @@ mod tests {
             .read_exact(&mut response)
             .expect("VZ egress bridge should forward pong within 60s after Runtime EOF");
         assert_eq!(&response, b"pong");
-        guest_client
-            .set_read_timeout(Some(
+        // The bridge may have closed this end already. Then the read below ends at once.
+        unless_peer_closed(
+            guest_client.set_read_timeout(Some(
                 close_deadline
                     .checked_duration_since(Instant::now())
                     .filter(|remaining| !remaining.is_zero())
                     .expect("VZ egress bridge exhausted its 60s close bound while forwarding pong"),
-            ))
-            .unwrap();
+            )),
+        )
+        .unwrap();
         let mut eof = [0_u8; 1];
         assert_eq!(
             guest_client
@@ -8629,6 +8969,204 @@ mod tests {
         let (guest_to_runtime, runtime_to_guest) = bridge.join().unwrap().unwrap();
         assert_eq!(guest_to_runtime, 0);
         assert_eq!(runtime_to_guest, 4);
+    }
+
+    /// Whoever sends and closes before the bridge begins is still heard.
+    #[test]
+    fn bridge_forwards_what_a_closed_peer_had_sent() {
+        for as_file in [false, true] {
+            let (mut guest_client, guest_bridge) = UnixStream::pair().unwrap();
+            let (runtime_bridge, mut runtime_client) = UnixStream::pair().unwrap();
+            runtime_client.write_all(b"pong").unwrap();
+            drop(runtime_client);
+            let runtime_bridge = if as_file {
+                DuplexStream::File(File::from(OwnedFd::from(runtime_bridge)))
+            } else {
+                DuplexStream::Unix(runtime_bridge)
+            };
+            let copied = forward_pair(
+                DuplexStream::Unix(guest_bridge),
+                runtime_bridge,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            );
+            assert_eq!(copied, Ok((0, 4)));
+            let mut response = Vec::new();
+            guest_client.read_to_end(&mut response).unwrap();
+            assert_eq!(response, b"pong");
+        }
+    }
+
+    /// Two connected sockets; the first can hold 256 KiB for the second, which takes them at once.
+    fn roomy_pair() -> (UnixStream, UnixStream) {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let bytes: libc::c_int = 256 * 1024;
+        for (socket, name) in [(&sender, libc::SO_SNDBUF), (&receiver, libc::SO_RCVBUF)] {
+            let set = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    name,
+                    (&bytes as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&bytes) as libc::socklen_t,
+                )
+            };
+            assert_eq!(set, 0);
+        }
+        (sender, receiver)
+    }
+
+    /// A pair whose `sender` cannot hand over 64 KiB in one go, so the bridge waits in a write.
+    fn narrow_pair() -> (UnixStream, UnixStream) {
+        let (bridge, client) = UnixStream::pair().unwrap();
+        let bytes: libc::c_int = 4096;
+        let set = unsafe {
+            libc::setsockopt(
+                bridge.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&bytes as *const libc::c_int).cast(),
+                std::mem::size_of_val(&bytes) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
+        (bridge, client)
+    }
+
+    /// Waits until the bridge has written into `client`, whose reader still pauses.
+    fn wait_until_bridge_writes(client: &UnixStream) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut queued: libc::c_int = 0;
+        while queued == 0 {
+            assert!(Instant::now() < deadline, "the bridge wrote nothing");
+            thread::sleep(Duration::from_millis(10));
+            let asked = unsafe { libc::ioctl(client.as_raw_fd(), libc::FIONREAD, &mut queued) };
+            assert_eq!(asked, 0);
+        }
+    }
+
+    #[test]
+    fn control_proxy_delivers_a_request_whose_sender_has_closed() {
+        let request = b"POST /pages HTTP/1.1\r\nContent-Length: 4\r\n\r\nopen";
+        let (mut host_client, host_proxy) = UnixStream::pair().unwrap();
+        let (guest_proxy, mut guest_control) = UnixStream::pair().unwrap();
+        host_client.write_all(request).unwrap();
+        drop(host_client);
+        let guest = thread::spawn(move || {
+            let mut arrived = Vec::new();
+            let mut byte = [0];
+            while arrived.len() < request.len() && guest_control.read(&mut byte).unwrap() == 1 {
+                arrived.push(byte[0]);
+            }
+            let _ = guest_control.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            arrived
+        });
+        // Nobody is left to take the answer, so the end of this call says nothing.
+        let _ = proxy_http_control_request(
+            host_proxy,
+            File::from(OwnedFd::from(guest_proxy)),
+            Duration::from_secs(60),
+        );
+        assert_eq!(guest.join().unwrap(), request);
+    }
+
+    /// Runtime sends its last bytes and closes; the guest pauses, and writes meanwhile.
+    #[test]
+    fn a_failed_write_to_runtime_leaves_the_last_bytes_for_the_guest() {
+        let last = vec![7; 64 * 1024];
+        let (guest_bridge, mut guest_client) = narrow_pair();
+        let (mut runtime_client, runtime_bridge) = roomy_pair();
+        runtime_client.write_all(&last).unwrap();
+        drop(runtime_client);
+        let bridge = thread::spawn(move || {
+            forward_pair(
+                DuplexStream::Unix(guest_bridge),
+                DuplexStream::Unix(runtime_bridge),
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+        });
+        wait_until_bridge_writes(&guest_client);
+        guest_client.write_all(b"x").unwrap();
+        // Several write limits of the bridge pass while the guest reads nothing.
+        thread::sleep(Duration::from_secs(1));
+        let mut arrived = Vec::new();
+        guest_client.read_to_end(&mut arrived).unwrap();
+        assert_eq!(arrived.len(), last.len());
+        assert!(arrived == last);
+        assert!(bridge.join().unwrap().is_err(), "Runtime was gone for x");
+    }
+
+    /// Runtime has said its last word and still reads; the guest's last bytes wait in the bridge.
+    #[test]
+    fn the_end_of_runtime_leaves_the_last_bytes_of_the_guest() {
+        let last = vec![7; 64 * 1024];
+        let (mut guest_client, guest_bridge) = roomy_pair();
+        let (runtime_bridge, mut runtime_client) = narrow_pair();
+        guest_client.write_all(&last).unwrap();
+        let bridge = thread::spawn(move || {
+            forward_pair(
+                DuplexStream::Unix(guest_bridge),
+                DuplexStream::Unix(runtime_bridge),
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+        });
+        wait_until_bridge_writes(&runtime_client);
+        guest_client.write_all(b"the end").unwrap();
+        runtime_client.shutdown(Shutdown::Write).unwrap();
+        let mut eof = [0];
+        assert_eq!(guest_client.read(&mut eof).unwrap(), 0);
+        thread::sleep(Duration::from_secs(1));
+        let mut arrived = Vec::new();
+        runtime_client.read_to_end(&mut arrived).unwrap();
+        assert_eq!(arrived.len(), last.len() + b"the end".len());
+        assert!(arrived.ends_with(b"the end"));
+        assert_eq!(bridge.join().unwrap(), Ok((arrived.len() as u64, 0)));
+    }
+
+    /// One side has sent more than the other takes, and has ended. The other stays open and never reads.
+    #[test]
+    fn a_side_that_never_reads_gives_its_place_back_once_the_other_has_ended() {
+        for (from_guest, half) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut sender, sender_bridge) = roomy_pair();
+            let (reader_bridge, reader) = narrow_pair();
+            sender.write_all(&vec![7; 64 * 1024]).unwrap();
+            let (left, right) = if from_guest {
+                (sender_bridge, reader_bridge)
+            } else {
+                (reader_bridge, sender_bridge)
+            };
+            let limit = Duration::from_millis(500);
+            let (finished_tx, finished_rx) = mpsc::channel();
+            let bridge = thread::spawn(move || {
+                let result = forward_pair_within(
+                    DuplexStream::Unix(left),
+                    DuplexStream::Unix(right),
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                    limit,
+                );
+                finished_tx.send(()).unwrap();
+                result
+            });
+            wait_until_bridge_writes(&reader);
+            // Both sides are there: a pause of any length is only a pause.
+            assert!(finished_rx.recv_timeout(limit * 2).is_err());
+            sender.shutdown(Shutdown::Write).unwrap();
+            let kept = half.then_some(sender);
+            finished_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the place in the bridge is free again");
+            assert!(bridge.join().unwrap().unwrap_err().contains("no more"));
+            drop((kept, reader));
+        }
+    }
+
+    #[test]
+    fn a_limit_that_is_wrong_itself_is_refused() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        assert!(unless_peer_closed(stream.set_read_timeout(Some(Duration::ZERO))).is_err());
     }
 
     #[test]
@@ -8709,6 +9247,31 @@ mod tests {
                 "{refused:02x?}"
             );
         }
+    }
+
+    /// The machine's end is a `File`. It sends and closes before the bridge begins.
+    #[test]
+    fn guest_turn_bridge_forwards_what_a_closed_guest_had_sent() {
+        let (mut guest_client, guest_bridge) = UnixStream::pair().unwrap();
+        let (runtime_bridge, mut runtime_client) = UnixStream::pair().unwrap();
+        let allowed = turn_message(0x0008, "127.0.0.1:55000".parse().unwrap());
+        guest_client.write_all(&allowed).unwrap();
+        drop(guest_client);
+        let guest = File::from(OwnedFd::from(guest_bridge));
+        assert_eq!(
+            wait_for_guest_first_bytes(&guest, &AtomicBool::new(false)),
+            Ok(true)
+        );
+        let copied = forward_pair(
+            DuplexStream::File(guest),
+            DuplexStream::Unix(runtime_bridge),
+            Arc::new(AtomicBool::new(false)),
+            Some(TurnPeerGuard::new(session_relay())),
+        );
+        assert_eq!(copied, Ok((allowed.len() as u64, 0)));
+        let mut arrived = Vec::new();
+        runtime_client.read_to_end(&mut arrived).unwrap();
+        assert_eq!(arrived, allowed);
     }
 
     #[test]
@@ -9331,7 +9894,12 @@ mod tests {
             fs::create_dir_all(&paths.session_dir).unwrap();
 
             wait_for_later_ctime(&seed);
-            fs::write(&seed, vec![0x78; 64 * 1024]).unwrap();
+            // A change while the launch copies the seed, and one before it.
+            let error = copy_verified_rootfs(&paths, || {
+                fs::write(&seed, vec![0x78; 64 * 1024]).map_err(|error| error.to_string())
+            })
+            .unwrap_err();
+            assert!(error.contains("changed after Runtime admission"), "{error}");
             let error = prepare_launch_rootfs(&paths).unwrap_err();
             assert!(error.contains("changed after Runtime admission"), "{error}");
             assert!(!paths.session_dir.join("rootfs.ext4").exists());

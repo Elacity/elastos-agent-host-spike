@@ -46,7 +46,7 @@
           </section>
         </div>
         <div class="toolbar-right">
-          <span id="status-text" class="subtitle hidden">Loading Library...</span>
+          <span role="status"><span id="status-text" class="subtitle hidden">Loading Library...</span></span>
           <div id="toolbar-search" class="toolbar-search">
             <button
               id="search-toggle-button"
@@ -62,7 +62,7 @@
           </div>
           <button id="picker-action-button" class="btn btn-primary hidden" type="button">Select</button>
           <button id="new-folder-button" class="btn hidden" type="button">New folder</button>
-          <button id="upload-button" class="btn hidden" type="button">Upload</button>
+          <button id="upload-button" class="btn btn-primary btn-add hidden" type="button" title="Add photos and files" aria-label="Add photos and files"><span class="plus" aria-hidden="true"></span>Add</button>
           <div class="window-navbar-layout-toggle" role="group" aria-label="View mode">
             <button id="grid-button" class="layout-toggle-segment" type="button" title="Icons view" aria-label="Icons view">
               <span class="inline-icon"><img src="icons/layout-icons.svg" alt=""></span>
@@ -85,16 +85,16 @@
       </header>
 
       <section id="upload-progress" class="upload-progress hidden" aria-label="Upload progress" aria-live="polite"></section>
-      <section id="content" class="content" data-view="list" aria-label="Items"></section>
+      <section id="content" class="content" data-view="list" aria-label="Items" aria-multiselectable="true"></section>
       <footer class="statusbar explorer-footer">
         <span id="footer-left">0 items</span>
-        <span id="footer-right">On this device</span>
+        <span id="footer-right">On this Home</span>
       </footer>
     </main>
   </section>
 
-  <input id="file-input" class="hidden" type="file" multiple aria-label="Upload files">
-  <div id="context-menu" class="context-menu hidden"></div>
+  <input id="file-input" class="hidden" type="file" multiple aria-label="Add photos and files">
+  <div id="context-menu" class="context-menu hidden" role="group" aria-label="Actions" tabindex="-1"></div>
   <div id="dialog" class="dialog-backdrop hidden"></div>
 
   <script type="module" src="src/app.js?v=home-sixth-1"></script>

@@ -47,7 +47,7 @@ pub async fn run_identity(cmd: crate::IdentityCommand) -> anyhow::Result<()> {
                 &rp_id,
                 expires_in,
             )?;
-            println!("On the Home sign-in screen, choose \"Recover this Home with your Recovery Kit\" and enter this code. It works once and expires in {expires_in} seconds:");
+            println!("On the Home sign-in screen, choose \"Recover\" and enter this code. It works once and expires in {expires_in} seconds:");
             println!("{}", code.as_str());
         }
         crate::IdentityCommand::Show => {

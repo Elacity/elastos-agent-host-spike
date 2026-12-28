@@ -30,7 +30,7 @@ const source = `${originalSource
     JSON.stringify(katexModuleUrl),
   ).replace('"./model-selection.js"', JSON.stringify(new URL("../capsules/_shared/model-selection.js", import.meta.url).href))
   .replace('"./model-contract.js"', JSON.stringify(new URL("../capsules/assistant/browser/model-contract.js", import.meta.url).href))}
-export { renderMarkdown, renderMessageBody, readHashParam, readQueryParam, readLaunchContext };
+export { fetchMath, renderMarkdown, renderMessageBody, readHashParam, readQueryParam, readLaunchContext };
 `;
 const assistantModule = await import(
   `data:text/javascript,${encodeURIComponent(source)}`,
@@ -523,7 +523,7 @@ for (const first of ["offers", "workspace"]) {
 }
 
 {
-  const rendered = assistantModule.renderMessageBody(
+  const render = () => assistantModule.renderMessageBody(
     {
       role: "assistant",
       content: [
@@ -553,6 +553,10 @@ for (const first of ["offers", "workspace"]) {
     },
     {},
   );
+  // The first formula fetches KaTeX and shows its own text until it is there.
+  assert.match(render(), /<code class="assistant-md-math-raw"[^>]*>x\^2<\/code>/);
+  await assistantModule.fetchMath();
+  const rendered = render();
   assert.match(rendered, /assistant-md-h assistant-md-h1/);
   assert.match(rendered, /assistant-md-list/);
   assert.match(rendered, /assistant-md-quote/);

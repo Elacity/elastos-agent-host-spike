@@ -246,6 +246,108 @@ fn validated_chain_outcome_projection_is_exact_and_idempotent() {
     ));
 }
 
+/// The chain's answer is recorded also long after the payment stopped to count
+/// as an open request.
+#[test]
+fn a_chain_outcome_is_recorded_days_after_the_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let (outcome, _address) = completed_managed_transaction_approval(&mut provider);
+    let payment = &mut provider.store.approval_requests[0];
+    let signed_at = payment.completed_at.unwrap() - 3 * 24 * 60 * 60;
+    payment.created_at = signed_at;
+    payment.expires_at = signed_at + APPROVAL_REQUEST_TTL_SECS;
+    payment.completed_at = Some(signed_at);
+    assert!(!approval_authority_is_active(payment, now_ts()));
+    provider.save().unwrap();
+
+    let mut provider = init_provider(dir.path());
+    let expected = serde_json::to_value(&outcome).unwrap();
+    let attach = WalletProviderOperationV2::AttachValidatedChainOutcome { outcome };
+    match invoke_wallet(&mut provider, "person:local:alice", "system", attach) {
+        Response::Ok { data: Some(data) } => {
+            assert_eq!(
+                data["approval_request"]["validated_chain_outcome"],
+                expected
+            );
+        }
+        other => panic!("expected the late Chain outcome to be recorded, got {other:?}"),
+    }
+}
+
+/// A signed payment that can never be made, because its address used the number
+/// for another one, stays in the record as signed and takes no place of an open
+/// request. Only the launch that asked for the payment can say so.
+#[test]
+fn a_payment_whose_number_was_used_takes_no_place_of_an_open_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let alice = "person:local:alice";
+    let (outcome, address) = completed_managed_transaction_approval(&mut provider);
+    let signed = provider.store.approval_requests[0].clone();
+    for index in 1..MAX_ACTIVE_APPROVAL_REQUESTS_PER_PRINCIPAL {
+        let mut other = signed.clone();
+        other.request_id = format!("quota:{index}");
+        provider.store.approval_requests.push(other);
+    }
+    let mut payload = transaction_intent_payload(&address);
+    payload["network"] = json!({ "id": "esc-mainnet" });
+    let next = || WalletProviderOperationV2::RequestApproval {
+        account_id: outcome.account_id.clone(),
+        chain_namespace: "eip155:20".into(),
+        intent: "transaction_intent".into(),
+        resource: "elastos://chain/esc-mainnet/broadcast_transaction".into(),
+        reason: "Another transaction".into(),
+        payload: payload.clone(),
+        expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+    };
+    let full = invoke_wallet(&mut provider, alice, "system", next());
+    assert!(
+        matches!(full, Response::Error { ref code, .. } if code == "approval_limit_reached"),
+        "{full:?}"
+    );
+
+    let over = |reason: &str| WalletProviderOperationV2::RejectApproval {
+        request_id: outcome.approval_request_id.clone(),
+        reason: reason.into(),
+    };
+    let number_used = elastos_wallet_contract::TRANSACTION_NUMBER_USED_REASON;
+    for (context, reason) in [
+        (wallet_context(alice, "system"), "Rejected in Wallet"),
+        (wallet_context(alice, "browser"), number_used),
+        (wallet_context("person:local:bob", "system"), number_used),
+        (
+            wallet_context_in_session(alice, "system", "session:replacement"),
+            number_used,
+        ),
+    ] {
+        let refused = invoke_wallet_with_context(&mut provider, &context, over(reason));
+        assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
+    }
+    assert_eq!(provider.store.approval_requests[0], signed);
+
+    for _ in 0..2 {
+        let told = invoke_wallet(&mut provider, alice, "system", over(number_used));
+        assert!(matches!(told, Response::Ok { .. }), "{told:?}");
+    }
+    let kept = provider.store.approval_requests[0].clone();
+    let mut expected = signed;
+    expected.rejection_reason = Some(number_used.into());
+    expected.resolved_at = kept.resolved_at;
+    assert_eq!(kept, expected);
+    let asked = invoke_wallet(&mut provider, alice, "system", next());
+    assert!(matches!(asked, Response::Ok { .. }), "{asked:?}");
+
+    // The chain has the last word, and what it took is not over.
+    let attach = WalletProviderOperationV2::AttachValidatedChainOutcome {
+        outcome: outcome.clone(),
+    };
+    let attached = invoke_wallet(&mut provider, alice, "system", attach);
+    assert!(matches!(attached, Response::Ok { .. }), "{attached:?}");
+    let refused = invoke_wallet(&mut provider, alice, "system", over(number_used));
+    assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
+}
+
 /// Completes one external `wallet-metamask` `eip155:20` transaction approval
 /// through the provider's own calls — link the verified account, request the
 /// approval, approve the connector handoff, complete it — and returns the exact
@@ -1643,6 +1745,12 @@ fn an_expired_approval_is_replaced_by_a_retry_under_the_same_request_id() {
     };
 
     // Raised with the shortest life the validator accepts, then left to lapse.
+    // Wallet counts whole seconds, so begin at the start of one: near its end the
+    // approval would have lapsed before Wallet has read it.
+    let second = now_ts();
+    while now_ts() == second {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     match send(
         &mut provider,
         approval_for(now_ts().saturating_add(1), payload.clone()),

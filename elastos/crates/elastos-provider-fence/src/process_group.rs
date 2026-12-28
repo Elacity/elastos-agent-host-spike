@@ -1,7 +1,5 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-#[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::process::Child;
 use tokio::sync::oneshot;
@@ -201,9 +199,12 @@ fn wait_for_leader(
                 if registered == 0 {
                     drop(guard);
                     let mut event = event;
+                    // Registration fails for a leader that already ends, so the
+                    // event comes. The look after ten seconds is only for a
+                    // system that lost it.
                     let timeout = libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: 25_000_000,
+                        tv_sec: 10,
+                        tv_nsec: 0,
                     };
                     let ready = unsafe {
                         libc::kevent(
@@ -215,9 +216,11 @@ fn wait_for_leader(
                             &timeout,
                         )
                     };
-                    if ready < 0
-                        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-                        || ready > 0 && event.flags & libc::EV_ERROR != 0
+                    // The event can come a moment before `waitid` shows the
+                    // exit. The short looks below cover that moment.
+                    if ready > 0
+                        || ready < 0
+                            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
                     {
                         exit_queue = None;
                     }
@@ -391,10 +394,6 @@ pub struct ForkChild {
     exit_status: tokio::sync::watch::Receiver<Option<i32>>,
     /// True once this owner has observed `status`. Drop then does not wait.
     reaped: bool,
-    /// Set by the waitpid task once it has reaped this child. The confined
-    /// macOS copy watcher reads it while the bridge is still held.
-    #[cfg(target_os = "macos")]
-    exited: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -483,11 +482,6 @@ impl ForkChild {
     pub fn is_reaped(&self) -> bool {
         self.reaped
     }
-    #[cfg(target_os = "macos")]
-    pub fn exited_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.exited)
-    }
-
     pub fn start(pid: libc::pid_t) -> Result<Self, ForkStartError> {
         Self::start_with_guard(pid, ())
     }
@@ -524,10 +518,6 @@ impl ForkChild {
         let waiter = Arc::clone(&reap);
         let reap_done = Arc::new(std::sync::Condvar::new());
         let done = Arc::clone(&reap_done);
-        #[cfg(target_os = "macos")]
-        let exited = Arc::new(AtomicBool::new(false));
-        #[cfg(target_os = "macos")]
-        let exited_flag = Arc::clone(&exited);
         tokio::task::spawn_blocking(move || {
             pause_before_reap(pid);
             // Leave the zombie in place until the group signal. `force_kill`
@@ -548,14 +538,7 @@ impl ForkChild {
                     guard.reaped = true;
                 }
             }
-            let word = {
-                let guard = lock_reap(&waiter);
-                #[cfg(target_os = "macos")]
-                if guard.reaped {
-                    exited_flag.store(true, Ordering::Release);
-                }
-                guard.status
-            };
+            let word = lock_reap(&waiter).status;
             drop(guard);
             let _ = exit_sender.send(Some(word));
             let _ = sender.send(word);
@@ -569,8 +552,6 @@ impl ForkChild {
             status,
             exit_status,
             reaped: false,
-            #[cfg(target_os = "macos")]
-            exited,
         })
     }
 
@@ -589,8 +570,6 @@ impl ForkChild {
         #[cfg(not(target_os = "linux"))]
         let pidfd = None;
         let _ = claim_leader(&self.reap, &self.reap_done, self.pid, pidfd);
-        #[cfg(target_os = "macos")]
-        self.exited.store(true, Ordering::Release);
     }
 }
 
@@ -1197,8 +1176,6 @@ mod tests {
             status: fresh_status(),
             exit_status: tokio::sync::watch::channel(None).1,
             reaped: false,
-            #[cfg(target_os = "macos")]
-            exited: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         drop(fork_child);
         let mut status = 0;

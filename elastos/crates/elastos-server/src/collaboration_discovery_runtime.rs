@@ -20,8 +20,7 @@ use elastos_runtime::signature::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use crate::collaboration_contact_store::{
-    CollaborationContactRelationship, CollaborationContactStore, ContactStoreWrite,
-    PendingIncomingContactRequest,
+    CollaborationContactRelationship, CollaborationContactStore, PendingIncomingContactRequest,
 };
 use crate::collaboration_core::random_hex_128;
 use crate::collaboration_direct_messages::CollaborationDirectMessageService;
@@ -95,8 +94,8 @@ const DISCOVERY_SYNC_MAX_BACKOFF_SECS: u64 = 60;
 const DISCOVERY_SYNC_ENABLED_MAX_BACKOFF_SECS: u64 = 15;
 const MAX_DISCOVERY_OUTBOX_SENDS_PER_SYNC: usize = 4;
 // Relay limits for requests addressed by Profile DID. They live 24 h, so the
-// totals are larger than v1's; per-identity limits bound one identity only,
-// and the per-recipient cap bounds what a flood can do to one person.
+// totals are larger than v1's. Each identity and each device has a limit for
+// what it sends, and each person one for what waits for them.
 const MAX_PROFILE_REQUESTS_PER_SENDER: usize = 8;
 const MAX_PROFILE_REQUESTS_PER_DEVICE: usize = 16;
 const MAX_PROFILE_REQUESTS_PER_RECIPIENT: usize = 16;
@@ -123,6 +122,9 @@ const MAX_RELAY_SIGNED_PROFILE_BYTES: usize = 64 * 1024;
 /// Requests by DID sent per pass: the relay admits one new request per device
 /// per `PROFILE_REQUEST_DEVICE_INTERVAL_SECS`, so a second would be refused.
 const MAX_PROFILE_REQUEST_SENDS_PER_SYNC: usize = 1;
+/// Acceptances handed straight to the asker's Home per pass. They rotate, so
+/// a Home that is off does not hold up the others or this pass's messages.
+const MAX_ACCEPTANCE_DELIVERIES_PER_SYNC: usize = 1;
 
 #[derive(Clone)]
 pub struct CollaborationDiscoveryService {
@@ -146,7 +148,15 @@ pub struct CollaborationDiscoveryService {
     /// What the Community relay has accepted from this Home's Profile-contact
     /// outbox, so delivered items leave it and the rest rotate.
     profile_outbox: Arc<Mutex<ProfileContactOutbox>>,
+    /// Which acceptances the asker's own Home has confirmed. After a restart
+    /// each is handed over once more, and that Home confirms it again.
+    acceptance_outbox: Arc<Mutex<ProfileContactOutbox>>,
+    /// The signed names of people asked from `Public now`, by Profile DID, so
+    /// People can name a waiting request after the listing is gone.
+    asked_from_public: Arc<Mutex<BTreeMap<String, String>>>,
     custody_messages: crate::collaboration_custody_messages::CollaborationCustodyMessageService,
+    /// Whether this Home joined the line that contacts share for Services.
+    services_line: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// In-memory delivery record of the Profile-contact outbox. The store keeps
@@ -650,7 +660,10 @@ impl CollaborationDiscoveryService {
                 PROFILE_RELAY_SUPPORT_UNKNOWN,
             )),
             profile_outbox: Arc::new(Mutex::new(ProfileContactOutbox::default())),
+            acceptance_outbox: Arc::new(Mutex::new(ProfileContactOutbox::default())),
+            asked_from_public: Arc::new(Mutex::new(BTreeMap::new())),
             custody_messages,
+            services_line: Arc::default(),
         })
     }
 
@@ -682,10 +695,21 @@ impl CollaborationDiscoveryService {
         anyhow::ensure!(
             matches!(
                 op,
-                "get_ticket" | "gossip_join" | "gossip_join_peers" | "gossip_send" | "gossip_recv"
+                "get_ticket"
+                    | "gossip_join"
+                    | "gossip_join_peers"
+                    | "gossip_send"
+                    | "gossip_recv"
+                    | "gossip_leave"
             ),
             "unsupported Services peer operation"
         );
+        if op == "gossip_join" {
+            self.services_line
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        // Joining can wait for the first peer. The deadline is for the rest.
+        let wait = std::time::Duration::from_millis(request["wait_ms"].as_u64().unwrap_or(0));
         let object = request
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("Services peer request must be an object"))?;
@@ -693,13 +717,30 @@ impl CollaborationDiscoveryService {
         let executor = tokio::runtime::Handle::try_current()?;
         executor.block_on(async {
             tokio::time::timeout(
-                std::time::Duration::from_secs(3),
+                std::time::Duration::from_secs(3) + wait,
                 self.registry.send_raw("peer", &request),
             )
             .await
             .map_err(|_| anyhow::anyhow!("Services peer operation deadline"))?
             .map_err(anyhow::Error::from)
         })
+    }
+
+    pub(crate) fn is_on_services_line(&self) -> bool {
+        self.services_line.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Leaves the Services line. The next pass repeats a leave that failed.
+    pub(crate) fn leave_services_line_blocking(&self, topic: &str) -> anyhow::Result<()> {
+        let answer = self
+            .request_services_peer_blocking("gossip_leave", serde_json::json!({"topic": topic}))?;
+        anyhow::ensure!(
+            answer["status"] == "ok" || answer["code"] == "not_joined",
+            "Carrier did not leave the Services line"
+        );
+        self.services_line
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     /// The ticket for Services on this Runtime. The handler is in-process.
@@ -1005,6 +1046,18 @@ impl CollaborationDiscoveryService {
             );
         }
         if !contexts.contains_key(&key) && contexts.len() >= MAX_DISCOVERY_SYNC_CONTEXTS {
+            // A removed account gives its place back now, as it does for
+            // messages, and not only when a later pass reaches it.
+            contexts.retain(|_, context| {
+                !context.proof_binding_id.as_deref().is_some_and(|binding| {
+                    crate::collaboration_direct_messages::account_is_removed(
+                        &context.store,
+                        binding,
+                    )
+                })
+            });
+        }
+        if !contexts.contains_key(&key) && contexts.len() >= MAX_DISCOVERY_SYNC_CONTEXTS {
             anyhow::bail!("discovery sync context limit reached");
         }
         if let Some(existing) = contexts.get_mut(&key) {
@@ -1042,9 +1095,7 @@ impl CollaborationDiscoveryService {
             self.profile_updates.register_context(
                 existing.store.clone(),
                 existing.profile.clone(),
-                session_id,
                 proof_binding_id,
-                grant_id,
             )?;
             return Ok(());
         }
@@ -1056,13 +1107,8 @@ impl CollaborationDiscoveryService {
             grant_id,
             now,
         )?;
-        self.profile_updates.register_context(
-            store.clone(),
-            profile.clone(),
-            session_id,
-            proof_binding_id,
-            grant_id,
-        )?;
+        self.profile_updates
+            .register_context(store.clone(), profile.clone(), proof_binding_id)?;
         contexts.insert(
             key,
             DiscoverySyncContext {
@@ -1212,7 +1258,18 @@ impl CollaborationDiscoveryService {
             return;
         };
         let due = match self.sync_contexts.lock() {
-            Ok(contexts) => due_sync_contexts(&contexts, now),
+            Ok(mut contexts) => {
+                for context in contexts.values_mut() {
+                    for next_wake_at in [
+                        &mut context.discovery_next_wake_at,
+                        &mut context.direct_next_wake_at,
+                        &mut context.profile_next_wake_at,
+                    ] {
+                        *next_wake_at = sync_wake_at(*next_wake_at, now);
+                    }
+                }
+                due_sync_contexts(&contexts, now)
+            }
             Err(_) => {
                 tracing::warn!("discovery sync context lock is poisoned");
                 return;
@@ -1276,6 +1333,14 @@ impl CollaborationDiscoveryService {
                 None
             };
             let direct_result = if context.direct_next_wake_at <= now {
+                // An older Home does not take an acceptance this way, so one
+                // that is not confirmed is no failure of this pass.
+                if let Err(err) = self.hand_over_acceptances(context.store.as_ref()).await {
+                    tracing::debug!(
+                        error = %format!("{err:#}"),
+                        "contact acceptance is not confirmed yet; Home will try again"
+                    );
+                }
                 let retried = self
                     .direct_messages
                     .retry_pending(&key.profile_did, now)
@@ -1414,7 +1479,7 @@ impl CollaborationDiscoveryService {
         let mut state = states.get(profile_did).cloned().unwrap_or_default();
         normalize_client_state_for_status(&mut state, enabled, stored_current.as_ref(), now);
         let mut status =
-            project_discovery_status(&state, enabled, snapshot.pending_incoming_requests()?)?;
+            project_discovery_status(&state, enabled, snapshot.pending_incoming_requests(now)?)?;
         status.community_paused = !self.community_joined();
         if status.community_paused {
             status.available = false;
@@ -1608,7 +1673,15 @@ impl CollaborationDiscoveryService {
             return Err(err.context("discovery relay mailbox delivery failed"));
         }
         let maybe_current =
-            self.current_or_renewed_local_advertisement_if_enabled(store, profile, now)?;
+            match self.current_or_renewed_local_advertisement_if_enabled(store, profile, now) {
+                Ok(current) => current,
+                Err(err) => {
+                    // Without a listing nobody finds this person, so Public
+                    // does not read as on.
+                    self.set_transport_available(profile_did, false)?;
+                    return Err(err.context("discovery listing is unavailable"));
+                }
+            };
         if let Some(cached) = maybe_current {
             let response = self
                 .invoke_bootstrap(
@@ -1720,6 +1793,70 @@ impl CollaborationDiscoveryService {
         now: u64,
     ) -> anyhow::Result<ProfileContactRequestOutcome> {
         let recipient_profile_did = recipient_profile_did.trim();
+        if self.is_own_profile_did(store, recipient_profile_did, seen_device_dids, profile)? {
+            return Ok(ProfileContactRequestOutcome::OwnProfile);
+        }
+        let _guard = self
+            .intent_mutex
+            .lock()
+            .map_err(|_| anyhow::anyhow!("discovery intent lock is poisoned"))?;
+        let _community_choice = match self.community_membership.as_ref() {
+            Some(membership) => match membership.lock_joined() {
+                Ok(guard) => Some(guard),
+                Err(_) if !membership.joined() => {
+                    return Err(ProfileContactRequestRefusal::CommunityLeft.into())
+                }
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
+        if let Some(outcome) =
+            self.settled_profile_contact_request(store, recipient_profile_did, now)?
+        {
+            return Ok(outcome);
+        }
+        let request =
+            self.authority
+                .prepare_profile_contact_request(recipient_profile_did, profile, now)?;
+        store.record_outgoing_profile_contact_request(&request, now)?;
+        Ok(ProfileContactRequestOutcome::Requested)
+    }
+
+    /// What a request by Profile DID would meet now, by the checks that
+    /// [`Self::send_profile_contact_request`] makes: `None` when one would
+    /// be queued. Nothing is written about that DID. What needs no request is
+    /// answered at once; for the rest the Community node is asked before any
+    /// limit is looked at, as before sending, so both give one answer.
+    pub(crate) async fn look_up_profile_contact(
+        &self,
+        store: &CollaborationContactStore,
+        recipient_profile_did: &str,
+        seen_device_dids: &[String],
+        profile: &VerifiedCollaborationProfileDocument,
+        now: u64,
+    ) -> anyhow::Result<Option<ProfileContactRequestOutcome>> {
+        let did = recipient_profile_did.trim();
+        if self.is_own_profile_did(store, did, seen_device_dids, profile)? {
+            return Ok(Some(ProfileContactRequestOutcome::OwnProfile));
+        }
+        if let Some(outcome) = self.known_profile_contact(store, did, now)? {
+            return Ok(Some(outcome));
+        }
+        self.check_profile_relay_support(store, profile, now).await;
+        // Again, because this Home may have left Community meanwhile.
+        self.is_own_profile_did(store, did, seen_device_dids, profile)?;
+        self.settled_profile_contact_request(store, did, now)
+    }
+
+    /// Whether the DID is this Home's own Profile. One that is no Profile DID,
+    /// and any other one while this Home is out of Community, is refused.
+    fn is_own_profile_did(
+        &self,
+        store: &CollaborationContactStore,
+        recipient_profile_did: &str,
+        seen_device_dids: &[String],
+        profile: &VerifiedCollaborationProfileDocument,
+    ) -> anyhow::Result<bool> {
         if !recipient_profile_did.starts_with("did:key:z")
             || crate::crypto::decode_did_key(recipient_profile_did).is_err()
         {
@@ -1727,7 +1864,7 @@ impl CollaborationDiscoveryService {
         }
         let profile_did = self.require_profile_store_match(store, profile)?;
         if recipient_profile_did == profile_did {
-            return Ok(ProfileContactRequestOutcome::OwnProfile);
+            return Ok(true);
         }
         if recipient_profile_did == self.authority.local_device_did() {
             return Err(ProfileContactRequestRefusal::OwnDeviceId.into());
@@ -1745,39 +1882,19 @@ impl CollaborationDiscoveryService {
         if !self.community_joined() {
             return Err(ProfileContactRequestRefusal::CommunityLeft.into());
         }
-        let _guard = self
-            .intent_mutex
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery intent lock is poisoned"))?;
-        let _community_choice = match self.community_membership.as_ref() {
-            Some(membership) => match membership.lock_joined() {
-                Ok(guard) => Some(guard),
-                Err(_) if !membership.joined() => {
-                    return Err(ProfileContactRequestRefusal::CommunityLeft.into())
-                }
-                Err(err) => return Err(err),
-            },
-            None => None,
-        };
-        match store
-            .read_only_snapshot()?
-            .relationship_with(recipient_profile_did, now)?
-        {
-            CollaborationContactRelationship::OwnProfile => {
-                return Ok(ProfileContactRequestOutcome::OwnProfile)
-            }
-            CollaborationContactRelationship::Contact { conversation_id } => {
-                return Ok(ProfileContactRequestOutcome::AlreadyContact { conversation_id })
-            }
-            CollaborationContactRelationship::PendingFromThem { request_hash } => {
-                return Ok(ProfileContactRequestOutcome::PendingFromThem { request_hash })
-            }
-            CollaborationContactRelationship::Requested => {
-                return Ok(ProfileContactRequestOutcome::AlreadyRequested)
-            }
-            CollaborationContactRelationship::None
-            | CollaborationContactRelationship::Removed { .. }
-            | CollaborationContactRelationship::Declined => {}
+        Ok(false)
+    }
+
+    /// The outcome when nothing needs sending to this Profile, and `None` when
+    /// a request may be queued. One that could not go out is refused.
+    fn settled_profile_contact_request(
+        &self,
+        store: &CollaborationContactStore,
+        recipient_profile_did: &str,
+        now: u64,
+    ) -> anyhow::Result<Option<ProfileContactRequestOutcome>> {
+        if let Some(outcome) = self.known_profile_contact(store, recipient_profile_did, now)? {
+            return Ok(Some(outcome));
         }
         if self.profile_contact_delivery_unavailable() {
             return Err(ProfileContactRequestRefusal::Undeliverable.into());
@@ -1787,11 +1904,39 @@ impl CollaborationDiscoveryService {
         {
             return Err(ProfileContactRequestRefusal::TooManyWaiting.into());
         }
-        let request =
-            self.authority
-                .prepare_profile_contact_request(recipient_profile_did, profile, now)?;
-        store.record_outgoing_profile_contact_request(&request, now)?;
-        Ok(ProfileContactRequestOutcome::Requested)
+        Ok(None)
+    }
+
+    /// The outcome when this Home's own records already settle a request to
+    /// this Profile, whatever the Community node can deliver.
+    fn known_profile_contact(
+        &self,
+        store: &CollaborationContactStore,
+        recipient_profile_did: &str,
+        now: u64,
+    ) -> anyhow::Result<Option<ProfileContactRequestOutcome>> {
+        Ok(
+            match store
+                .read_only_snapshot()?
+                .relationship_with(recipient_profile_did, now)?
+            {
+                CollaborationContactRelationship::OwnProfile => {
+                    Some(ProfileContactRequestOutcome::OwnProfile)
+                }
+                CollaborationContactRelationship::Contact { conversation_id } => {
+                    Some(ProfileContactRequestOutcome::AlreadyContact { conversation_id })
+                }
+                CollaborationContactRelationship::PendingFromThem { request_hash } => {
+                    Some(ProfileContactRequestOutcome::PendingFromThem { request_hash })
+                }
+                CollaborationContactRelationship::Requested => {
+                    Some(ProfileContactRequestOutcome::AlreadyRequested)
+                }
+                CollaborationContactRelationship::None
+                | CollaborationContactRelationship::Removed { .. }
+                | CollaborationContactRelationship::Declined => None,
+            },
+        )
     }
 
     /// True while the Community node refuses the Profile-contact operations
@@ -2110,6 +2255,61 @@ impl CollaborationDiscoveryService {
         Ok(())
     }
 
+    /// Asks a person chosen from `Public now`. The request goes to their DID:
+    /// it does not end with the listing it was chosen from, which lasts ten
+    /// minutes and is replaced before that. A Community node older than 0.8.0
+    /// does not carry requests by DID, and there it is bound to the listing.
+    pub(crate) async fn request_listed_person(
+        &self,
+        store: &CollaborationContactStore,
+        advertisement_id: &str,
+        profile: &VerifiedCollaborationProfileDocument,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        let listed =
+            self.state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?
+                .get(profile.document().profile_did.as_str())
+                .and_then(|state| {
+                    state.visible_advertisements.values().find(|listed| {
+                        listed.verified.message().envelope_sha256() == advertisement_id
+                    })
+                })
+                .map(|listed| {
+                    (
+                        listed.verified.profile_did().to_string(),
+                        listed.verified.display_name().to_string(),
+                    )
+                });
+        if let Some((profile_did, name)) = listed.filter(|_| self.community_joined()) {
+            self.check_profile_relay_support(store, profile, now).await;
+            if !self.profile_contact_delivery_unavailable() {
+                self.send_profile_contact_request(store, &profile_did, &[], profile, now)
+                    .await?;
+                if let Ok(mut names) = self.asked_from_public.lock() {
+                    if names.len() >= MAX_PROFILE_TOTAL_REQUESTS {
+                        names.pop_first();
+                    }
+                    names.insert(profile_did, name);
+                }
+                return Ok(());
+            }
+        }
+        self.send_contact_request(store, advertisement_id, profile, now)
+            .await
+    }
+
+    /// The names of people asked from `Public now` since this Home started.
+    pub(crate) fn names_asked_from_public(&self) -> BTreeMap<String, String> {
+        self.asked_from_public
+            .lock()
+            .map(|names| names.clone())
+            .unwrap_or_default()
+    }
+
+    /// The request bound to one exact listing, for a Community node that does
+    /// not carry requests by DID (see `request_listed_person`).
     pub(crate) async fn send_contact_request(
         &self,
         store: &CollaborationContactStore,
@@ -2273,6 +2473,43 @@ impl CollaborationDiscoveryService {
         )?;
         store.record_local_contact_revocation(&envelope, profile, now)?;
         Ok(())
+    }
+
+    /// Hands this Profile's acceptances straight to the Homes that asked,
+    /// until each confirms. The Community node carries an answer only while
+    /// its request lives; an asker who was away longer still gets it here.
+    async fn hand_over_acceptances(&self, store: &CollaborationContactStore) -> anyhow::Result<()> {
+        let acceptances = store
+            .profile_contact_acceptances()?
+            .into_iter()
+            .map(|acceptance| (acceptance.request_hash.clone(), acceptance))
+            .collect::<Vec<_>>();
+        let live = acceptances
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<HashSet<_>>();
+        let outbox = || {
+            self.acceptance_outbox
+                .lock()
+                .map_err(|_| anyhow::anyhow!("contact acceptance outbox lock is poisoned"))
+        };
+        let profile_did = store.local_profile_did();
+        let due = outbox()?.due(
+            profile_did,
+            acceptances,
+            &live,
+            MAX_ACCEPTANCE_DELIVERIES_PER_SYNC,
+        );
+        let mut first_failure = Ok(());
+        for (key, acceptance) in due {
+            let delivered = self
+                .direct_messages
+                .deliver_contact_acceptance(&acceptance)
+                .await;
+            outbox()?.record_attempt(profile_did, &key, delivered.is_ok());
+            first_failure = first_failure.and(delivered);
+        }
+        first_failure
     }
 
     async fn retry_contact_revocations(
@@ -2578,10 +2815,17 @@ impl CollaborationDiscoveryService {
         if request_response.status != "ok" {
             anyhow::bail!("discovery request mailbox returned an error");
         }
+        // The node keeps a request for an hour, longer than the listing it
+        // names. An entry that cannot be taken is left out, as in the mailbox
+        // for requests by DID; the others and the answers still arrive.
         for request in request_response.data.requests {
-            let request_bytes = decode_bytes(&request, "discovery request mailbox entry")?;
-            match store.record_incoming_contact_request(&request_bytes, now)? {
-                ContactStoreWrite::Recorded | ContactStoreWrite::Replayed => {}
+            let recorded = decode_bytes(&request, "discovery request mailbox entry")
+                .and_then(|bytes| store.record_incoming_contact_request(&bytes, now));
+            if let Err(err) = recorded {
+                tracing::info!(
+                    error = %format!("{err:#}"),
+                    "skipped a contact request from the Discovery mailbox"
+                );
             }
         }
 
@@ -2606,9 +2850,13 @@ impl CollaborationDiscoveryService {
             anyhow::bail!("discovery decision mailbox returned an error");
         }
         for receipt in decision_response.data.decisions {
-            let receipt_bytes = decode_bytes(&receipt, "discovery decision mailbox entry")?;
-            match store.record_contact_decision_receipt(&receipt_bytes, now)? {
-                ContactStoreWrite::Recorded | ContactStoreWrite::Replayed => {}
+            let recorded = decode_bytes(&receipt, "discovery decision mailbox entry")
+                .and_then(|bytes| store.record_contact_decision_receipt(&bytes, now));
+            if let Err(err) = recorded {
+                tracing::info!(
+                    error = %format!("{err:#}"),
+                    "skipped a decision from the Discovery mailbox"
+                );
             }
         }
         Ok(())
@@ -2628,7 +2876,7 @@ impl CollaborationDiscoveryService {
         let state = client_state_mut(&mut states, store.local_profile_did())?;
         normalize_client_state_for_status(state, enabled, stored_current.as_ref(), now);
         let mut status =
-            project_discovery_status(state, enabled, store.pending_incoming_requests()?)?;
+            project_discovery_status(state, enabled, store.pending_incoming_requests(now)?)?;
         status.community_paused = !self.community_joined();
         if status.community_paused {
             status.available = false;
@@ -2688,7 +2936,7 @@ impl CollaborationDiscoveryService {
                         ProviderCarrierRoute::PeerDid {
                             peer_did,
                             timeout_ms: Some(DISCOVERY_PROVIDER_TIMEOUT_MS),
-                            reply_wait_ms: None,
+                            reply_wait_ms: Some(DISCOVERY_PROVIDER_TIMEOUT_MS),
                         },
                     ),
                 })
@@ -4516,6 +4764,18 @@ fn advertisement_allowed_by_profile_heads(
     }
 }
 
+/// The listing names a revision this Home saw before with other content.
+fn contradicts_profile_head(
+    heads: &BTreeMap<String, ObservedProfileHead>,
+    advertisement: &CachedAdvertisement,
+) -> anyhow::Result<bool> {
+    let Some(head) = heads.get(advertisement.verified.profile_did()) else {
+        return Ok(false);
+    };
+    Ok(advertisement.verified.profile_revision() == head.revision
+        && advertisement.verified.profile_envelope_sha256()? != head.profile_envelope_sha256)
+}
+
 fn remember_profile_head(
     heads: &mut BTreeMap<String, ObservedProfileHead>,
     advertisement: &CachedAdvertisement,
@@ -4604,6 +4864,12 @@ fn apply_decoded_advertisements(
     let mut candidate_heads = state.observed_profile_heads.clone();
     let mut candidate_visible = BTreeMap::new();
     for advertisement in advertisements {
+        // A Profile restored from a Recovery Kit can carry a revision number
+        // this Home already saw with other content. That person is left out
+        // until their next update; everybody else in the answer is shown.
+        if contradicts_profile_head(&state.observed_profile_heads, &advertisement)? {
+            continue;
+        }
         if !advertisement_allowed_by_profile_heads(&candidate_heads, &advertisement)? {
             continue;
         }
@@ -4689,6 +4955,16 @@ fn due_sync_contexts(
     .into_iter()
     .filter_map(|key| contexts.get(&key).cloned().map(|context| (key, context)))
     .collect()
+}
+
+/// The next try is a time of day, at most the longest pause away when it is noted. One that is
+/// further away was noted before the clock was put back: it is due now.
+pub(crate) fn sync_wake_at(next_wake_at: u64, now: u64) -> u64 {
+    if next_wake_at.saturating_sub(now) > 2 * DISCOVERY_SYNC_MAX_BACKOFF_SECS {
+        now
+    } else {
+        next_wake_at
+    }
 }
 
 pub(crate) fn update_sync_schedule(
@@ -5623,10 +5899,32 @@ pub(crate) mod tests {
     /// Two live runtimes with an accepted pair whose Profiles are the durable
     /// on-disk authorities — the state a Profile update announcement reads.
     pub(crate) async fn durable_profile_peer_pair(root: &Path) -> DurableProfilePeerPair {
+        durable_profile_peer_pair_after_renames(root, &[]).await
+    }
+
+    /// The same pair, but Bob took these names one after another before the two
+    /// met.
+    pub(crate) async fn durable_profile_peer_pair_after_renames(
+        root: &Path,
+        renames: &[&str],
+    ) -> DurableProfilePeerPair {
         let trusted = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
         let now = current_timestamp();
         let identity_a = durable_profile_identity(&root.join("a"), "Alice", Some("alice"), now);
-        let identity_b = durable_profile_identity(&root.join("b"), "Bob", Some("bob"), now);
+        let started = now - renames.len() as u64;
+        let mut identity_b = durable_profile_identity(&root.join("b"), "Bob", Some("bob"), started);
+        for (second, name) in (started + 1..).zip(renames) {
+            identity_b.profile = crate::collaboration_profile_authority::update_profile_authority(
+                &root.join("b"),
+                &identity_b.principal_id,
+                &identity_b.localhost_root,
+                &identity_b.proof_binding_id,
+                name,
+                None,
+                second,
+            )
+            .unwrap();
+        }
         let (_registry_a, service_a, store_a, node_a) = discovery_service_with_identity(
             &root.join("a"),
             &trusted,
@@ -5713,32 +6011,591 @@ pub(crate) mod tests {
         }
     }
 
+    /// One Home of its own: a Profile on disk and no Community node.
+    struct SoloHome {
+        root: std::path::PathBuf,
+        identity: DurableProfileIdentity,
+        registry: Arc<ProviderRegistry>,
+        service: CollaborationDiscoveryService,
+        store: Arc<CollaborationContactStore>,
+    }
+
+    impl SoloHome {
+        async fn new(
+            root: &Path,
+            network: &VerifiedCollaborationNetworkProfile,
+            name: &str,
+            now: u64,
+        ) -> Self {
+            let root = root.join(name);
+            let identity = durable_profile_identity(&root, name, None, now);
+            let registry = Arc::new(ProviderRegistry::new());
+            let service = CollaborationDiscoveryService::new(
+                SigningKey::from_bytes(&identity.device_key.to_bytes()),
+                network.clone(),
+                registry.clone(),
+            )
+            .await
+            .unwrap();
+            let store = Arc::new(
+                CollaborationContactStore::new(
+                    &root,
+                    &identity.principal_id,
+                    &identity.localhost_root,
+                    network.clone(),
+                    &identity.profile,
+                    &crate::crypto::encode_signing_key_did(&identity.device_key),
+                )
+                .unwrap(),
+            );
+            Self {
+                root,
+                identity,
+                registry,
+                service,
+                store,
+            }
+        }
+
+        fn did(&self) -> &str {
+            self.store.local_profile_did()
+        }
+
+        /// The owner is signed in, so the worker's passes include them.
+        fn sign_in(&self, now: u64) {
+            let grant = store_home_session_grant_for_test(&self.root, &self.identity, "owner", now);
+            self.service
+                .register_sync_context(
+                    self.store.clone(),
+                    self.identity.profile.clone(),
+                    &grant.session_id,
+                    Some(&self.identity.proof_binding_id),
+                    &grant.grant_id,
+                    now,
+                )
+                .unwrap();
+        }
+
+        fn contact_dids(&self) -> Vec<String> {
+            self.store
+                .snapshot()
+                .unwrap()
+                .contacts()
+                .iter()
+                .map(|contact| contact.remote_profile_did().to_string())
+                .collect()
+        }
+
+        /// This Home asks `party` by DID and holds their acceptance. Returns
+        /// the request and the answer.
+        fn befriend(
+            &self,
+            authority: &CollaborationDiscoveryAuthority,
+            party: &VerifiedCollaborationProfileDocument,
+            now: u64,
+        ) -> (Vec<u8>, Vec<u8>) {
+            let request = self
+                .service
+                .authority
+                .prepare_profile_contact_request(
+                    &party.document().profile_did,
+                    &self.identity.profile,
+                    now,
+                )
+                .unwrap();
+            self.store
+                .record_outgoing_profile_contact_request(&request, now)
+                .unwrap();
+            let verified = verify_collaboration_profile_contact_request(
+                &request,
+                &self.service.authority.profile,
+                now,
+            )
+            .unwrap();
+            let answer = authority
+                .prepare_profile_contact_decision_receipt(
+                    &verified,
+                    party,
+                    CollaborationContactDecision::Accepted,
+                    now,
+                )
+                .unwrap();
+            self.store
+                .record_profile_contact_decision(
+                    &answer,
+                    &signed_profile_bytes(party).unwrap(),
+                    now,
+                )
+                .unwrap();
+            (request, answer)
+        }
+    }
+
+    /// Homes joined by their providers alone. A `silent` one takes a call and
+    /// never answers it, as Carrier reports it: the caller's answer wait
+    /// passes, and without one the call goes on.
+    #[derive(Default)]
+    struct SoloCarrier {
+        from: String,
+        homes: HashMap<String, Arc<ProviderRegistry>>,
+        silent: HashSet<String>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl elastos_runtime::provider::ProviderCarrierInvoker for SoloCarrier {
+        async fn remember_peer_ticket(&self, _: &str, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+
+        async fn invoke_carrier_provider(
+            &self,
+            route: &ProviderCarrierRoute,
+            invocation: &ProviderInvocation,
+            mut request: serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            let ProviderCarrierRoute::PeerDid { peer_did, .. } = route else {
+                panic!("a Home is called by its DID");
+            };
+            self.calls.lock().unwrap().push(invocation.op.clone());
+            if self.silent.contains(peer_did) {
+                match route.reply_wait_ms() {
+                    Some(wait) => sleep(Duration::from_millis(wait)).await,
+                    None => std::future::pending().await,
+                }
+                return Err(ProviderError::Io(std::io::ErrorKind::TimedOut.into()));
+            }
+            let home = self
+                .homes
+                .get(peer_did)
+                .ok_or_else(|| ProviderError::Unavailable("no such Home".to_string()))?;
+            request["_runtime_invocation"]["carrier"] =
+                serde_json::json!({ "source_endpoint_did": self.from });
+            home.send_raw(&invocation.target, &request).await
+        }
+    }
+
+    /// Bob asks Alice by DID and switches off. Alice accepts in time. Bob is
+    /// back only when the request is over and no Community node holds the
+    /// answer: both are contacts, and Alice's message arrives.
+    #[tokio::test]
+    async fn an_acceptance_reaches_an_asker_who_was_away_past_the_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let trusted = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let network = signed_profile(NETWORK, &trusted, Vec::new());
+        let now = current_timestamp();
+        let asked = now - COLLABORATION_PROFILE_CONTACT_REQUEST_TTL_SECS - 3_600;
+        let alice = SoloHome::new(temp.path(), &network, "Alice", asked).await;
+        let bob = SoloHome::new(temp.path(), &network, "Bob", asked).await;
+        bob.service
+            .send_profile_contact_request(
+                &bob.store,
+                alice.did(),
+                &[],
+                &bob.identity.profile,
+                asked,
+            )
+            .await
+            .unwrap();
+        let request = bob
+            .store
+            .resendable_outgoing_profile_contact_requests(asked)
+            .unwrap()
+            .remove(0);
+        let accepted = asked + 20 * 60;
+        alice
+            .store
+            .record_incoming_profile_contact_request(&request, accepted)
+            .unwrap();
+        alice
+            .service
+            .submit_contact_decision(
+                &alice.store,
+                &alice.identity.profile,
+                &collaboration_message_envelope_sha256(&request),
+                CollaborationContactDecision::Accepted,
+                accepted,
+            )
+            .await
+            .unwrap();
+
+        // Bob's Home writes its contact list before anything can reach it.
+        bob.store.set_discovery_enabled(true, now).unwrap();
+        assert!(bob.store.outgoing_pending_requests(now).unwrap().is_empty());
+        assert!(bob.contact_dids().is_empty());
+        assert_eq!(
+            bob.service
+                .register_runtime_owned_contexts(&bob.root)
+                .unwrap(),
+            1
+        );
+        alice
+            .registry
+            .set_carrier_invoker(Arc::new(SoloCarrier {
+                from: alice.store.local_device_did().to_string(),
+                homes: HashMap::from([(
+                    bob.store.local_device_did().to_string(),
+                    bob.registry.clone(),
+                )]),
+                ..SoloCarrier::default()
+            }))
+            .await;
+        alice.sign_in(now);
+        let conversation_id = alice.store.snapshot().unwrap().contacts()[0]
+            .conversation_id()
+            .to_string();
+        let handed_over = || {
+            alice.service.acceptance_outbox.lock().unwrap().marks[alice.did()]
+                .values()
+                .map(|mark| mark.delivered)
+                .collect::<Vec<_>>()
+        };
+        alice.service.sync_registered_contexts_once(now).await;
+
+        assert_eq!(bob.contact_dids(), [alice.did()]);
+        assert_eq!(alice.contact_dids(), [bob.did()]);
+        assert_eq!(handed_over(), [true]);
+        assert_eq!(
+            alice
+                .service
+                .direct_messages
+                .send_text(alice.did(), "hello", &conversation_id, "Hello Bob", now)
+                .await
+                .unwrap(),
+            crate::collaboration_direct_messages::DirectDeliveryStatus::ReceiptSettled
+        );
+    }
+
+    /// The asker's Home takes only an acceptance, and only of a request it
+    /// sent. Anything else changes nothing there.
+    #[tokio::test]
+    async fn an_answer_nobody_waits_for_makes_no_contact() {
+        let temp = tempfile::tempdir().unwrap();
+        let trusted = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let network = signed_profile(NETWORK, &trusted, Vec::new());
+        let now = current_timestamp();
+        let bob = SoloHome::new(temp.path(), &network, "Bob", now).await;
+        assert_eq!(
+            bob.service
+                .register_runtime_owned_contexts(&bob.root)
+                .unwrap(),
+            1
+        );
+        let alice = ProfileContactParty::new(&network, "Alice");
+        let request = |now: u64| {
+            bob.service
+                .authority
+                .prepare_profile_contact_request(&alice.did(), &bob.identity.profile, now)
+                .unwrap()
+        };
+        let (sent, never_sent) = (request(now), request(now + 1));
+        bob.store
+            .record_outgoing_profile_contact_request(&sent, now)
+            .unwrap();
+        let caller = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .set_carrier_invoker(Arc::new(SoloCarrier {
+                from: alice.device_did(),
+                homes: HashMap::from([(
+                    bob.store.local_device_did().to_string(),
+                    bob.registry.clone(),
+                )]),
+                ..SoloCarrier::default()
+            }))
+            .await;
+        let direct = CollaborationDirectMessageService::new(caller, network, registry.clone())
+            .await
+            .unwrap();
+        for (request, decision, taken) in [
+            (&sent, CollaborationContactDecision::Declined, false),
+            (&never_sent, CollaborationContactDecision::Accepted, false),
+            (&sent, CollaborationContactDecision::Accepted, true),
+            // The same answer again is confirmed again.
+            (&sent, CollaborationContactDecision::Accepted, true),
+        ] {
+            let verified = verify_collaboration_profile_contact_request(
+                request,
+                &bob.service.authority.profile,
+                now + 1,
+            )
+            .unwrap();
+            let handed_over = direct
+                .deliver_contact_acceptance(
+                    &crate::collaboration_contact_store::ProfileContactAcceptance {
+                        request_hash: collaboration_message_envelope_sha256(request),
+                        recipient_endpoint_did: bob.store.local_device_did().to_string(),
+                        receipt: alice
+                            .authority
+                            .prepare_profile_contact_decision_receipt(
+                                &verified,
+                                &alice.profile,
+                                decision,
+                                now + 1,
+                            )
+                            .unwrap(),
+                        recipient_profile: signed_profile_bytes(&alice.profile).unwrap(),
+                    },
+                )
+                .await;
+            assert_eq!(handed_over.is_ok(), taken, "{decision:?}: {handed_over:?}");
+            assert_eq!(bob.contact_dids().len(), usize::from(taken));
+        }
+    }
+
+    /// The Community node and two people's Homes take a call and never
+    /// answer. The pass still ends, and Bob's message is confirmed in it,
+    /// although a minute has passed since the pass began.
+    #[tokio::test(start_paused = true)]
+    async fn a_home_that_never_answers_holds_up_nobody_elses_messages() {
+        let temp = tempfile::tempdir().unwrap();
+        let trusted = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let network = signed_profile(NETWORK, &trusted, Vec::new());
+        let began = current_timestamp() - 60;
+        let mut alice = SoloHome::new(temp.path(), &network, "Alice", began).await;
+        let bob = SoloHome::new(temp.path(), &network, "Bob", began).await;
+        let carol = ProfileContactParty::new(&network, "Carol");
+        let dave = ProfileContactParty::new(&network, "Dave");
+        let (request, answer) =
+            alice.befriend(&bob.service.authority, &bob.identity.profile, began);
+        bob.store
+            .record_incoming_profile_contact_request(&request, began)
+            .unwrap();
+        bob.store
+            .record_profile_contact_decision(
+                &answer,
+                &signed_profile_bytes(&bob.identity.profile).unwrap(),
+                began,
+            )
+            .unwrap();
+        alice.befriend(&carol.authority, &carol.profile, began);
+        alice.befriend(&dave.authority, &dave.profile, began);
+        alice
+            .service
+            .remove_contact(&alice.store, &alice.identity.profile, &dave.did(), began)
+            .await
+            .unwrap();
+        assert_eq!(
+            bob.service
+                .register_runtime_owned_contexts(&bob.root)
+                .unwrap(),
+            1
+        );
+
+        let node = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        alice.service.bootstrap_peers = Arc::new(vec![CollaborationBootstrapPeer {
+            node_id: iroh::SecretKey::from_bytes(&node.to_bytes())
+                .public()
+                .to_string(),
+            connect_ticket: "unused".to_string(),
+        }]);
+        let carrier = Arc::new(SoloCarrier {
+            from: alice.store.local_device_did().to_string(),
+            homes: HashMap::from([(
+                bob.store.local_device_did().to_string(),
+                bob.registry.clone(),
+            )]),
+            silent: HashSet::from([
+                crate::crypto::encode_signing_key_did(&node),
+                carol.device_did(),
+                dave.device_did(),
+            ]),
+            ..SoloCarrier::default()
+        });
+        alice.registry.set_carrier_invoker(carrier.clone()).await;
+        alice.sign_in(began);
+        let conversation_id = alice
+            .store
+            .snapshot()
+            .unwrap()
+            .contacts()
+            .iter()
+            .find(|contact| contact.remote_profile_did() == bob.did())
+            .unwrap()
+            .conversation_id()
+            .to_string();
+        let direct = &alice.service.direct_messages;
+        direct
+            .persist_outgoing_for_test(
+                alice.did(),
+                "hello",
+                &conversation_id,
+                bob.did(),
+                "Hello Bob",
+                began,
+            )
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            alice.service.sync_registered_contexts_once(began),
+        )
+        .await
+        .expect("the pass ends");
+        let records = direct.records_for_test(alice.did(), began).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].receipt_settled, "Bob's message is confirmed");
+        let calls = carrier.calls.lock().unwrap().clone();
+        for op in [PROFILE_CONTACT_POLL_OP, "deliver", "revoke", "announce"] {
+            assert!(calls.iter().any(|call| call == op), "{op}: {calls:?}");
+        }
+    }
+
+    /// Alma was away and the listing expired, while the node still keeps a
+    /// request that names it. The answer behind it arrives and Public works.
+    #[tokio::test]
+    async fn a_request_for_an_expired_listing_holds_up_neither_answers_nor_public() {
+        let temp = tempfile::tempdir().unwrap();
+        let trusted = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let seed = ProfileRelaySeed::start(temp.path(), &trusted).await;
+        let relay = seed.restart_relay().await;
+        let (_registry, service, store, _node) = discovery_service(
+            &temp.path().join("home"),
+            &trusted,
+            &SigningKey::from_bytes(&generate_keypair().0.to_bytes()),
+            vec![seed.ticket.clone()],
+        )
+        .await;
+        let profile = service_profile(&service, "Alma", Some("alma"));
+        let alma = profile.document().profile_did.clone();
+        let now = current_timestamp();
+        let cara = ProfileContactParty::new(&seed.network, "Cara");
+        let late = ProfileContactParty::new(&seed.network, "Late");
+        let kept = |listing: &[u8], request: Vec<u8>, at: u64| {
+            let listing = CachedAdvertisement {
+                envelope_bytes: listing.to_vec(),
+                verified: verify_collaboration_discovery_advertisement(listing, &seed.network, at)
+                    .unwrap(),
+            };
+            RelayContactRequest {
+                verified: verify_collaboration_contact_request(
+                    &request,
+                    &seed.network,
+                    &listing.verified,
+                    at,
+                )
+                .unwrap(),
+                envelope_bytes: request,
+                advertisement: listing,
+            }
+        };
+        let request_for = |from: &CollaborationDiscoveryAuthority,
+                           who: &VerifiedCollaborationProfileDocument,
+                           listing: &[u8],
+                           at: u64| {
+            let listing =
+                verify_collaboration_discovery_advertisement(listing, &seed.network, at).unwrap();
+            from.prepare_contact_request(&listing, who, at).unwrap()
+        };
+
+        let away = now - COLLABORATION_DISCOVERY_ADVERTISEMENT_TTL_SECS - 60;
+        let expired_listing = service
+            .authority
+            .prepare_advertisement(&profile, away)
+            .unwrap();
+        let late_request = kept(
+            &expired_listing,
+            request_for(&late.authority, &late.profile, &expired_listing, away),
+            away,
+        );
+        let cara_listing = cara
+            .authority
+            .prepare_advertisement(&cara.profile, now)
+            .unwrap();
+        let asked = request_for(&service.authority, &profile, &cara_listing, now);
+        store
+            .record_outgoing_contact_request(&asked, &cara_listing, now)
+            .unwrap();
+        let asked = kept(&cara_listing, asked, now);
+        let answer = cara
+            .authority
+            .prepare_contact_decision_receipt(
+                &asked.verified,
+                &cara.profile,
+                CollaborationContactDecision::Accepted,
+                now,
+            )
+            .unwrap();
+        {
+            let mut state = relay.state.lock().unwrap();
+            let late_hash = late_request
+                .verified
+                .message()
+                .envelope_sha256()
+                .to_string();
+            let asked_hash = asked.verified.message().envelope_sha256().to_string();
+            state.requests.insert(late_hash.clone(), late_request);
+            state.requests.insert(asked_hash.clone(), asked);
+            state
+                .request_mailboxes
+                .insert(alma.clone(), vec![late_hash]);
+            state.decision_mailboxes.insert(
+                alma,
+                vec![RelayDecision {
+                    envelope_bytes: answer,
+                    request_hash: asked_hash,
+                }],
+            );
+        }
+
+        service
+            .set_enabled(&store, &profile, true, now)
+            .await
+            .unwrap();
+        let contacts = || store.snapshot().unwrap().contacts().to_vec();
+        refresh_until(
+            &service,
+            &store,
+            &profile,
+            20,
+            || {},
+            || !contacts().is_empty(),
+        )
+        .await
+        .expect("the answer arrives");
+        assert_eq!(contacts()[0].remote_profile_did(), cara.did());
+        let status = service
+            .refresh(&store, &profile, current_timestamp())
+            .await
+            .expect("Public works");
+        assert!(status.available());
+        assert!(status.incoming_requests().is_empty());
+    }
+
     pub(crate) fn add_offline_accepted_contact(pair: &DirectPeerPair) -> (String, String) {
+        add_offline_contact_for(&pair.service_a, &pair.store_a, &pair.profile_a)
+    }
+
+    /// One more accepted contact of `local_profile`, on a Home that never answers.
+    pub(crate) fn add_offline_contact_for(
+        service: &CollaborationDiscoveryService,
+        store: &CollaborationContactStore,
+        local_profile: &VerifiedCollaborationProfileDocument,
+    ) -> (String, String) {
         let key = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
         let authority = CollaborationDiscoveryAuthority::new(
             SigningKey::from_bytes(&key.to_bytes()),
-            pair.service_a.authority.profile.clone(),
+            service.authority.profile.clone(),
         );
         let profile = verified_discovery_profile(&key, "Offline", Some("offline"));
         let now = current_timestamp();
         let advertisement = authority.prepare_advertisement(&profile, now).unwrap();
         let verified_advertisement = verify_collaboration_discovery_advertisement(
             &advertisement,
-            &pair.service_a.authority.profile,
+            &service.authority.profile,
             now,
         )
         .unwrap();
-        let request = pair
-            .service_a
+        let request = service
             .authority
-            .prepare_contact_request(&verified_advertisement, &pair.profile_a, now)
+            .prepare_contact_request(&verified_advertisement, local_profile, now)
             .unwrap();
-        pair.store_a
+        store
             .record_outgoing_contact_request(&request, &advertisement, now)
             .unwrap();
         let verified_request = verify_collaboration_contact_request(
             &request,
-            &pair.service_a.authority.profile,
+            &service.authority.profile,
             &verified_advertisement,
             now,
         )
@@ -5751,11 +6608,10 @@ pub(crate) mod tests {
                 now,
             )
             .unwrap();
-        pair.store_a
+        store
             .record_contact_decision_receipt(&decision, now)
             .unwrap();
-        let conversation_id = pair
-            .store_a
+        let conversation_id = store
             .snapshot()
             .unwrap()
             .contacts()
@@ -6462,6 +7318,81 @@ pub(crate) mod tests {
             between();
         }
         None
+    }
+
+    /// Every place for this Home's own listings is taken by a contact accepted
+    /// from Public. Nobody can find this person then, and Public says so.
+    #[tokio::test]
+    async fn public_does_not_read_as_on_without_a_listing() {
+        let temp = tempfile::tempdir().unwrap();
+        let trusted = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let seed = ProfileRelaySeed::start(temp.path(), &trusted).await;
+        let _relay = seed.restart_relay().await;
+        let (_registry, service, store, _node) = discovery_service(
+            &temp.path().join("home"),
+            &trusted,
+            &SigningKey::from_bytes(&generate_keypair().0.to_bytes()),
+            vec![seed.ticket.clone()],
+        )
+        .await;
+        let profile = service_profile(&service, "Bo", Some("bo"));
+        let now = current_timestamp();
+        for day in (1..=8).rev() {
+            let at = now - day * 24 * 60 * 60;
+            let listing = service
+                .authority
+                .prepare_advertisement(&profile, at)
+                .unwrap();
+            store.store_local_advertisement(&listing, at).unwrap();
+            let listing = verify_collaboration_discovery_advertisement(
+                &listing,
+                &service.authority.profile,
+                at,
+            )
+            .unwrap();
+            let key = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+            let request = CollaborationDiscoveryAuthority::new(
+                SigningKey::from_bytes(&key.to_bytes()),
+                service.authority.profile.clone(),
+            )
+            .prepare_contact_request(
+                &listing,
+                &verified_discovery_profile(&key, "Friend", Some("friend")),
+                at,
+            )
+            .unwrap();
+            store.record_incoming_contact_request(&request, at).unwrap();
+            store
+                .decide_incoming_contact_request(
+                    &collaboration_message_envelope_sha256(&request),
+                    at,
+                    |request| {
+                        service.authority.prepare_contact_decision_receipt(
+                            request,
+                            &profile,
+                            CollaborationContactDecision::Accepted,
+                            at,
+                        )
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(store.snapshot().unwrap().contacts().len(), 8);
+
+        let on = service
+            .set_enabled(store.as_ref(), &profile, true, now)
+            .await
+            .unwrap();
+        assert!(on.connecting());
+        let refused = service
+            .refresh(store.as_ref(), &profile, now)
+            .await
+            .unwrap_err();
+        let status = service.local_status(store.as_ref(), &profile, now).unwrap();
+        assert!(status.enabled());
+        assert!(!status.connecting());
+        assert!(!status.available());
+        assert_eq!(refused.to_string(), "discovery listing is unavailable");
     }
 
     /// Six answers decided at once all reach the relay within two passes
@@ -8115,7 +9046,10 @@ pub(crate) mod tests {
             .stored_contact_decision_receipt(&request_hash)
             .unwrap()
             .expect("receipt must remain stored for retry");
-        assert!(remote_store.pending_incoming_requests().unwrap().is_empty());
+        assert!(remote_store
+            .pending_incoming_requests(current_timestamp())
+            .unwrap()
+            .is_empty());
         assert!(local_store.snapshot().unwrap().contacts().is_empty());
 
         seed_provider.allow_decisions();
@@ -8453,7 +9387,10 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(during_outage.available());
-        assert!(remote_store.pending_incoming_requests().unwrap().is_empty());
+        assert!(remote_store
+            .pending_incoming_requests(current_timestamp())
+            .unwrap()
+            .is_empty());
 
         seed_provider.allow_requests();
         seed_provider
@@ -8462,7 +9399,10 @@ pub(crate) mod tests {
             .refresh(local_store.as_ref(), &local_profile, current_timestamp())
             .await
             .unwrap();
-        assert!(remote_store.pending_incoming_requests().unwrap().is_empty());
+        assert!(remote_store
+            .pending_incoming_requests(current_timestamp())
+            .unwrap()
+            .is_empty());
         assert_eq!(
             local_store
                 .stored_outgoing_contact_request(
@@ -9312,6 +10252,9 @@ pub(crate) mod tests {
             direct_messages: local_service.direct_messages.clone(),
             profile_relay_support: local_service.profile_relay_support.clone(),
             profile_outbox: local_service.profile_outbox.clone(),
+            acceptance_outbox: local_service.acceptance_outbox.clone(),
+            asked_from_public: local_service.asked_from_public.clone(),
+            services_line: local_service.services_line.clone(),
         };
         let error = bad_service
             .invoke_bootstrap(
@@ -9542,6 +10485,9 @@ pub(crate) mod tests {
             direct_messages: service.direct_messages.clone(),
             profile_relay_support: service.profile_relay_support.clone(),
             profile_outbox: service.profile_outbox.clone(),
+            acceptance_outbox: service.acceptance_outbox.clone(),
+            asked_from_public: service.asked_from_public.clone(),
+            services_line: service.services_line.clone(),
         };
         let error = mismatched
             .invoke_bootstrap(
@@ -9885,7 +10831,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             first_registered_context(&before, "profile_updates")["authority"]["kind"],
-            "session"
+            "runtime_owned"
         );
 
         let renamed = crate::collaboration_profile_authority::update_profile_authority(
@@ -9912,7 +10858,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             first_registered_context(&after, "profile_updates")["authority"]["kind"],
-            "session"
+            "runtime_owned"
         );
         assert_eq!(
             first_registered_context(&after, "sync")["authority"]["session_id"],
@@ -9927,8 +10873,8 @@ pub(crate) mod tests {
             pair.identity_a.proof_binding_id
         );
         assert_eq!(
-            first_registered_context(&after, "profile_updates")["authority"]["session_id"],
-            grant.session_id
+            first_registered_context(&after, "profile_updates")["authority"]["proof_binding_id"],
+            pair.identity_a.proof_binding_id
         );
         assert_eq!(
             first_registered_context(&after, "direct")["profile_revision"],
@@ -9945,6 +10891,89 @@ pub(crate) mod tests {
         assert_ne!(
             first_registered_context(&before, "profile_updates")["profile_hash"],
             first_registered_context(&after, "profile_updates")["profile_hash"]
+        );
+    }
+
+    /// A contact takes a new name while the person is signed out, or while their
+    /// session is over. The Home runs, so it learns the name all the same, and
+    /// only the person's last passkey ends that.
+    #[tokio::test]
+    async fn a_running_home_learns_a_contacts_new_name_without_a_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let pair = durable_profile_peer_pair(temp.path()).await;
+        let (root_a, root_b) = (temp.path().join("a"), temp.path().join("b"));
+        let now = current_timestamp();
+        pair.service_a
+            .registry
+            .set_carrier_invoker(Arc::new(SoloCarrier {
+                from: pair.store_a.local_device_did().to_string(),
+                homes: HashMap::from([(
+                    pair.store_b.local_device_did().to_string(),
+                    pair.service_b.registry.clone(),
+                )]),
+                ..SoloCarrier::default()
+            }))
+            .await;
+        let announce = async |name: &str, at: u64| {
+            crate::collaboration_profile_authority::update_profile_authority(
+                &root_a,
+                &pair.identity_a.principal_id,
+                &pair.identity_a.localhost_root,
+                &pair.identity_a.proof_binding_id,
+                name,
+                Some("alice"),
+                at,
+            )
+            .unwrap();
+            let registered = pair.service_a.register_runtime_owned_contexts(&root_a);
+            assert_eq!(registered.unwrap(), 1);
+            let _ = pair
+                .service_a
+                .profile_updates
+                .announce_pending(pair.store_a.local_profile_did(), now)
+                .await;
+            pair.store_b.snapshot().unwrap().contacts()[0]
+                .remote_display_name()
+                .to_string()
+        };
+        pair.service_b
+            .register_runtime_owned_contexts(&root_b)
+            .unwrap();
+        assert_eq!(announce("Alice At Start", now + 1).await, "Alice At Start");
+
+        // People and Inbox register the person's session like this.
+        let earlier = now - 60;
+        for (second, (name, sign_out)) in (now + 2..).zip([
+            ("Alice Signed Out", true),
+            ("Alice After Twelve Hours", false),
+        ]) {
+            let grant = store_home_session_grant_for_test(&root_b, &pair.identity_b, name, earlier);
+            let mut short =
+                crate::auth::load_active_session_grant(&root_b, &grant.session_id, earlier)
+                    .unwrap();
+            short.expires_at = earlier + 1;
+            crate::auth::store_session_grant(&root_b, short).unwrap();
+            pair.service_b
+                .register_sync_context(
+                    pair.store_b.clone(),
+                    pair.identity_b.profile.clone(),
+                    &grant.session_id,
+                    Some(&pair.identity_b.proof_binding_id),
+                    &grant.grant_id,
+                    earlier,
+                )
+                .unwrap();
+            if sign_out {
+                crate::auth::revoke_session_grant(&root_b, &grant.session_id, now).unwrap();
+            }
+            assert_eq!(announce(name, second).await, name);
+        }
+
+        crate::auth::revoke_passkey_binding(&root_b, &pair.identity_b.proof_binding_id, now)
+            .unwrap();
+        assert_eq!(
+            announce("Alice Too Late", now + 4).await,
+            "Alice After Twelve Hours"
         );
     }
 
@@ -10056,6 +11085,85 @@ pub(crate) mod tests {
                 .unwrap()
                 .receipt_settled
         );
+    }
+
+    /// A delivery failed while the clock was three hours ahead. The clock is
+    /// right again: the message goes out in the next pass, not in three hours.
+    #[tokio::test]
+    async fn a_failed_delivery_is_tried_again_after_the_clock_was_put_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let pair = direct_peer_pair(temp.path()).await;
+        let now = current_timestamp();
+        let key = DiscoverySyncContextKey {
+            principal_id: pair.store_a.principal_id().to_string(),
+            localhost_root: pair.store_a.localhost_root().to_string(),
+            profile_did: pair.profile_a.document().profile_did.clone(),
+        };
+        let mut context = DiscoverySyncContext {
+            store: pair.store_a.clone(),
+            profile: pair.profile_a.clone(),
+            session_id: "clock-test-session".to_string(),
+            proof_binding_id: None,
+            grant_id: "clock-test-grant".to_string(),
+            discovery_next_wake_at: 0,
+            discovery_failures: 0,
+            direct_next_wake_at: 0,
+            direct_failures: 0,
+            profile_next_wake_at: 0,
+            profile_failures: 0,
+            verified_for_test: true,
+        };
+        for (next_wake_at, failures) in [
+            (
+                &mut context.discovery_next_wake_at,
+                &mut context.discovery_failures,
+            ),
+            (
+                &mut context.direct_next_wake_at,
+                &mut context.direct_failures,
+            ),
+            (
+                &mut context.profile_next_wake_at,
+                &mut context.profile_failures,
+            ),
+        ] {
+            update_sync_schedule(next_wake_at, failures, false, 15, now + 3 * 3_600);
+        }
+        let contexts = pair.service_a.sync_contexts.clone();
+        contexts.lock().unwrap().insert(key.clone(), context);
+        let recipient = pair.profile_b.document().profile_did.clone();
+        let direct = pair.service_a.direct_message_service();
+        let envelope = direct
+            .persist_outgoing_for_test(
+                &key.profile_did,
+                "clock-put-back",
+                &pair.conversation_id,
+                &recipient,
+                "still wanted",
+                now,
+            )
+            .unwrap();
+        pair.service_a.sync_registered_contexts_once(now).await;
+        let after = contexts.lock().unwrap()[&key].clone();
+        for next_wake_at in [
+            after.discovery_next_wake_at,
+            after.direct_next_wake_at,
+            after.profile_next_wake_at,
+        ] {
+            assert!(next_wake_at <= now + DISCOVERY_SYNC_MAX_BACKOFF_SECS);
+        }
+        assert!(
+            direct
+                .records_for_test(&key.profile_did, now)
+                .unwrap()
+                .iter()
+                .find(|record| record.envelope_bytes == envelope)
+                .unwrap()
+                .receipt_settled
+        );
+        // A pause that the present clock can have set is kept.
+        assert_eq!(sync_wake_at(now + 60, now), now + 60);
+        assert_eq!(sync_wake_at(now - 60, now), now - 60);
     }
 
     #[tokio::test]
@@ -12291,6 +13399,61 @@ pub(crate) mod tests {
         assert!(state.visible_advertisements.is_empty());
         assert!(state.observed_profile_heads.is_empty());
         assert!(!state.transport_available);
+    }
+
+    /// Anna restores a Recovery Kit: the same revision number now has other
+    /// content. Only Anna is left out of the next answer, and is back with
+    /// the next update.
+    #[test]
+    fn a_restored_profile_does_not_hold_up_the_rest_of_the_public_list() {
+        let trusted = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let network_profile = signed_profile(NETWORK, &trusted, Vec::new());
+        let anna = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let old_computer = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let new_computer = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let listed = |person: &SigningKey, device: &SigningKey, name, revision, at| {
+            let previous = (revision > 1).then(|| format!("sha256:{}", "a".repeat(64)));
+            cached_advertisement(
+                &CollaborationDiscoveryAuthority::new(
+                    SigningKey::from_bytes(&device.to_bytes()),
+                    network_profile.clone(),
+                ),
+                &verified_discovery_profile_with(
+                    person,
+                    device,
+                    name,
+                    None,
+                    revision,
+                    previous.as_deref(),
+                    at,
+                ),
+                at,
+            )
+        };
+        let shown = |state: &DiscoveryClientState| {
+            let mut names = state
+                .visible_advertisements
+                .values()
+                .map(|cached| cached.verified.display_name().to_string())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let mut state = DiscoveryClientState::default();
+        let before = listed(&anna, &old_computer, "Anna Renamed", 2, 10);
+        apply_decoded_advertisements(&mut state, vec![before], true).unwrap();
+        assert_eq!(shown(&state), ["Anna Renamed"]);
+
+        let restored = listed(&anna, &new_computer, "Anna", 2, 20);
+        let third_key = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let third_device = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
+        let third = listed(&third_key, &third_device, "Third", 1, 20);
+        apply_decoded_advertisements(&mut state, vec![restored, third.clone()], true).unwrap();
+        assert_eq!(shown(&state), ["Third"]);
+
+        let updated = listed(&anna, &new_computer, "Anna", 3, 30);
+        apply_decoded_advertisements(&mut state, vec![updated, third], true).unwrap();
+        assert_eq!(shown(&state), ["Anna", "Third"]);
     }
 
     #[tokio::test]

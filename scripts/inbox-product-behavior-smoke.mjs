@@ -401,7 +401,7 @@ async function runInboxHomeChromeSmoke() {
   filterReview.className = "summary-card";
   filterReview.dataset.filter = "review";
   const browserOffConfirm = new FakeElement("button");
-  browserOffConfirm.textContent = "Turn off internet access";
+  browserOffConfirm.textContent = "Turn off";
   const nodes = new Map([
     ["locked-shell", new FakeElement("section")],
     ["inbox-shell", new FakeElement("section")],
@@ -412,6 +412,7 @@ async function runInboxHomeChromeSmoke() {
     ["entry-rows", new FakeElement("section")],
     ["entry-detail", new FakeElement("section")],
     ["entry-split", new FakeElement("div")],
+    ["question", new FakeElement("main")],
     ["empty-state", new FakeElement("section")],
     ["empty-title", new FakeElement("h2")],
     ["list-title", new FakeElement("h1")],
@@ -541,6 +542,11 @@ async function runInboxHomeChromeSmoke() {
     if (end) assert.equal(end.type, "button");
   }
   {
+    // Home uses an approved connection for the owner's agents too.
+    const [entry] = context.inboxEntries({ notifications: { entries: [] }, hosted_routes: [{ ...route, status: "pending", connection: true }] });
+    assert(entry.body.includes("send prompts from Assistant, and from agents that you allowed, to its pinned provider routes"));
+  }
+  {
     const request = { kind: "browser_internet_request", source_app: "browser",
       action_ref: { app: "inbox", action_id: "browser-internet-allow:req" } };
     const off = { app: "inbox", action_id: "browser-internet-turn-off:shared" };
@@ -563,7 +569,7 @@ async function runInboxHomeChromeSmoke() {
   {
     const actions = new FakeElement("div");
     context.fillEntryActions(actions, {
-      id: "community-presence-request:42", kind: "community_presence_request",
+      id: "community-presence:permission", kind: "community_presence_request",
       source_app: "chat-room", title: "Show yourself in Community?", body: "",
       action_ref: { app: "inbox", action_id: "community-presence-always:42" },
     });
@@ -646,6 +652,37 @@ async function runInboxHomeChromeSmoke() {
       for (const line of plain) assert(outside.includes(line) && !kept.includes(line), `Agent plan card hides: ${line}`);
       for (const line of entry.body.split("\n")) assert(kept.includes(line) && !outside.includes(line), `Agent plan card misplaced: ${line}`);
       assert.deepEqual(descendants(card).filter(node => node.tagName === "BUTTON").map(button => button.textContent), ["Approve", "Deny"]);
+    }
+  }
+  // A plan of three steps is one card. Each step stands there in words, and the
+  // owner approves all of them, only the next one, or none.
+  {
+    const steps = [1, 2, 3].map((number) => ({
+      schema: "elastos.esp.request-binding/v1", request_id: `inspect-act-${number}-abc`, sha256: String(number).repeat(64),
+    }));
+    const plain = [
+      "Step 1 of 3", 'Reads: "Documents/task.txt" in the agent\'s own folder',
+      "Step 2 of 3", 'Asks: the model "SmolLM" on your device', 'Question: "Do what text 1 says."', "Sends the model: what step 1 finds",
+      "Step 3 of 3", 'Writes: "Documents/draft.md" in the agent\'s own folder. A file with this name is replaced.', "Text: what step 2 finds",
+    ];
+    const exact = steps.flatMap(({ sha256 }, at) => [`Step ${at + 1}: {"operation":"x"}`, `Binding sha256: ${sha256}`]);
+    const entry = {
+      id: "agent-plan-request:inspect-act-1-abc", kind: "agent_plan", source_app: "inbox",
+      title: "Research helper asks you to approve 3 steps", body: [...plain, ...exact].join("\n"),
+      action_ref: { app: "inbox", action_id: "agent-plan-approve-request:inspect-act-1-abc" },
+      request_binding: steps[0], step_bindings: steps, severity: "attention", read: false, created_at: 0,
+    };
+    context.renderDetail(entry);
+    for (const card of [nodes.get("entry-detail"), context.createRailCard(entry)]) {
+      const details = descendants(card).find(node => node.tagName === "DETAILS");
+      const inside = descendants(details);
+      assert(inside.some(node => node.textContent === "Exact steps"));
+      const outside = descendants(card).filter(node => !inside.includes(node)).map(node => node.textContent).join("");
+      for (const line of plain) assert(outside.includes(line), `Agent plan card hides: ${line}`);
+      const kept = inside.map(node => node.textContent).join("");
+      for (const line of exact) assert(kept.includes(line) && !outside.includes(line), `Agent plan card misplaced: ${line}`);
+      assert.deepEqual(descendants(card).filter(node => node.tagName === "BUTTON").map(button => button.textContent),
+        ["Approve all 3 steps", "Approve only the next step", "Deny"]);
     }
   }
   // Provider install facts retain their exact server binding and use the existing passkey flow.
@@ -763,7 +800,8 @@ async function runInboxHomeChromeSmoke() {
   }
   await settle();
   assert.equal(nodes.get("list-title").textContent, "Needs Review");
-  assert.equal(nodes.get("entry-rows").children.length, 1);
+  assert.deepEqual(nodes.get("entry-rows").children.map(node => node.tagName), ["H2", "ARTICLE"]);
+  assert.equal(nodes.get("entry-rows").children[0].textContent, "One thing needs your answer");
 
   for (const callback of windowListeners.get("message") || []) {
     callback({
@@ -1080,6 +1118,32 @@ async function runInboxHomeChromeSmoke() {
       assert.equal(stepUpRequests[0].origin, "http://localhost:61180");
       assert.equal(approvals[0].step_up_token, "agent-plan-step-up");
       assert.match(nodes.get("status-text").textContent, /completed/);
+
+      // Three steps: the first button sends all three bindings with one passkey
+      // for exactly those, the second one sends the first step alone.
+      const several = ["inspect-act-9-abc", "inspect-act-9-def", "inspect-act-9-fed"]
+        .map((request_id) => ({ ...binding, request_id }));
+      const many = { ...entry, step_bindings: several };
+      const press = async (card, label) => {
+        const row = new FakeElement("div");
+        context.fillEntryActions(row, card);
+        const button = row.children.find(node => node.tagName === "BUTTON" && node.textContent === label);
+        for (const callback of button.listeners.get("click") || []) callback();
+        await settle();
+      };
+      await press(many, "Approve all 3 steps");
+      assert.equal(approvals[1].action_id, "agent-plan-approve-all:inspect-act-9-abc");
+      assert.deepEqual(plainJson(approvals[1].request_binding), plainJson(several));
+      assert.deepEqual(plainJson(stepUpRequests[1].message.request),
+        { request_id: "inspect-act-9-abc", steps: several.map((one) => one.request_id) });
+      await press(many, "Approve only the next step");
+      assert.equal(approvals[2].action_id, "agent-plan-approve-request:inspect-act-9-abc");
+      assert.deepEqual(plainJson(approvals[2].request_binding), plainJson(binding));
+      assert.deepEqual(plainJson(stepUpRequests[2].message.request), { request_id: "inspect-act-9-abc" });
+      // A card that lacks one binding approves nothing.
+      await press({ ...many, step_bindings: [several[0], { ...several[1], sha256: "" }] }, "Approve all 2 steps");
+      assert.equal(approvals.length, 3);
+      assert.equal(stepUpRequests.length, 3);
     } finally {
       context.fetch = previousFetch;
       context.window.top = previousTop;
@@ -1102,6 +1166,7 @@ async function runInboxLaunchSelectionSmoke() {
     ["entry-rows", new FakeElement("section")],
     ["entry-detail", new FakeElement("section")],
     ["entry-split", new FakeElement("div")],
+    ["question", new FakeElement("main")],
     ["empty-state", new FakeElement("section")],
     ["empty-title", new FakeElement("h2")],
     ["list-title", new FakeElement("h1")],
@@ -1187,6 +1252,7 @@ async function runInboxMissingLaunchSelectionSmoke() {
     ["entry-rows", new FakeElement("section")],
     ["entry-detail", new FakeElement("section")],
     ["entry-split", new FakeElement("div")],
+    ["question", new FakeElement("main")],
     ["empty-state", new FakeElement("section")],
     ["empty-title", new FakeElement("h2")],
     ["list-title", new FakeElement("h1")],
@@ -1278,6 +1344,7 @@ async function runInboxRemovedLaunchSelectionSmoke() {
     ["entry-rows", new FakeElement("section")],
     ["entry-detail", new FakeElement("section")],
     ["entry-split", new FakeElement("div")],
+    ["question", new FakeElement("main")],
     ["empty-state", new FakeElement("section")],
     ["empty-title", new FakeElement("h2")],
     ["list-title", new FakeElement("h1")],
@@ -1380,6 +1447,7 @@ async function runInboxRequestedSelectionAppearsLaterSmoke() {
     ["entry-rows", new FakeElement("section")],
     ["entry-detail", new FakeElement("section")],
     ["entry-split", new FakeElement("div")],
+    ["question", new FakeElement("main")],
     ["empty-state", new FakeElement("section")],
     ["empty-title", new FakeElement("h2")],
     ["list-title", new FakeElement("h1")],
@@ -1507,7 +1575,7 @@ function custodyRequestEntry(overrides = {}) {
 function inboxWindowContext(fetchImpl) {
   const nodes = new Map([
     "locked-shell", "inbox-shell", "status-text", "pending-count", "review-count", "refresh",
-    "entry-rows", "entry-detail", "entry-split", "empty-state", "empty-title", "list-title",
+    "entry-rows", "entry-detail", "entry-split", "question", "empty-state", "empty-title", "list-title",
   ].map((id) => [id, new FakeElement(id === "refresh" ? "button" : "section")]));
   const windowListeners = new Map();
   const topMessages = [];

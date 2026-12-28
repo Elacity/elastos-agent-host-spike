@@ -1,5 +1,5 @@
-//! `elastos capsule install` and `remove`. The running Home does the work after
-//! its owner approves exactly this change with a passkey.
+//! `elastos capsule install`, `remove` and `remove-service`. The running Home does
+//! the work after its owner approves exactly this change with a passkey.
 use anyhow::Context;
 use elastos_server::{api::gateway::AppChange, app_install};
 use serde_json::Value;
@@ -12,7 +12,7 @@ pub async fn install(cid: &str) -> anyhow::Result<()> {
         cid: cid.into(),
         number: app_install::list_number(&dir)?,
     };
-    let (status, answer) = ask_home("install", change).await?;
+    let (status, answer) = ask_home("/api/home/apps/install", change).await?;
     if answer["code"] == "app_update_pending" {
         println!("This version asks for more. Review it in Inbox. The version you have stays.");
         return Ok(());
@@ -41,7 +41,16 @@ pub async fn remove(name: &str, publisher: Option<String>) -> anyhow::Result<()>
         app_name: app.app_name,
         install_number: app.install_number,
     };
-    let (status, answer) = ask_home("remove", change).await?;
+    let (status, answer) = ask_home("/api/home/apps/remove", change).await?;
+    finish(status, &answer)
+}
+
+/// Remove one service that the owner approved in Inbox.
+pub async fn remove_service(cid: &str) -> anyhow::Result<()> {
+    let dir = elastos_server::sources::default_data_dir();
+    elastos_server::provider_install::service_name(&dir, cid)?;
+    let change = AppChange::RemoveService { cid: cid.into() };
+    let (status, answer) = ask_home("/api/home/provider-bundles/uninstall", change).await?;
     finish(status, &answer)
 }
 
@@ -61,13 +70,14 @@ fn finish(status: u16, answer: &Value) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-async fn ask_home(action: &str, change: AppChange) -> anyhow::Result<(u16, Value)> {
+async fn ask_home(path: &str, change: AppChange) -> anyhow::Result<(u16, Value)> {
     use elastos_server::api::gateway::request_app_change_grant;
     let (base, client) = crate::security_cmd::running_home().await?;
-    let url = base.join(&format!("/api/home/apps/{action}"))?;
+    let url = base.join(path)?;
     let token = request_app_change_grant(base.as_str(), &change).await?;
     // The route takes the fields of the change itself.
-    let body = serde_json::to_value(&change)?[action].take();
+    let change = serde_json::to_value(&change)?;
+    let body = change.as_object().and_then(|change| change.values().next());
     let response = client
         .post(url)
         .header("x-elastos-home-token", token)

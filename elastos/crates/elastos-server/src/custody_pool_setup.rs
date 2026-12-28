@@ -3665,7 +3665,7 @@ pub(crate) mod tests {
         let data_dir = data_dir(&dir);
         elastos_identity::load_or_create_device_key(&data_dir).unwrap();
         let issuer = runtime_issuer_hex(&data_dir).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x61);
+        install_successful_provision_script(&data_dir, &issuer, 0x61);
 
         let write = crate::custody_consent::lock_custody_writes().await;
         let included = include_local_node(&write, &data_dir, None, "Home", "Paris")
@@ -3741,7 +3741,7 @@ pub(crate) mod tests {
         let data_dir = data_dir(&dir);
         elastos_identity::load_or_create_device_key(&data_dir).unwrap();
         let issuer = runtime_issuer_hex(&data_dir).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x62);
+        install_successful_provision_script(&data_dir, &issuer, 0x62);
         let write = crate::custody_consent::lock_custody_writes().await;
         include_local_node(&write, &data_dir, None, "Home", "Paris")
             .await
@@ -3816,7 +3816,7 @@ pub(crate) mod tests {
         elastos_identity::load_or_create_device_key(&other_data).unwrap();
         let other_issuer = runtime_issuer_hex(&other_data).unwrap();
         elastos_identity::load_or_create_device_key(&data_dir).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &other_issuer, 0x63);
+        install_successful_provision_script(&data_dir, &other_issuer, 0x63);
         crate::protected_content_config::provision_custody_node(
             &data_dir,
             &other_issuer,
@@ -3925,7 +3925,7 @@ pub(crate) mod tests {
 
         half_removed_root(&data_dir, &tombstone);
         let issuer = runtime_issuer_hex(&data_dir).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x64);
+        install_successful_provision_script(&data_dir, &issuer, 0x64);
         include_local_node(&write, &data_dir, None, "Home", "Paris")
             .await
             .unwrap();
@@ -3939,7 +3939,7 @@ pub(crate) mod tests {
         let data_dir = data_dir(&dir);
         elastos_identity::load_or_create_device_key(&data_dir).unwrap();
         let issuer = runtime_issuer_hex(&data_dir).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x65);
+        install_successful_provision_script(&data_dir, &issuer, 0x65);
         let write = crate::custody_consent::lock_custody_writes().await;
         include_local_node(&write, &data_dir, None, "Home", "Paris")
             .await
@@ -3973,7 +3973,7 @@ pub(crate) mod tests {
         write_local_node(&data_dir, "Home", "Paris");
         half_removed_root(&data_dir, &tombstone);
         let issuer = runtime_issuer_hex(&data_dir).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x66);
+        install_successful_provision_script(&data_dir, &issuer, 0x66);
         let write = crate::custody_consent::lock_custody_writes().await;
         let included = include_local_node(&write, &data_dir, None, "Fresh", "Rome")
             .await
@@ -3997,7 +3997,7 @@ pub(crate) mod tests {
         let data_dir = data_dir(&dir);
         elastos_identity::load_or_create_device_key(&data_dir).unwrap();
         let issuer = runtime_issuer_hex(&data_dir).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x67);
+        install_successful_provision_script(&data_dir, &issuer, 0x67);
         let marker = include_marker_path(&data_dir);
         let mark = || create_owner_only_file(&marker, b"", "test marker").unwrap();
         let own_root_without_node = || async {
@@ -4053,7 +4053,7 @@ pub(crate) mod tests {
         let other_data = self::data_dir(&other);
         elastos_identity::load_or_create_device_key(&other_data).unwrap();
         let other_issuer = runtime_issuer_hex(&other_data).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &other_issuer, 0x68);
+        install_successful_provision_script(&data_dir, &other_issuer, 0x68);
         crate::protected_content_config::provision_custody_node(
             &data_dir,
             &other_issuer,
@@ -4076,7 +4076,7 @@ pub(crate) mod tests {
         let data_dir = data_dir(&dir);
         elastos_identity::load_or_create_device_key(&data_dir).unwrap();
         let issuer = runtime_issuer_hex(&data_dir).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x6b);
+        install_successful_provision_script(&data_dir, &issuer, 0x6b);
 
         // A node file with no root: the summary offers Include, which sets
         // the node up again.
@@ -4126,7 +4126,7 @@ pub(crate) mod tests {
         let data_dir = data_dir(&dir);
         elastos_identity::load_or_create_device_key(&data_dir).unwrap();
         let issuer = runtime_issuer_hex(&data_dir).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x69);
+        install_successful_provision_script(&data_dir, &issuer, 0x69);
         let write = crate::custody_consent::lock_custody_writes().await;
         include_local_node(&write, &data_dir, None, "Home", "Paris")
             .await
@@ -4170,7 +4170,7 @@ pub(crate) mod tests {
         let other_data = self::data_dir(&other);
         elastos_identity::load_or_create_device_key(&other_data).unwrap();
         let other_issuer = runtime_issuer_hex(&other_data).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &other_issuer, 0x6a);
+        install_successful_provision_script(&data_dir, &other_issuer, 0x6a);
         crate::protected_content_config::provision_custody_node(
             &data_dir,
             &other_issuer,
@@ -4206,7 +4206,7 @@ pub(crate) mod tests {
         let data_dir = data_dir(&dir);
         elastos_identity::load_or_create_device_key(&data_dir).unwrap();
         let issuer = runtime_issuer_hex(&data_dir).unwrap();
-        install_successful_provision_script(dir.path(), &data_dir, &issuer, 0x6c);
+        install_successful_provision_script(&data_dir, &issuer, 0x6c);
         // `provision-custody-node` for this Home: a root, no node file.
         crate::protected_content_config::provision_custody_node(
             &data_dir, &issuer, "Home", "Paris", None,

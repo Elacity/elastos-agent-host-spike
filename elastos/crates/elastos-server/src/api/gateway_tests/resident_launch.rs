@@ -381,7 +381,9 @@ async fn an_app_can_ask_a_person_without_a_profile_for_their_conversations() {
     let key = crate::publisher_key::fingerprint(&key(139).verifying_key());
     let says = format!(
         "\"reader\" (publisher key {key}) wants to read your conversations with Assistant, \
-         with your drafts and notes."
+         with your drafts and notes. This lasts until you take it back in System under Security, \
+         the app ends, Home locks or you sign out \
+         everywhere. Closing its window does not end it."
     );
     assert_eq!(card["body"], says);
     let answer = json!({"action_id": card["action_ref"]["action_id"]}).to_string();
@@ -500,6 +502,8 @@ async fn a_persons_apps_ask_in_their_name_and_each_card_names_its_app() {
         let body = card["body"].as_str().unwrap();
         let who = format!("{name:?} (publisher key {key}) wants to know your public identity.");
         assert!(body.starts_with(&who), "{body}");
+        // An app keeps what it learned, so this card names no end of the yes.
+        assert!(body.ends_with("it is the same account."), "{body}");
     }
 }
 
@@ -517,6 +521,8 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     .unwrap();
     let (_child, coords, stager) = two_process_home(root.path()).await;
     let cid = stage(&stager, root.path(), "owner-resident", true).await;
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    let _door = crate::api::home_door::host(root.path(), registry);
     let app = gateway_router(test_state(root.path()));
     // The front door rejects frame provenance before the JSON extractor.
     let opaque = app
@@ -567,8 +573,11 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     let id = launched["id"].as_str().unwrap();
     assert_eq!(launched["name"], "owner-resident");
     assert_eq!(launched["session_id"], id);
+    use super::super::gateway_home_runtime::{prepare_home_apps, prepared_after_openings};
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
+            // Whatever waits for the picture of this app begins with it.
+            prepare_home_apps(root.path(), &context, id);
             let response = app
                 .clone()
                 .oneshot(
@@ -584,7 +593,8 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
-            if String::from_utf8_lossy(&bytes).contains("v2-resident!") {
+            let told = prepared_after_openings(root.path()).contains(&true);
+            if told && String::from_utf8_lossy(&bytes).contains("v2-resident!") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -612,6 +622,40 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     assert_eq!(event["signer_did"], did(&key(139).verifying_key()));
     assert_eq!(event["owner"], owner.principal_id);
     assert_eq!(event["session_id"], id);
+
+    // System shows this open app to its person. Only System may, and a right
+    // that the app does not have cannot be taken back.
+    let rights = "/api/apps/system/app-rights";
+    let ask = |path: String, token: &str, body: Option<Value>| {
+        let request = test_browser_request("localhost:61180", "null")
+            .method(if body.is_some() { "POST" } else { "GET" })
+            .uri(path)
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-elastos-home-token", token)
+            .body(Body::from(
+                body.map(|body| body.to_string()).unwrap_or_default(),
+            ))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    let shown = ask(rights.into(), &owner.system_token, None).await.unwrap();
+    assert_eq!(shown.status(), StatusCode::OK);
+    let shown = axum::body::to_bytes(shown.into_body(), 4096).await.unwrap();
+    let shown: Value = serde_json::from_slice(&shown).unwrap();
+    let open = json!({"launch": id, "app": "\"owner-resident\"",
+        "opened_by_another": false, "rights": []});
+    assert_eq!(shown, json!({"apps": [open]}));
+    let withdraw = format!("{rights}/withdraw");
+    let none = json!({"launch": id, "right": "never approved"});
+    for (token, expected) in [
+        (&owner.system_token, StatusCode::NOT_FOUND),
+        (&owner.people_token, StatusCode::FORBIDDEN),
+    ] {
+        let answer = ask(withdraw.clone(), token, Some(none.clone()))
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), expected);
+    }
 
     // The exported CLI grant reaches this same owner route.
     let cli = owner_cli_home_launch_grant(root.path(), &owner);

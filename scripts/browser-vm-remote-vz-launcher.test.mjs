@@ -694,8 +694,9 @@ console.log(JSON.stringify({ schema: "elastos.browser.vz-launch-settlement/v1",
   // Another launch may have the same port by now. It is left alone.
   const other = connection("f".repeat(32));
   const ended = new Promise((resolve) => left.once("exit", resolve));
-  const settle = () => {
-    const result = spawnSync(process.execPath, [launcherPath], {
+  const settle = (box = []) => {
+    const [program, ...words] = [...box, process.execPath, launcherPath];
+    const result = spawnSync(program, words, {
       input: JSON.stringify({ schema: "elastos.browser.vz-launch-settle/v1", transport_authority: authority,
         profile: { uri: "localhost://Users/alice/BrowserProfiles/default/profile.ext4", disk_path: "/here/BrowserProfiles/default/profile.ext4" } }),
       encoding: "utf8", timeout: 60_000,
@@ -704,6 +705,7 @@ console.log(JSON.stringify({ schema: "elastos.browser.vz-launch-settlement/v1",
         ELASTOS_BROWSER_REMOTE_VZ_ROOT: `${root}/s`, ELASTOS_BROWSER_REMOTE_VZ_SOCKET_ROOT: `${root}/lc`,
         ELASTOS_BROWSER_REMOTE_VZ_REMOTE_SOCKET_ROOT: `${root}/rc` },
     });
+    if (box.length) return result;
     assert.equal(result.status, 0, result.stderr);
     const receipt = JSON.parse(result.stdout);
     assert.equal(receipt.binding_hash, authority.binding_hash);
@@ -719,4 +721,35 @@ console.log(JSON.stringify({ schema: "elastos.browser.vz-launch-settlement/v1",
   assert.equal(done.state, "terminal_post_effect_cleanup", `${done.stderr}\n${JSON.stringify(done.receipt.absence)}`);
   await new Promise((resolve) => setTimeout(resolve, 300)); // an end would be noticed now
   assert.equal(other.exitCode ?? other.signalCode, null, "another launch's connection was ended");
+  if (process.platform !== "darwin") return;
+  // Home starts this program in the machine's box. There macOS starts no program that gains rights by its start, such
+  // as ps, and this box names no service that lists processes. The stand-in for the other computer needs ps, so only
+  // this computer's part is looked at.
+  const boxed = connection(authority.binding_hash.slice(7, 39));
+  const boxedEnded = new Promise((resolve) => boxed.once("exit", () => resolve(true)));
+  const said = settle(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny mach-lookup (global-name \"com.apple.sysmond\"))"]);
+  assert.ok(await Promise.race([boxedEnded, new Promise((resolve) => setTimeout(resolve, 2000, false))]), said.stderr);
+  assert.equal(other.exitCode ?? other.signalCode, null, "another launch's connection was ended in the box");
+});
+
+test("the process list goes on when a process ends while it is read", { skip: process.platform !== "darwin" && "macOS asks the system itself" }, () => {
+  const [, words] = /\["\/usr\/bin\/perl", \["-e", String\.raw`([^`]+)`\]\]/.exec(fs.readFileSync(launcherPath, "utf8"));
+  // A child of the list ends right after the list of processes was made, and nobody asks about it.
+  const result = spawnSync("/usr/bin/perl", ["-e", String.raw`
+    BEGIN {
+      my $asked = 0;
+      my $child = fork // die;
+      if (!$child) { sleep 60; exit }
+      print STDERR $child;
+      *CORE::GLOBAL::syscall = sub {
+        my $answer = CORE::syscall($_[0], $_[1], $_[2], $_[3], $_[4], $_[5], $_[6]);
+        if (++$asked == 2) { kill 9, $child; select(undef, undef, undef, 0.3) }
+        $answer
+      };
+    }
+    ${words}`], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: 30_000 });
+  assert.equal(result.status, 0, "the list is unavailable");
+  const listed = result.stdout.trim().split("\n").map((line) => Number(line.split(" ")[1]));
+  assert.ok(listed.includes(result.pid), "it lists itself");
+  assert.ok(Number(result.stderr) > 1 && !listed.includes(Number(result.stderr)), "an ended process is no process");
 });

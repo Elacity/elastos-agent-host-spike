@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -262,13 +262,8 @@ impl Drop for Home {
 }
 
 fn start_home(home: &Path) -> Home {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let mut child = Command::new(env!("CARGO_BIN_EXE_elastos"))
-        .args(["gateway", "--addr", &format!("127.0.0.1:{port}")])
+        .args(["gateway", "--addr", "127.0.0.1:0"])
         .env("HOME", home)
         .env("XDG_DATA_HOME", home.join("data"))
         .env("ELASTOS_CARRIER_NETWORK", "direct")
@@ -311,12 +306,13 @@ fn start_home(home: &Path) -> Home {
         }
         let text = log.lock().unwrap().clone();
         let coords = data_dir(home).join("gateway-runtime-coords.json");
-        if text.contains("Bind:") && coords.is_file() {
-            return Home {
-                child,
-                url: format!("http://127.0.0.1:{port}"),
-                log,
-            };
+        // Home takes a free port and says which.
+        let url = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Bind:"));
+        if let Some(url) = url.filter(|_| coords.is_file()) {
+            let url = url.trim().to_string();
+            return Home { child, url, log };
         }
         if start.elapsed() > Duration::from_secs(90) {
             panic!("Home did not bind\n{text}");

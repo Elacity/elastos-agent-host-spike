@@ -238,6 +238,11 @@ struct CapabilityRuntime {
     pending: Arc<TokioMutex<Vec<String>>>,
     granted: Arc<TokioMutex<Vec<String>>>,
     denied: Arc<TokioMutex<Vec<String>>>,
+    revoked: Arc<TokioMutex<Vec<String>>>,
+    /// It cannot save a revocation now.
+    disk_is_full: Arc<std::sync::atomic::AtomicBool>,
+    /// What it answers to the next approvals, although it may have given it.
+    grant_answers: Arc<TokioMutex<Vec<StatusCode>>>,
 }
 
 impl CapabilityRuntime {
@@ -306,6 +311,16 @@ impl CapabilityRuntime {
                                     row["session_id"] = json!(launch);
                                     row["resource"] = json!(format!("{root}/Documents/*"));
                                     row["action"] = json!("read");
+                                } else if let Some(asked) = request_id.strip_prefix("message:") {
+                                    // `message:<launch>|<app>|<publisher>|<verb>|<person>`
+                                    let asked: Vec<_> = asked.split('|').collect();
+                                    row["session_id"] = json!(asked[0]);
+                                    row["app"] = json!(asked[1]);
+                                    row["publisher_did"] = json!(asked[2]);
+                                    row["resource"] =
+                                        json!(format!("elastos://messaging/inbox/{}", asked[3]));
+                                    row["action"] = json!("message");
+                                    row["principal_did"] = json!(asked[4]);
                                 } else if let Some(root) = request_id.strip_prefix("files:") {
                                     row["resource"] = json!(format!("{root}/Documents/*"));
                                     row["action"] = json!("read");
@@ -324,8 +339,12 @@ impl CapabilityRuntime {
                      AxumJson(body): AxumJson<Value>| async move {
                         let request_id = body["request_id"].as_str().unwrap().to_string();
                         runtime.pending.lock().await.retain(|id| id != &request_id);
-                        runtime.granted.lock().await.push(request_id);
-                        AxumJson(json!({ "status": "granted" }))
+                        let answer = runtime.grant_answers.lock().await.pop();
+                        let answer = answer.unwrap_or(StatusCode::OK);
+                        if !answer.is_client_error() {
+                            runtime.granted.lock().await.push(request_id);
+                        }
+                        (answer, AxumJson(json!({ "status": "granted" })))
                     },
                 ),
             )
@@ -338,6 +357,26 @@ impl CapabilityRuntime {
                         runtime.pending.lock().await.retain(|id| id != &request_id);
                         runtime.denied.lock().await.push(request_id);
                         AxumJson(json!({ "status": "denied" }))
+                    },
+                ),
+            )
+            .route(
+                "/api/capability/:id",
+                axum::routing::delete(
+                    |AxumState(runtime): AxumState<CapabilityRuntime>,
+                     headers: HeaderMap,
+                     axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        assert_eq!(headers["authorization"], "Bearer shell-token");
+                        if runtime.disk_is_full.load(std::sync::atomic::Ordering::Relaxed) {
+                            return StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                        let mut granted = runtime.granted.lock().await;
+                        let Some(index) = granted.iter().position(|known| *known == id) else {
+                            return StatusCode::NOT_FOUND;
+                        };
+                        granted.remove(index);
+                        runtime.revoked.lock().await.push(id);
+                        StatusCode::OK
                     },
                 ),
             )
@@ -376,6 +415,9 @@ impl CapabilityRuntime {
             .unwrap();
     }
 }
+
+/// What a card says about the end of a yes.
+const YES_LASTS: &str = "This lasts until you take it back in System under Security, the app ends, Home locks or you sign out everywhere. Closing its window does not end it.";
 
 async fn inbox_capability_action(app: &Router, token: &str, action_id: &str) -> StatusCode {
     app.clone()
@@ -737,7 +779,7 @@ async fn test_inbox_asks_each_person_alone_for_their_conversations() {
                 }
                 assert_eq!(cards.len(), 1, "{request}");
                 assert_eq!(cards[0]["action_ref"]["action_id"], approve.as_str());
-                assert_eq!(cards[0]["body"], format!("\"Reader\" {says}"));
+                assert_eq!(cards[0]["body"], format!("\"Reader\" {says} {YES_LASTS}"));
             }
             assert_eq!(*runtime.pending.lock().await, [request.as_str()]);
             let answered = inbox_capability_action(&app, asker, &approve).await;
@@ -824,6 +866,240 @@ async fn test_inbox_asks_the_owner_of_a_folder_whoever_opened_the_app() {
             assert!(runtime.pending.lock().await.is_empty());
         }
     }
+}
+
+/// An app that asks for the messages of a person is named on its card as on
+/// every other one: in quotes, with its publisher's key right behind.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_inbox_names_the_publisher_of_an_app_that_wants_messages() {
+    use super::super::resident_launch::{approve, stage, stager};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let app = gateway_router(test_state(dir));
+    let owner = passkey_authority_with_profile(dir, "Owner");
+    let (person, inbox) = signed_in_app(dir, INBOX_CAPSULE_ID, &owner);
+    approve(dir, true);
+    let cid = stage(&stager(dir).await, dir, "letters", true).await;
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    let _home = crate::api::home_door::host(dir, registry);
+    let context = HomeLaunchTokenContext::for_test(
+        owner.principal_id.clone(),
+        owner.session_id.clone(),
+        Some(owner.proof_binding_id.clone()),
+        owner.grant_id.clone(),
+        crate::auth::PrincipalKind::Human,
+    );
+    crate::api::home_door::record_launch(dir, "app-1", &cid, &context);
+    let runtime = CapabilityRuntime::start(dir).await;
+    let publisher = crate::bundle_admission::tests::key(139).verifying_key();
+    let did = crate::bundle_admission::tests::did(&publisher);
+    let key = crate::publisher_key::fingerprint(&publisher);
+    for (verb, says) in [
+        ("send", "send messages to your contacts as you."),
+        (
+            "next_event",
+            "read messages that your contacts send to your apps.",
+        ),
+    ] {
+        let request = format!("message:app-1|letters|{did}|{verb}|{person}");
+        runtime.file_request(dir, &request).await;
+        let summary = get_json(&app, "null", "/api/apps/inbox/summary", &inbox).await;
+        let entries = summary["notifications"]["entries"].as_array().unwrap();
+        let mut cards = entries
+            .iter()
+            .filter(|entry| entry["kind"] == "capability_request");
+        let card = cards.next().unwrap_or_else(|| panic!("no card: {summary}"));
+        assert!(cards.next().is_none());
+        let body = card["body"].as_str().unwrap();
+        let named = format!("\"letters\" (publisher key {key}) wants to {says} {YES_LASTS}");
+        assert_eq!(body, named);
+        let approve = format!("capability-approve-request:{request}");
+        assert_eq!(card["action_ref"]["action_id"], approve.as_str());
+        let answered = inbox_capability_action(&app, &inbox, &approve).await;
+        assert_eq!(answered, StatusCode::OK);
+        assert_eq!(runtime.granted.lock().await.last(), Some(&request));
+    }
+}
+
+/// System shows what the apps that run now may do, in plain words. The person
+/// takes one right back there: the app keeps the others, and Inbox says it when
+/// the app asks again. A Runtime that cannot save it is asked again.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_system_takes_back_one_right_and_inbox_says_so_when_the_app_asks_again() {
+    use super::super::resident_launch::{approve, stage, stager};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let app = gateway_router(test_state(dir));
+    let owner = passkey_authority_with_profile(dir, "Owner");
+    let (person, inbox) = signed_in_app(dir, INBOX_CAPSULE_ID, &owner);
+    let system = app_token_for_authority(dir, SYSTEM_CAPSULE_ID, &owner);
+    approve(dir, true);
+    let cid = stage(&stager(dir).await, dir, "letters", true).await;
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    let _home = crate::api::home_door::host(dir, registry);
+    let context = HomeLaunchTokenContext::for_test(
+        owner.principal_id.clone(),
+        owner.session_id.clone(),
+        Some(owner.proof_binding_id.clone()),
+        owner.grant_id.clone(),
+        crate::auth::PrincipalKind::Human,
+    );
+    crate::api::home_door::record_launch(dir, "app-1", &cid, &context);
+    let runtime = CapabilityRuntime::start(dir).await;
+    let publisher = crate::bundle_admission::tests::key(139).verifying_key();
+    let did = crate::bundle_admission::tests::did(&publisher);
+    let key = crate::publisher_key::fingerprint(&publisher);
+    let name = format!("\"letters\" (publisher key {key})");
+    let path = "/api/apps/system/app-rights";
+    let card = async || {
+        let summary = get_json(&app, "null", "/api/apps/inbox/summary", &inbox).await;
+        let entries = summary["notifications"]["entries"].as_array().unwrap();
+        let mut cards = entries
+            .iter()
+            .filter(|entry| entry["kind"] == "capability_request");
+        let body = cards.next().unwrap()["body"].as_str().unwrap().to_string();
+        assert!(cards.next().is_none());
+        body
+    };
+    let approve = async |request: &str| {
+        runtime.file_request(dir, request).await;
+        let body = card().await;
+        let action = format!("capability-approve-request:{request}");
+        let answered = inbox_capability_action(&app, &inbox, &action).await;
+        assert_eq!(answered, StatusCode::OK);
+        body
+    };
+    let take_back = async |token: &str, launch: &str, right: &str| {
+        let request = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri(format!("{path}/withdraw"))
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"launch": launch, "right": right}).to_string(),
+            ))
+            .unwrap();
+        let answer = app.clone().oneshot(request).await.unwrap();
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), 8192)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+        )
+    };
+    let letters = |rights: Value| json!({"launch": "app-1", "app": name, "opened_by_another": false, "rights": rights});
+    let shown = async || get_json(&app, "null", path, &system).await;
+    let mut none = letters(json!([]));
+    none["app"] = json!("\"letters\"");
+    assert_eq!(shown().await, json!({"apps": [none]}));
+
+    let [send, next, again] = ["send", "next_event", "send"].map(|verb| {
+        let app = format!("message:app-1|letters|{did}|{verb}|{person}");
+        app
+    });
+    let again = format!("{again}|again");
+    let asks = approve(&send).await;
+    assert!(!asks.contains("taken back"), "{asks}");
+    approve(&next).await;
+    // An app that Home has no record of asks in Inbox too, so it is here too.
+    let library = format!("wants:{person}|read|localhost://object/*");
+    approve(&library).await;
+    let sends = json!({"id": send, "does": "send messages to your contacts as you",
+        "unfinished": false});
+    let reads = json!({"id": next, "does": "read messages that your contacts send to your apps",
+        "unfinished": false});
+    let reader = json!({"launch": "", "app": "\"Reader\"", "opened_by_another": false,
+        "rights": [{"id": library, "unfinished": false,
+            "does": "read \"localhost://object/*\" in your Library"}]});
+    let both = letters(json!([sends, reads]));
+    assert_eq!(shown().await, json!({"apps": [reader, both]}));
+
+    let refused = take_back(&inbox, "app-1", &send).await.0;
+    assert_eq!(refused, StatusCode::FORBIDDEN, "only System asks for this");
+    let refused = take_back(&system, "app-1", "no such right").await.0;
+    assert_eq!(refused, StatusCode::NOT_FOUND);
+    assert_eq!(shown().await["apps"][1], both);
+
+    // Nothing is called done that the apps' Runtime could not save.
+    let full = |full| {
+        let disk = &runtime.disk_is_full;
+        disk.store(full, std::sync::atomic::Ordering::Relaxed);
+    };
+    full(true);
+    let refused = take_back(&system, "app-1", &send).await.0;
+    assert_eq!(refused, StatusCode::BAD_GATEWAY);
+    let mut unfinished = sends.clone();
+    unfinished["unfinished"] = json!(true);
+    let waits = letters(json!([unfinished, reads]));
+    assert_eq!(shown().await["apps"][1], waits);
+    full(false);
+    let (done, answer) = take_back(&system, "app-1", &send).await;
+    assert_eq!(done, StatusCode::OK);
+    assert_eq!(answer, json!({"apps": [reader, letters(json!([reads]))]}));
+    assert_eq!(*runtime.revoked.lock().await, [send.as_str()]);
+    assert_eq!(*runtime.granted.lock().await, [next.as_str(), &library]);
+
+    let asks = approve(&again).await;
+    let says = "wants to send messages to your contacts as you. This right was taken back, \
+        so the app cannot do this now.";
+    assert_eq!(asks, format!("{name} {says} {YES_LASTS}"));
+    // An approval that the Runtime refused gave nothing, and one whose answer
+    // was lost is ended again. While that fails, it stays in view.
+    let kept = shown().await;
+    for (answer, disk, left) in [
+        (StatusCode::GONE, false, 0),
+        (StatusCode::BAD_GATEWAY, false, 0),
+        (StatusCode::BAD_GATEWAY, true, 1),
+    ] {
+        runtime.grant_answers.lock().await.push(answer);
+        full(disk);
+        let lost = format!("{send}|{answer}|{disk}");
+        runtime.file_request(dir, &lost).await;
+        card().await;
+        let action = format!("capability-approve-request:{lost}");
+        let refused = inbox_capability_action(&app, &inbox, &action).await;
+        assert_ne!(refused, StatusCode::OK);
+        let shown = shown().await;
+        let rights = shown["apps"][1]["rights"].as_array().unwrap();
+        assert_eq!(rights.len(), 2 + left, "{answer} {disk}: {shown}");
+        if left == 0 {
+            assert_eq!(shown, kept);
+            assert!(!runtime.granted.lock().await.contains(&lost));
+            continue;
+        }
+        assert_eq!(rights[2]["unfinished"], true);
+        full(false);
+        let (done, answer) = take_back(&system, "app-1", &lost).await;
+        assert_eq!(done, StatusCode::OK);
+        assert_eq!(answer["still"], sends["does"], "the earlier yes stays");
+    }
+    assert_eq!(shown().await, kept);
+    let (done, answer) = take_back(&system, "", &library).await;
+    assert_eq!(done, StatusCode::OK);
+    let sends = json!({"id": again, "does": sends["does"], "unfinished": false});
+    assert_eq!(answer, json!({"apps": [letters(json!([reads, sends]))]}));
+
+    // Two rights to one place. System names the one that stays, and Inbox says
+    // "taken back" only of what the app cannot do now.
+    let one = format!("wants:{person}|read|localhost://object/one");
+    approve(&one).await;
+    approve(&library).await;
+    let (_, answer) = take_back(&system, "", &library).await;
+    let stays = &answer["apps"][0]["rights"][0];
+    assert_eq!(stays["id"], one);
+    assert_eq!(answer["parts"], json!([stays["does"]]));
+    assert_eq!(answer.get("still"), None);
+    let asks = approve(&library).await;
+    assert!(asks.contains("taken back"), "{asks}");
+    let (_, answer) = take_back(&system, "", &one).await;
+    assert_eq!(answer["still"], answer["apps"][0]["rights"][0]["does"]);
+    assert_eq!(answer.get("parts"), None);
+    let asks = approve(&one).await;
+    assert!(!asks.contains("taken back"), "{asks}");
 }
 
 #[cfg(unix)]
@@ -1411,6 +1687,46 @@ fn test_wallet_activity_summary_preserves_approval_and_late_receipt() {
         summary["transaction_hash"],
         request["signed_result"]["transaction_hash"]
     );
+}
+
+/// Activity tells what a finished payment sent and to whom. Of an instruction
+/// to a contract it gets the first bytes, and nothing that could be approved.
+#[test]
+fn test_wallet_activity_summary_names_what_a_finished_payment_sent() {
+    let address = format!("0x{}", "1".repeat(40));
+    let to = format!("0x{}", "2".repeat(40));
+    let data = format!("0xa9059cbb{}", "0".repeat(128));
+    let payload = json!({"transaction_type":"eip155_legacy", "chain_id":20, "from":address, "to":to,
+        "data":data, "nonce":"0x7", "value":"0xb1a2bc2ec50000", "gas_limit":"0x5208", "gas_price":"0x1"});
+    let hash = {
+        use sha2::Digest as _;
+        format!(
+            "0x{:x}",
+            sha2::Sha256::digest(serde_json::to_vec(&payload).unwrap())
+        )
+    };
+    let mut request = json!({"request_id":"fixture", "status":"pending", "intent":"transaction_intent",
+        "requested_by_actor":"browser", "resource":"elastos://transaction", "reason":"Pay",
+        "account_id":"fixture", "address":address, "chain_namespace":"eip155:20", "created_at":10,
+        "expires_at":20, "proof_type":"managed_evm", "payload":payload, "payload_hash":hash});
+    let summary =
+        |request: &Value| serde_json::to_value(system_wallet_approval_summary(request).unwrap());
+    let waiting = summary(&request).unwrap();
+    assert_eq!(waiting["review"]["transaction"]["data"], data.as_str());
+    assert_eq!(waiting["review_hash"], hash.as_str());
+    for status in ["completed", "rejected", "expired"] {
+        request["status"] = json!(status);
+        let shown = summary(&request).unwrap();
+        let transaction = &shown["review"]["transaction"];
+        assert_eq!(transaction["to"], to.as_str(), "{shown}");
+        assert_eq!(transaction["value"], "0xb1a2bc2ec50000", "{shown}");
+        assert_eq!(transaction["chain_id"], 20, "{shown}");
+        assert_eq!(transaction["data"], "0xa9059cbb", "{shown}");
+        assert_eq!(shown["review_hash"], Value::Null, "{shown}");
+    }
+    // An outside wallet still decides about this one.
+    request["status"] = json!("approved");
+    assert_eq!(summary(&request).unwrap()["review"], Value::Null);
 }
 
 /// A payment that Home signed counts as sent once the chain answered for it.

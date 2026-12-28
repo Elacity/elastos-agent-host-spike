@@ -3,6 +3,10 @@ const ON = "On";
 const NOT_BUILT = "agents are not built into this Runtime";
 const NOT_ON = "agents are not turned on for this Home";
 const HOME_OFF = "Agents are off for this Home";
+// What an agent is to do. Its owner writes it here, and the agent reads it.
+const TASK = "task.txt";
+const NO_FILE = "agent_document_missing";
+const LOOK_AGAIN_MS = 3000;
 
 function text(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -61,16 +65,20 @@ export function bindAgents(doc, request, confirmStepUp) {
   if (!listNode || !statusNode || !formNode || !nameInput || !hostInput || !createButton || !allowButton || !retryButton) return { load() {} };
   const noAppsNode = doc.querySelector("#agent-apps");
   const allowNote = doc.querySelector("#agent-allow-note");
+  const offButton = doc.querySelector("#agent-off");
   // Null until the Home says which installed apps an agent can be made from.
   let apps = null;
   // The files of one agent: their names, and the one that is open.
   let files = null;
-  let agents = [], pendingId = "", pendingLabel = "", failure = "", retry = null, busy = false, gate = "wait", stopping = new Set(), running = new Set(), unknownNotes = new Map();
+  // The task of one agent, while its owner writes it.
+  let task = null;
+  let agents = [], pendingId = "", pendingLabel = "", failure = "", retry = null, busy = false, gate = "wait", stopping = new Set(), running = new Set(), unknownNotes = new Map(), removing = "";
 
   function paint() {
-    const banner = failure || (pendingId === "create" || pendingId === "allow" ? pendingLabel : "");
+    const banner = failure || (["create", "allow", "off"].includes(pendingId) ? pendingLabel : "");
     // Hidden until this Home's list says agents are on or waiting to be
-    // allowed. A default build stays hidden, including the first paint.
+    // allowed, or a read fails: then the page stands with the reason. A
+    // default build stays hidden, including the first paint.
     for (const node of doc.querySelectorAll('[data-settings="agents"]')) {
       node.hidden = gate === "wait" || gate === "missing";
     }
@@ -90,6 +98,10 @@ export function bindAgents(doc, request, confirmStepUp) {
     allowButton.hidden = gate !== "off";
     if (allowNote) allowNote.hidden = gate !== "off";
     allowButton.disabled = busy;
+    if (offButton) {
+      offButton.hidden = gate !== "ready";
+      offButton.disabled = busy;
+    }
     retryButton.hidden = !retry;
     createButton.disabled = busy || gate !== "ready";
     const rows = agents.map((agent) => {
@@ -128,12 +140,40 @@ export function bindAgents(doc, request, confirmStepUp) {
         files = null;
         paint();
       });
-      actions.append(stop, look);
+      const writing = task?.id === agent.agent_id;
+      const give = el(doc, "button", "pc2-btn pc2-btn-secondary", writing ? "Close task" : "Task");
+      give.type = "button";
+      give.disabled = busy;
+      give.addEventListener("click", () => {
+        if (!writing) return run(taskJob(agent));
+        task = null;
+        paint();
+      });
+      const remove = el(doc, "button", "pc2-btn pc2-btn-secondary", "Remove agent");
+      remove.type = "button";
+      remove.disabled = busy;
+      actions.append(stop, give, look, remove);
+      if (removing === agent.agent_id && !busy) {
+        // Cancel stands last, where the first press was.
+        state.textContent = "Remove this agent? You can no longer open its files. This cannot be undone.";
+        const cancel = el(doc, "button", "pc2-btn pc2-btn-secondary", "Cancel");
+        cancel.type = "button";
+        cancel.addEventListener("click", () => ask(""));
+        remove.addEventListener("click", () => run(removeJob(agent)));
+        actions.replaceChildren(remove, cancel);
+      } else {
+        remove.addEventListener("click", () => ask(agent.agent_id));
+      }
       const copy = el(doc, "div");
       copy.append(el(doc, "div", "pc2-card-label", text(agent.display_name) || "Unnamed agent"), agentId, state);
+      if (text(agent.plan?.text)) {
+        const plan = el(doc, "div", "pc2-card-sublabel", text(agent.plan.text));
+        plan.dataset.agentPlan = agent.agent_id;
+        copy.append(plan);
+      }
       const row = el(doc, "div", "pc2-card-row");
       row.append(copy, actions);
-      return open ? [row, fileList(agent)] : [row];
+      return [row, ...(writing ? [taskForm(agent)] : []), ...(open ? [fileList(agent)] : [])];
     }).flat();
     for (const [id, named] of unknownNotes) {
       if (agents.some((agent) => agent.agent_id === id)) continue;
@@ -142,6 +182,26 @@ export function bindAgents(doc, request, confirmStepUp) {
     }
     if (gate === "ready" && !rows.length && !failure && pendingId !== "create") rows.push(el(doc, "p", "pc2-card-sublabel", "You have no agents on this Home. Agents created on another Home stay there."));
     listNode.replaceChildren(...rows);
+  }
+
+  function taskForm(agent) {
+    const form = el(doc, "div", "agent-task");
+    form.dataset.agentTask = agent.agent_id;
+    const label = el(doc, "label", "pc2-card-label", "What should this agent do?");
+    label.htmlFor = "agent-task-text";
+    const words = el(doc, "textarea", "pc2-input");
+    words.id = "agent-task-text";
+    words.rows = 4;
+    words.maxLength = 4000;
+    words.value = task.text;
+    words.disabled = busy;
+    words.addEventListener("input", () => { task.text = words.value; });
+    const save = el(doc, "button", "pc2-btn", "Save task");
+    save.type = "button";
+    save.disabled = busy;
+    save.addEventListener("click", () => run(saveTaskJob(agent)));
+    form.append(label, words, save);
+    return form;
   }
 
   function fileList(agent) {
@@ -159,9 +219,15 @@ export function bindAgents(doc, request, confirmStepUp) {
     return list;
   }
 
+  function ask(id) {
+    removing = id;
+    paint();
+  }
+
   async function run(job) {
     if (busy || !job) return;
     busy = true;
+    removing = "";
     failure = "";
     retry = null;
     paint();
@@ -175,6 +241,7 @@ export function bindAgents(doc, request, confirmStepUp) {
       pendingId = "";
       pendingLabel = "";
       paint();
+      lookAgain();
     }
   }
 
@@ -192,6 +259,7 @@ export function bindAgents(doc, request, confirmStepUp) {
     let body;
     try {
       body = await request("/api/apps/system/agents");
+      if (!body || !Array.isArray(body.agents)) throw pageRefusal("The Home did not list agents.");
     } catch (error) {
       const why = reason(error);
       if (why === NOT_BUILT || why === NOT_ON) {
@@ -200,19 +268,55 @@ export function bindAgents(doc, request, confirmStepUp) {
         if (gate === "off") await loadApps();
         return;
       }
+      // Whoever may not manage agents has no page for them.
+      if (gate === "wait" && !/^request failed: 40[13]\b/.test(text(error && error.message))) gate = "failed";
       throw error;
     }
-    if (!body || !Array.isArray(body.agents)) throw pageRefusal("The Home did not list agents.");
-    agents = body.agents;
+    agents = present(body.agents);
     gate = "ready";
     files = null;
     await loadApps();
-    // The list is this Home's agent file. It does not read the Runtime's
-    // stopping mark, so a reload shows the stored on/off state, and Start is
-    // offered again.
+    // The field names an app that this Home has.
+    if (apps?.length && !apps.includes(text(hostInput.value))) hostInput.value = apps[0];
+    // The list says which agent runs. It does not say which one is stopping,
+    // so a reload clears that mark.
     stopping.clear();
-    running.clear();
+    running = new Set(agents.filter((agent) => agent.running === true).map((agent) => agent.agent_id));
     unknownNotes.clear();
+  }
+
+  /** Without the agents that their owner removed. */
+  function present(list) {
+    return list.filter((agent) => !Number.isInteger(agent.retired_at));
+  }
+
+  // An agent that was started here hands in its plan later, and a plan goes on
+  // without this page. So the page looks again, and leaves alone what its
+  // reader has open here.
+  const started = new Set();
+  let lookingAgain = 0;
+  function lookAgain() {
+    const view = doc.defaultView;
+    if (lookingAgain || typeof view?.setTimeout !== "function") return;
+    if (!started.size && !agents.some((agent) => agent.plan?.open === true)) return;
+    lookingAgain = view.setTimeout(async () => {
+      lookingAgain = 0;
+      try {
+        const free = () => !busy && !task && !files && !removing;
+        if (free() && doc.visibilityState !== "hidden") {
+          const body = await request("/api/apps/system/agents");
+          if (free() && Array.isArray(body?.agents)) {
+            agents = present(body.agents);
+            running = new Set(agents.filter((agent) => agent.running === true).map((agent) => agent.agent_id));
+            paint();
+          }
+        }
+      } catch (ignored) {
+        // The next look, or the reader's next press, says what is wrong.
+        text(ignored);
+      }
+      lookAgain();
+    }, LOOK_AGAIN_MS);
   }
 
   function post(id, label, path, body, accept) {
@@ -259,7 +363,38 @@ export function bindAgents(doc, request, confirmStepUp) {
     return async () => {
       const reply = await agentDocument(agent, "Documents/");
       if (!Array.isArray(reply?.names)) throw pageRefusal("The Home did not list this agent's files.");
-      files = { id: agent.agent_id, names: reply.names };
+      files = { id: agent.agent_id, names: reply.names.filter((name) => name !== TASK) };
+      task = null;
+    };
+  }
+
+  function taskJob(agent) {
+    return async () => {
+      // The list of files is cut at a hundred. So only Home's own word that
+      // there is no such file makes an empty form.
+      const kept = await agentDocument(agent, `Documents/${TASK}`).catch((error) => {
+        if (refusal(error).code === NO_FILE) return { content: "" };
+        throw error;
+      });
+      if (typeof kept?.content !== "string") throw pageRefusal("The Home did not open this agent's task.");
+      task = { id: agent.agent_id, text: kept.content };
+      files = null;
+    };
+  }
+
+  function saveTaskJob(agent) {
+    const content = text(task.text);
+    return async () => {
+      if (!content) throw pageRefusal("Write what this agent should do.");
+      pendingId = agent.agent_id;
+      pendingLabel = "Saving the task";
+      paint();
+      const reply = await request("/api/apps/system/agents/document", {
+        method: "POST",
+        body: JSON.stringify({ agent_id: agent.agent_id, path: `Documents/${TASK}`, content }),
+      });
+      if (reply?.content !== content) throw pageRefusal("The Home did not keep this task.");
+      task = null;
     };
   }
 
@@ -269,6 +404,16 @@ export function bindAgents(doc, request, confirmStepUp) {
       if (typeof reply?.content !== "string") throw pageRefusal("The Home did not open this file.");
       files = { ...files, name, content: reply.content };
     };
+  }
+
+  // Off needs no passkey. Every agent stays on the Home, stopped.
+  function offJob() {
+    return post("off", "Turning agents off", "/api/apps/system/agents/disable", undefined, (reply) => reply && reply.enabled === false);
+  }
+
+  function removeJob(agent) {
+    return post(agent.agent_id, "Removing", "/api/apps/system/agents/retire", { agent_id: agent.agent_id },
+      (removed) => removed && removed.agent_id === agent.agent_id && Number.isInteger(removed.retired_at));
   }
 
   function askPasskey(operation, body) {
@@ -311,6 +456,7 @@ export function bindAgents(doc, request, confirmStepUp) {
       if (!reply || reply.agent_id !== id || typeof reply.session_id !== "string") {
         throw pageRefusal("The Home did not confirm that change.");
       }
+      started.add(id);
       await load();
     };
   }
@@ -329,6 +475,7 @@ export function bindAgents(doc, request, confirmStepUp) {
         if (found.code === "agent_already_stopped" || found.code === "agent_no_session") {
           stopping.delete(id);
           running.delete(id);
+          started.delete(id);
         }
         throw error;
       }
@@ -344,11 +491,13 @@ export function bindAgents(doc, request, confirmStepUp) {
       if (still.length) stopping.add(id);
       else stopping.delete(id);
       running.delete(id);
+      started.delete(id);
     };
   }
 
   createButton.addEventListener("click", () => { if (gate === "ready") run(createJob()); });
   allowButton.addEventListener("click", () => { if (gate === "off") run(allowJob()); });
+  if (offButton) offButton.addEventListener("click", () => { if (gate === "ready") run(offJob()); });
   retryButton.addEventListener("click", () => run(retry));
   paint();
   return { load: () => run(load) };

@@ -104,7 +104,7 @@ test('round7 wallet busy names its Retry-After and Passkey bypasses the saved wa
 test('round7 cancelled and rate-limited passkeys leave visible recovery in the same list',()=>setup('chromium',390,async({f,page})=>{
  await page.evaluate(()=>{localStorage.setItem('elastos.signin.choice.v1','passkey');window.walletFixture.passkeyMode='cancelled';});
  await page.getByRole('button',{name:'Sign in',exact:true}).click();const dialog=page.locator('.signin-dialog[data-state=options]');
- await dialog.getByText('No passkey was used. Select your account to try again.',{exact:true}).waitFor();
+ await dialog.getByText('No passkey was used. Select your account to try again. Use the browser, phone or key where you saved it. If it is gone, choose Recover.',{exact:true}).waitFor();
  await page.route('**/api/auth/passkey/authenticate/begin',route=>route.fulfill({status:429,headers:{'retry-after':'181'},body:'Busy'}));
  await dialog.getByRole('button',{name:/^Passkey\b/}).click();await dialog.getByText('Sign-in is busy. Try again in 181 seconds.',{exact:true}).waitFor();
  assert(await dialog.locator('[data-choice="metamask:io.metamask"]').isEnabled());

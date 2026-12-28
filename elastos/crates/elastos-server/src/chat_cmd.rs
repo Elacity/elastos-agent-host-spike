@@ -259,6 +259,8 @@ pub async fn run_chat(nick: Option<String>, connect: Option<String>) -> anyhow::
     let connect = resolve_chat_bootstrap(connect, &data_dir).await?;
     let _logging_guard = LoggingSuppressionGuard::enter();
 
+    // A terminal Home that is left meanwhile does not end the program under Chat.
+    let _using = crate::runtime_control::TerminalUse::begin(&data_dir)?;
     let coords = crate::runtime_control::ensure_runtime_for_chat(&data_dir).await?;
     run_native_chat_with_runtime(nick, connect, coords, &data_dir).await
 }
@@ -270,7 +272,7 @@ async fn run_native_chat_with_runtime(
     data_dir: &Path,
 ) -> anyhow::Result<()> {
     let shell_token = crate::runtime_control::attach_shell_to_runtime(&coords).await?;
-    let client = elastos_server::tls_provider::reqwest_client();
+    let client = elastos_server::tls_provider::reqwest_loopback_client_builder().build()?;
     let api = &coords.api_url;
     let client_token = &shell_token;
     let identity = load_attached_chat_identity(&client, api, client_token).await;

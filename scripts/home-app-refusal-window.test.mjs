@@ -11,6 +11,7 @@ const root = new URL("../capsules/home-gui/browser/", import.meta.url);
 const types = { ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".png": "image/png" };
 const visitors = "Visitors cannot open installed apps on this Home.";
 const advice = "The files of this app now carry another publisher's signature. Get the app again from the publisher with the key ab12-cd34. Your saved data is still there.";
+const leftRunning = "Runtime gave no answer for 120 seconds. It was left running, and so were the open apps. Try again in a moment. If this goes on, save your work and restart Home.";
 
 async function serve() {
   const template = await readFile(new URL("home-gui-template.html", root), "utf8");
@@ -69,6 +70,14 @@ test("the window tells the owner how to get an app back, and hides technical cau
   for (const [answer, expected] of [
     [{ launch_status: "publisher_changed", launch_detail: advice }, advice],
     [{ launch_status: "closed_to_visitors", launch_detail: visitors }, visitors],
+    [{ launch_status: "failed", launch_detail: "app_worker_unavailable:" },
+      "Home could not start the program that runs apps. The disk may be full, or a file of Home was changed."],
+    [{ launch_status: "failed", launch_detail: "v2 resident cap" },
+      "This Home is already running as many apps as it can. Try again later."],
+    [{ launch_status: "failed", launch_detail: "app_too_large:" }, "This app is too large to open."],
+    [{ launch_status: "failed", launch_detail: "app_not_prepared:" },
+      "This app could not be prepared. Open it again."],
+    [{ launch_status: "runtime_left_running", launch_detail: leftRunning }, leftRunning],
     [{ launch_status: "failed", launch_detail: "runtime launch failed (400): bundle_store_io" },
       "Runtime refused to open this app."],
   ]) {

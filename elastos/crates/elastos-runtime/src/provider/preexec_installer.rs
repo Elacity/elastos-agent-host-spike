@@ -97,8 +97,10 @@ pub(super) struct Prepared {
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
     fds: Vec<i32>,
-    /// Engine launches only: the child enters a private network namespace
-    /// before it installs this plan.
+    /// The one descriptor of `fds` that stays open in the started program.
+    inherit: Option<i32>,
+    /// Engines and offline helpers enter a private network namespace before install.
+    pub(super) helper_netns: bool,
     isolate_netns: Option<super::super::engine_plan::Netns>,
 }
 
@@ -194,9 +196,14 @@ fn assemble(
     admitted: &AdmittedRights,
     plan: landlock_plan::Plan,
 ) -> Result<Prepared, String> {
+    let filter = if matches!(provider, RuntimeProviderId::Model) {
+        seccomp_program::model_program(admitted, host_audit_arch())
+    } else {
+        seccomp_program::program(provider, admitted, host_audit_arch())
+    };
     assemble_filter(
         plan,
-        seccomp_program::program(provider, admitted, host_audit_arch()),
+        filter,
         matches!(provider, RuntimeProviderId::Worker),
         matches!(
             provider,
@@ -228,8 +235,10 @@ fn assemble_filter(
         plan,
         filters,
         fds,
+        inherit: None,
         worker,
         harden_process,
+        helper_netns: false,
         isolate_netns: None,
     })
 }
@@ -265,6 +274,27 @@ pub(super) fn prepare_engine(
     Ok(prepared)
 }
 
+pub(super) fn prepare_helper(
+    helper: &super::super::helper_plan::AdmittedHelper,
+    executable: &std::path::Path,
+) -> Result<Prepared, String> {
+    let abi = landlock_plan::kernel_abi()?;
+    let landlock = landlock_plan::build_helper(helper, executable, abi)?;
+    let mut prepared = assemble_filter(
+        landlock,
+        seccomp_program::helper_program(helper.network, host_audit_arch()),
+        false,
+        // Helpers keep the inherited cwd and core limit; only the engine,
+        // model provider, and worker are hardened.
+        false,
+    )?;
+    if helper.network == super::super::helper_plan::NetworkPolicy::None {
+        prepared.helper_netns = true;
+        prepared.isolate_netns = Some(super::super::engine_plan::Netns::default());
+    }
+    Ok(prepared)
+}
+
 pub(super) fn prepare_model(
     admitted: &AdmittedRights,
     inputs: &super::super::model_plan::ModelInputs,
@@ -273,6 +303,9 @@ pub(super) fn prepare_model(
     let plan =
         landlock_plan::build_model(admitted, inputs, executable, landlock_plan::kernel_abi()?)?;
     let mut prepared = assemble(RuntimeProviderId::Model, admitted, plan)?;
+    prepared.inherit = Some(inputs.connections.as_raw_fd());
+    prepared.fds.extend(prepared.inherit);
+    prepared.fds.sort_unstable();
     // Another program's socket without a file name is out of reach then.
     prepared.isolate_netns = inputs.own_network.then(Default::default);
     Ok(prepared)
@@ -313,7 +346,8 @@ pub(super) unsafe fn install(
                     return Err(libc::EINVAL);
                 }
                 close_except(&prepared.fds, [keep, executable])?;
-                0
+                let open = |fd| unsafe { libc::fcntl(fd, libc::F_SETFD, 0) as libc::c_long };
+                prepared.inherit.map_or(0, open)
             }
             Step::NoNewPrivileges => unsafe {
                 libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as libc::c_long
@@ -824,6 +858,7 @@ mod tests {
                         roots,
                         sockets: Vec::new(),
                         own_network: true,
+                        connections: std::fs::File::open("/dev/null").unwrap().into(),
                     },
                     &executable,
                     3,
@@ -1114,7 +1149,7 @@ mod tests {
                 .any(|rule| rule.0 == "READ_ONLY_FILE" && rule.1.ends_with("hosts")),
             "chain must rule /etc/hosts so truncate of a read-only file can be checked"
         );
-        let kept = data.join("ElastOS/kept.txt");
+        let kept = data.join("ElastOS/Documents/kept.txt");
         std::fs::write(&kept, b"kept-from-the-old-home").unwrap();
         std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o640)).unwrap();
         let kept_c = CString::new(kept.as_os_str().as_bytes()).unwrap();
@@ -1282,7 +1317,7 @@ mod tests {
         );
         assert_eq!(
             kept_status, 0,
-            "localhost plan must open an existing ElastOS/kept.txt (exit 89 install failed, exit 90 open failed, status {kept_status})"
+            "localhost plan must open an existing ElastOS/Documents/kept.txt (exit 89 install failed, exit 90 open failed, status {kept_status})"
         );
     }
 

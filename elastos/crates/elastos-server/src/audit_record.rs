@@ -1,5 +1,7 @@
 //! Offline review of a signed repository snapshot. Trust comes from the caller.
-use crate::signature_envelope::{sign_envelope, verify_envelope, SignaturePolicy};
+use crate::signature_envelope::{
+    sign_envelope, verify_envelope, SignaturePolicy, MAX_REVIEW_BYTES, REVIEW_DOMAIN as DOMAIN,
+};
 use ed25519_dalek::SigningKey;
 use elastos_identity::decode_did_key_public;
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,6 @@ use std::{
     path::Path,
 };
 
-const DOMAIN: &str = "elastos.security-audit.v1";
 const SCHEMA: &str = "elastos.security-audit.record/v1";
 const SURFACES: [&str; 6] = [
     "admission",
@@ -31,8 +32,10 @@ const REPORTS: &str = "docs/security-audit/reports/";
 const SCOPE: &str = "docs/security-audit/SCOPE.json";
 const TRUSTED: &str = "elastos/trusted-code.json";
 /// The digest of the file lists in SCOPE.json, sorted, in the order of [`SURFACES`].
-/// Only a deliberate change here can take a file out of the review.
-const REVIEWED: &str = "11acb04996c4412d770dc06ac3f1383e8e4c07e74c360a3481dd3d020b2be540";
+/// Only a deliberate change here can take a file out of the review. A file leaves when it
+/// leaves the code, never because the record grew too large: then the record gets shorter
+/// words or more room.
+const REVIEWED: &str = "8163281d97281d18a40af3d577ae7968ecaaf23cdf9427c718e41bb478c37552";
 /// Decision files that trusted-code.json cannot list, because they use `include!`.
 const DECISIONS: [&str; 2] = [
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
@@ -70,12 +73,10 @@ pub struct AuditedSurfaceV1 {
     pub files: Vec<FileDigestV1>,
 }
 
+/// The path of a file and the SHA-256 of its bytes, as a list of two texts. A record holds
+/// hundreds of them, so it does not repeat the names of the two fields for each.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileDigestV1 {
-    pub path: String,
-    pub sha256: String,
-}
+pub struct FileDigestV1(pub String, pub String);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,7 +178,7 @@ pub fn sign_audit_record(
     record: &SecurityAuditRecordV1,
 ) -> Result<Vec<u8>, AuditRecordError> {
     const LARGE: AuditRecordError = AuditRecordError("Audit record is too large to sign");
-    let mut bytes = vec![0; crate::signature_envelope::MAX_ENVELOPE_BYTES];
+    let mut bytes = vec![0; MAX_REVIEW_BYTES];
     let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
     serde_json::to_writer(&mut writer, record).map_err(|_| LARGE)?;
     let end = writer.position() as usize;
@@ -859,7 +860,7 @@ fn check_record(
         .collect();
     for s in surfaces {
         require(!s.files.is_empty(), "Missing audited files")?;
-        let mut signed: Vec<&str> = s.files.iter().map(|f| f.path.as_str()).collect();
+        let mut signed: Vec<&str> = s.files.iter().map(|f| f.0.as_str()).collect();
         signed.sort_unstable();
         let expected = SURFACES
             .iter()
@@ -867,13 +868,13 @@ fn check_record(
             .find(|(name, _)| **name == s.name);
         let same = expected.is_some_and(|(_, paths)| signed.iter().eq(paths.iter()));
         require(same, "Audited files differ from the audit scope")?;
-        for f in &s.files {
-            let source = read(root, &f.path)?;
-            require(source.digest() == f.sha256, "Source digest mismatch")?;
-            if !missing.is_empty() && f.path.ends_with(".rs") {
+        for FileDigestV1(path, sha256) in &s.files {
+            let source = read(root, path)?;
+            require(source.digest() == *sha256, "Source digest mismatch")?;
+            if !missing.is_empty() && path.ends_with(".rs") {
                 let text = std::str::from_utf8(&source.bytes)
                     .map_err(|_| AuditRecordError("Invalid Rust source text"))?;
-                find_tests(&f.path, text, &mut missing);
+                find_tests(path, text, &mut missing);
             }
         }
         require(
@@ -953,7 +954,7 @@ mod tests {
             .iter()
             .map(|path| {
                 let bytes = fs::read(root.join(path)).unwrap();
-                json!({"path":path, "sha256":hex::encode(Sha256::digest(bytes))})
+                json!([path, hex::encode(Sha256::digest(bytes))])
             })
             .collect::<Vec<_>>();
         let surfaces = SURFACES.map(|name| json!({"name":name,"files":files}));
@@ -1124,7 +1125,7 @@ mod tests {
         let (dir, mut record) = setup();
         fs::write(dir.path().join("source 📄.rs"), source).unwrap();
         for surface in record["surfaces"].as_array_mut().unwrap() {
-            surface["files"][0]["sha256"] = json!(hex::encode(Sha256::digest(source)));
+            surface["files"][0][1] = json!(hex::encode(Sha256::digest(source)));
         }
         record["findings"][0]["regression_test"] = json!(name);
         assert_eq!(
@@ -1244,7 +1245,7 @@ mod tests {
         }
         fs::write(dir.path().join("source 📄.rs"), [255]).unwrap();
         for surface in v["surfaces"].as_array_mut().unwrap() {
-            surface["files"][0]["sha256"] = json!(hex::encode(Sha256::digest([255])));
+            surface["files"][0][1] = json!(hex::encode(Sha256::digest([255])));
         }
         assert_eq!(
             check(dir.path(), &v).unwrap_err().0,
@@ -1273,7 +1274,7 @@ mod tests {
         let malformed = sign_envelope(&key(), b"{}", DOMAIN).unwrap();
         assert_eq!(err(&malformed, &[&other]), "Untrusted custodian");
         assert_eq!(err(&malformed, &[&did(&key())]), "Invalid audit fields");
-        record.schema = "x".repeat(65537);
+        record.schema = "x".repeat(MAX_REVIEW_BYTES + 1);
         let refusal = sign_audit_record(&key(), &record).unwrap_err();
         assert_eq!(refusal.0, "Audit record is too large to sign");
     }
@@ -1307,6 +1308,14 @@ mod tests {
         reject!("/human_signoff/custodian_did", "other" => "Signoff mismatch");
         reject!("/surfaces/0/name", "paid-proof" => "Incomplete audit scope");
         reject!("/surfaces/0/files", [] => "Missing audited files");
+        for file in [
+            json!(["a"]),
+            json!(["a", "b", "c"]),
+            json!(["a", null]),
+            json!({"path": "a", "sha256": "b"}),
+        ] {
+            reject!("/surfaces/0/files/0", file => "Invalid audit fields");
+        }
         reject!("/reviewers/0/family", "grok" => "A report belongs to another family");
         reject!("/reviewers/0/verdict", "HOLD" => "Review did not pass");
         reject!("/reviewers/0/model", " " => "Missing review model");
@@ -1458,13 +1467,13 @@ mod tests {
             report["reviewers"][2]["report_path"] = json!(format!("{REPORTS}{path}"));
             let err = check(dir.path(), &report).unwrap_err();
             assert_eq!(err.0, "Invalid evidence path", "{path}");
-            v["surfaces"][0]["files"][0]["path"] = json!(path);
+            v["surfaces"][0]["files"][0][0] = json!(path);
             scoped(path);
             let err = check(dir.path(), &v).unwrap_err();
             assert_eq!(err.0, "Invalid evidence path", "{path}");
         }
         symlink_dir(dir.path(), dir.path().join("link")).unwrap();
-        v["surfaces"][0]["files"][0]["path"] = json!("link/source 📄.rs");
+        v["surfaces"][0]["files"][0][0] = json!("link/source 📄.rs");
         scoped("link/source 📄.rs");
         let err = check(dir.path(), &v).unwrap_err();
         assert_eq!(err.0, "Cannot read audit evidence");
@@ -1681,20 +1690,58 @@ mod scope_tests {
         );
     }
 
-    /// A record of every file in the scope still fits in one signed envelope.
+    /// The longest texts that this repository gives a finding: a heading of SECURITY.md with a
+    /// reason of SCOPE.json, a test that SECURITY.md names, and a link to an issue.
+    fn longest_texts() -> [String; 3] {
+        let bytes = read(repo(), "SECURITY.md").unwrap().bytes;
+        let text = String::from_utf8(bytes).unwrap();
+        fn longest<'a>(texts: impl Iterator<Item = &'a str>) -> &'a str {
+            texts.max_by_key(|t| t.len()).unwrap()
+        }
+        let heading = longest(text.lines().filter_map(|l| l.strip_prefix("### ")));
+        let (scope, _) = lists();
+        let reasons = scope["outside"].as_object().unwrap().keys();
+        let reason = longest(reasons.map(String::as_str));
+        let is_test = |t: &&str| t.matches('_').count() > 2 && !t.contains([' ', '/', '.']);
+        let test = longest(text.split('`').filter(is_test));
+        let links = text.split(['(', ')']).filter(|t| t.contains("/issues/"));
+        [
+            format!("{heading}: {reason}"),
+            format!("tests::{test}"),
+            longest(links).to_string(),
+        ]
+    }
+
+    /// A record of every file in the scope, read by every family, with 60 findings in the
+    /// longest real texts, fits in one signed envelope.
     #[test]
     fn a_record_of_the_whole_scope_can_be_signed() {
         let (_dir, mut record) = super::tests::setup();
         let (scope, _) = lists();
         for (surface, name) in SURFACES.iter().enumerate() {
             let files = scope[name].as_array().unwrap().iter();
-            let files = files.map(|path| json!({"path":path, "sha256":"0".repeat(64)}));
+            let files = files.map(|path| json!([path, "0".repeat(64)]));
             record["surfaces"][surface]["files"] = files.collect();
         }
-        let finding = record["findings"][0].clone();
-        record["findings"] = json!(vec![finding; 40]);
+        let reviewer = record["reviewers"][0].clone();
+        let reviewers = FAMILIES.map(|family| {
+            let mut reviewer = reviewer.clone();
+            reviewer["family"] = json!(family);
+            reviewer["model"] = json!("Claude Opus 5.6 (claude-opus-5-6), 26 December 2026");
+            reviewer["report_path"] = json!(format!("{REPORTS}{family}-v3.md"));
+            reviewer
+        });
+        record["reviewers"] = json!(reviewers);
+        let [id, test, issue] = longest_texts();
+        // Short texts would prove nothing about a real record.
+        assert!(id.len() > 90 && test.len() > 60 && issue.len() > 50);
+        let finding = json!({"id":id,"severity":"Medium","status":"AcceptedFollowUp",
+            "regression_test":test,"tracking_issue":issue,"security":false,"changed_code":false});
+        record["findings"] = json!(vec![finding; 60]);
         let record = serde_json::from_value(record).unwrap();
-        sign_audit_record(&SigningKey::from_bytes(&[61; 32]), &record).unwrap();
+        let signed = sign_audit_record(&SigningKey::from_bytes(&[61; 32]), &record)
+            .expect("make room in the record, and take no file out of the scope for its size");
+        println!("a full record takes {} bytes", signed.len());
     }
 
     fn lists() -> (Value, Value) {

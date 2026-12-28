@@ -116,6 +116,8 @@ const MAX_LOCAL_OBJECT_WALK_DEPTH: usize = 8;
 pub(crate) const MAX_LOCAL_OBJECT_MANIFEST_BYTES: u64 = 1024 * 1024;
 const LOCAL_OBJECT_WALK_SKIP: &[&str] = &[
     "ipfs-repo",
+    "ipfs-in",
+    "ipfs-out",
     "logs",
     "bin",
     "managed-runtimes",
@@ -2877,8 +2879,7 @@ async fn publish_directory_via_provider_impl(
 
     let mut entries = Vec::new();
     for rel_path in &files {
-        let abs_path = dir.join(rel_path);
-        let bytes = std::fs::read(&abs_path)?;
+        let bytes = crate::ipfs::read_collected_file(dir, rel_path)?;
         entries.push(json!({
             "path": rel_path.to_string_lossy().replace('\\', "/"),
             "data": base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -3381,6 +3382,29 @@ tokio::task_local! {
     pub(crate) static LIBRARY_REPAIR_ROOT: Option<String>;
 }
 
+/// Imports what a contact sent: the file, or the bytes in the request.
+pub(crate) async fn import_received(
+    registry: &ProviderRegistry,
+    file: Option<tokio::fs::File>,
+    request: Value,
+) -> Result<Value, ProviderError> {
+    IMPORT_FILE
+        .scope(
+            file.into(),
+            registry.invoke_provider(ProviderInvocation {
+                source: HOME_SHARED_CONTENT_SOURCE.to_string(),
+                target: "content".to_string(),
+                op: "import_exact".to_string(),
+                request,
+                transfer: ProviderTransfer::Json,
+                range: None,
+                progress: None,
+                transport: ProviderInvocationTransport::Local,
+            }),
+        )
+        .await
+}
+
 /// Gets `cid` from the Home at `peer_did` with its existing local-only
 /// `content/fetch`, waiting at most `reply_wait` for the answer, then imports
 /// it with `import_exact`: added unpinned, compared with `cid`, pinned only on
@@ -3462,22 +3486,7 @@ pub(crate) async fn get_shared_content_from_peer(
         }
     }
     drop(response);
-    let imported = IMPORT_FILE
-        .scope(
-            staged.into(),
-            registry.invoke_provider(ProviderInvocation {
-                source: HOME_SHARED_CONTENT_SOURCE.to_string(),
-                target: "content".to_string(),
-                op: "import_exact".to_string(),
-                request: import,
-                transfer: ProviderTransfer::Json,
-                range: None,
-                progress: None,
-                transport: ProviderInvocationTransport::Local,
-            }),
-        )
-        .await;
-    match imported {
+    match import_received(registry, staged, import).await {
         Ok(response) if response.get("status").and_then(Value::as_str) == Some("ok") => {
             Ok(SharedContentGet::Local)
         }
@@ -4550,8 +4559,9 @@ impl ContentProvider {
                     .await
                     .map_err(|error| ProviderError::Provider(error.to_string()))?;
             }
+            let handed = hand_over_object(&self.data_dir, &staged.root, &staged.files).await?;
             let (cid, file_cids) = registry
-                .add_local_ipfs_object_with_file_cids(&staged.root, &staged.files)
+                .add_local_ipfs_object_with_file_cids(&handed.path, &staged.files)
                 .await?;
             if seal_spool {
                 settle_spool_import(&self.data_dir, &staged.root)
@@ -4916,10 +4926,14 @@ impl ContentProvider {
             .unwrap_or("content.bin");
         let registry = self.registry()?;
         let matches = if let Some(mut file) = staged {
-            // IPFS accepts the system temp directory even when its data root
-            // differs from Content's. Keep the private file until add_path ends.
-            let named = tempfile::NamedTempFile::new().map_err(ProviderError::Io)?;
-            let mut dest = tokio::fs::File::from_std(named.reopen().map_err(ProviderError::Io)?);
+            // The storage provider reads it from this operation's own folder,
+            // which stays until add_path ends.
+            let handed =
+                crate::ipfs_exchange::receive(&self.data_dir, size).map_err(ProviderError::Io)?;
+            let path = handed.path.join("content");
+            let mut dest = tokio::fs::File::create_new(&path)
+                .await
+                .map_err(ProviderError::Io)?;
             tokio::io::copy(&mut file, &mut dest)
                 .await
                 .map_err(ProviderError::Io)?;
@@ -4931,7 +4945,7 @@ impl ContentProvider {
                     &registry,
                     "ipfs",
                     "add_path",
-                    json!({"op":"add_path","path":named.path(),"pin":false}),
+                    json!({"op":"add_path","path":path,"pin":false}),
                     ProviderTransfer::Json,
                 )
                 .await?;
@@ -5376,7 +5390,7 @@ impl ContentProvider {
         registry: &ProviderRegistry,
         dir: &Path,
     ) -> Result<String, ProviderError> {
-        import_local_object_dir(registry, dir).await
+        import_local_object_dir(registry, &self.data_dir, dir).await
     }
 
     /// Restores the replicas this Content plane recorded: a complete local
@@ -5397,6 +5411,10 @@ impl ContentProvider {
                 return;
             }
         };
+        // Finding an object's CID copies all its files into Kubo and starts it.
+        if held.is_empty() {
+            return;
+        }
         for dir in complete_local_object_dirs(&self.data_dir) {
             match self.import_local_object_dir(&registry, &dir).await {
                 Ok(cid) if !held.contains(&cid) => tracing::warn!(
@@ -5848,45 +5866,67 @@ impl ContentProvider {
         &self,
         cid: &str,
     ) -> Option<Result<SignedAvailabilityReceipt, ProviderError>> {
-        (|| {
-            let path = self.receipts_path();
-            if !path.exists() {
-                return Ok(None);
+        self.receipts_for_cid(cid)
+            .map(|mut receipts| receipts.pop())
+            .transpose()
+    }
+
+    /// Every receipt of `cid`, oldest first.
+    fn receipts_for_cid(&self, cid: &str) -> Result<Vec<SignedAvailabilityReceipt>, ProviderError> {
+        let mut receipts = Vec::new();
+        let path = self.receipts_path();
+        if !path.exists() {
+            return Ok(receipts);
+        }
+        let file = std::fs::File::open(path)?;
+        for line in std::io::BufReader::new(file).lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
             }
-            let file = std::fs::File::open(path)?;
-            let mut latest = None;
-            for line in std::io::BufReader::new(file).lines() {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let envelope: Value = serde_json::from_str(&line).map_err(|err| {
+            let envelope: Value = serde_json::from_str(&line).map_err(|err| {
+                ProviderError::Provider(format!("content receipt ledger decode failed: {err}"))
+            })?;
+            let row_cid = envelope
+                .get("payload")
+                .and_then(|payload| payload.get("cid"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ProviderError::Provider(
+                        "content receipt ledger decode failed: missing payload CID".into(),
+                    )
+                })?;
+            if row_cid != cid {
+                continue;
+            }
+            let receipt: SignedAvailabilityReceipt =
+                serde_json::from_str(&line).map_err(|err| {
                     ProviderError::Provider(format!("content receipt ledger decode failed: {err}"))
                 })?;
-                let row_cid = envelope
-                    .get("payload")
-                    .and_then(|payload| payload.get("cid"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ProviderError::Provider(
-                            "content receipt ledger decode failed: missing payload CID".into(),
-                        )
-                    })?;
-                if row_cid != cid {
-                    continue;
-                }
-                let receipt: SignedAvailabilityReceipt =
-                    serde_json::from_str(&line).map_err(|err| {
-                        ProviderError::Provider(format!(
-                            "content receipt ledger decode failed: {err}"
-                        ))
-                    })?;
-                verify_signed_receipt(&receipt)?;
-                latest = Some(receipt);
-            }
-            Ok(latest)
-        })()
-        .transpose()
+            verify_signed_receipt(&receipt)?;
+            receipts.push(receipt);
+        }
+        Ok(receipts)
+    }
+
+    /// Whether the file's own pin is the one that an earlier Library share
+    /// left: Home 2.0.2 pinned the shared file itself, Home now pins a
+    /// directory for each share. Only a person's Library share writes a
+    /// `local_pin` receipt in that person's name; a received file and an app's
+    /// file have other receipts. `None` when the store or its receipts do not say.
+    pub(crate) async fn pinned_by_an_older_share(&self, cid: &str) -> Option<bool> {
+        let registry = self.registry().ok()?;
+        if !crate::carrier::local_cid_pinned(&registry, cid).await? {
+            return Some(false);
+        }
+        let mut receipts = self.receipts_for_cid(cid).ok()?;
+        receipts.retain(|receipt| receipt.payload.status != "local_unpinned");
+        (!receipts.is_empty()).then(|| {
+            receipts.iter().all(|receipt| {
+                receipt.payload.policy == LOCAL_PIN_AVAILABILITY_POLICY
+                    && receipt.payload.publisher_did != receipt.signer_did
+            })
+        })
     }
 
     fn latest_receipts(&self) -> Result<Vec<SignedAvailabilityReceipt>, ProviderError> {
@@ -10219,6 +10259,11 @@ pub(crate) async fn verified_peer_file(
     .await?
 }
 
+/// Whether these bytes are the file `cid` names.
+pub(crate) fn verify_content_cid(cid: &str, reader: impl Read) -> Result<bool, ProviderError> {
+    verify_carrier_content_cid_reader(cid, reader)
+}
+
 fn verify_carrier_content_cid_reader(
     cid: &str,
     mut reader: impl Read,
@@ -10731,11 +10776,41 @@ fn walk_local_object_dirs(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
 /// recorded sizes, whatever the object's size.
 async fn import_local_object_dir(
     registry: &ProviderRegistry,
+    data_dir: &Path,
     dir: &Path,
 ) -> Result<String, ProviderError> {
-    registry
-        .add_local_ipfs_object(dir, &local_object_dir_files(dir)?)
-        .await
+    let files = local_object_dir_files(dir)?;
+    let handed = hand_over_object(data_dir, dir, &files).await?;
+    registry.add_local_ipfs_object(&handed.path, &files).await
+}
+
+/// Writes one complete local object holding a single file.
+#[cfg(test)]
+pub(crate) fn write_object_for_test(dir: &Path, name: &str, bytes: &[u8]) {
+    std::fs::write(dir.join(name), bytes).unwrap();
+    let file = ContentObjectFile {
+        path: name.into(),
+        sha256: hex::encode(sha2::Sha256::digest(bytes)),
+        size: bytes.len() as u64,
+    };
+    let manifest = manifest_from_files(vec![file], "document".into(), None, None, Vec::new());
+    let manifest = serde_json::to_vec(&manifest).unwrap();
+    std::fs::write(dir.join(OBJECT_MANIFEST_PATH), manifest).unwrap();
+}
+
+/// Puts copies of an object's files where ipfs-provider may read them.
+async fn hand_over_object(
+    data_dir: &Path,
+    dir: &Path,
+    files: &[(String, u64)],
+) -> Result<crate::ipfs_exchange::Exchange, ProviderError> {
+    let names: Vec<String> = files.iter().map(|(name, _)| name.clone()).collect();
+    let (data_dir, dir) = (data_dir.to_owned(), dir.to_owned());
+    tokio::task::spawn_blocking(move || {
+        crate::ipfs_exchange::hand_over(&data_dir, &dir, &names).map_err(ProviderError::Io)
+    })
+    .await
+    .map_err(|_| ProviderError::Provider("content hand-over failed".into()))?
 }
 
 /// MEMBER-COPIES: imports the object a member staged in `dir` from its pool's
@@ -10743,12 +10818,15 @@ async fn import_local_object_dir(
 /// differs from the folder's manifest. The caller compares the CID.
 pub(crate) async fn import_complete_local_object(
     registry: &ProviderRegistry,
+    data_dir: &Path,
     dir: &Path,
 ) -> Result<Option<String>, ProviderError> {
     if !local_object_dir_is_complete(dir) {
         return Ok(None);
     }
-    import_local_object_dir(registry, dir).await.map(Some)
+    import_local_object_dir(registry, data_dir, dir)
+        .await
+        .map(Some)
 }
 
 fn local_object_dir_is_complete(dir: &Path) -> bool {
@@ -11328,8 +11406,94 @@ fn append_jsonl<T: Serialize>(path: &Path, entry: &T) -> Result<(), ProviderErro
     let _append = JSONL_APPEND
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(&line)?;
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    // Another process of this Home may write the same list or mend it. A disk
+    // without file locks keeps the lock above.
+    let _ = file.lock();
+    append_whole_line(&file, |mut file| file.write_all(&line))?;
+    Ok(())
+}
+
+/// A line that did not go in whole is taken out again, so the next one starts
+/// on a line of its own.
+fn append_whole_line(
+    file: &std::fs::File,
+    write: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let before = file.metadata()?.len();
+    write(file).inspect_err(|_| {
+        if let Err(error) = file.set_len(before) {
+            tracing::warn!(%error, "Home could not take back a half written content entry");
+        }
+    })
+}
+
+/// Home's start puts the lists right that a full disk or a power cut left with
+/// a half written entry. Home never confirmed that entry. Whole entries stay as
+/// they are, also one that was written directly behind a half.
+pub fn mend_content_lists(data_dir: &Path) {
+    let folder = data_dir.join("ElastOS/SystemServices/Content");
+    // With each list the fields that only a whole entry has, and no part of one.
+    for (name, fields) in [
+        ("availability-receipts.jsonl", ["payload", "signature"]),
+        (
+            concat!("repair-", "tasks.", "jsonl"),
+            ["cid", "next_check_after"],
+        ),
+        ("storage-accounting.jsonl", ["cid", "recorded_at"]),
+        ("operator-alert-receipts.jsonl", ["alert", "delivery"]),
+    ] {
+        match mend_jsonl(&folder.join(name), fields) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(%error, "Home could not check its content list {name}");
+            }
+            _ => {}
+        }
+    }
+}
+
+fn mend_jsonl(path: &Path, fields: [&str; 2]) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let _append = JSONL_APPEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let _ = file.lock();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    type Entry = BTreeMap<String, serde::de::IgnoredAny>;
+    let entry = |text: &[u8]| serde_json::from_slice::<Entry>(text).ok();
+    let mut start = 0;
+    let mut mended = false;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let (from, ended) = (start, line.ends_with(b"\n"));
+        start += line.len() as u64;
+        // A line that is an entry, or an empty one, needs nothing.
+        if ended && (line.trim_ascii().is_empty() || entry(line).is_some()) {
+            continue;
+        }
+        let whole = (0..line.len()).filter(|&at| line[at] == b'{').find(|&at| {
+            let found = entry(&line[at..]);
+            found.is_some_and(|found| fields.iter().all(|field| found.contains_key(*field)))
+        });
+        match whole {
+            // Spaces before an entry are read over; nothing after it moves.
+            Some(at) => {
+                file.seek(SeekFrom::Start(from))?;
+                file.write_all(&vec![b' '; at])?;
+                if !ended {
+                    file.seek(SeekFrom::End(0))?;
+                    file.write_all(b"\n")?;
+                }
+            }
+            None if !ended => file.set_len(from)?,
+            None => continue,
+        }
+        mended = true;
+    }
+    if mended {
+        file.sync_all()?;
+    }
     Ok(())
 }
 
@@ -14219,6 +14383,117 @@ mod tests {
         }
     }
 
+    /// A full disk or a power cut leaves half an entry in each list, and an
+    /// older Home wrote the next one directly behind it. After a start, sharing
+    /// and opening go on, and every whole entry is still there.
+    #[tokio::test]
+    async fn a_half_written_entry_does_not_end_sharing_or_opening() {
+        let publish = json!({
+            "op": "publish",
+            "kind": "directory",
+            "files": [{"path": "index.md", "data": "IyBUZXN0Cg=="}],
+            "pin": true,
+        });
+        let fetch = json!({ "op": "fetch", "cid": TEST_CID, "path": "index.md" });
+        for behind in [false, true] {
+            let (data_dir, _registry, _ipfs, content) = registry_with_content_and_ipfs().await;
+            assert_eq!(content.send_raw(&publish).await.unwrap()["status"], "ok");
+            let lists = [
+                content.receipts_path(),
+                content.repair_tasks_path(),
+                content.storage_accounting_path(),
+            ];
+            let mut whole = Vec::new();
+            for list in &lists {
+                let entry = std::fs::read_to_string(list).unwrap();
+                let half = &entry[..entry.len() / 2];
+                let after = if behind { entry.as_str() } else { "" };
+                std::fs::write(list, format!("{entry}{half}{after}")).unwrap();
+                whole.push((entry, if behind { 2 } else { 1 }));
+            }
+            assert!(
+                content.send_raw(&publish).await.is_err(),
+                "the lists are torn"
+            );
+            mend_content_lists(data_dir.path());
+            for (list, (entry, count)) in lists.iter().zip(&whole) {
+                let mended = std::fs::read_to_string(list).unwrap();
+                let lines: Vec<_> = mended.lines().map(str::trim_start).collect();
+                assert!(lines[..*count].iter().all(|line| *line == entry.trim_end()));
+                // The try above wrote its own entry behind a half.
+                for line in lines {
+                    serde_json::from_str::<Value>(line).expect("one whole entry per line");
+                }
+            }
+            assert_eq!(content.send_raw(&publish).await.unwrap()["status"], "ok");
+            assert_eq!(content.send_raw(&fetch).await.unwrap()["status"], "ok");
+            content.send_raw(&json!({ "op": "status" })).await.unwrap();
+            // A list without a fault is left as it is.
+            let before: Vec<_> = lists
+                .iter()
+                .map(|list| std::fs::read(list).unwrap())
+                .collect();
+            mend_content_lists(data_dir.path());
+            let after: Vec<_> = lists
+                .iter()
+                .map(|list| std::fs::read(list).unwrap())
+                .collect();
+            assert_eq!(before, after);
+        }
+    }
+
+    /// Wherever an entry was cut, nothing of the rest passes for an entry.
+    #[tokio::test]
+    async fn no_part_of_an_entry_is_kept_as_one() {
+        let (data_dir, _registry, _ipfs, content) = registry_with_content_and_ipfs().await;
+        let publish = json!({
+            "op": "publish",
+            "kind": "directory",
+            "files": [{"path": "index.md", "data": "IyBUZXN0Cg=="}],
+            "pin": true,
+        });
+        content.send_raw(&publish).await.unwrap();
+        for list in [
+            content.receipts_path(),
+            content.repair_tasks_path(),
+            content.storage_accounting_path(),
+        ] {
+            let entry = std::fs::read_to_string(&list).unwrap();
+            let braces = entry.trim_end().match_indices(['{', '}']);
+            let cuts: Vec<_> = braces.map(|(at, _)| at + 1).collect();
+            assert!(cuts.len() > 4, "the entry has parts");
+            for &cut in &cuts {
+                let half = &entry[..cut];
+                for behind in ["", entry.as_str()] {
+                    std::fs::write(&list, format!("{half}{behind}")).unwrap();
+                    mend_content_lists(data_dir.path());
+                    let mended = std::fs::read_to_string(&list).unwrap();
+                    // The last cut lost the end of the line and nothing else.
+                    let kept = !behind.is_empty() || cut + 1 == entry.len();
+                    let expected = if kept { entry.as_str() } else { "" };
+                    assert_eq!(mended.trim_start(), expected, "cut at {cut}");
+                }
+            }
+            std::fs::write(&list, &entry).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_entry_that_does_not_fit_is_taken_back() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let path = data_dir.path().join("list.jsonl");
+        append_jsonl(&path, &json!({"entry": 1})).unwrap();
+        let file = OpenOptions::new().append(true).open(&path).unwrap();
+        let full = append_whole_line(&file, |mut file| {
+            file.write_all(b"{\"entry\":")?;
+            Err(std::io::ErrorKind::StorageFull.into())
+        });
+        assert_eq!(full.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+        append_jsonl(&path, &json!({"entry": 3})).unwrap();
+        let list = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(list, "{\"entry\":1}\n{\"entry\":3}\n");
+    }
+
     #[tokio::test]
     async fn content_status_of_an_unknown_cid_is_missing_not_the_dashboard() {
         let (_data_dir, _registry, _ipfs, content) = registry_with_content_and_ipfs().await;
@@ -15964,6 +16239,55 @@ mod tests {
         assert_eq!(paths, vec![OBJECT_MANIFEST_PATH, "a.md", "z.md"]);
     }
 
+    /// A folder that holds a link to an outside file or an outside folder is
+    /// refused before the provider is asked for anything.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publish_directory_refuses_links_and_sends_the_provider_nothing() {
+        let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("other.md"), b"outside-text").unwrap();
+        std::fs::create_dir(outside.path().join("dir")).unwrap();
+        std::fs::write(outside.path().join("dir/inner.md"), b"outside-text").unwrap();
+
+        for (target, link) in [("other.md", "linked.md"), ("dir", "linked")] {
+            let folder = tempfile::tempdir().unwrap();
+            std::fs::write(folder.path().join("ok.md"), b"own").unwrap();
+            std::os::unix::fs::symlink(outside.path().join(target), folder.path().join(link))
+                .unwrap();
+            let error = publish_directory_via_provider_with_kind(
+                &registry,
+                folder.path(),
+                "share",
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(crate::ipfs::LINKED_PUBLISH_ENTRY),
+                "{error}"
+            );
+            assert!(ipfs.requests.lock().await.is_empty());
+            assert!(ipfs.added_directories.lock().await.is_empty());
+
+            // No link: the same folder publishes its own file only.
+            std::fs::remove_file(folder.path().join(link)).unwrap();
+            publish_directory_via_provider_with_kind(&registry, folder.path(), "share", None, None)
+                .await
+                .unwrap();
+            let mut directories = ipfs.added_directories.lock().await;
+            let sent = serde_json::to_string(&*directories).unwrap();
+            assert!(sent.contains("ok.md"), "{sent}");
+            let other = base64::engine::general_purpose::STANDARD.encode(b"outside-text");
+            assert!(!sent.contains(&other) && !sent.contains("linked"), "{sent}");
+            directories.clear();
+            ipfs.requests.lock().await.clear();
+        }
+    }
+
     #[tokio::test]
     async fn content_publish_directory_rejects_ambiguous_object_shape() {
         let (_data_dir, _registry, _ipfs, content) = registry_with_content_and_ipfs().await;
@@ -16222,7 +16546,14 @@ mod tests {
         )
         .unwrap();
 
+        // There is nothing to restore: no file is copied and no Kubo is asked.
+        content.restore_complete_local_objects().await;
+        assert!(ipfs.added_directories.lock().await.is_empty());
+
         // No Content receipt names the imported CID: it is never pinned.
+        let other = json!({"op": "ensure", "cid": OTHER_CID});
+        assert_eq!(content.send_raw(&other).await.unwrap()["status"], "ok");
+        ipfs.pinned.lock().await.clear();
         content.restore_complete_local_objects().await;
         assert_eq!(ipfs.added_directories.lock().await.len(), 1);
         assert!(ipfs.pinned.lock().await.is_empty());

@@ -53,6 +53,14 @@ export function visibleAddressForUrl(value) {
   return parsed.toString();
 }
 
+/** The time zone and languages of this device, for the pages that Browser opens. */
+export function browserViewerSettings(host = globalThis) {
+  return {
+    time_zone: new host.Intl.DateTimeFormat().resolvedOptions().timeZone || null,
+    languages: [...(host.navigator?.languages || [])].slice(0, 8),
+  };
+}
+
 // The web Runtime adapter reports viewer features, independently of the Engine
 // host's OS, virtualization or placement. A capability report is not media proof.
 export function browserViewerCapabilities(host = globalThis) {

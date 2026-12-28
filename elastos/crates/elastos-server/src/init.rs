@@ -158,6 +158,11 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
 
 fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
     validate_capsule_name(name)?;
+    let homes_own = crate::runtime::reserved_resident_name(name);
+    anyhow::ensure!(!homes_own, crate::app_install::CHOOSE_ANOTHER_NAME);
+    if name.starts_with(|first: char| first.is_ascii_digit()) {
+        anyhow::bail!("The name of an app starts with a letter: Cargo builds no other");
+    }
     if !bus2 {
         // Refuse before any project files exist. The stdout notice below is
         // only the pre-date sentence. Admission owns the once-per-process warning.
@@ -410,9 +415,9 @@ pub fn init_content_capsule_in(parent: &Path, name: &str) -> anyhow::Result<()> 
         "# {}\n\nWelcome to your ElastOS content capsule.\n\n\
          Add `.md` files to this directory, then share:\n\n\
          ```bash\n\
-         elastos share {}\n\
+         elastos share .\n\
          ```\n",
-        name, name
+        name
     );
     std::fs::write(dir.join("README.md"), readme)?;
 
@@ -1173,5 +1178,35 @@ mod tests {
             assert!(validate_capsule_name(name).is_err(), "accepted {name:?}");
         }
         validate_capsule_name("useful-app-2").unwrap();
+    }
+
+    /// No Home installs an app with one of these names, so the person learns it
+    /// before there is a project. Content has no such rule.
+    #[test]
+    fn init_refuses_a_name_that_every_home_would_refuse() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["homework", "wallet-notes", "people"] {
+            let refused = init_bus2_capsule_in(temp.path(), name).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                crate::app_install::CHOOSE_ANOTHER_NAME,
+                "{name}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        init_content_capsule_in(temp.path(), "homework").unwrap();
+        init_bus2_capsule_in(temp.path(), "my-homework").unwrap();
+    }
+
+    #[test]
+    fn an_app_name_that_cargo_refuses_makes_no_project() {
+        let parent = tempfile::tempdir().unwrap();
+        for bus2 in [true, false] {
+            let refused = init_component_capsule_in(parent.path(), "2048", bus2).unwrap_err();
+            assert!(refused.to_string().contains("starts with a letter"));
+        }
+        assert!(!parent.path().join("2048").exists());
+        // Documents are not built, so their folder can have such a name.
+        init_content_capsule_in(parent.path(), "2027-plans").unwrap();
     }
 }

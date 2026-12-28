@@ -843,6 +843,38 @@ async fn assistant_v2_adoption_retains_sources_ciphertext_and_exact_document_acr
     assert_bounded_eq!(fixture.read(NEW_OBJECT)["revision"], 2);
 }
 
+/// Assistant has the document that it saves. It gets the new revision back, and
+/// the document only when it asks as before.
+#[cfg(unix)]
+#[tokio::test]
+async fn assistant_v2_a_save_answers_with_the_revision_alone_when_asked() {
+    let fixture = Fixture::new();
+    let send = async |endpoint: &str, body: Option<Value>| {
+        let request = request(endpoint, &fixture.assistant, body);
+        let response = fixture.app().oneshot(request).await.unwrap();
+        (response.status(), json_body(response).await)
+    };
+    let short = format!("{V2}?answer=revision");
+    let answer = |revision: u64, document: Value| {
+        let schema = "elastos.assistant.workspace/v2";
+        json!({"schema": schema, "revision": revision, "document": document})
+    };
+    let save = |revision: u64, document: &Value| {
+        let schema = "elastos.assistant.workspace/v2";
+        Some(json!({"schema": schema, "if_revision": revision, "document": document}))
+    };
+    let (_, first) = send(V2, None).await;
+    let document = json!({"v":1,"sessions":[{"id":"long","messages":["x".repeat(5_000)]}]});
+    let saved = send(&short, Some(adopt(&first, document.clone()))).await;
+    assert_bounded_eq!(saved, (StatusCode::OK, answer(1, json!({}))));
+    let kept = send(V2, None).await;
+    assert_bounded_eq!(kept, (StatusCode::OK, answer(1, document.clone())));
+    let (late, _) = send(&short, save(0, &document)).await;
+    assert_bounded_eq!(late, StatusCode::CONFLICT);
+    let saved = send(V2, save(1, &document)).await;
+    assert_bounded_eq!(saved, (StatusCode::OK, answer(2, document)));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn assistant_v2_source_change_and_concurrent_adoption_conflict_without_overwrite() {
@@ -1166,6 +1198,42 @@ async fn assistant_v2_failed_source_reads_and_invalid_adoption_fail_without_muta
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_full_assistant_workspace_answers_its_own_code_and_saves_again_when_smaller() {
+    let fixture = Fixture::new();
+    let app = fixture.app();
+    let put = |body: Value| {
+        let app = app.clone();
+        let request = request(V2, &fixture.assistant, Some(body));
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    let initial = json_body(
+        app.clone()
+            .oneshot(request(V2, &fixture.assistant, None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let kept = json!({"sessions":[{"id":"kept","messages":[]}]});
+    let saved = put(adopt(&initial, kept.clone())).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let next = |text: usize| {
+        json!({"schema":"elastos.assistant.workspace/v2", "if_revision":1,
+            "document":{"sessions":[{"id":"kept","messages":[{"text":"x".repeat(text)}]}]}})
+    };
+    // One body the route reads whole, and one that is larger than it reads.
+    let limit = gateway_assistant_workspace_v2::MAX_BYTES;
+    let refused = put(next(limit - 200)).await;
+    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(json_body(refused).await["code"], "assistant_workspace_full");
+    let refused = put(next(limit + 200)).await;
+    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let held = fixture.read(NEW_OBJECT);
+    assert_eq!((&held["revision"], &held["document"]), (&json!(1), &kept));
+    assert_eq!(put(next(200)).await.status(), StatusCode::OK);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn assistant_v2_limits_full_retained_envelope_and_preserves_unknown_document_fields() {
     let fixture = Fixture::new();
     let app = fixture.app();
@@ -1216,4 +1284,62 @@ async fn assistant_v2_limits_full_retained_envelope_and_preserves_unknown_docume
         .unwrap();
     assert_bounded_eq!(response.status(), StatusCode::OK);
     assert_bounded_eq!(json_body(response).await["document"], document);
+}
+
+/// All chats are one saved document. When one more message does not fit, the
+/// answer names the size and what frees room, and a deleted chat frees it.
+#[cfg(unix)]
+#[tokio::test]
+async fn assistant_v2_says_when_all_chats_are_full_and_saves_after_one_is_deleted() {
+    let fixture = Fixture::new();
+    let app = fixture.app();
+    let put = |body: Value| {
+        let app = app.clone();
+        let request = request(V2, &fixture.assistant, Some(body));
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    let get = request(V2, &fixture.assistant, None);
+    let initial = json_body(app.clone().oneshot(get).await.unwrap()).await;
+    let half = "x".repeat(gateway_assistant_workspace_v2::MAX_BYTES / 2 - 2000);
+    let chat = |id: &str, text: &str| json!({"id":id,"messages":[{"role":"user","text":text}]});
+    let mut document = json!({"sessions":[chat("a", &half), chat("b", &half)]});
+    let saved = put(adopt(&initial, document.clone())).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved = json_body(saved).await;
+    let next = |document: &Value| json!({"schema":"elastos.assistant.workspace/v2","if_revision":saved["revision"],"document":document});
+
+    // The request fits. What Home keeps is larger, because it is indented.
+    let messages = document["sessions"][1]["messages"].as_array_mut();
+    messages
+        .unwrap()
+        .extend(vec![json!({"role":"user","text":"y"}); 60]);
+    let full = put(next(&document)).await;
+    assert_eq!(full.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let sentence = json_body(full).await["message"].clone();
+    let sentence = sentence.as_str().unwrap();
+    assert!(sentence.contains("Delete a chat"), "{sentence}");
+    assert_eq!(fixture.read(NEW_OBJECT)["revision"], 1);
+
+    // The same answer reaches an Assistant that saves through the Bus.
+    let bus = GatewayState::bus_assistant_workspace(
+        Some(fixture.dir.path()),
+        Some(&fixture.principal),
+        Some(next(&document)),
+    );
+    let (status, code, message) = bus.unwrap_err();
+    assert_eq!(
+        (status, code),
+        (StatusCode::BAD_REQUEST, "invalid_workspace")
+    );
+    assert_eq!(message, sentence);
+
+    // A page tells a request that is itself too large by the same status.
+    let mut larger = document.clone();
+    larger["draft"] = "z".repeat(8000).into();
+    let larger = put(next(&larger)).await;
+    assert_eq!(larger.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    document["sessions"].as_array_mut().unwrap().remove(0);
+    assert_eq!(put(next(&document)).await.status(), StatusCode::OK);
+    assert_bounded_eq!(fixture.read(NEW_OBJECT)["document"], document);
 }

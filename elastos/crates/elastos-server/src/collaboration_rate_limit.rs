@@ -4,8 +4,8 @@
 //! before anything leaves the Home. Every receiving Home limits each remote
 //! Profile at the same rate, so a modified Home that skips its own limit still
 //! cannot flood the room. A receiving Home holds a refused message and retries
-//! it itself, because its sender stops resending once any other Home accepts
-//! it. Receive windows and held messages live in memory and reset on restart.
+//! it itself, because its sender's next copy may be a minute away, or none.
+//! Receive windows and held messages live in memory and reset on restart.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -527,9 +527,9 @@ mod tests {
 
     #[test]
     fn a_refused_hold_keeps_every_held_frame() {
-        // Codex round 4: many large single frames plus two small frames from
-        // one sender, just under the byte budget. Evicting the small frames
-        // cannot make room for another large one, so nothing may be removed.
+        // Many large single frames plus two small frames from one sender, just
+        // under the byte budget. Evicting the small frames cannot make room for
+        // another large one, so nothing may be removed.
         let frames = HeldFrames::default();
         let large = 63 * 1024;
         let flooders = (MAX_HELD_BYTES - 2 * 3 * 1024) / large;

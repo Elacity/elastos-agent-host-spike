@@ -290,6 +290,26 @@ fn owner_descriptor_re_signs_after_the_pool_term() {
     late.verify(after_term).unwrap();
 }
 
+/// Whenever the owner's Home goes off, the descriptor it leaves lasts for 23
+/// more days. It is signed once a week, not on every pass.
+#[test]
+fn an_owners_home_can_be_off_for_23_days_at_any_time() {
+    const DAY: u64 = 86_400;
+    let owner = terminal_owner();
+    let now = now();
+    let mut sequences = std::collections::BTreeSet::new();
+    for day in 0..=28 {
+        let went_off = now + day * DAY;
+        let left = owner_descriptor(&owner.data_dir, went_off)
+            .unwrap()
+            .unwrap();
+        left.verify(went_off + 23 * DAY - 1)
+            .unwrap_or_else(|error| panic!("off since day {day}: {error:?}"));
+        sequences.insert(left.statement().sequence());
+    }
+    assert_eq!(sequences.into_iter().collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+}
+
 fn rollover_composition_bytes(owner: &Owner, node_descriptors: &[Vec<u8>], now: u64) -> Vec<u8> {
     let key_bytes: [u8; 32] = std::fs::read(crate::custody_pool_setup::policy_authority_key_path(
         &owner.data_dir,

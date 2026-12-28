@@ -197,7 +197,7 @@ impl Journal {
             {
                 return "A Home start is not recorded yet. If the terminal that runs Home is still open, let it finish. If not, restart this computer, then run `elastos home --browser`.".into()
             }
-            Recovery::ByHand => return "A Home start is not recorded yet. If the terminal that runs Home is still open, let it finish. If not, keep all recovery files: no command can finish this update, it needs repair by hand.".into(),
+            Recovery::ByHand => return concat!("A Home start is not recorded yet. If the terminal that runs Home is still open, let it finish. If not, keep all recovery files: no command can finish this update. Ask for help at ", help_address!(), ".").into(),
             Recovery::Home => self
                 .restart
                 .as_ref()
@@ -242,9 +242,24 @@ pub(crate) fn recovery_instruction(binary: &Path) -> Option<String> {
     match read_journal_file(&binary.parent()?.join(JOURNAL)) {
         Ok(journal) => journal.map(|journal| journal.recovery_sentence()),
         Err(_) => Some(
-            "This version cannot read the record of an interrupted update. Keep all recovery files; they need repair by hand.".into(),
+            concat!("This version cannot read the record of an interrupted update. Keep all recovery files and ask for help at ", help_address!(), ".").into(),
         ),
     }
+}
+
+/// Whether another program holds the installation lock beside `binary`. The
+/// caller does not hold it.
+#[cfg(unix)]
+pub(crate) fn another_writer_works(binary: &Path) -> bool {
+    binary.parent().is_some_and(|parent| {
+        InstallationGuard::acquire_within(parent, std::time::Duration::from_secs(1))
+            .is_err_and(|error| error.is::<WriterUnavailable>())
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn another_writer_works(_binary: &Path) -> bool {
+    false
 }
 
 /// Whether the update open beside `binary` is this Home's. Another Home can use
@@ -554,6 +569,14 @@ fn read_journal_file_once(path: &Path) -> anyhow::Result<Option<Journal>> {
 pub(crate) fn acquire_installed_writer(
     data_dir: &Path,
 ) -> anyhow::Result<Option<InstallationGuard>> {
+    acquire_installed_writer_within(data_dir, std::time::Duration::ZERO)
+}
+
+/// [`acquire_installed_writer`], waiting this long for another writer to end.
+pub(crate) fn acquire_installed_writer_within(
+    data_dir: &Path,
+    wait: std::time::Duration,
+) -> anyhow::Result<Option<InstallationGuard>> {
     let Some(binary) = installed_binary(
         data_dir,
         crate::update_controller::installed_writer_binary(data_dir)?,
@@ -568,9 +591,12 @@ pub(crate) fn acquire_installed_writer(
         Err(error) => return Err(error.into()),
     };
     #[cfg(unix)]
-    let guard = InstallationGuard::acquire_within(&parent, std::time::Duration::ZERO)?;
+    let guard = InstallationGuard::acquire_within(&parent, wait)?;
     #[cfg(windows)]
-    let guard = InstallationGuard::acquire(&parent)?;
+    let guard = {
+        let _ = wait;
+        InstallationGuard::acquire(&parent)?
+    };
     match fs::symlink_metadata(parent.join(JOURNAL)) {
         Ok(_) => bail!(WriterUnavailable::PendingRecovery(
             recovery_instruction(&binary).unwrap_or_default()
@@ -848,6 +874,9 @@ impl InstallTransaction {
             paths.insert(parent.join(ROLLBACK));
         }
         paths.insert(self.data_dir.join(support::SCRATCH));
+        // Other publishers' apps are no part of a release: an update places none,
+        // Home checks each at its start, and one can arrive while Home restarts.
+        paths.insert(crate::bundle_admission::by_cid(&self.data_dir));
         if let Ok(Some(journal)) = self.read_journal() {
             paths.extend(
                 journal
@@ -2372,7 +2401,48 @@ fn claim_host_start_journal(
     if !installed_matches || !running_matches {
         bail!("claimed Runtime binary changed before startup");
     }
+    if !previous {
+        require_linux_for_new_release()?;
+    }
     Ok(true)
+}
+
+/// Every helper of this release starts under a file rule that Linux 6.2 brought:
+/// Landlock version 3, `abi_required` in the Runtime's plan.
+const HELPERS_LANDLOCK: libc::c_long = 3;
+
+/// The first start of a new release on a Linux without that rule ends here, before
+/// any file moves. The controller then starts the earlier release again, which is
+/// never held to this.
+fn require_linux_for_new_release() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        landlock_version() >= HELPERS_LANDLOCK,
+        "This version of ElastOS needs Linux 6.2 or newer, with Landlock switched on. The version before it starts again, and no file was moved. Update Linux on this computer, then update ElastOS again."
+    );
+    Ok(())
+}
+
+fn landlock_version() -> libc::c_long {
+    #[cfg(test)]
+    if let Some(version) = LANDLOCK_FOR_TEST.get() {
+        return version;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) only answers a number.
+        unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1u32) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        HELPERS_LANDLOCK
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The Linux a test plays on this thread.
+    pub(crate) static LANDLOCK_FOR_TEST: std::cell::Cell<Option<libc::c_long>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn private_host_exec_copy(binary: &Path) -> bool {
@@ -2393,6 +2463,17 @@ pub(crate) fn refuse_pending_home_start(data_dir: &Path, binary: &Path) -> anyho
         bail!("{}", journal.recovery_sentence());
     }
     Ok(())
+}
+
+/// Whether the updater that started this very process still has its record: it
+/// checks the release once more and then removes the saved copies. Any other
+/// record, and one that cannot be read, is for the start checks to refuse.
+#[cfg(unix)]
+pub(crate) fn own_update_is_finishing(data_dir: &Path, binary: &Path) -> bool {
+    matches!(
+        read_host_start_journal_at(data_dir, binary),
+        Ok(Some(Journal { restart: Some(restart), .. })) if restart.pid == Some(std::process::id())
+    )
 }
 
 /// Before restart planning, only a consumed request distinguishes Home from the CLI.
@@ -2466,7 +2547,11 @@ fn read_host_start_journal_at(data_dir: &Path, binary: &Path) -> anyhow::Result<
                 .context("host binary basename missing")?
                 .to_string_lossy()
     {
-        bail!("Installation recovery belongs to a different Home. Retain its files for operator repair.");
+        bail!(concat!(
+            "Installation recovery belongs to a different Home. Keep its files and ask for help at ",
+            help_address!(),
+            "."
+        ));
     }
     anyhow::ensure!(
         matches!(
@@ -2476,7 +2561,11 @@ fn read_host_start_journal_at(data_dir: &Path, binary: &Path) -> anyhow::Result<
                 | "elastos.install-transaction/v3"
                 | "elastos.install-transaction/v4"
         ),
-        "Installation recovery format is unknown. Retain its files for operator repair."
+        concat!(
+            "Installation recovery format is unknown. Keep its files and ask for help at ",
+            help_address!(),
+            "."
+        )
     );
     Ok(Some(journal))
 }
@@ -2557,6 +2646,8 @@ fn text_file_busy(error: &std::io::Error) -> bool {
     #[cfg(test)]
     if busy {
         TEXT_FILE_BUSY_SEEN.with(|seen| seen.set(seen.get() + 1));
+        #[cfg(target_os = "linux")]
+        tests::BUSY_WRITER.take();
     }
     busy
 }
@@ -2735,13 +2826,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// Writes a version script and holds a writable descriptor to it for 100 ms;
-    /// Linux refuses exec meanwhile, like a fork that inherited our writer.
     #[cfg(target_os = "linux")]
-    pub(crate) fn briefly_busy_binary(
-        dir: &Path,
-        version: &str,
-    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+    thread_local! {
+        /// The writer of [`briefly_busy_binary`], until a start on this thread
+        /// has met it.
+        pub(super) static BUSY_WRITER: std::cell::Cell<Option<fs::File>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Writes a version script and holds a writable descriptor to it until a
+    /// start on this thread was refused for it; Linux refuses exec meanwhile,
+    /// like a fork that inherited our writer.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn briefly_busy_binary(dir: &Path, version: &str) -> PathBuf {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("elastos");
@@ -2749,21 +2845,17 @@ pub(crate) mod tests {
         write!(writer, "#!/bin/sh\necho 'elastos {version}'\n").unwrap();
         writer.sync_all().unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            drop(writer);
-        });
-        (bin, release)
+        BUSY_WRITER.set(Some(writer));
+        bin
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn fresh_binary_start_retries_while_writer_descriptor_is_briefly_open() {
         let dir = tempfile::tempdir().unwrap();
-        let (bin, release) = briefly_busy_binary(dir.path(), "0.1.0");
+        let bin = briefly_busy_binary(dir.path(), "0.1.0");
         let output =
             retry_text_file_busy(|| std::process::Command::new(&bin).arg("--version").output());
-        release.join().unwrap();
         assert!(
             TEXT_FILE_BUSY_SEEN.get() >= 1,
             "exec must have reported ETXTBSY"
@@ -2771,17 +2863,25 @@ pub(crate) mod tests {
         assert_eq!(output.unwrap().stdout, b"elastos 0.1.0\n");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fresh_binary_start_fails_immediately_for_other_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = || std::process::Command::new(dir.path().join("missing")).output();
-        let started = std::time::Instant::now();
+        let tries = std::cell::Cell::new(0);
+        let missing = || {
+            tries.set(tries.get() + 1);
+            std::process::Command::new(dir.path().join("missing")).output()
+        };
+        // A wait comes only before another try. The async form waits on Tokio
+        // time, which stands still here unless somebody waits.
+        let started = tokio::time::Instant::now();
         let sync = retry_text_file_busy(missing).unwrap_err();
+        assert_eq!(tries.replace(0), 1);
         let async_ = retry_text_file_busy_async(missing).await.unwrap_err();
+        assert_eq!(tries.get(), 1);
         assert_eq!(TEXT_FILE_BUSY_SEEN.get(), 0);
         assert_eq!(sync.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(async_.kind(), std::io::ErrorKind::NotFound);
-        assert!(started.elapsed() < std::time::Duration::from_millis(40));
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     }
 
     /// Starts a program that the writer under test has just put in place.
@@ -3497,6 +3597,19 @@ pub(crate) mod tests {
             .lines()
             .any(|line| line == "installation-raw-lock:acquired"));
         let _guard = InstallationGuard::acquire(parent).unwrap();
+    }
+
+    /// The reader cannot repair this alone, so the sentence names whom to ask.
+    #[test]
+    fn an_unreadable_update_record_names_where_to_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(JOURNAL), b"not a journal").unwrap();
+        let said = recovery_instruction(&dir.path().join("elastos")).unwrap();
+        assert!(said.contains("Keep all recovery files"), "{said}");
+        assert!(
+            said.ends_with(concat!("ask for help at ", help_address!(), ".")),
+            "{said}"
+        );
     }
 
     #[test]

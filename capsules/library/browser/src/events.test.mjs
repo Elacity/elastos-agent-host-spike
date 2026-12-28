@@ -72,6 +72,7 @@ function createHarness() {
   const selected = [{ uri: "localhost://Users/test/Documents/fixture.md", name: "fixture.md" }];
   const openCalls = [];
   const uploadCalls = [];
+  const moveCalls = [];
   let renameCount = 0;
   let deleteCount = 0;
   let trashCount = 0;
@@ -125,7 +126,9 @@ function createHarness() {
     handleBrowserPopState: async () => {},
     hideDialog() {},
     hideMenu() {},
-    moveSelectedObjectsTo() {},
+    moveSelectedObjectsTo: async (uri) => {
+      moveCalls.push(uri);
+    },
     navigate: async () => {},
     navigateBack: async () => {},
     navigateForward: async () => {},
@@ -177,6 +180,7 @@ function createHarness() {
     },
     deleteCount: () => deleteCount,
     elements,
+    moveCalls,
     openCalls,
     renameCount: () => renameCount,
     selectAllCount: () => selectAllCount,
@@ -286,5 +290,43 @@ test("Files dropped on a folder are for that folder, and others for the open one
     assert.deepEqual(harness.uploadCalls.map(([sent, folder]) => [sent, folder || ""]), [[files, album], [files, ""], [files, ""]]);
   } finally {
     harness.cleanup();
+  }
+});
+
+test("only items dragged in this window are moved or put in Trash here", () => {
+  const desktop = "localhost://Users/test/Desktop";
+  const album = "localhost://Users/test/Documents/Album";
+  // Drags from one window, or text, over each place of another, and drops it there.
+  const drag = (from, to) => {
+    const data = new Map();
+    const dataTransfer = {
+      get types() { return [...data.keys()]; },
+      setData: (type, value) => data.set(type, value),
+      getData: (type) => data.get(type) || "",
+    };
+    const target = (dataset) => ({ closest: () => ({ dataset }) });
+    if (from) from.elements.content.listeners.get("dragstart")[0]({ dataTransfer, target: target({ uri: from.selected[0].uri }) });
+    else dataTransfer.setData("text/plain", to.selected[0].uri);
+    let allowed = 0;
+    for (const [node, dataset] of [
+      [to.elements.places, { rootId: "trash", uri: "localhost://Users/test/.Trash" }],
+      [to.elements.places, { rootId: "desktop", uri: desktop }],
+      [to.elements.content, { uri: album }],
+    ]) {
+      node.listeners.get("dragover")[0]({ dataTransfer, target: target(dataset), preventDefault() { allowed += 1; } });
+      node.listeners.get("drop")[0]({ dataTransfer, target: target(dataset), preventDefault() {} });
+    }
+    return { allowed, trashed: to.trashCount(), moved: to.moveCalls };
+  };
+  const first = createHarness();
+  const second = createHarness();
+  try {
+    for (const { selected } of [first, second]) selected.push({ uri: album, name: "Album", kind: "directory" });
+    assert.deepEqual(drag(first, second), { allowed: 0, trashed: 0, moved: [] }, "items of another Library window");
+    assert.deepEqual(drag(null, second), { allowed: 0, trashed: 0, moved: [] }, "text from another program");
+    assert.deepEqual(drag(second, second), { allowed: 3, trashed: 1, moved: [desktop, album] }, "its own items");
+  } finally {
+    second.cleanup();
+    first.cleanup();
   }
 });

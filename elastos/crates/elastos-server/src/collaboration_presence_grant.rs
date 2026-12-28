@@ -52,7 +52,7 @@ impl PresenceMode {
 pub(crate) enum PresenceStatus {
     /// Chat asked; the Inbox card is open.
     Requested,
-    /// Later: no card; Chat offers one "Show me in Community" line.
+    /// Later: no question; Community offers one "Join" button.
     Deferred,
     /// Never: no card, no line, until changed in System → Security (Community section).
     Refused,
@@ -333,14 +333,14 @@ fn drop_grant(data_dir: &std::path::Path, principal_id: &str, token_id: &str) {
     }
 }
 
-/// A valid answer whose token still has the earlier form.
+/// A valid answer whose token still has the earlier form, or is from ahead of the clock.
 async fn is_earlier_grant(
     authority: &PresenceAuthority,
     principal_id: &str,
     grant: &PresenceGrant,
     token: &CapabilityToken,
 ) -> bool {
-    crate::saved_permission::is_valid_version_one(
+    crate::saved_permission::is_renewable(
         &authority.manager,
         token,
         principal_id,
@@ -389,6 +389,7 @@ async fn renewed_grant(
         drop_grant(data_dir, principal_id, &grant.token_id);
         return None;
     }
+    crate::saved_permission::retire(&authority.manager, &token).await;
     Some((grant, renewed))
 }
 
@@ -1587,6 +1588,49 @@ mod tests {
                 .is_some());
             assert_eq!(load_file(data, &principal).unwrap(), after, "saved once");
         }
+    }
+
+    /// "Always" was chosen while the clock was an hour ahead, and the clock is right again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_from_ahead_of_the_clock_goes_on() {
+        use crate::saved_permission::fixture;
+        let (temp, principal) = home();
+        let data = temp.path();
+        let authority = PresenceAuthority::new(fixture::manager(data));
+        let mut before =
+            save_earlier_answer(data, &principal, PresenceMode::Always, "presence_always");
+        let ahead = fixture::from_an_hour_ahead("presence_always");
+        before.grants[0].token = ahead.to_base64().unwrap();
+        save_file(data, &principal, &before).unwrap();
+        // Work that was prepared under that token is not sent, and the answer stays.
+        let operation = crate::esp_binding::esp_request_binding(
+            &GrantedPresence::from_grant(&before.grants[0]).bind_request_id("old"),
+            &principal,
+            "chat",
+            None,
+            "message",
+            [],
+            &serde_json::json!({}),
+        );
+        assert!(
+            !own_presence_operation_authorized(&authority, data, &operation, ME, &scope(), 2, true)
+                .await
+        );
+        assert_eq!(state(data, &principal, &scope()).unwrap(), Some("always"));
+        let runtime = PresencePublisher::Runtime;
+        for now in [3, 4] {
+            assert_eq!(
+                gate(&authority, data, &principal, ME, runtime, now).await,
+                Some(PresenceMode::Always)
+            );
+            assert_eq!(state(data, &principal, &scope()).unwrap(), Some("always"));
+        }
+        assert!(!held_token(data, &principal).issued_at().is_future());
+        assert!(
+            !authority.manager().can_still_validate(&ahead).await,
+            "the replaced token has ended"
+        );
     }
 
     #[cfg(unix)]

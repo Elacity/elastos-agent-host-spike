@@ -26,6 +26,41 @@ use std::sync::{Mutex, OnceLock};
 /// process, like the other per-Home state maps.
 pub(crate) type HomeMutexes = OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>>;
 
+/// The SHA-256 of the sign-in records.
+pub(crate) fn records_digest(bytes: &[u8]) -> [u8; 32] {
+    static LAST: LastDigests = LastDigests(Mutex::new(Vec::new()));
+    LAST.digest(bytes, |bytes| {
+        <sha2::Sha256 as sha2::Digest>::digest(bytes).into()
+    })
+}
+
+type Digested = std::sync::Arc<(Vec<u8>, [u8; 32])>;
+
+/// Nearly every request of a page reads the sign-in records, many times a
+/// second, and they rarely change. So all their bytes are compared with the
+/// ones digested last, and only other bytes are digested.
+struct LastDigests(Mutex<Vec<Digested>>);
+
+impl LastDigests {
+    fn digest(&self, bytes: &[u8], digest: impl Fn(&[u8]) -> [u8; 32]) -> [u8; 32] {
+        let last = || {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        // The comparison runs without the lock, on references to the kept bytes.
+        let known = last().clone();
+        if let Some(same) = known.iter().find(|known| known.0 == bytes) {
+            return same.1;
+        }
+        let digested = digest(bytes);
+        let mut last = last();
+        last.insert(0, std::sync::Arc::new((bytes.to_vec(), digested)));
+        last.truncate(2);
+        digested
+    }
+}
+
 /// The stable per-Home key: the canonical data folder. A folder that does not
 /// exist yet resolves through its deepest existing ancestor, so one Home keeps
 /// one key across its creation, and two spellings of one folder (a symlink,
@@ -735,6 +770,42 @@ mod tests {
     use std::fs::{self, File, OpenOptions};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    /// The digest stands for exactly these bytes, however often it is asked for.
+    #[test]
+    fn records_are_digested_once_and_again_when_one_byte_changed() {
+        let sha256 =
+            |records: &[u8]| -> [u8; 32] { <sha2::Sha256 as sha2::Digest>::digest(records).into() };
+        let (last, digests) = (
+            super::LastDigests(Default::default()),
+            std::cell::Cell::new(0),
+        );
+        let digest = |records: &[u8]| {
+            last.digest(records, |records| {
+                digests.set(digests.get() + 1);
+                sha256(records)
+            })
+        };
+        let mut records = b"{\"principals\":[],\"audit_events\":[]}".repeat(8_000);
+        let expected = sha256(&records);
+        for _ in 0..1_000 {
+            assert_eq!(digest(&records), expected);
+        }
+        assert_eq!(digests.get(), 1, "unchanged records are digested again");
+        for place in [0, records.len() / 2, records.len() - 1] {
+            records[place] ^= 1;
+            assert_eq!(digest(&records), sha256(&records));
+            assert_ne!(digest(&records), expected, "byte {place} does not count");
+            records[place] ^= 1;
+            assert_eq!(digest(&records), expected);
+        }
+        assert!(digests.get() <= 7, "each change is digested once");
+        let shorter = &records[..records.len() - 1];
+        assert_eq!(digest(shorter), sha256(shorter));
+        assert_eq!(super::records_digest(&records), expected);
+        // Two Homes at most are kept, whatever a process reads.
+        assert_eq!(last.0.lock().unwrap().len(), 2);
+    }
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777

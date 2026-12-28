@@ -304,7 +304,7 @@ pub(super) async fn gateway_provider_proxy_inner(
     let scheme = crate::api::handlers::provider::inspect_name(scheme);
     let allowed_apps: &[&str] = match scheme.as_str() {
         "documents" => match op.as_str() {
-            "summary" | "get" => &[DOCUMENTS_CAPSULE_ID, LIBRARY_CAPSULE_ID],
+            "summary" | "get" | "unpublish" => &[DOCUMENTS_CAPSULE_ID, LIBRARY_CAPSULE_ID],
             _ => &[DOCUMENTS_CAPSULE_ID],
         },
         "object" => match op.as_str() {
@@ -481,10 +481,11 @@ pub(super) async fn gateway_provider_proxy_inner(
                 Err((status, message)) => return (status, message).into_response(),
             };
         if op == "runs_create" {
-            if let Some((_, message)) =
+            if let Some((code, message)) =
                 hosted_run_refusal(&state.data_dir, &context, &request, false)
             {
-                return (StatusCode::FORBIDDEN, message).into_response();
+                let refusal = serde_json::json!({"status":"error","code":code,"message":message});
+                return (StatusCode::FORBIDDEN, Json(refusal)).into_response();
             }
         }
         // Approved remote model grants route new runs to the granting Runtime.
@@ -686,7 +687,12 @@ pub(super) async fn gateway_provider_proxy_inner(
     }
 
     let chain_lifecycle_audit = chain_lifecycle_effect_audit(&scheme, &op, &request);
-    let library_audit = (scheme == "object").then(|| format!("object:{op}:{}", now_ts()));
+    let library_audit = (scheme == "object" && !library_operation_only_looks(&op))
+        .then(|| format!("object:{op}:{}", now_ts()));
+    let frees_room = scheme == "object" && library_operation_frees_room(&op);
+    if frees_room {
+        crate::disk_reserve::give_up_when_full(&state.data_dir);
+    }
     let model_audit = model_provider_effect_audit(&scheme, &op, &request);
     if let Some(audit) = &chain_lifecycle_audit {
         if let Err(err) = append_provider_effect_audit(
@@ -843,7 +849,7 @@ pub(super) async fn gateway_provider_proxy_inner(
             Err(err) => serde_json::json!({
             "status": "error",
             "code": "provider_error",
-                "message": err.to_string(),
+                "message": helper_failure_text(&err),
             }),
         }
     };
@@ -921,6 +927,9 @@ pub(super) async fn gateway_provider_proxy_inner(
         let completed = response.get("status").and_then(|value| value.as_str()) == Some("ok");
         if completed && library_operation_emits_events(&op) {
             crate::library::library_event_notifier().notify_waiters();
+        }
+        if completed && frees_room {
+            crate::disk_reserve::keep(&state.data_dir);
         }
         if let Err(err) = append_provider_effect_audit(
             &state.data_dir,

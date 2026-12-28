@@ -3,7 +3,7 @@
 //! Typed chain access for Elastos and node-backed networks.
 //! Apps never receive raw RPC URLs or arbitrary JSON-RPC passthrough.
 
-use crate::backends::{RpcReadDeadline, EVM_RPC_BATCH_MAX};
+use crate::backends::{chain_fault, RpcReadDeadline, EVM_RPC_BATCH_MAX};
 use elastos_guest::prelude::*;
 use elastos_protected_content_contracts::{
     AuthenticatedRuntimeReleaseOperationAnyV1, CanonicalContract, ContentAccessIdV1, Digest32,
@@ -244,6 +244,12 @@ const RIGHTS_READ_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const RIGHTS_EVIDENCE_MIN_REMAINING_SECS: u64 = 2;
 
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+/// The whole time one plain read may take. One queue serves every chain, so a
+/// chain that does not answer must not hold up the others.
+const PLAIN_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long plain reads of a chain that did not answer in that time are
+/// refused at once. The steps of a payment are always tried.
+const SILENT_CHAIN_PAUSE_SECS: u64 = 30;
 
 fn build_http_client(
     tls_config: rustls::ClientConfig,
@@ -293,6 +299,45 @@ struct ChainProvider {
     /// tests can shorten them.
     rights_read_budget: Duration,
     rights_read_request_timeout: Duration,
+    plain_read_timeout: Duration,
+    /// The bound of the plain read that is answered now.
+    plain_read: Option<RpcReadDeadline>,
+    /// The kinds of plain reads that got no answer in time, with the Unix
+    /// second until which they are refused.
+    silent_until: HashMap<PlainRead, u64>,
+}
+
+/// A read that carries no payment and no decision about access.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PlainRead {
+    network: String,
+    /// How long the answer takes depends on what was asked, so one that comes
+    /// too late says nothing about the other reads of this chain.
+    own_question: bool,
+}
+
+fn plain_read(request: &Request) -> Option<PlainRead> {
+    let (network, own_question) = match request {
+        Request::Status { network }
+        | Request::BlockNumber { network }
+        | Request::SyncHealth { network }
+        | Request::Balance { network, .. }
+        | Request::TransactionCount { network, .. }
+        | Request::GasPrice { network }
+        | Request::FeeHistory { network, .. }
+        | Request::Code { network, .. }
+        | Request::Transaction { network, .. }
+        | Request::Receipt { network, .. }
+        | Request::Proof { network, .. } => (network, false),
+        Request::ContractCall { network, .. }
+        | Request::EstimateGas { network, .. }
+        | Request::Logs { network, .. } => (network, true),
+        _ => return None,
+    };
+    Some(PlainRead {
+        network: network.clone(),
+        own_question,
+    })
 }
 
 fn published_routes(networks: &[ChainNetwork]) -> Vec<Value> {
@@ -337,10 +382,46 @@ impl ChainProvider {
             rate_limited_origins: Mutex::new(HashMap::new()),
             rights_read_budget: RIGHTS_READ_BUDGET,
             rights_read_request_timeout: RIGHTS_READ_REQUEST_TIMEOUT,
+            plain_read_timeout: PLAIN_READ_TIMEOUT,
+            plain_read: None,
+            silent_until: HashMap::new(),
         }
     }
 
     fn handle(&mut self, req: Request) -> Response {
+        let Some(read) = plain_read(&req) else {
+            return self.answer(req);
+        };
+        let whole_chain = PlainRead {
+            own_question: false,
+            ..read.clone()
+        };
+        if self.is_silent(&read) || self.is_silent(&whole_chain) {
+            return match self.network_for_status(&read.network) {
+                Ok(network) => chain_fault(network, "upstream_unreachable"),
+                Err(response) => response,
+            };
+        }
+        let limit = RpcReadDeadline::after(self.plain_read_timeout, self.plain_read_timeout);
+        self.plain_read = Some(limit);
+        let response = self.answer(req);
+        self.plain_read = None;
+        if limit.passed() && matches!(response, Response::Error { .. }) {
+            let until = (self.now_unix_seconds)().saturating_add(SILENT_CHAIN_PAUSE_SECS);
+            self.silent_until.insert(read, until);
+        }
+        response
+    }
+
+    /// A clock that was set back does not make the pause longer.
+    fn is_silent(&self, read: &PlainRead) -> bool {
+        let now = (self.now_unix_seconds)();
+        self.silent_until
+            .get(read)
+            .is_some_and(|until| (1..=SILENT_CHAIN_PAUSE_SECS).contains(&until.saturating_sub(now)))
+    }
+
+    fn answer(&mut self, req: Request) -> Response {
         match req {
             Request::Init { config } => self.init(config),
             Request::Networks => Response::ok(json!({
@@ -549,7 +630,10 @@ impl ChainProvider {
                 to,
                 value,
                 data,
-            } => self.prepare_transaction(&network, &from, &to, &value, data.as_deref()),
+                with_funds,
+            } => {
+                self.prepare_transaction(&network, &from, &to, &value, data.as_deref(), with_funds)
+            }
             Request::BroadcastTransaction {
                 network,
                 signed_transaction,
@@ -786,6 +870,7 @@ impl ChainProvider {
     fn set_transport_timeout_for_test(&mut self, timeout: Duration) {
         let tls_config = outbound_tls::client_config(self.hybrid_kx);
         self.client = build_http_client(tls_config, timeout);
+        self.plain_read_timeout = self.plain_read_timeout.min(timeout);
     }
 
     #[cfg(test)]
@@ -5201,6 +5286,7 @@ impl ChainProvider {
         to: &str,
         value: &str,
         data: Option<&str>,
+        with_funds: bool,
     ) -> Response {
         let network = match self.evm_network(network_id) {
             Ok(network) => network,
@@ -5240,10 +5326,21 @@ impl ChainProvider {
             },
             Err(response) => return response,
         };
+        let funds = match with_funds.then(|| self.payer_funds(network, from)) {
+            Some(Ok(funds)) => Some(funds),
+            Some(Err(response)) => return response,
+            None => None,
+        };
+        // A source refuses to estimate more than the address holds. The caller
+        // refuses that payment, and needs its fee to say how much would go.
+        let estimated = match &funds {
+            Some(funds) if capped_quantity(value) > funds.balance => "0x0",
+            _ => value,
+        };
         let gas_limit = match self.evm_rpc(
             network,
             "eth_estimateGas",
-            json!([{ "from": from, "to": to, "value": value, "data": data }]),
+            json!([{ "from": from, "to": to, "value": estimated, "data": data }]),
         ) {
             Ok(value) => match validated_rpc_quantity(&value, "gas limit") {
                 Ok(value) => value,
@@ -5251,7 +5348,7 @@ impl ChainProvider {
             },
             Err(response) => return response,
         };
-        Response::ok(json!({
+        let mut intent = json!({
             "schema": "elastos.chain.unsigned_transaction_intent/v1",
             "transaction_type": "eip155_legacy",
             "network": network.public_view(),
@@ -5265,7 +5362,38 @@ impl ChainProvider {
             "gas_limit": gas_limit,
             "requires_wallet_approval": true,
             "wallet_intent": "transaction_intent",
-        }))
+        });
+        if let Some(funds) = funds {
+            intent["funds"] = json!({
+                "balance": format!("0x{:x}", funds.balance),
+                "data_fee": format!("0x{:x}", funds.data_fee),
+            });
+        }
+        Response::ok(intent)
+    }
+
+    fn payer_funds(&self, network: &ChainNetwork, from: &str) -> Result<PayerFunds, Response> {
+        // Coins that are still on their way in cannot pay yet, and those on
+        // their way out cannot pay again: the lower of the two answers counts.
+        let mut balance = u128::MAX;
+        for block in ["latest", "pending"] {
+            let answer = self.evm_rpc(network, "eth_getBalance", json!([from, block]))?;
+            let held = validated_rpc_quantity(&answer, "balance")
+                .map_err(|err| Response::error("upstream_invalid_balance", &err))?;
+            balance = balance.min(capped_quantity(&held));
+        }
+        let mut data_fee = 0;
+        if network.chain_id == Some(BASE_CHAIN_ID) {
+            let call = json!([{ "to": BASE_FEE_CONTRACT, "data": BASE_DATA_FEE_CALL }, "latest"]);
+            let fee = self.evm_rpc(network, "eth_call", call).ok();
+            let fee = fee.as_ref().and_then(Value::as_str).unwrap_or_default();
+            // Without such an answer only the check is less exact.
+            if validate_hex(fee, Some(32), "data fee").is_ok() {
+                // It moves with every block, so twice of it is kept back.
+                data_fee = capped_quantity(fee).saturating_mul(2);
+            }
+        }
+        Ok(PayerFunds { balance, data_fee })
     }
 
     fn broadcast_transaction(&self, network_id: &str, signed_transaction: &str) -> Response {
@@ -5376,6 +5504,20 @@ impl ChainProvider {
         Ok(entry)
     }
 }
+
+/// What an address can pay with, and what the chain takes beside the gas.
+struct PayerFunds {
+    balance: u128,
+    data_fee: u128,
+}
+
+/// Base takes a fee for the data of each payment beside its gas. Its own
+/// contract names the most: `getL1FeeUpperBound(uint256)` with the size of a
+/// payment without instruction, 128 bytes.
+const BASE_CHAIN_ID: u64 = 8453;
+const BASE_FEE_CONTRACT: &str = "0x420000000000000000000000000000000000000f";
+const BASE_DATA_FEE_CALL: &str =
+    "0xf1c7a58b0000000000000000000000000000000000000000000000000000000000000080";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProtectedContentMintReceiptObservation {

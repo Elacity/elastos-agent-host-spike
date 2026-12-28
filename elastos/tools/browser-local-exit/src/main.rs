@@ -28,6 +28,7 @@ const CONFIG_ENV: &str = "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG";
 /// stdin it holds open. Standalone launches leave it unset and keep stdin at
 /// /dev/null, where an immediate EOF must never be read as a dead launcher.
 const PARENT_EOF_ENV: &str = "ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF";
+const HOME_ENV: &str = "ELASTOS_BROWSER_LOCAL_EXIT_HOME";
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 const MAX_PROXY_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -121,16 +122,24 @@ fn run_from_env(stdout: &mut dyn Write) -> Result<(), String> {
 
 fn run_server(config: LocalExitConfig, stdout: &mut dyn Write) -> Result<(), String> {
     validate_config(&config)?;
+    // Home decides what may go out. So nobody but the Home that started this
+    // helper gets an answer from it, and it ends with that Home. Home says its
+    // own process number: the box on Linux does not let the helper ask for it.
+    let home = parent_eof_watch_requested()
+        .then(|| std::env::var(HOME_ENV).unwrap_or_default().parse::<u32>())
+        .transpose()
+        .map_err(|err| format!("{HOME_ENV} is not Home's process number: {err}"))?;
     let path = Path::new(&config.relay_ipc_path);
     prepare_socket_path(path, config.replace_existing_socket)?;
     let listener = UnixListener::bind(path).map_err(|err| err.to_string())?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| err.to_string())?;
+    match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        // The box on Linux refuses this. Then Home does it, from outside.
+        Err(err) if err.kind() != ErrorKind::PermissionDenied => return Err(err.to_string()),
+        _ => {}
+    }
     let owned_socket = OwnedSocket::identify(path)?;
     let _socket_guard = SocketFileGuard::new(owned_socket.clone());
 
-    // Home decides what may go out. So nobody but the Home that started this
-    // helper gets an answer from it, and it ends with that Home.
-    let home = parent_eof_watch_requested().then(std::os::unix::process::parent_id);
     if home.is_some() {
         spawn_parent_eof_watch(owned_socket);
     }

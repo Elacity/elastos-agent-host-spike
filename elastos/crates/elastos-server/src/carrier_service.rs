@@ -13,7 +13,7 @@ use std::path::PathBuf;
     not(elastos_unsupported_os_check),
     any(target_os = "linux", target_os = "macos")
 ))]
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 #[cfg(all(
     not(elastos_unsupported_os_check),
@@ -184,6 +184,14 @@ impl Drop for ChildSession {
     }
 }
 
+/// Names a file for the service's standard error in this file's tests.
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
+const REPORT: &str = "ELASTOS_TEST_SERVICE_REPORT";
+
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(target_os = "linux", target_os = "macos")
@@ -276,6 +284,43 @@ impl CarrierServiceBridge {
         }
     }
 
+    /// The box for this service. Only a service with a known box can start:
+    /// the manifest alone never opens the host to a native program.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn plan(&self) -> anyhow::Result<elastos_runtime::provider::FencePlan> {
+        anyhow::ensure!(
+            self.component == "tunnel-provider",
+            "'{}' has no confinement plan, so it does not start",
+            self.component
+        );
+        // A named program has to be there. Without a name the installed one is
+        // used; when that is missing, the plan looks beside the service, which
+        // starts and answers without one too.
+        let installed = self.data_dir.join("bin/cloudflared");
+        let program = self
+            .init_config
+            .get("cloudflared_path")
+            .and_then(|value| value.as_str())
+            .map(PathBuf::from)
+            .or_else(|| installed.is_file().then_some(installed));
+        elastos_runtime::provider::FencePlan::tunnel(&self.binary_path, program.as_deref())
+            .map_err(anyhow::Error::msg)
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn confined_command(
+        &self,
+        prepared: &VerifiedExecutable,
+    ) -> anyhow::Result<std::process::Command> {
+        prepared.confined_command(self.plan()?)
+    }
+
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(target_os = "linux", target_os = "macos")
@@ -301,7 +346,7 @@ impl CarrierServiceBridge {
         .map_err(Self::refused)?;
         // A source Home's dev_mode start is held but has no signed digest.
         prepared.signed_checksum().map_err(Self::refused)?;
-        let mut cmd = Command::new(prepared.exec_path());
+        let mut cmd = self.confined_command(&prepared).map_err(Self::refused)?;
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -310,11 +355,12 @@ impl CarrierServiceBridge {
             cmd.process_group(0);
         }
         for (k, v) in &self.env_vars {
+            #[cfg(test)]
+            if k == REPORT {
+                cmd.stderr(std::fs::File::create(v).expect("report file"));
+            }
             cmd.env(k, v);
         }
-        prepared
-            .attach_std(&mut cmd, false)
-            .map_err(Self::refused)?;
         let child = cmd.spawn().map_err(|e| {
             ProviderError::Provider(format!(
                 "failed to spawn carrier service '{}': {}",
@@ -700,21 +746,48 @@ mod checked_start_tests {
     use sha2::Digest;
     use std::path::{Path, PathBuf};
 
-    const SERVICE: &str = "carrier-service";
+    /// The one service with a box. The script answers with its own count,
+    /// because the box gives it no file to write, and with nothing at all when
+    /// it can read the device key.
+    const SERVICE: &str = "tunnel-provider";
     const SERVICE_SCRIPT: &[u8] = br#"#!/bin/sh
+if cat "$DEVICE_KEY"; then exit 9; fi
+n=0
 while IFS= read -r line; do
-printf x >> "$REQUESTS"
-printf '%s\n' '{"status":"ok"}'
+n=$((n+1))
+printf '{"status":"ok","requests":%s}\n' "$n"
 done
 "#;
     const SWAPPED_SCRIPT: &[u8] = br#"#!/bin/sh
-printf x >> "$REQUESTS"
 printf '%s\n' '{"status":"ok"}'
 "#;
 
     fn home() -> (tempfile::TempDir, PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let data = std::fs::canonicalize(root.path()).unwrap();
+        for folder in ["bin", "identity"] {
+            std::fs::create_dir(data.join(folder)).unwrap();
+        }
+        std::fs::write(data.join("identity/device.key"), b"private").unwrap();
+        // The one program this service may start: here it only waits.
+        let source = data.join("wait.c");
+        std::fs::write(
+            &source,
+            "#include <stdlib.h>\n#include <time.h>\n\
+             int main(int count, char **words) {\n\
+             double wait = atof(words[1]);\n\
+             struct timespec time = { wait, (wait - (time_t)wait) * 1e9 };\n\
+             return nanosleep(&time, 0); }\n",
+        )
+        .unwrap();
+        // Only what every system has: `usleep` is not in this standard.
+        let built = std::process::Command::new("cc")
+            .args(["-std=c99", "-D_POSIX_C_SOURCE=200809L"])
+            .args(["-Werror=implicit-function-declaration", "-o"])
+            .args([&data.join("bin/cloudflared"), &source])
+            .status()
+            .unwrap();
+        assert!(built.success());
         (root, data)
     }
 
@@ -753,22 +826,85 @@ printf '%s\n' '{"status":"ok"}'
         binary
     }
 
-    fn provider(data: &Path, binary: &Path, requests: &Path) -> CarrierServiceProvider {
+    fn provider(data: &Path, binary: &Path) -> CarrierServiceProvider {
         CarrierServiceProvider::new(
             "carrier",
             binary.to_path_buf(),
             data.to_path_buf(),
             SERVICE.to_string(),
-            vec![("REQUESTS".into(), requests.display().to_string())],
+            vec![
+                (
+                    "DEVICE_KEY".into(),
+                    data.join("identity/device.key").display().to_string(),
+                ),
+                // Made anew at every start, so it shows whether one happened.
+                (
+                    super::REPORT.into(),
+                    data.join("started").display().to_string(),
+                ),
+            ],
             serde_json::json!({}),
         )
+    }
+
+    /// As `provider`, but the script's standard error is this file: the box
+    /// gives the service no file of its own to write its process ids to.
+    fn reporting(data: &Path, binary: &Path, report: &Path) -> CarrierServiceProvider {
+        CarrierServiceProvider::new(
+            "carrier",
+            binary.to_path_buf(),
+            data.to_path_buf(),
+            SERVICE.to_string(),
+            vec![(super::REPORT.into(), report.display().to_string())],
+            serde_json::json!({}),
+        )
+    }
+
+    /// The process this bridge runs now, if there is one.
+    fn started_process(service: &CarrierServiceProvider) -> Option<u32> {
+        let session = service.bridge.io.lock().unwrap();
+        session.as_ref().map(|session| session.child.id())
+    }
+
+    #[test]
+    fn a_service_without_a_known_box_does_not_start() {
+        let (_root, data) = home();
+        let service = CarrierServiceProvider::new(
+            "carrier",
+            data.join("capsules/other/other"),
+            data.clone(),
+            "other".to_string(),
+            Vec::new(),
+            serde_json::json!({}),
+        );
+        let error = service.bridge.plan().err().unwrap().to_string();
+        assert!(error.contains("no confinement plan"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_service_answers_without_the_program_that_it_would_start() {
+        let (_root, data) = home();
+        std::fs::remove_file(data.join("bin/cloudflared")).unwrap();
+        let binary = install_signed(&data, SERVICE_SCRIPT);
+        let service = provider(&data, &binary);
+        let answer = service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap();
+        assert_eq!(answer["status"], "ok");
+
+        // One that the settings name has to be there.
+        let named = serde_json::json!({"cloudflared_path": data.join("absent")});
+        let (service, env) = (SERVICE.to_string(), Vec::new());
+        let service = CarrierServiceProvider::new("carrier", binary, data, service, env, named);
+        assert!(service.bridge.plan().is_err());
     }
 
     async fn check_frame_refusal(script: &[u8], expected: &str) -> std::time::Duration {
         let (_root, data) = home();
         let binary = install_signed(&data, script);
         let pid_file = data.join("pid");
-        let service = provider(&data, &binary, &pid_file);
+        let service = reporting(&data, &binary, &pid_file);
         let start = std::time::Instant::now();
         let result = service.send_raw(&serde_json::json!({"op":"ping"})).await;
         let elapsed = start.elapsed();
@@ -849,16 +985,16 @@ printf '%s\n' '{"status":"ok"}'
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+echo $$ >&2
 read -r init
 printf '{"status":"ok"}\n'
 read -r request
 printf '{"status":"ok"}\n{"status":'
-exec sleep 60
+exec "$ELASTOS_CLOUDFLARED_BIN" 60
 "#,
         );
         let pid_file = data.join("pid");
-        let service = provider(&data, &binary, &pid_file);
+        let service = reporting(&data, &binary, &pid_file);
         let first = service
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await
@@ -898,10 +1034,10 @@ exec sleep 60
     async fn frame_limit_stops_oversized_init_before_eof() {
         check_frame_refusal(
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+echo $$ >&2
 read -r init
 printf '%1048577s' ''
-exec sleep 21
+exec "$ELASTOS_CLOUDFLARED_BIN" 21
 "#,
             "too large",
         )
@@ -912,12 +1048,12 @@ exec sleep 21
     async fn frame_limit_times_out_during_partial_reply() {
         let elapsed = check_frame_refusal(
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+echo $$ >&2
 read -r init
 printf 'ready\n{"status":"ok"}\n'
 read -r request
 printf '{"status":"ok"}'
-exec sleep 21
+exec "$ELASTOS_CLOUDFLARED_BIN" 21
 "#,
             "timed out",
         )
@@ -938,13 +1074,13 @@ read -r init
 printf '{"status":"ok"}\n'
 read -r request
 printf '{"status":"ok"}'
-sleep 21 &
-printf '%s %s\n' "$$" "$!" > "$REQUESTS"
+"$ELASTOS_CLOUDFLARED_BIN" 21 &
+printf '%s %s\n' "$$" "$!" >&2
 wait
 "#,
         );
         let pid_file = data.join("pids");
-        let service = provider(&data, &binary, &pid_file);
+        let service = reporting(&data, &binary, &pid_file);
         let start = std::time::Instant::now();
         let result = service.send_raw(&serde_json::json!({"op":"ping"})).await;
         let elapsed = start.elapsed();
@@ -1034,7 +1170,7 @@ wait
     fn frame_limit_retains_at_most_one_mib() {
         let (_root, data) = home();
         let binary = install_signed(&data, b"#!/bin/sh\nprintf '%2097152s' ''\n");
-        let service = provider(&data, &binary, &data.join("requests"));
+        let service = reporting(&data, &binary, &data.join("requests"));
         let mut io = service.bridge.spawn().unwrap();
         let result =
             io.read_response_line(std::time::Instant::now() + super::CARRIER_SERVICE_READ_TIMEOUT);
@@ -1064,7 +1200,7 @@ wait
     async fn frame_limit_reaps_rejected_init_and_truncated_reply() {
         check_frame_refusal(
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+echo $$ >&2
 read -r init
 printf '{"status":"error"}\n'
 "#,
@@ -1073,7 +1209,7 @@ printf '{"status":"error"}\n'
         .await;
         check_frame_refusal(
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+echo $$ >&2
 read -r init
 printf '{"status":"ok"}\n'
 read -r request
@@ -1097,7 +1233,7 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
 "#
             .as_bytes(),
         );
-        let service = provider(&data, &binary, &data.join("requests"));
+        let service = reporting(&data, &binary, &data.join("requests"));
         let reply = service
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await
@@ -1118,7 +1254,7 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
             ),
             ("exit 0", "service closed stdout"),
         ] {
-            let script = format!("#!/bin/sh\necho $$ > \"$REQUESTS\"\nread -r init\necho '{{\"status\":\"ok\"}}'\nread -r request\n{reply}\n");
+            let script = format!("#!/bin/sh\necho $$ >&2\nread -r init\necho '{{\"status\":\"ok\"}}'\nread -r request\n{reply}\n");
             check_frame_refusal(script.as_bytes(), error).await;
         }
     }
@@ -1127,25 +1263,24 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
     async fn swapped_bytes_after_admission_make_zero_service_requests() {
         let (_root, data) = home();
         let binary = install_signed(&data, SERVICE_SCRIPT);
-        let admitted = data.join("admitted-requests");
-        let started = provider(&data, &binary, &admitted);
+        let started = provider(&data, &binary);
         let response = started
             .send_raw(&serde_json::json!({"op": "ping"}))
             .await
             .unwrap();
         assert_eq!(response["status"], "ok");
-        assert_eq!(std::fs::read(&admitted).unwrap(), b"xx");
+        assert_eq!(response["requests"], 2, "init, then the ping");
         drop(started);
 
-        let swapped = data.join("swapped-requests");
         crate::test_support::write_from_child(&binary, SWAPPED_SCRIPT, 0o755);
-        let error = provider(&data, &binary, &swapped)
+        let swapped = provider(&data, &binary);
+        let error = swapped
             .send_raw(&serde_json::json!({"op": "ping"}))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
         assert!(error.to_string().contains("differs"), "{error}");
-        assert!(!swapped.exists(), "swapped service handled a request");
+        assert_eq!(started_process(&swapped), None, "swapped service started");
     }
 
     #[tokio::test]
@@ -1153,15 +1288,16 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
         for respawn in [false, true] {
             let (_root, data) = home();
             let binary = install_signed(&data, SERVICE_SCRIPT);
-            let requests = data.join("requests");
-            let service = provider(&data, &binary, &requests);
+            let service = provider(&data, &binary);
             let ping = serde_json::json!({"op": "ping"});
             if respawn {
-                assert_eq!(service.send_raw(&ping).await.unwrap()["status"], "ok");
-                assert_eq!(std::fs::read(&requests).unwrap(), b"xx");
+                assert_eq!(service.send_raw(&ping).await.unwrap()["requests"], 2);
                 // Lost pipes make the next request enter the normal spawn path.
                 *service.bridge.io.lock().unwrap() = None;
             }
+            assert_eq!(started_process(&service), None);
+            assert_eq!(data.join("started").exists(), respawn);
+            let _ = std::fs::remove_file(data.join("started"));
             let manifest = binary.with_file_name("capsule.json");
             let mut bytes = std::fs::read(&manifest).unwrap();
             // Keep the executable and the signed native digest intact.
@@ -1169,14 +1305,15 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
             std::fs::write(&manifest, bytes).unwrap();
             let error = service.send_raw(&ping).await.unwrap_err();
             assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
-            if respawn {
-                assert_eq!(std::fs::read(&requests).unwrap(), b"xx");
-            } else {
-                assert!(
-                    !requests.exists(),
-                    "the service started after its capsule changed"
-                );
-            }
+            assert_eq!(
+                started_process(&service),
+                None,
+                "the service started after its capsule changed"
+            );
+            assert!(
+                !data.join("started").exists(),
+                "a started service was dropped"
+            );
         }
     }
 
@@ -1187,13 +1324,13 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
         let binary = service_path(&data);
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         crate::test_support::write_from_child(&binary, SERVICE_SCRIPT, 0o755);
-        let requests = data.join("dev-requests");
-        let error = provider(&data, &binary, &requests)
+        let service = provider(&data, &binary);
+        let error = service
             .send_raw(&serde_json::json!({"op": "ping"}))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("bundle_unsigned"), "{error}");
-        assert!(!requests.exists());
+        assert_eq!(started_process(&service), None);
     }
 
     #[test]
@@ -1310,15 +1447,15 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-sleep 60 </dev/null >/dev/null 2>&1 &
-printf '%s %s\n' "$$" "$!" > "$REQUESTS"
+"$ELASTOS_CLOUDFLARED_BIN" 60 </dev/null >/dev/null 2>&1 &
+printf '%s %s\n' "$$" "$!" >&2
 read -r init
 printf '{"status":"ok"}\n'
-exec sleep 60
+exec "$ELASTOS_CLOUDFLARED_BIN" 60
 "#,
         );
         let pid_file = data.join("pid");
-        let service = provider(&data, &binary, &pid_file);
+        let service = reporting(&data, &binary, &pid_file);
         let payload = "x".repeat(256 * 1024);
         let start = std::time::Instant::now();
         let result = service
@@ -1345,15 +1482,15 @@ exec sleep 60
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-sleep 60 </dev/null >/dev/null 2>&1 &
-printf '%s %s\n' "$$" "$!" > "$REQUESTS"
+"$ELASTOS_CLOUDFLARED_BIN" 60 </dev/null >/dev/null 2>&1 &
+printf '%s %s\n' "$$" "$!" >&2
 while IFS= read -r line; do
 printf '%s\n' '{"status":"ok"}'
 done
 "#,
         );
         let pid_file = data.join("pid");
-        let service = provider(&data, &binary, &pid_file);
+        let service = reporting(&data, &binary, &pid_file);
         service
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await
@@ -1380,15 +1517,15 @@ done
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-sleep 60 </dev/null >/dev/null 2>&1 &
-printf '%s %s\n' "$$" "$!" > "$REQUESTS"
+"$ELASTOS_CLOUDFLARED_BIN" 60 </dev/null >/dev/null 2>&1 &
+printf '%s %s\n' "$$" "$!" >&2
 while IFS= read -r line; do
 printf '%s\n' '{"status":"ok"}'
 done
 "#,
         );
         let pid_file = data.join("pid");
-        let service = provider(&data, &binary, &pid_file);
+        let service = reporting(&data, &binary, &pid_file);
         service
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await
@@ -1446,15 +1583,15 @@ done
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-sleep 60 </dev/null >/dev/null 2>&1 &
-printf '%s %s\n' "$$" "$!" > "$REQUESTS"
+"$ELASTOS_CLOUDFLARED_BIN" 60 </dev/null >/dev/null 2>&1 &
+printf '%s %s\n' "$$" "$!" >&2
 while IFS= read -r line; do
 printf '%s\n' '{"status":"ok"}'
 done
 "#,
         );
         let pid_file = data.join("pid");
-        let service = provider(&data, &binary, &pid_file);
+        let service = reporting(&data, &binary, &pid_file);
         service
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await
@@ -1490,20 +1627,20 @@ done
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+echo $$ >&2
 read -r init
 printf '{"status":"ok"}\n'
 read -r request
 printf '{"status":"ok","n":1'
-sleep 10.5
+"$ELASTOS_CLOUDFLARED_BIN" 10.5
 printf '}\n{"status":'
 read -r request
-sleep 9
+"$ELASTOS_CLOUDFLARED_BIN" 9
 printf '"ok","n":2}\n'
 "#,
         );
         let pid_file = data.join("pid");
-        let service = provider(&data, &binary, &pid_file);
+        let service = reporting(&data, &binary, &pid_file);
         let first = service
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await
@@ -1525,16 +1662,16 @@ printf '"ok","n":2}\n'
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+echo $$ >&2
 read -r init
 printf '{"status":"ok"}\n{"status":"ok","n":1}\n{"status":'
 read -r request
 read -r request
-exec sleep 60
+exec "$ELASTOS_CLOUDFLARED_BIN" 60
 "#,
         );
         let pid_file = data.join("pid");
-        let service = provider(&data, &binary, &pid_file);
+        let service = reporting(&data, &binary, &pid_file);
         let first = service
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await

@@ -38,6 +38,31 @@ export function browserOptions(chromium, namespace, control, environment=process
   }
   return options;
 }
+// What stood on every open page when the journey failed. The texts stay private until the runner has redacted them.
+export async function pagesAtFailure(contexts, picture, ms = 10000) {
+  const within = ask => {
+    let timer;
+    return Promise.race([ask, new Promise(resolve => {timer = setTimeout(resolve, ms, null);})]).catch(() => null).finally(() => clearTimeout(timer));
+  };
+  // A page that is just loading ends the question, so it is asked again: that page is often the one that failed.
+  const end = Date.now() + ms;
+  const text = async frame => {
+    try {return await frame.evaluate(() => document.body?.innerText ?? '');}
+    catch (error) {
+      if (frame.isDetached() || Date.now() >= end) throw error;
+      await new Promise(resolve => setTimeout(resolve, 200));
+      return text(frame);
+    }
+  };
+  return Promise.all(contexts.flatMap(({name, context}) => context.pages().map(async (page, index) => {
+    const texts = await Promise.all(page.frames().map(frame => within(text(frame))));
+    const file = `failed-${name}-${index}.png`;
+    const shown = await within(page.screenshot({path:picture(file), timeout:10000}));
+    // The address can carry a Home token behind its #.
+    return {home:name, path:URL.parse(page.url())?.pathname ?? '', picture:shown ? file : null,
+      text:texts.every(text => text === null) ? null : texts.filter(Boolean).join('\n').replace(/\s*\n\s*/g, '\n').slice(0, 20000)};
+  })));
+}
 async function run() {
   const require = createRequire(import.meta.url);
   const {chromium} = withBrowserLaunchRecovery(require(process.env.BROWSER_OPERATOR_PLAYWRIGHT_CORE || '../elastos/tools/browser-playwright-engine/node_modules/playwright'));
@@ -55,7 +80,7 @@ async function run() {
     const id = ++sequence;
     writeFileSync(join(control, 'request.json.next'), JSON.stringify({id, action}), {flag:'wx', mode:0o600});
     renameSync(join(control, 'request.json.next'), join(control, 'request.json'));
-    return until('owned Runtime action', async () => {
+    return until('owned Runtime action '+action, async () => {
       let reply;
       try {reply = JSON.parse(readFileSync(join(control, 'response.json'), 'utf8'));}
       catch (error) {if (error.code !== 'ENOENT') throw error;}
@@ -63,21 +88,26 @@ async function run() {
     }, 120000);
   }
   const sleep = ms => new Promise(resolve=>setTimeout(resolve,ms));
+  // The last thing the journey set out to do or waited for. A failure names it.
+  let step='start';
   async function until(label, fn, ms=150000) {
+    step=label;
     const end=Date.now()+ms;
     while(Date.now()<end) {const value=await fn(); if(value) return value; await sleep(500);}
     throw new Error(label+' deadline');
   }
-  const browsers=[];
+  const browsers=[], contexts=[];
   try {
     result.stage='browser_launch';
     if (!namespaces.length) browsers.push(await chromium.launch(browserOptions(chromium,null,control)));
     const homes=[];
     async function signIn(base) {
       const i=homes.length, name='abc'[i];
+      step='sign in at '+name;
       const browser = namespaces.length ? await chromium.launch(browserOptions(chromium,namespaces[i],control)) : browsers[0];
       if (namespaces.length) browsers.push(browser);
       const context=await browser.newContext({timezoneId:'UTC', serviceWorkers:'block', viewport:{width:1440,height:900}});
+      contexts.push({name, context});
       await context.route('**/*', route => {
         const url = new URL(route.request().url());
         if (['http:', 'https:'].includes(url.protocol) && url.origin !== base) {
@@ -107,6 +137,7 @@ async function run() {
       result.stage='home_ready_'+i;
       await homeReady(page);
       async function app(target,query={}) {
+        step='open '+target+' at '+name;
         const launch=await page.evaluate(async ({target,query})=>{
           const {fetchJson}=await import('/home/shell-core.js?v=home-wallpaper-20261030b');
           return fetchJson('/api/apps/home/launch',{method:'POST',body:JSON.stringify({target,query:{...query,home_origin:location.origin}})});
@@ -128,13 +159,19 @@ async function run() {
         return r.json();
       },{path,body});
     }
+    // Chat starts with the list of the person's own chats. Community is the last row there, as in the released Chat.
+    async function openCommunity(home, timeout) {
+      step='open Community at '+home.name;
+      await home.community.locator('[data-conversation-choice="shared"]').click({timeout});
+      await home.community.locator('#message-input:enabled').waitFor({timeout});
+    }
     async function joinCommunity(home) {
       await api(home.community, '/api/apps/chat-room/session/start', {});
-      await home.community.locator('#message-input:enabled').waitFor({timeout:60000});
+      await openCommunity(home, 60000);
     }
     const communityA=a.community=await a.app('chat-room'), communityB=b.community=await b.app('chat-room');
     result.stage='community_post';
-    await communityA.locator('#message-input:enabled').waitFor({timeout:90000});
+    await openCommunity(a, 90000);
     await joinCommunity(b);
     const postText='Two Home Community '+crypto.randomUUID();
     const posted=await api(communityA, '/api/apps/chat-room/objects/send', {request_id:'two-home:'+crypto.randomUUID(),body:postText});
@@ -221,10 +258,10 @@ async function run() {
         if(message?.delivery_issue!=='peer_unreachable' || await detail(blockedText)!=='Unconfirmed') return false;
         // Until the page reads its messages again, it shows the reason of the try before.
         explanation=await row.innerText();
-        return /Check that both Homes and their networks are on/.test(explanation) && message;
+        return /Check that both Homes are on and connected/.test(explanation) && message;
       },85000);
-      assert.match(explanation,/Check that both Homes and their networks are on/);
-      assert.match(explanation,/Your Home keeps trying while it is on, for up to 24 hours/);
+      assert.match(explanation,/Check that both Homes are on and connected/);
+      assert.match(explanation,/Your Home keeps trying while you are signed in, for up to 24 hours/);
       assert.equal(explanation.match(/\btrying\b/g)?.length,1,'one retry claim');
       await direct.screenshot({path:join(evidence,'direct-unconfirmed-desktop.png'),fullPage:true});
       await direct.setViewportSize({width:375,height:812});
@@ -333,9 +370,16 @@ async function run() {
     result.results.offline_pending='passed';
     result.stage='restart_delivery';
     await runtime('start_b');
-    await b.page.reload({waitUntil:'domcontentloaded'});
-    await b.page.waitForFunction(()=>document.body.dataset.homeStatus==='ready'||document.querySelector('#home-unlock')?.hidden===false,null,{timeout:60000});
-    if(await b.page.locator('#home-unlock-primary').isVisible()) await b.page.locator('#home-unlock-primary').click();
+    // B's Home is locked again. Its open page hears that and loads itself again with the passphrase question. A reload from
+    // here runs into that load, and the browser ends one of them with net::ERR_ABORTED. Nothing is pressed before the
+    // question either: "Sign in" stands there only until Home has answered. A Home without a lock does none of this.
+    step='B Home page asks for the passphrase again and opens';
+    if(!asksPassphrase) {
+      step='B loads Home again';
+      await b.page.reload({waitUntil:'domcontentloaded'});
+      await b.page.waitForFunction(()=>document.body.dataset.homeStatus==='ready'||document.querySelector('#home-unlock')?.hidden===false,null,{timeout:60000});
+      if(await b.page.locator('#home-unlock-primary').isVisible()) await b.page.locator('#home-unlock-primary').click();
+    }
     await homeReady(b.page,'Unlock Home');
     const restarted=await b.app('chat-room',{conversation_id:conversation.conversation_id});
     const recovered=await until('B receives after restart',async()=> (await api(restarted,path)).messages.find(m=>m.text===offlineText&&m.direction==='incoming'&&m.delivery_state==='received'));
@@ -362,12 +406,17 @@ async function run() {
   } catch(error) {
     result.status='failed';
     result.failure=['AssertionError','TimeoutError'].includes(error.name)?error.name:'journey_failed';
-    writeFileSync(join(control,'error.private.txt'),String(error.stack),{mode:0o600});
+    result.failed_step=step;
     process.exitCode=1;
+    writeFileSync(join(control,'error.private.txt'),String(error.stack),{mode:0o600});
+    const pages=await pagesAtFailure(contexts,file=>join(evidence,file));
+    writeFileSync(join(control,'pages.private.json'),JSON.stringify(pages.map(page=>page.text)),{mode:0o600});
+    result.pages_at_failure=pages.map(({text,...page})=>page);
   } finally {
-    for(const browser of browsers) await browser.close();
     writeFileSync(join(evidence,'two-home-ui.json'),JSON.stringify(result,null,2)+'\n',{mode:0o600});
-    console.log(JSON.stringify({stage:result.stage,status:result.status}));
+    console.log(JSON.stringify({stage:result.stage,status:result.status,...(result.failed_step?{failed_step:result.failed_step}:{})}));
+    // Last: a browser that does not close leaves the record in place.
+    for(const browser of browsers) await browser.close();
   }
 
 }

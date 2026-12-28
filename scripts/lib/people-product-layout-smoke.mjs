@@ -24,7 +24,7 @@ const SIZES = [
   { label: "phone-sideways", width: 844, height: 390, phone: true },
   { label: "desktop", width: 1280, height: 900, phone: false },
 ];
-const PEOPLE_SCREENS = ["first-run", "contacts", "many", "contact", "add", "add-this-person", "profile", "public"];
+const PEOPLE_SCREENS = ["first-run", "invite", "contacts", "many", "contact", "add", "add-this-person", "profile", "public"];
 
 function assert(condition, message, details = undefined) {
   if (!condition) {
@@ -39,11 +39,13 @@ function pageHtml(screen, copies) {
     <button type="button" data-frame-part="close">Close</button></section></div>
     <script type="module">
       import { paintFrame } from "/home-frame.js";
+      import { drawInvite } from "/home-invite.js";
       const nodes = (await (await fetch("/screens.json")).json())[${JSON.stringify(screen)}];
       window.sent = []; window.copied = [];
       const note = (kind) => async (body) => { window.sent.push([kind, body]); return { handled: true }; };
       paintFrame(document.querySelector("#home-v2-frame"), { revision: 7, nodes }, null, note("press"), () => true,
-        note("submit"), note("change"), undefined, ${copies ? "async (text) => { window.copied.push(text); }" : "undefined"});
+        note("submit"), note("change"), undefined, ${copies ? "async (text) => { window.copied.push(text); }" : "undefined"}, ${copies ? "drawInvite" : "undefined"});
+      await Promise.all([...document.images].map((image) => image.decode()));
       window.ready = true;
     </script>`;
 }
@@ -51,7 +53,8 @@ function pageHtml(screen, copies) {
 async function startServer() {
   const files = {
     "/style.css": ["capsules/home/browser/style.css", "text/css"],
-    "/home-frame.js": ["capsules/home/browser/home-frame.js", "text/javascript"],
+    ...Object.fromEntries(["home-frame", "home-invite", "qr-picture", "qr-code"].map((name) =>
+      [`/${name}.js`, [`capsules/home/browser/${name}.js`, "text/javascript"]])),
     "/screens.json": ["capsules/people/tests/screens.json", "application/json"],
   };
   const server = createServer(async (request, response) => {
@@ -88,6 +91,10 @@ function measure() {
     page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     panel: { ...box(panel), scroll: panel.scrollWidth, client: panel.clientWidth },
     controls: controls.map((element) => [element.textContent.trim().slice(0, 60), box(element)]),
+    codes: [...panel.querySelectorAll("pre")].filter(seen).map((element) => element.scrollWidth <= element.clientWidth),
+    // An ID that goes on beside its box cannot be read whole.
+    cut: [...panel.querySelectorAll("p, pre")].filter((element) => element.scrollWidth > element.clientWidth)
+      .map((element) => element.textContent),
     fields: [...panel.querySelectorAll("textarea")].map((element) => parseFloat(getComputedStyle(element).fontSize)),
   };
 }
@@ -101,11 +108,13 @@ async function openScreen(page, port, screen) {
 function assertFits(seen, { width, height, phone }, label) {
   assert(seen.title === "People", `${label}: the panel is not called People`, seen);
   assert(seen.page <= 0 && seen.panel.scroll <= seen.panel.client, `${label}: the panel is wider than its screen`, seen.panel);
+  assert(seen.cut.length === 0, `${label}: text is wider than its box`, seen.cut);
   assert(seen.panel.left >= 0 && seen.panel.right <= width && seen.panel.bottom <= height, `${label}: the panel leaves the screen`, seen.panel);
   for (const [name, { width: w, height: h, left, right }] of seen.controls) {
     assert(left >= seen.panel.left && right <= seen.panel.right, `${label}: ${name} leaves the panel`);
     if (phone) assert(w >= 44 && h >= 44, `${label}: ${name} is ${w.toFixed(1)} by ${h.toFixed(1)}`);
   }
+  assert(seen.codes.every(Boolean), `${label}: an ID is cut off`, seen.codes);
   if (phone) for (const size of seen.fields) assert(size >= 16, `${label}: a field has ${size}px text, so the phone zooms in`);
 }
 
@@ -137,6 +146,17 @@ async function assertAnswers(page, port) {
   await page.getByRole("button", { name: "Copy" }).click();
   const [copied, shown] = await page.evaluate(() => [window.copied, document.querySelector("pre").innerText]);
   assert(copied.length === 1 && copied[0] === shown && shown.startsWith("did:key:"), "Copy copied something else", { copied, shown });
+
+  // Selected by hand it is the same text, also on the narrow screen where it takes two lines.
+  const { width, height } = SIZES[0];
+  await page.setViewportSize({ width, height });
+  await openScreen(page, port, "profile");
+  const [selected, lines] = await page.evaluate(() => {
+    const id = document.querySelector("pre code");
+    getSelection().selectAllChildren(id);
+    return [getSelection().toString(), id.getClientRects().length];
+  });
+  assert(selected === shown && lines === 2, "the ID by hand is another one", { selected, shown, lines });
 
   // The switch says what it is and sends what the person chose.
   await openScreen(page, port, "public");

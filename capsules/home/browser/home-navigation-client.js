@@ -26,7 +26,7 @@ export function createHomeNavigationClient({ homeToken, homeOrigin, enabled = tr
           data?.type !== "home:shell-response" || data.requestId !== id) return;
       if (data.error) {
         const error = new Error(data.status === 401 || data.status === 403
-          ? "Sign in to Home. Your drafts are kept." : "Home could not reconnect this app. Try again.");
+          ? "Sign in to Home. Text you have not saved or sent may be lost." : "Home could not reconnect this app. Try again.");
         error.status = data.status;
         finish(error);
         return;

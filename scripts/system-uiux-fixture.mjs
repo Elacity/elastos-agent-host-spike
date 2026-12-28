@@ -143,6 +143,15 @@ export function inertSystemApiResponse(pathname) {
     return { schema: "elastos.community-presence/v1", configured: false, joined: false, community_presence: null };
   }
   if (pathname === "/api/apps/system/agents") return { agents: [] };
+  if (pathname === "/api/apps/system/app-rights") {
+    return { apps: [
+      { launch: "app-1", app: "\"Letters\" (publisher key 1f2e-3d4c-5b6a-7980)", opened_by_another: false, rights: [
+        { id: "send", does: "send messages to your contacts as you", unfinished: false },
+        { id: "file", does: "read \"note.txt\" in its own folder", unfinished: true },
+      ] },
+      { launch: "app-2", app: "\"Clock\"", opened_by_another: false, rights: [] },
+    ] };
+  }
   if (pathname === "/api/apps/system/connection") {
     return {
       supported: true, in_use: null, chosen: "bafy-module", restart_needed: false,
@@ -305,6 +314,9 @@ export async function startSystemFixtureServer({
       );
     }
   });
+  // Client and server share one process. When the machine stands still just after a request was sent, the server would
+  // first let the quiet connection go and never read the request (read ECONNRESET).
+  server.keepAliveTimeout = 0;
   await new Promise((resolvePromise) =>
     server.listen(0, "127.0.0.1", resolvePromise),
   );
@@ -322,6 +334,7 @@ export async function startSystemFixtureServer({
           }
           resolvePromise();
         });
+        server.closeAllConnections();
       });
     },
   };

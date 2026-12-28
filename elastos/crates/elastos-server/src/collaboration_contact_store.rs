@@ -58,7 +58,7 @@ const CONTACT_STORE_LOCK_FILE: &str = ".contact-state.lock";
 const DIRECT_CONVERSATION_DOMAIN: &[u8] = b"elastos.people.direct-conversation.v1";
 const PEOPLE_CONTACT_STATE_OBJECT_PATH: &str = ".AppData/ElastOS/People/contact-state.json";
 
-const MAX_CONTACT_STORE_STATE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_CONTACT_STORE_STATE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ADVERTISEMENT_RECORDS: usize = 128;
 const MAX_ADVERTISEMENT_BYTES: usize = 512 * 1024;
 const MAX_ADVERTISEMENTS_PER_SENDER: usize = 8;
@@ -109,9 +109,33 @@ pub(crate) struct CollaborationAcceptedContact {
     remote_handle: Option<String>,
     added_at: u64,
     conversation_id: String,
+    /// This Home's own Profile that the contact accepted last.
+    accepted_local_profile: ProfileOrder,
 }
 
 impl CollaborationAcceptedContact {
+    /// The part of this Home's signed chain that the contact may need, oldest
+    /// first, ending at the head: from the Profile they accepted on. A name
+    /// from before that is not theirs to see.
+    pub(crate) fn needed_profile_segment<'a>(
+        &self,
+        chain: &'a [crate::collaboration_profile_authority::SignedCollaborationProfileDocument],
+    ) -> &'a [crate::collaboration_profile_authority::SignedCollaborationProfileDocument] {
+        let order = |position: usize| {
+            let document = chain[position].payload();
+            (document.updated_at, document.revision)
+        };
+        // Home keeps only the latest revisions. When it no longer keeps the
+        // accepted one, all that came after it is still for this contact.
+        let from = (0..chain.len())
+            .find(|position| order(*position) == self.accepted_local_profile)
+            .or_else(|| {
+                (0..chain.len()).find(|position| order(*position) > self.accepted_local_profile)
+            })
+            .unwrap_or(chain.len().saturating_sub(1));
+        &chain[from..]
+    }
+
     pub(crate) fn remote_profile_did(&self) -> &str {
         &self.remote_profile_did
     }
@@ -700,7 +724,7 @@ impl CollaborationContactReadSnapshot<'_> {
             return Ok(Some(removed.display_name().to_string()));
         }
         if let Some(request) = self
-            .pending_incoming_requests()?
+            .pending_incoming_requests(now)?
             .into_iter()
             .find(|request| request.requester_profile_did() == remote_profile_did)
         {
@@ -819,7 +843,7 @@ impl CollaborationContactReadSnapshot<'_> {
                 CollaborationContactRelationship::Requested,
             );
         }
-        for request in self.pending_incoming_requests()? {
+        for request in self.pending_incoming_requests(now)? {
             relationships.insert(
                 request.requester_profile_did().to_string(),
                 CollaborationContactRelationship::PendingFromThem {
@@ -924,13 +948,16 @@ impl CollaborationContactReadSnapshot<'_> {
         Ok(declined)
     }
 
+    /// What waits for an answer in Inbox. An expired request can no longer be
+    /// answered, so nothing counts it, also while the files still hold it.
     pub(crate) fn pending_incoming_requests(
         &self,
+        now: u64,
     ) -> anyhow::Result<Vec<PendingIncomingContactRequest>> {
         let Some(loaded) = self.loaded.as_ref() else {
             return Ok(Vec::new());
         };
-        derive_pending_incoming_requests(loaded, &self.store.local_profile_did)
+        derive_pending_incoming_requests(loaded, &self.store.local_profile_did, now)
     }
 }
 impl CollaborationContactStore {
@@ -1126,8 +1153,9 @@ impl CollaborationContactStore {
 
     pub(crate) fn pending_incoming_requests(
         &self,
+        now: u64,
     ) -> anyhow::Result<Vec<PendingIncomingContactRequest>> {
-        self.read_only_snapshot()?.pending_incoming_requests()
+        self.read_only_snapshot()?.pending_incoming_requests(now)
     }
 
     /// Records this Profile's own answer to a Discovery request. The answer
@@ -2755,8 +2783,39 @@ impl CollaborationContactStore {
     }
 
     fn prune_unaccepted_expired(&self, loaded: &mut LoadedState, now: u64) -> anyhow::Result<bool> {
-        let terminal_request_hashes: HashSet<_> = loaded.decisions.keys().cloned().collect();
+        // An answered request keeps the listing it answered. When this Home's
+        // places for its own listings or answers are all taken, the declines
+        // that no longer hold anybody back give theirs up.
+        let own_listings = loaded
+            .advertisements
+            .values()
+            .filter(|advertisement| advertisement.profile_did() == self.local_profile_did)
+            .count();
+        let own_answers = loaded
+            .decisions
+            .values()
+            .filter(|decision| {
+                decision.envelope().payload.recipient_profile_did == self.local_profile_did
+            })
+            .count();
+        let no_place =
+            own_listings >= MAX_ADVERTISEMENTS_PER_SENDER || own_answers >= MAX_RECEIPTS_PER_SENDER;
+        let terminal_request_hashes: HashSet<_> = loaded
+            .decisions
+            .iter()
+            .filter(|(_, decision)| !(no_place && decline_is_over(decision, now)))
+            .map(|(request_hash, _)| request_hash.clone())
+            .collect();
         let original = loaded.state.clone();
+        if terminal_request_hashes.len() < loaded.decisions.len() {
+            loaded.state.decisions.retain(|entry| {
+                serde_json::from_str::<SignedCollaborationContactDecisionReceipt>(&entry.envelope)
+                    .map(|receipt| {
+                        terminal_request_hashes.contains(&receipt.payload.request_envelope_sha256)
+                    })
+                    .unwrap_or(true)
+            });
+        }
         loaded.state.requests.retain(|entry| {
             let hash = collaboration_message_envelope_sha256(entry.envelope.as_bytes());
             terminal_request_hashes.contains(&hash)
@@ -2815,12 +2874,56 @@ impl CollaborationContactStore {
         Ok(true)
     }
 
-    /// Requests by DID leave the sibling file when they expire undecided or a
-    /// removal ends them.
+    /// This Profile's own unanswered requests by DID that stay after they
+    /// expired, newest first. The other person may have accepted one in time
+    /// while this Home was off, and their Home hands that answer over once
+    /// this one is back. They wait for no answer in People, fill only places
+    /// the waiting requests leave free, and always leave one for the next.
+    fn expired_questions_to_keep(&self, loaded: &LoadedState, now: u64) -> HashSet<String> {
+        let (mut waiting, mut others, mut bytes) = (0, 0, 0);
+        let mut expired = Vec::new();
+        for entry in &loaded.profile_state.requests {
+            let size = entry.envelope.len();
+            let hash = collaboration_message_envelope_sha256(entry.envelope.as_bytes());
+            if let Some(request) = loaded.profile_requests.get(&hash).filter(|request| {
+                request.requester_profile_did() == self.local_profile_did
+                    && !loaded.profile_decisions.contains_key(&hash)
+            }) {
+                let payload = &request.message().envelope().payload;
+                if payload.expires_at <= now {
+                    if !ended_by_removal(&loaded.removed_contacts, payload) {
+                        expired.push((payload.created_at, hash, size));
+                    }
+                    continue;
+                }
+                waiting += 1;
+            }
+            others += 1;
+            bytes += size;
+        }
+        expired.sort_unstable_by(|left, right| right.cmp(left));
+        let places = MAX_WAITING_OUTGOING_PROFILE_REQUESTS
+            .saturating_sub(waiting + 1)
+            .min(MAX_REQUEST_RECORDS.saturating_sub(others));
+        expired
+            .into_iter()
+            .take(places)
+            .take_while(|(_, _, size)| {
+                bytes += size;
+                bytes <= MAX_REQUEST_BYTES
+            })
+            .map(|(_, hash, _)| hash)
+            .collect()
+    }
+
+    /// Requests by DID leave the sibling file when they expire undecided
+    /// (but see `expired_questions_to_keep`) or a removal ends them.
     /// Accepted chains stay forever (a removal must trace to one). A declined
     /// chain stays while its cool-down runs, and the newest per person stays
-    /// so People can still say "Declined"; older ones go.
+    /// so People can still say "Declined"; older ones go. When every place is
+    /// taken, the newest ones go too, once their cool-down has passed.
     fn prune_profile_partition(&self, loaded: &mut LoadedState, now: u64) {
+        let no_place = loaded.profile_requests.len() >= MAX_REQUEST_RECORDS;
         let mut newest_decline: HashMap<String, (u64, String)> = HashMap::new();
         for (request_hash, (receipt, _)) in &loaded.profile_decisions {
             let payload = &receipt.envelope().payload;
@@ -2844,6 +2947,7 @@ impl CollaborationContactStore {
             .into_values()
             .map(|(_, request_hash)| request_hash)
             .collect();
+        let kept_questions = self.expired_questions_to_keep(loaded, now);
         let dropped: HashSet<String> = loaded
             .profile_requests
             .iter()
@@ -2851,17 +2955,12 @@ impl CollaborationContactStore {
                 |(request_hash, request)| match loaded.profile_decisions.get(*request_hash) {
                     None => {
                         let payload = &request.message().envelope().payload;
-                        payload.expires_at <= now
+                        (payload.expires_at <= now && !kept_questions.contains(*request_hash))
                             || ended_by_removal(&loaded.removed_contacts, payload)
                     }
                     Some((receipt, _)) => {
-                        let payload = &receipt.envelope().payload;
-                        payload.decision == CollaborationContactDecision::Declined
-                            && !keep_newest.contains(*request_hash)
-                            && payload
-                                .decided_at
-                                .saturating_add(PROFILE_CONTACT_DECLINE_COOL_DOWN_SECS)
-                                <= now
+                        decline_is_over(receipt, now)
+                            && (no_place || !keep_newest.contains(*request_hash))
                     }
                 },
             )
@@ -2889,6 +2988,16 @@ impl CollaborationContactStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResendableProfileContactDecision {
     pub(crate) request: Vec<u8>,
+    pub(crate) receipt: Vec<u8>,
+    pub(crate) recipient_profile: Vec<u8>,
+}
+
+/// An acceptance for the Home of the person who asked, and the computer their
+/// accepted Profile names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProfileContactAcceptance {
+    pub(crate) request_hash: String,
+    pub(crate) recipient_endpoint_did: String,
     pub(crate) receipt: Vec<u8>,
     pub(crate) recipient_profile: Vec<u8>,
 }
@@ -3190,6 +3299,58 @@ impl CollaborationContactStore {
         Ok(resendable
             .into_iter()
             .map(|(_, _, decision)| decision)
+            .collect())
+    }
+}
+
+impl CollaborationContactStore {
+    /// This Profile's newest acceptance of each contact who asked by DID,
+    /// oldest first, also after the request expired: the answer was given in
+    /// time, and the asker's Home may not have it yet.
+    pub(crate) fn profile_contact_acceptances(
+        &self,
+    ) -> anyhow::Result<Vec<ProfileContactAcceptance>> {
+        let Some(loaded) = self.load_state()? else {
+            return Ok(Vec::new());
+        };
+        let contacts = derive_contacts(&loaded, &self.local_profile_did)?;
+        let mut newest: HashMap<&str, (u64, ProfileContactAcceptance)> = HashMap::new();
+        for entry in &loaded.profile_state.decisions {
+            let receipt =
+                serde_json::from_str::<SignedCollaborationContactDecisionReceipt>(&entry.receipt)?
+                    .payload;
+            if receipt.decision != CollaborationContactDecision::Accepted
+                || receipt.recipient_profile_did != self.local_profile_did
+            {
+                continue;
+            }
+            let Some(contact) = contacts
+                .iter()
+                .find(|contact| contact.remote_profile_did() == receipt.requester_profile_did)
+            else {
+                continue;
+            };
+            let acceptance = ProfileContactAcceptance {
+                request_hash: receipt.request_envelope_sha256,
+                recipient_endpoint_did: contact.remote_presence_device_did().to_string(),
+                receipt: entry.receipt.as_bytes().to_vec(),
+                recipient_profile: entry.recipient_profile.as_bytes().to_vec(),
+            };
+            let known = newest.get(contact.remote_profile_did());
+            if known.is_none_or(|(decided_at, _)| *decided_at <= receipt.decided_at) {
+                newest.insert(
+                    contact.remote_profile_did(),
+                    (receipt.decided_at, acceptance),
+                );
+            }
+        }
+        let mut acceptances = newest.into_values().collect::<Vec<_>>();
+        acceptances.sort_by(|left, right| {
+            (left.0, &left.1.request_hash).cmp(&(right.0, &right.1.request_hash))
+        });
+        Ok(acceptances
+            .into_iter()
+            .map(|(_, acceptance)| acceptance)
             .collect())
     }
 }
@@ -3603,6 +3764,7 @@ fn derive_contacts(
     local_profile_did: &str,
 ) -> anyhow::Result<Vec<CollaborationAcceptedContact>> {
     let mut grouped: HashMap<String, Vec<RemotePresentation>> = HashMap::new();
+    let mut accepted_local: HashMap<String, ProfileOrder> = HashMap::new();
     for chain in accepted_chains(loaded)? {
         let remote = remote_presentation(&chain, local_profile_did)?;
         // A removed pair keeps its signed chain as history but is no longer a
@@ -3614,6 +3776,13 @@ fn derive_contacts(
         {
             continue;
         }
+        // The other side of the contact is this Home. The contact's own store
+        // goes by the newest of these too (`RemotePresentation::order`).
+        let local = profile_order(chain.remote_profile(&remote.remote_profile_did)?);
+        let accepted = accepted_local
+            .entry(remote.remote_profile_did.clone())
+            .or_insert(local);
+        *accepted = local.max(*accepted);
         grouped
             .entry(stable_direct_conversation_id(
                 &chain.network_id,
@@ -3651,6 +3820,7 @@ fn derive_contacts(
             ),
         };
         contacts.push(CollaborationAcceptedContact {
+            accepted_local_profile: accepted_local[&winner.remote_profile_did],
             remote_profile_did: winner.remote_profile_did,
             remote_presence_device_did: endpoint,
             remote_display_name: display_name,
@@ -3720,15 +3890,7 @@ pub(crate) fn restore_profile_contact_store_state_for_recovery(
     state_value: &serde_json::Value,
     expected_profile_did: &str,
 ) -> anyhow::Result<()> {
-    let state: ProfileContactStoreState = serde_json::from_value(state_value.clone())
-        .context("recovered Profile contact state is not a current-schema store")?;
-    if state.schema != PROFILE_CONTACT_STORE_SCHEMA {
-        anyhow::bail!("recovered Profile contact state schema is not current");
-    }
-    if state.binding.local_profile_did != expected_profile_did {
-        anyhow::bail!("recovered Profile contact state is bound to another Profile");
-    }
-    let bytes = canonical_profile_state_bytes(&state)?;
+    let bytes = recovered_profile_contact_store_bytes(state_value, expected_profile_did)?;
     let uri = profile_contact_store_state_object_uri(localhost_root);
     let Some(path) = rooted_localhost_fs_path(data_dir, &uri) else {
         anyhow::bail!("invalid Profile contact store state root");
@@ -3788,16 +3950,7 @@ pub(crate) fn restore_contact_store_state_for_recovery(
     state_value: &serde_json::Value,
     expected_profile_did: &str,
 ) -> anyhow::Result<()> {
-    let state: ContactStoreState = serde_json::from_value(state_value.clone())
-        .context("recovered contact state is not a current-schema store")?;
-    if state.schema != CONTACT_STORE_SCHEMA {
-        anyhow::bail!("recovered contact state schema is not current");
-    }
-    if state.binding.local_profile_did != expected_profile_did {
-        anyhow::bail!("recovered contact state is bound to another Profile");
-    }
-    // The store loads only its own canonical byte form.
-    let bytes = canonical_state_bytes(&state)?;
+    let bytes = recovered_contact_store_bytes(state_value, expected_profile_did)?;
     let uri = contact_store_state_object_uri(localhost_root);
     let Some(path) = rooted_localhost_fs_path(data_dir, &uri) else {
         anyhow::bail!("invalid contact store state root");
@@ -3812,9 +3965,44 @@ pub(crate) fn restore_contact_store_state_for_recovery(
     )
 }
 
+/// What `restore_contact_store_state_for_recovery` writes, once it is checked.
+pub(crate) fn recovered_contact_store_bytes(
+    state_value: &serde_json::Value,
+    expected_profile_did: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let state: ContactStoreState = serde_json::from_value(state_value.clone())
+        .context("recovered contact state is not a current-schema store")?;
+    if state.schema != CONTACT_STORE_SCHEMA {
+        anyhow::bail!("recovered contact state schema is not current");
+    }
+    if state.binding.local_profile_did != expected_profile_did {
+        anyhow::bail!("recovered contact state is bound to another Profile");
+    }
+    // The store loads only its own canonical byte form.
+    canonical_state_bytes(&state)
+}
+
+/// What `restore_profile_contact_store_state_for_recovery` writes, once it is
+/// checked.
+pub(crate) fn recovered_profile_contact_store_bytes(
+    state_value: &serde_json::Value,
+    expected_profile_did: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let state: ProfileContactStoreState = serde_json::from_value(state_value.clone())
+        .context("recovered Profile contact state is not a current-schema store")?;
+    if state.schema != PROFILE_CONTACT_STORE_SCHEMA {
+        anyhow::bail!("recovered Profile contact state schema is not current");
+    }
+    if state.binding.local_profile_did != expected_profile_did {
+        anyhow::bail!("recovered Profile contact state is bound to another Profile");
+    }
+    canonical_profile_state_bytes(&state)
+}
+
 fn derive_pending_incoming_requests(
     loaded: &LoadedState,
     local_profile_did: &str,
+    now: u64,
 ) -> anyhow::Result<Vec<PendingIncomingContactRequest>> {
     let mut pending = loaded
         .requests
@@ -3853,6 +4041,7 @@ fn derive_pending_incoming_requests(
                 expires_at: request.message().envelope().payload.expires_at,
             }),
     );
+    pending.retain(|request| request.expires_at > now);
     pending.sort_by(|left, right| {
         left.created_at
             .cmp(&right.created_at)
@@ -4050,6 +4239,16 @@ fn declined_within_cool_down(
                     .saturating_add(PROFILE_CONTACT_DECLINE_COOL_DOWN_SECS)
                     > now
         })
+}
+
+/// A decline whose cool-down has passed: it holds nobody back any more.
+fn decline_is_over(receipt: &VerifiedCollaborationContactDecisionReceipt, now: u64) -> bool {
+    let payload = &receipt.envelope().payload;
+    payload.decision == CollaborationContactDecision::Declined
+        && payload
+            .decided_at
+            .saturating_add(PROFILE_CONTACT_DECLINE_COOL_DOWN_SECS)
+            <= now
 }
 
 /// Every signed Profile this Home holds: retained contact heads, and the
@@ -5838,7 +6037,7 @@ mod tests {
             .record_incoming_contact_request(&incoming, NOW + 6)
             .unwrap();
         let read = fixture.store.read_only_snapshot().unwrap();
-        let pending = read.pending_incoming_requests().unwrap();
+        let pending = read.pending_incoming_requests(NOW + 6).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].display_name(), "Remote Renamed");
         assert_eq!(
@@ -6249,7 +6448,14 @@ mod tests {
             .published_local_advertisement(expired_at)
             .unwrap()
             .is_none());
-        assert_eq!(fixture.store.pending_incoming_requests().unwrap().len(), 1);
+        assert_eq!(
+            fixture
+                .store
+                .pending_incoming_requests(expired_at)
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(fixture
             .store
             .load_state()
@@ -6675,12 +6881,125 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .pending_incoming_requests()
+                .pending_incoming_requests(NOW + 31)
                 .unwrap()
                 .iter()
                 .filter(|pending| pending.requester_profile_did() == asker.did())
                 .count(),
             1
+        );
+    }
+
+    /// Sixteen questions run out while this Home is off. The answers that
+    /// were given in time still count, the next sixteen people can be asked,
+    /// and no build before this one meets more questions than it can load.
+    #[test]
+    fn expired_questions_stay_only_where_waiting_ones_leave_room() {
+        let fixture = Fixture::new();
+        let ask = |at: u64| {
+            let person = RemoteIdentity::new("Asked");
+            let request =
+                profile_scope_request(&fixture.local_key, &fixture.local_profile, person.did(), at);
+            fixture
+                .store
+                .record_outgoing_profile_contact_request(&request, at)
+                .unwrap();
+            (person, request)
+        };
+        let places = MAX_WAITING_OUTGOING_PROFILE_REQUESTS as u64;
+        let asked = (0..places).map(|n| ask(NOW + n)).collect::<Vec<_>>();
+        let back = NOW
+            + places
+            + crate::collaboration_discovery::COLLABORATION_PROFILE_CONTACT_REQUEST_TTL_SECS;
+        let accept = |(person, request): &(RemoteIdentity, Vec<u8>)| {
+            fixture.store.record_profile_contact_decision(
+                &profile_scope_receipt(
+                    &person.device_key,
+                    request,
+                    CollaborationContactDecision::Accepted,
+                    NOW + places,
+                ),
+                &signed_bytes(&person.profile),
+                back,
+            )
+        };
+
+        ask(back);
+        let read = fixture.store.read_only_snapshot().unwrap();
+        assert_eq!(read.outgoing_pending_requests(back).unwrap().len(), 1);
+        assert_eq!(
+            read.relationship_with(asked[15].0.did(), back).unwrap(),
+            CollaborationContactRelationship::None
+        );
+        accept(&asked[15]).unwrap();
+        assert_eq!(fixture.store.snapshot().unwrap().contacts().len(), 1);
+        assert!(accept(&asked[0]).is_err());
+
+        for more in 1..places {
+            ask(back + more);
+            let (_, requests) = file_records(&fixture, "requests");
+            let (_, decisions) = file_records(&fixture, "decisions");
+            assert!(requests - decisions <= MAX_WAITING_OUTGOING_PROFILE_REQUESTS);
+            reopened(&fixture).snapshot().unwrap();
+        }
+        assert_eq!(
+            fixture
+                .store
+                .waiting_outgoing_profile_request_count(back + places)
+                .unwrap(),
+            MAX_WAITING_OUTGOING_PROFILE_REQUESTS
+        );
+    }
+
+    /// The owner was away and both kinds of request expired. Nothing has
+    /// written the files since, yet nobody waits: the same people can be
+    /// asked, and Inbox and People agree.
+    #[test]
+    fn an_expired_request_waits_for_nobody() {
+        let fixture = Fixture::new();
+        let by_did = RemoteIdentity::new("By DID");
+        let from_public = RemoteIdentity::new("From Public");
+        let request = profile_scope_request(
+            &by_did.device_key,
+            &by_did.profile,
+            &fixture.local_profile.document().profile_did,
+            NOW,
+        );
+        fixture
+            .store
+            .record_incoming_profile_contact_request(&request, NOW)
+            .unwrap();
+        pending_discovery_request(
+            &fixture,
+            &from_public.device_key,
+            &from_public.profile,
+            NOW + 1,
+        );
+        let read = fixture.store.read_only_snapshot().unwrap();
+        let mut waiting = read.pending_incoming_requests(NOW + 2).unwrap();
+        waiting.sort_by_key(PendingIncomingContactRequest::expires_at);
+        let [first, last] = waiting.as_slice() else {
+            panic!("two people wait: {waiting:?}");
+        };
+        assert_eq!(first.requester_profile_did(), from_public.did());
+        assert_eq!(last.requester_profile_did(), by_did.did());
+        for (person, request) in [(&from_public, first), (&by_did, last)] {
+            let expired = request.expires_at() + 1;
+            assert!(matches!(
+                read.relationship_with(person.did(), request.expires_at() - 1)
+                    .unwrap(),
+                CollaborationContactRelationship::PendingFromThem { .. }
+            ));
+            assert_eq!(
+                read.relationship_with(person.did(), expired).unwrap(),
+                CollaborationContactRelationship::None
+            );
+        }
+        assert_eq!(
+            read.pending_incoming_requests(last.expires_at() + 1)
+                .unwrap()
+                .len(),
+            0
         );
     }
 
@@ -6714,7 +7033,7 @@ mod tests {
         );
         assert!(fixture
             .store
-            .pending_incoming_requests()
+            .pending_incoming_requests(NOW + 3_600)
             .unwrap()
             .is_empty());
 
@@ -6747,7 +7066,115 @@ mod tests {
                 .unwrap(),
             ContactStoreWrite::Recorded
         );
-        assert_eq!(fixture.store.pending_incoming_requests().unwrap().len(), 1);
+        assert_eq!(
+            fixture
+                .store
+                .pending_incoming_requests(later_at)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// Each answered Discovery request keeps the listing it answered, and a
+    /// Home has eight places for its own. Once a decline holds nobody back,
+    /// it gives its place to the next listing; the accepted person stays.
+    #[test]
+    fn old_declines_make_room_for_the_next_listing() {
+        let fixture = Fixture::new();
+        let friend = RemoteIdentity::new("Friend");
+        let request = pending_discovery_request(&fixture, &friend.device_key, &friend.profile, NOW);
+        accept_discovery_request(&fixture, &request, NOW + 2);
+        let listing_days = MAX_ADVERTISEMENTS_PER_SENDER as u64;
+        for day in 1..listing_days {
+            let at = NOW + day * 86_400;
+            let asker = RemoteIdentity::new("Asker");
+            let request =
+                pending_discovery_request(&fixture, &asker.device_key, &asker.profile, at);
+            decide_discovery_request(
+                &fixture,
+                &request,
+                CollaborationContactDecision::Declined,
+                at + 2,
+            );
+        }
+        let declined = || {
+            let read = fixture.store.read_only_snapshot().unwrap();
+            read.declined_relationships().unwrap().len()
+        };
+        let publish = |at: u64| {
+            let listing =
+                advertisement_with_profile(&fixture.local_key, &fixture.local_profile, at);
+            fixture.store.store_local_advertisement(&listing, at)
+        };
+        // The first decline, of day 1, is over a week later.
+        assert!(publish(NOW + 8 * 86_400).is_err());
+        assert_eq!(declined(), MAX_ADVERTISEMENTS_PER_SENDER - 1);
+        let later = NOW + 8 * 86_400 + 2;
+        assert_eq!(publish(later).unwrap(), ContactStoreWrite::Recorded);
+
+        assert!(reopened(&fixture)
+            .published_local_advertisement(later)
+            .unwrap()
+            .is_some());
+        assert_eq!(declined(), MAX_ADVERTISEMENTS_PER_SENDER - 2);
+        assert_eq!(sole_contact(&fixture).remote_profile_did(), friend.did());
+    }
+
+    /// Every place for requests by DID is taken by people this Profile
+    /// declined, and one contact. After the cool-down the declines give their
+    /// places to new requests, in both directions.
+    #[test]
+    fn old_declines_make_room_for_new_requests_by_did() {
+        let fixture = Fixture::new();
+        let friend = RemoteIdentity::new("Friend");
+        add_outgoing_profile_contact(&fixture, &friend, NOW);
+        let local_did = &fixture.local_profile.document().profile_did;
+        edit_sibling_state(&fixture, |state| {
+            while state.requests.len() < MAX_REQUEST_RECORDS {
+                let stranger = RemoteIdentity::new("Stranger");
+                let request =
+                    profile_scope_request(&stranger.device_key, &stranger.profile, local_did, NOW);
+                let receipt = profile_scope_receipt(
+                    &fixture.local_key,
+                    &request,
+                    CollaborationContactDecision::Declined,
+                    NOW + 1,
+                );
+                state.requests.push(StoredEnvelope {
+                    envelope: String::from_utf8(request).unwrap(),
+                });
+                state.decisions.push(StoredProfileDecision {
+                    receipt: String::from_utf8(receipt).unwrap(),
+                    recipient_profile: String::from_utf8(signed_bytes(&fixture.local_profile))
+                        .unwrap(),
+                });
+            }
+        });
+        let newcomer = RemoteIdentity::new("Newcomer");
+        let ask = |at: u64| {
+            let request =
+                profile_scope_request(&newcomer.device_key, &newcomer.profile, local_did, at);
+            fixture
+                .store
+                .record_incoming_profile_contact_request(&request, at)
+        };
+        let over = NOW + 1 + PROFILE_CONTACT_DECLINE_COOL_DOWN_SECS;
+        assert!(ask(over - 1).is_err());
+        assert_eq!(file_records(&fixture, "requests").1, MAX_REQUEST_RECORDS);
+
+        assert_eq!(ask(over).unwrap(), ContactStoreWrite::Recorded);
+        add_outgoing_profile_contact(&fixture, &RemoteIdentity::new("Second"), over);
+        assert_eq!(
+            fixture.store.pending_incoming_requests(over).unwrap().len(),
+            1
+        );
+        let contacts = reopened(&fixture).snapshot().unwrap();
+        assert_eq!(contacts.contacts().len(), 2);
+        assert!(contacts
+            .contacts()
+            .iter()
+            .any(|contact| contact.remote_profile_did() == friend.did()));
     }
 
     #[test]
@@ -6912,13 +7339,22 @@ mod tests {
     }
 
     fn accept_discovery_request(fixture: &Fixture, request: &[u8], at: u64) {
+        decide_discovery_request(fixture, request, CollaborationContactDecision::Accepted, at);
+    }
+
+    fn decide_discovery_request(
+        fixture: &Fixture,
+        request: &[u8],
+        decision: CollaborationContactDecision,
+        at: u64,
+    ) {
         fixture
             .store
             .record_contact_decision_receipt(
                 &decision_receipt(
                     &fixture.local_key,
                     request,
-                    CollaborationContactDecision::Accepted,
+                    decision,
                     at,
                     &fixture.local_profile.document().profile_did,
                 ),
@@ -7239,7 +7675,7 @@ mod tests {
         assert_eq!(file_records(&fixture, "removed_contacts"), (1, 0));
     }
 
-    /// The sibling file also holds an undecided request by DID that expires,
+    /// The sibling file also holds somebody's undecided request that expires,
     /// and the first thing that happens is a write that changes only the
     /// sibling file. The load that starts it writes the newer removal into
     /// the v1 file before pruning and before the sibling file is rewritten,
@@ -7247,13 +7683,14 @@ mod tests {
     #[test]
     fn a_newer_removal_survives_pruning_and_a_sibling_only_write() {
         let fixture = Fixture::new();
+        let expiring = RemoteIdentity::new("Expiring");
         fixture
             .store
-            .record_outgoing_profile_contact_request(
+            .record_incoming_profile_contact_request(
                 &profile_scope_request(
-                    &fixture.local_key,
-                    &fixture.local_profile,
-                    RemoteIdentity::new("Expiring").did(),
+                    &expiring.device_key,
+                    &expiring.profile,
+                    &fixture.local_profile.document().profile_did,
                     NOW,
                 ),
                 NOW,
@@ -7412,6 +7849,48 @@ mod tests {
             contact.remote_display_name()
         );
         contact
+    }
+
+    /// A contact needs this Home's Profiles from the one they accepted on, also
+    /// when Home no longer keeps that one or a clock went back in between.
+    #[test]
+    fn a_contact_needs_no_profile_from_before_they_accepted() {
+        let (profile_key, _) = generate_keypair();
+        let mut identity = RemoteIdentity::new_with_profile_key(&profile_key, "Name 1");
+        let mut chain = vec![identity.profile.signed_envelope().clone()];
+        for revision in 2..=6u64 {
+            // The clock goes back once, before revision 5.
+            let at = NOW + 10 * if revision < 5 { revision } else { revision - 3 };
+            let name = format!("Name {revision}");
+            let device = SigningKey::from_bytes(&identity.device_key.to_bytes());
+            identity = revised(&profile_key, device, &identity.profile, &name, at);
+            chain.push(identity.profile.signed_envelope().clone());
+        }
+        let fixture = Fixture::new();
+        let friend = RemoteIdentity::new("Friend");
+        decide_incoming_profile_request(
+            &fixture,
+            &friend,
+            CollaborationContactDecision::Accepted,
+            NOW + 5,
+        );
+        let mut contact = sole_contact(&fixture);
+        assert_eq!(
+            contact.accepted_local_profile,
+            profile_order(&fixture.local_profile)
+        );
+        let mut needed = |accepted: ProfileOrder, kept: &[_]| {
+            contact.accepted_local_profile = accepted;
+            contact
+                .needed_profile_segment(kept)
+                .iter()
+                .map(|signed| signed.payload().revision)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(needed((NOW + 30, 3), &chain), [3, 4, 5, 6]);
+        assert_eq!(needed((NOW + 30, 6), &chain), [6]);
+        assert_eq!(needed((NOW + 20, 2), &chain[2..]), [3, 4, 5, 6]);
+        assert_eq!(needed((NOW + 900, 9), &chain), [6], "the head always goes");
     }
 
     /// A friend saves their Recovery Kit at revision 1, renames, and is
@@ -7696,7 +8175,7 @@ mod tests {
                 .store
                 .record_incoming_profile_contact_request(request, at)
                 .unwrap();
-            fixture.store.pending_incoming_requests().unwrap().len()
+            fixture.store.pending_incoming_requests(at).unwrap().len()
         };
         assert_eq!(deliver(&old, NOW + 10), 1);
         let removed_at = NOW + 20;
@@ -7710,7 +8189,7 @@ mod tests {
             .unwrap();
         assert!(fixture
             .store
-            .pending_incoming_requests()
+            .pending_incoming_requests(removed_at)
             .unwrap()
             .is_empty());
         assert_eq!(deliver(&old, removed_at + 1), 0);
@@ -7758,7 +8237,14 @@ mod tests {
                 NOW + 10,
             )
             .unwrap();
-        assert_eq!(fixture.store.pending_incoming_requests().unwrap().len(), 1);
+        assert_eq!(
+            fixture
+                .store
+                .pending_incoming_requests(NOW + 10)
+                .unwrap()
+                .len(),
+            1
+        );
         fixture
             .store
             .record_profile_contact_decision(
@@ -7865,7 +8351,14 @@ mod tests {
             .store
             .record_incoming_profile_contact_request(&by_did, NOW + 6)
             .unwrap();
-        assert_eq!(fixture.store.pending_incoming_requests().unwrap().len(), 2);
+        assert_eq!(
+            fixture
+                .store
+                .pending_incoming_requests(NOW + 6)
+                .unwrap()
+                .len(),
+            2
+        );
         remove_as_an_earlier_build(&fixture, || {
             fixture
                 .store
@@ -7879,7 +8372,10 @@ mod tests {
         assert_eq!(file_records(&fixture, "requests"), (1, 2));
 
         let store = &fixture.store;
-        assert!(store.pending_incoming_requests().unwrap().is_empty());
+        assert!(store
+            .pending_incoming_requests(NOW + 10)
+            .unwrap()
+            .is_empty());
         let hash = collaboration_message_envelope_sha256;
         assert!(store
             .pending_incoming_request(&hash(&through_public), NOW + 11)

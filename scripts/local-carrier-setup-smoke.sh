@@ -67,14 +67,7 @@ DATA_DIR="${XDG_DATA_HOME}/elastos"
 PUBLISHER_ROOT="${DATA_DIR}/ElastOS/SystemServices/Publisher"
 ARTIFACTS_DIR="${PUBLISHER_ROOT}/artifacts"
 LOG_PATH="${TEST_ROOT}/serve.log"
-API_PORT="$(python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-)"
+API_PORT="$(python3 "${REPO_ROOT}/scripts/fixture_port.py")"
 
 stop_source_runtime() {
     if [[ -z "${SERVE_PID:-}" ]]; then
@@ -172,7 +165,7 @@ MEDIA_TOOLS_ARCHIVE=$(
 )
 export MEDIA_TOOLS_ARCHIVE
 rustup target add wasm32-unknown-unknown
-for sealed in documents services people archive-manager home-cli; do
+for sealed in documents helper services people archive-manager home-cli; do
     "${REPO_ROOT}/scripts/build-component-capsule.sh" "${REPO_ROOT}/capsules/${sealed}"
     test ! -e "${REPO_ROOT}/capsules/${sealed}/browser"
 done
@@ -412,6 +405,7 @@ browser_capsules = {
     "marketplace": pathlib.Path(os.environ["MARKETPLACE_CAPSULE_DIR"]),
     "archive-manager": pathlib.Path(os.environ["ARCHIVE_MANAGER_CAPSULE_DIR"]),
     "assistant": pathlib.Path(os.environ["ASSISTANT_CAPSULE_DIR"]),
+    "helper": components_src.parent / "capsules/helper",
     "elacity-player": pathlib.Path(os.environ["ELACITY_PLAYER_CAPSULE_DIR"]),
     "elacity-reader": pathlib.Path(os.environ["ELACITY_READER_CAPSULE_DIR"]),
     "chat-room": pathlib.Path(os.environ["CHAT_ROOM_CAPSULE_DIR"]),
@@ -668,6 +662,7 @@ for installed in \
     "${DATA_DIR}/capsules/people/people.component.wasm" \
     "${DATA_DIR}/capsules/browser/browser/index.html" \
     "${DATA_DIR}/capsules/documents/documents.component.wasm" \
+    "${DATA_DIR}/capsules/helper/helper.component.wasm" \
     "${DATA_DIR}/capsules/services/services.component.wasm" \
     "${DATA_DIR}/capsules/inbox/browser/index.html" \
     "${DATA_DIR}/capsules/chat-room/browser/index.html" \

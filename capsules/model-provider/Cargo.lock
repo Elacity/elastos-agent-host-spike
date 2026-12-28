@@ -1017,6 +1017,8 @@ dependencies = [
  "anyhow",
  "elastos-common",
  "elastos-model-contract",
+ "hyper",
+ "hyper-util",
  "libc",
  "reqwest",
  "rustls",

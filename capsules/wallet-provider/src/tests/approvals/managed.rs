@@ -735,6 +735,44 @@ fn active_approval_limit_is_principal_scoped() {
     ));
 }
 
+/// Signed payments whose result never came stay on record for a late result.
+/// Once the chain had its 24 hours they take no place from new requests.
+#[test]
+fn payments_without_a_result_do_not_end_signing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let alice = "person:local:payments-alice";
+    let (account_id, address) = managed_evm_account(&mut provider, alice);
+    let sign = |provider: &mut WalletProvider, text: &str| {
+        let operation = personal_sign_operation(&account_id, &address, text);
+        invoke_wallet(provider, alice, "browser", operation)
+    };
+    assert!(sign(&mut provider, "Template").is_ok());
+    let mut payment = provider.store.approval_requests.pop().unwrap();
+    payment.intent = "transaction_intent".into();
+    payment.status = ApprovalStatus::Completed;
+    payment.signed_result = Some(json!({ "signed_transaction": "0x0202" }));
+    for index in 0..MAX_ACTIVE_APPROVAL_REQUESTS_PER_PRINCIPAL {
+        payment.request_id = format!("payment:{index}");
+        provider.store.approval_requests.push(payment.clone());
+    }
+    let refused = sign(&mut provider, "Sign in");
+    assert!(
+        matches!(refused, Response::Error { ref code, .. } if code == "approval_limit_reached"),
+        "payments that the chain can still confirm count: {refused:?}"
+    );
+    for request in &mut provider.store.approval_requests {
+        request.expires_at =
+            now_ts() - 1 - elastos_wallet_contract::WALLETCONNECT_TRANSACTION_COMPLETION_GRACE_SECS;
+    }
+    let signed_in = sign(&mut provider, "Sign in");
+    assert!(signed_in.is_ok(), "{signed_in:?}");
+    provider.save().unwrap();
+    let kept = init_provider(dir.path()).store.approval_requests;
+    let payments = kept.iter().filter(|r| r.request_id.starts_with("payment:"));
+    assert_eq!(payments.count(), MAX_ACTIVE_APPROVAL_REQUESTS_PER_PRINCIPAL);
+}
+
 /// However much sites ask for, the owner's own payment finds a place.
 #[test]
 fn requests_of_sites_leave_places_for_the_owners_own() {
@@ -845,6 +883,121 @@ fn pruning_caps_resolved_history_without_evicting_live_authority() {
             .iter()
             .any(|request| request.request_id == request_id));
     }
+}
+
+/// A signed payment that the chain never confirmed holds one of the open
+/// places for 24 hours. Then it frees the place and stays in the history, also
+/// behind many newer requests, and a late outcome is still recorded.
+#[test]
+fn an_old_unconfirmed_payment_frees_its_place_and_stays_in_the_history() {
+    let day = elastos_wallet_contract::WALLETCONNECT_TRANSACTION_COMPLETION_GRACE_SECS;
+    for (age, open) in [(day - 60, true), (day + 60, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = init_provider(dir.path());
+        let alice = "person:local:unconfirmed-alice";
+        let (account_id, address) = managed_evm_account(&mut provider, alice);
+        let ask = |provider: &mut WalletProvider, message: &str| {
+            let operation = personal_sign_operation(&account_id, &address, message);
+            invoke_wallet(provider, alice, "browser", operation)
+        };
+        assert!(matches!(ask(&mut provider, "First"), Response::Ok { .. }));
+        let template = provider.store.approval_requests.pop().unwrap();
+        let signed_at = now_ts() - age;
+        for index in 0..MAX_ACTIVE_APPROVAL_REQUESTS_PER_PRINCIPAL {
+            let mut payment = template.clone();
+            payment.request_id = format!("payment-{index}");
+            payment.intent = "transaction_intent".to_string();
+            payment.status = ApprovalStatus::Completed;
+            payment.created_at = signed_at;
+            payment.expires_at = signed_at + 600;
+            payment.completed_at = Some(signed_at);
+            payment.signed_result = Some(json!({ "signed_transaction": "0x02f8" }));
+            provider.store.approval_requests.push(payment);
+        }
+        let answer = ask(&mut provider, "Next");
+        if open {
+            assert!(
+                matches!(&answer, Response::Error { code, .. } if code == "approval_limit_reached"),
+                "{answer:?}"
+            );
+        } else {
+            assert!(matches!(answer, Response::Ok { .. }), "{answer:?}");
+        }
+        for index in 0..=MAX_RESOLVED_APPROVAL_HISTORY_PER_PRINCIPAL {
+            let mut newer = template.clone();
+            newer.request_id = format!("newer-{index}");
+            newer.status = ApprovalStatus::Rejected;
+            provider.store.approval_requests.push(newer);
+        }
+        let kept = prune_store(std::mem::take(&mut provider.store), now_ts());
+        let payments = kept.approval_requests.iter();
+        assert_eq!(
+            payments
+                .filter(|request| request.request_id.starts_with("payment-"))
+                .count(),
+            MAX_ACTIVE_APPROVAL_REQUESTS_PER_PRINCIPAL
+        );
+    }
+}
+
+/// Contracts read only 27 or 28 in the last byte of a signature, so a site
+/// gets that form for a message and for typed data.
+#[test]
+fn a_site_gets_signatures_that_contracts_accept() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal_id = "person:local:site-signature";
+    let (account_id, address) = managed_evm_account(&mut provider, principal_id);
+    let typed_data = typed_data_payload(&account_id, &address, json!(20));
+    let typed_hash = eip712_payload_hash(&typed_data).unwrap();
+    let mut requests = vec![(
+        WalletProviderOperationV2::RequestApproval {
+            account_id: account_id.clone(),
+            chain_namespace: "eip155:20".into(),
+            intent: "browser_typed_data_sign".into(),
+            resource: "elastos://wallet/eip155:20/sign/browser_typed_data_sign".into(),
+            reason: "Browser page requests typed data".into(),
+            payload: typed_data,
+            expires_at: now_ts().saturating_add(APPROVAL_REQUEST_TTL_SECS),
+        },
+        typed_hash,
+    )];
+    for index in 0..16 {
+        let message = format!("Message {index}");
+        requests.push((
+            personal_sign_operation(&account_id, &address, &message),
+            ethereum_signed_message_hash(message.as_bytes()),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (operation, hash) in requests {
+        let request_id = match invoke_wallet(&mut provider, principal_id, "browser", operation) {
+            Response::Ok { data: Some(data) } => data["approval_request"]["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            other => panic!("expected approval request, got {other:?}"),
+        };
+        let approve = WalletProviderOperationV2::ApproveAndSignManaged {
+            request_id,
+            reason: "Approved".into(),
+        };
+        let data = match invoke_wallet(&mut provider, principal_id, "wallet", approve) {
+            Response::Ok { data: Some(data) } => data,
+            other => panic!("expected signature, got {other:?}"),
+        };
+        let signature = data["approval_request"]["signed_result"]["signature"]
+            .as_str()
+            .unwrap();
+        let last = hex::decode(&signature[2..]).unwrap()[64];
+        assert!(matches!(last, 27 | 28), "last byte {last}");
+        seen.insert(last);
+        assert_eq!(
+            normalize_evm_address(&recover_evm_address_from_hash(&hash, signature).unwrap()),
+            normalize_evm_address(&address)
+        );
+    }
+    assert_eq!(seen.len(), 2, "both forms were signed");
 }
 
 #[test]

@@ -17,6 +17,10 @@ pub(super) struct ChatDirectMessageReadOptions {
     retry_details: bool,
     #[serde(default)]
     mark_read: Option<bool>,
+    /// How many of the newest messages; Chat asks for more than it gets by
+    /// itself when the person wants earlier ones.
+    #[serde(default)]
+    count: usize,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -24,6 +28,10 @@ pub(super) struct ChatDirectMessageReadOptions {
 pub(super) struct ChatDirectConversationReadOptions {
     #[serde(default)]
     community_status: bool,
+    /// Also the newest message of each conversation. It reads all messages, so
+    /// Chat asks for it when it starts and when something new is there.
+    #[serde(default)]
+    last_messages: bool,
 }
 
 fn direct_conversation_read_payload(
@@ -157,6 +165,16 @@ mod direct_retry_wire_tests {
                 .unwrap()
                 .0;
         assert!(old.mark_read.unwrap_or(true));
+        assert_eq!(old.count, 0);
+        assert_eq!(
+            Query::<ChatDirectMessageReadOptions>::try_from_uri(
+                &"/messages?count=400".parse().unwrap()
+            )
+            .unwrap()
+            .0
+            .count,
+            400
+        );
         for (query, expected) in [("false", false), ("true", true)] {
             let options = Query::<ChatDirectMessageReadOptions>::try_from_uri(
                 &format!("/messages?retry_details=true&mark_read={query}")
@@ -398,6 +416,20 @@ pub(super) async fn chat_direct_conversations(
             for conversation in &mut conversations {
                 conversation.unread = unread.contains(&conversation.conversation_id);
             }
+            service.direct_message_service().sort_newest_first(
+                &mut conversations,
+                authority.store.as_ref(),
+                &authority.profile,
+            );
+            if options.last_messages {
+                if let Err(error) = service.direct_message_service().add_last_messages(
+                    authority.store.as_ref(),
+                    &authority.profile,
+                    &mut conversations,
+                ) {
+                    return direct_api_error_response(error);
+                }
+            }
             let community_unread = if options.community_status {
                 match state.community_reads(&context) {
                     Some(port) => {
@@ -436,10 +468,11 @@ pub(super) async fn chat_direct_conversation_messages(
         Ok(authority) => authority,
         Err(error) => return direct_api_error_response(error),
     };
-    match service.direct_message_service().message_summaries(
+    match service.direct_message_service().newest_message_summaries(
         authority.store.as_ref(),
         &authority.profile,
         &conversation_id,
+        options.count,
         now_ts(),
     ) {
         Ok(messages) => {
@@ -816,7 +849,7 @@ async fn managed_runtime_carrier_bootstrap_from_coords(
             api_url,
             attach_secret,
         };
-        let client = crate::tls_provider::reqwest_blocking_client_builder()
+        let client = crate::tls_provider::reqwest_blocking_loopback_client_builder()
             .timeout(Duration::from_secs(3))
             .build()
             .ok()?;
@@ -1764,8 +1797,8 @@ pub(super) struct ChatRoomContactRequestBody {
 /// Sends a contact request to a Community participant chosen on their
 /// profile card, with or without Discovery, and answers like People's
 /// request by DID: `{status, message}`. They accept or decline it in
-/// Inbox. A person visible in Discovery gets the request bound to their
-/// listing, which an alpha.25 Home can still receive.
+/// Inbox. Behind a Community node that does not carry requests by DID, a
+/// person visible in Discovery gets the request bound to their listing.
 pub(super) async fn chat_room_contact_request(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -1835,7 +1868,16 @@ pub(super) async fn chat_room_contact_request(
         .visible_people()
         .iter()
         .find(|person| person.profile_did() == member_did);
-    if let (true, Some(person)) = (addable, listed) {
+    if listed.is_some() {
+        service
+            .check_profile_relay_support(authority.store.as_ref(), &authority.profile, now)
+            .await;
+    }
+    if let (true, Some(person), true) = (
+        addable,
+        listed,
+        service.profile_contact_delivery_unavailable(),
+    ) {
         return match service
             .send_contact_request(
                 authority.store.as_ref(),
@@ -2813,7 +2855,9 @@ fn room_service_error_parts(err: &anyhow::Error) -> (StatusCode, Option<u64>, St
     let text = profile_required
         .map(str::to_string)
         .unwrap_or_else(|| err.to_string());
-    let status = if text.contains("not found") {
+    let status = if err.is::<elastos_common::NotEnoughFreeSpace>() {
+        StatusCode::INSUFFICIENT_STORAGE
+    } else if text.contains("not found") {
         StatusCode::NOT_FOUND
     } else if text.contains("invalid or expired session")
         || text.contains("missing room session")
@@ -2827,6 +2871,9 @@ fn room_service_error_parts(err: &anyhow::Error) -> (StatusCode, Option<u64>, St
     } else if text.contains("not an active member")
         || text.contains("admin passkey required")
         || text.contains("not part of this conversation")
+        || text.contains("no longer active in this room")
+        || text.contains("no longer an active member")
+        || text.contains("not permitted in this room")
         || text.contains("cannot pair")
     {
         StatusCode::FORBIDDEN

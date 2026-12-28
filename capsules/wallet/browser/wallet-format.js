@@ -140,19 +140,33 @@ export function servesAllEvmChains(account) {
   return isEvmChainNamespace(account.chain_namespace) && ["managed_evm", "siwe"].includes(account.proof_type);
 }
 
+/** Said wherever Wallet offers an EVM address for coins. */
+export const EVM_COINS = "At this address Wallet shows only ELA on Elastos Smart Chain and ETH on Base. Other coins can arrive here, but Wallet cannot show or send them.";
+
 export function accountDisplayBalance(account, prices, displayCurrency) {
   if (!account.balanceAvailable) {
     return "—";
   }
-  if (account.amount > 0 && (!account.priceAvailable || !Number.isFinite(account.usd) || account.usd === 0)) {
-    return account.symbol
-      ? `${formatAmount(account.amount)} ${account.symbol}`
-      : formatAmount(account.amount);
+  const held = account.assets.length > 0;
+  if (held && (!account.priceAvailable || !Number.isFinite(account.usd) || account.usd === 0)) {
+    return coinAmounts(account.assets);
   }
   if (account.priceAvailable || Object.keys(prices).length > 0) {
     return formatMoney(account.usd, displayCurrency, prices);
   }
-  return `${formatAmount(account.amount)} ${account.symbol}`;
+  return held ? coinAmounts(account.assets) : `0 ${account.symbol}`;
+}
+
+/** Said before an address is made and before coins are sent to it. */
+export const BITCOIN_STAYS = "Home can receive and show Bitcoin. It cannot send it yet.";
+
+/** Each coin with its own amount. Only amounts of one coin are added. */
+export function coinAmounts(assets) {
+  const coins = new Map();
+  for (const asset of assets) {
+    coins.set(asset.symbol, (coins.get(asset.symbol) || 0) + asset.amount);
+  }
+  return [...coins].map(([symbol, amount]) => `${formatAmount(amount)} ${symbol}`).join(" + ");
 }
 
 export function formatMoney(usd, currency, prices) {
@@ -167,7 +181,7 @@ export function formatMoney(usd, currency, prices) {
     const price = prices.BTC?.usd;
     return price ? `₿ ${formatAmount(usd / price, usd / price < 0.001 ? 6 : 4)}` : "—";
   }
-  return new Intl.NumberFormat("en-US", {
+  return new Intl.NumberFormat(undefined, {
     style: "currency",
     currency: "USD",
     maximumFractionDigits: usd > 1000 ? 0 : 2,
@@ -178,19 +192,39 @@ export function formatAmount(value, maxFractionDigits = 6) {
   if (!Number.isFinite(value)) {
     return "0";
   }
-  return value.toLocaleString("en-US", {
+  return new Intl.NumberFormat(undefined, {
     maximumFractionDigits: maxFractionDigits,
-  });
+  }).format(value);
+}
+
+/** The decimal sign of this device: "," or, in most others, ".". */
+function decimalSign(locale) {
+  const parts = new Intl.NumberFormat(locale).formatToParts(0.5);
+  return parts.find(({ type }) => type === "decimal")?.value === "," ? "," : ".";
+}
+
+/**
+ * The amount as Home reads it, such as "0.5", or "" when it is not clear. The
+ * device's own decimal sign always counts. The other one counts too, unless it
+ * can part thousands, as in "1,234" on a device that writes one half as "0.5".
+ */
+export function typedAmount(text, locale) {
+  const amount = readText(text);
+  if (!/^(?=.*\d)\d*[.,]?\d*$/.test(amount)) return "";
+  const other = decimalSign(locale) === "," ? "." : ",";
+  if (amount.includes(other) && /^[1-9]\d{0,2}[.,]\d{3}$/.test(amount)) return "";
+  return amount.replace(",", ".");
+}
+
+export function amountHint(locale) {
+  return `Write the amount like 0${decimalSign(locale)}5.`;
 }
 
 export function delta24h(accounts, prices) {
   let nowTotal = 0;
   let prevTotal = 0;
   for (const account of accounts) {
-    const assets = Array.isArray(account.assets) && account.assets.length > 0
-      ? account.assets
-      : [{ symbol: account.symbol, amount: account.amount }];
-    for (const asset of assets) {
+    for (const asset of account.assets) {
       const price = prices[asset.symbol];
       if (!price || !asset.amount) {
         continue;

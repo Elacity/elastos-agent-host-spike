@@ -42,18 +42,94 @@ impl Confined {
 pub struct ProviderBridge;
 
 impl ProviderBridge {
-    pub async fn spawn(
+    pub async fn spawn_stdio(
         binary_path: &CheckedExecutable,
         _config: ProviderConfig,
     ) -> Result<Self, BridgeError> {
         Err(refuse_checked(binary_path))
     }
 
-    pub async fn spawn_with_owned_helpers(
+    pub async fn spawn_webspace(
         binary_path: &CheckedExecutable,
         _config: ProviderConfig,
     ) -> Result<Self, BridgeError> {
         Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_exit(
+        binary_path: &CheckedExecutable,
+        _config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_ipfs(
+        binary_path: &CheckedExecutable,
+        _config: ProviderConfig,
+        _home: &Path,
+    ) -> Result<Self, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_browser_engine(
+        binary_path: &CheckedExecutable,
+        _config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_content_block_graph(
+        binary_path: &CheckedExecutable,
+        _config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_media(
+        binary_path: &CheckedExecutable,
+        _config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_availability(
+        binary_path: &CheckedExecutable,
+        _config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_custody(
+        binary_path: &CheckedExecutable,
+        _config: ProviderConfig,
+        _home: &Path,
+    ) -> Result<Self, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_protect(
+        binary_path: &CheckedExecutable,
+        _config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_tunnel(
+        binary_path: &CheckedExecutable,
+        _config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_site(
+        binary_path: &CheckedExecutable,
+        _config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
+    pub fn inherited_data_dir() -> std::path::PathBuf {
+        super::bridge_protocol::inherited_data_dir()
     }
 
     pub async fn spawn_confined(
@@ -234,7 +310,7 @@ mod tests {
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         )
         .expect("pin");
-        let error = ProviderBridge::spawn(&checked, ProviderConfig::default())
+        let error = ProviderBridge::spawn_stdio(&checked, ProviderConfig::default())
             .await
             .err()
             .expect("Windows must refuse provider start");

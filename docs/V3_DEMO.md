@@ -1,8 +1,8 @@
 # Demo script for v3.0
 
-A person shows v3.0 to another person on installed Homes. The four journeys
-below are the ones that the tests take, click for click, so a step that works in
-the rehearsal works in the demo. The [matrix](V3_TRUTH_IN_LABELING.md) says what
+A person shows v3.0 to another person on installed Homes. The journeys below are
+the ones that the tests take, click for click, so a step that works in the
+rehearsal works in the demo. The [matrix](V3_TRUTH_IN_LABELING.md) says what
 ships and what comes later. This page says what to do, what to point at, and
 what to say about each step that 3.0 does not have.
 
@@ -16,7 +16,7 @@ what to say about each step that 3.0 does not have.
 
    ```bash
    V3_BUILD=shipped V3_START=home scripts/v3-installed-binary-acceptance.sh \
-     --path 21 --path 22 --path 23 --path 24
+     --path 10 --path 21 --path 22 --path 23 --path 24
    ```
 
    Read the steps below the table. `PASS` can be shown. `NOT CONNECTED` is on
@@ -37,29 +37,32 @@ what to say about each step that 3.0 does not have.
 | --- | --- | --- | --- |
 | 1. What is running | 2 | Open System > About. Show the table of the rehearsal | The version, and the commit in the table |
 | 2. A person's first day | 4 | Make an account with a name, a passkey and a passphrase. Save the Recovery Kit with a password. Create a wallet. Open the apps from the Dock | No command, no key and no address to type. The kit is one closed file |
-| 3. Writing to a friend | 4 | Copy the ID in People. Add it on the other Home. Accept in Inbox. Write and answer | The time beside the message appears when it has arrived |
-| 4. A paid app from another person | 4 | Find the app in Marketplace. Read what it asks for. Approve its publisher. Install it without the pass, then with the pass | Home says that the pass is missing. The app itself asks for the pass again |
-| 5. An agent works for its owner | 4 | Turn agents on in System. Start one. Read its card in Inbox. Approve it. Open the draft under Files. Press Stop | The card names the one file and shows its text. Nothing is written before the yes |
+| 3. Writing to a friend | 4 | Open the invite in People. Scan its picture with People on the phone. Read who it is and send the request. Accept in Inbox. Write and answer | The time beside the message appears when it has arrived |
+| 4. A paid app from another person | 4 | Find the app in Marketplace. Read its price and what it asks for. Approve its publisher. Install it without the pass. Press Buy, read the request in Wallet and refuse it. Buy again, approve, and open the app | Home says that the pass is missing. Wallet shows the amount, the receiver and the chain. A no costs nothing. The app itself asks for the pass again |
+| 5. An agent works for its owner | 4 | Turn agents on in System. Make one from Helper, write its task and press Start. Read its card in Inbox and approve all three steps. Open the draft under Files. Start it again, approve only the next step, and press Stop | The card shows every step, the model and the one file. Nothing is read, asked or written before the yes. The next card shows the text that goes to the model |
 | 6. What 3.0 does not have | 3 | Read the list below and the matrix aloud, row by row | Nothing is left out |
 | 7. Questions and verdict | 4 | The viewer asks, and says accepted or not | The answer is part of the recording |
 
-Chapters 4 and 5 need things that a release does not contain: a paid app with its
-publisher and its pass, and a program for an agent. The rehearsal makes its own
-and removes them. Show the pictures that it took, and say so. They are beside
-the file that `--private FILE` names.
+Chapter 4 needs things that a release does not contain: a paid app with its
+publisher and its pass. The rehearsal makes its own and removes them. Show the
+pictures that it took, and say so. They are beside the file that `--private FILE`
+names. Chapter 5 needs a model on the computer: choose one in Assistant before
+the call.
 
 ## What to say about the steps that 3.0 does not have
 
 - **E2E-1, E2E-3:** Home's own screen, People, Chat, Inbox, Library, Assistant,
   Wallet and Marketplace do not run in the worker without keys: they are still
   pages of Home. Documents and every app that a person installs run there.
-- **E2E-2:** Marketplace has no price and no Buy for an app. A person gets the
-  pass elsewhere.
-- **E2E-3:** People shows the ID as text only. There is no picture to scan.
-- **E2E-4:** The release has no app for an agent, and Assistant offers none. A
-  plan has one step, and that step cannot ask the model.
-- **E2E-5:** The update from 2.0.2 has its own proof, path 10. It takes too long
-  for a call. Show its result instead.
+- **E2E-2:** Home cannot put the pass of an app up for sale yet. In the
+  rehearsal the test's own chain has it on sale, and the payment goes only
+  there. [What has to be decided](DEFERRED_WORK.md#the-pass-of-a-paid-app) is
+  written down.
+- **E2E-4:** An agent reads only its own folder, so its plan cannot name the
+  owner's own files. The owner writes the task in System. Assistant does not
+  hand tasks to agents.
+- **E2E-5:** The update from 2.0.2 takes too long for a call. Show its rows and
+  its pictures from the rehearsal, at a desk and with a phone.
 
 ## After the call
 

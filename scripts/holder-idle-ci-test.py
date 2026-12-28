@@ -68,6 +68,39 @@ class ProviderCensusTests(unittest.TestCase):
                         match()
 
 
+class IdleRecordTests(unittest.TestCase):
+    def test_only_the_record_of_this_provider_role_and_limit_counts(self):
+        good = {"provider_pid": 101, "runtime_host_role": "user", "idle_stop_after_seconds": 600, "idle_stop_attempts": 2}
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            read = lambda: fixture.idle_stop_attempts(data, {"pid": 101}, "user", 600)
+            with self.assertRaises(FileNotFoundError):
+                read()
+            (data / "ipfs-coord").mkdir()
+            path = data / "ipfs-coord/idle.json"
+            path.write_text(json.dumps(good))
+            self.assertEqual(read(), 2)
+            for change in ({"provider_pid": 102}, {"runtime_host_role": "gateway"}, {"idle_stop_after_seconds": None},
+                           {"idle_stop_after_seconds": 2}, {"idle_stop_attempts": True}, {"idle_stop_attempts": None}, {"path": "/home"}):
+                path.write_text(json.dumps({**good, **change}))
+                with self.subTest(change=change), self.assertRaises(AssertionError):
+                    read()
+
+    def test_no_check_looks_for_a_helpers_words_in_homes_output(self):
+        # On Linux Home hands them to nobody: looking for them is red for ever, or green for nothing.
+        # The one text read here is that of a command which starts no helper.
+        scripts = Path(__file__).resolve().parent
+        lines = (scripts.parent / ".github/workflows/canary-holder-linux.yml").read_text().splitlines()
+        first = next(i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'") + 1
+        last = next(i for i in range(first, len(lines)) if lines[i].strip() == "PY")
+        for source, expected in (("\n".join(line[10:] for line in lines[first:last]), []),
+                                 ((scripts / "holder-idle-ci.py").read_text(),
+                                  ["processes.text('always-on-fetched-version', 'stderr')"])):
+            read = [ast.unparse(node) for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute) and node.func.attr == "text" and len(node.args) + len(node.keywords) > 1]
+            self.assertEqual(read, expected)
+
+
 class ProviderRegistrationTests(unittest.TestCase):
     def test_the_workflow_uses_only_what_the_shared_tool_has(self):
         scripts = Path(__file__).resolve().parent

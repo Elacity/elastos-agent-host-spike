@@ -7,8 +7,8 @@ import {
   isPasskeyManagedAccount,
   readText,
   shortAddress,
-} from "./wallet-format.js?v=wallet-20260523a";
-import { publicWalletText, pulseCopied, setBusy, textNode } from "./wallet-render.js?v=wallet-20260720k";
+} from "./wallet-format.js?v=wallet-20261225a";
+import { publicWalletText, pulseCopied, setBusy, textNode } from "./wallet-render.js?v=wallet-20261225a";
 
 export function createWalletAccountActions({
   buildViewAccounts,
@@ -58,6 +58,9 @@ export function createWalletAccountActions({
       return;
     }
     const grouped = groupedAccountRecords(account);
+    // Home lets a site use built-in addresses only.
+    const sites = !isPasskeyManagedAccount(account) && account.chain_namespace.startsWith("eip155:")
+      ? ". Sites in Browser need a built-in address" : "";
     const rows = [
       flowRow(
         getSelectedAccountId() === account.account_id ? "Show default wallet" : "Show in hero",
@@ -74,13 +77,14 @@ export function createWalletAccountActions({
       flowRow("Rename", "Change display name", () => openRenameAccount(account)),
       flowRow("Receive", "Show QR code", () => renderReceiveAddress(account)),
       flowRow("Copy address", shortAddress(account.address), async () => {
+        const sheet = currentSheet();
         await copyText(account.address);
-        closeModal();
+        if (sheet.live()) closeModal();
         showStatus("Address copied.", "success");
       }),
       flowRow(
         "Use by default",
-        grouped.length > 1 ? "Choose the exact network" : defaultIntentLabel(account),
+        `${grouped.length > 1 ? "Choose the exact network" : defaultIntentLabel(account)}${sites}`,
         () => openDefaultAccountChoice(account),
       ),
     ];
@@ -145,6 +149,7 @@ export function createWalletAccountActions({
       ".wallet-modal-actions .wallet-button:not(.wallet-button-secondary)",
     );
     setBusy(button, true);
+    const sheet = currentSheet();
     try {
       await Promise.all(accountIds(account).map((accountId) =>
         fetchJson(`/api/apps/wallet/wallet/accounts/${encodeURIComponent(accountId)}`, {
@@ -153,7 +158,7 @@ export function createWalletAccountActions({
           body: JSON.stringify({ label }),
         }),
       ));
-      closeModal();
+      if (sheet.live()) closeModal();
       showStatus(`${label} renamed.`, "success");
       await refreshWalletState();
     } catch (error) {
@@ -281,6 +286,11 @@ export function createWalletAccountActions({
       "Use the full Wallet recovery key JSON below to restore this built-in address.",
       "wallet-flow-hint",
     );
+    const never = textNode(
+      "p",
+      "Whoever has this key can take the coins at this address. Nobody from ElastOS ever asks for it, for your Recovery Kit, its password or your passphrase.",
+      "wallet-flow-hint",
+    );
     const key = textNode("code", recoveryKeyText, "wallet-secret");
     const details = [
       flowStaticRow("Address", readText(account.name) || accountName(account)),
@@ -291,13 +301,14 @@ export function createWalletAccountActions({
       await copyText(recoveryKeyText, "wallet.recovery-key");
       pulseCopied(button);
     });
-    openFlowModal("Recovery key", "Keep this private.", [note, key, ...details], [
+    openFlowModal("Recovery key", "Keep this private.", [note, never, key, ...details], [
       modalButton("Done", closeModal, true),
       copy,
     ]);
   }
 
   async function setDefaultAccount(account, displayName = account.name) {
+    const sheet = currentSheet();
     await fetchJson("/api/apps/wallet/wallet/default", {
       method: "POST",
       headers: shellHeaders({ "content-type": "application/json" }),
@@ -307,7 +318,7 @@ export function createWalletAccountActions({
         intent: defaultIntentForAccount(account),
       }),
     });
-    closeModal();
+    if (sheet.live()) closeModal();
     showStatus(
       `${readText(displayName) || accountName(account)} is now the default for ${defaultIntentLabel(account).toLowerCase()}.`,
       "success",
@@ -392,7 +403,7 @@ export function createWalletAccountActions({
     try {
       await copyText(address);
       pulseCopied(button);
-      showStatus("Address copied.", "success");
+      showStatus(/^0x[0-9a-f]{64}$/i.test(address) ? "Transaction hash copied." : "Address copied.", "success");
     } catch (error) {
       showStatus(String(error.message || error), "error");
     } finally {

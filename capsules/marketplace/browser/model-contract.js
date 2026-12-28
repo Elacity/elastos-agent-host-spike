@@ -313,6 +313,7 @@ export function textOfferRows(offers, backendReports = {}) {
       routeKind: offerRouteKind(offer),
       inputSchemas: Array.isArray(offer.input_schemas) ? [...offer.input_schemas] : [],
       context: offer.context && typeof offer.context === "object" ? { ...offer.context } : null,
+      ...(Number.isInteger(offer.policy?.input_bytes_limit) ? { inputBytesLimit: offer.policy.input_bytes_limit } : {}),
       selectionFacts: facts,
     };
   });
@@ -419,6 +420,7 @@ export function applyRunEventsPage(page, afterSequence) {
   let terminal = null;
   let studioProgress = null;
   let backendReport = null;
+  let waiting = null;
   let lastSequence = afterSequence;
   for (const event of page.events) {
     const sequence = parseCursor(event?.sequence);
@@ -441,6 +443,9 @@ export function applyRunEventsPage(page, afterSequence) {
       if (typeof text === "string" && text) {
         textDeltas.push(text);
       }
+    } else if (kind === "waiting" || kind === "started") {
+      // A local run behind another answer, and then with its turn.
+      waiting = kind === "waiting";
     } else if (kind === "progress") {
       const progress = parseStudioProgress(event.data);
       if (!progress) {
@@ -481,6 +486,8 @@ export function applyRunEventsPage(page, afterSequence) {
     terminal,
     studioProgress,
     backendReport,
+    // Only when this page of events says something about it.
+    ...(waiting === null ? {} : { waiting }),
   };
 }
 

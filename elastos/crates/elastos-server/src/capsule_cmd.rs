@@ -42,9 +42,10 @@ async fn runtime_for_capsule(
         return crate::runtime_control::ensure_runtime_for_home(&data_dir).await;
     }
 
-    crate::runtime_control::read_operator_runtime_coords(&coords_path)
-        .await
-        .ok_or_else(|| anyhow!(crate::runtime_control::OPERATOR_RUNTIME_REQUIRED_MESSAGE))
+    match crate::runtime_control::read_operator_runtime_coords(&coords_path).await {
+        Some(coords) => Ok(coords),
+        None => Err(crate::runtime_control::operator_runtime_required(&data_dir).await),
+    }
 }
 
 async fn supervisor_post(
@@ -108,49 +109,6 @@ fn load_capsule_manifest(
     Ok(manifest)
 }
 
-pub(crate) struct ScopedTerminalEnv {
-    cols_prev: Option<std::ffi::OsString>,
-    rows_prev: Option<std::ffi::OsString>,
-}
-
-impl ScopedTerminalEnv {
-    pub(crate) fn capture() -> Self {
-        let cols_prev = std::env::var_os("ELASTOS_TERM_COLS");
-        let rows_prev = std::env::var_os("ELASTOS_TERM_ROWS");
-
-        #[cfg(unix)]
-        unsafe {
-            let mut ws: libc::winsize = std::mem::zeroed();
-            if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 {
-                if ws.ws_col > 0 {
-                    std::env::set_var("ELASTOS_TERM_COLS", ws.ws_col.to_string());
-                }
-                if ws.ws_row > 0 {
-                    std::env::set_var("ELASTOS_TERM_ROWS", ws.ws_row.to_string());
-                }
-            }
-        }
-
-        Self {
-            cols_prev,
-            rows_prev,
-        }
-    }
-}
-
-impl Drop for ScopedTerminalEnv {
-    fn drop(&mut self) {
-        match &self.cols_prev {
-            Some(value) => std::env::set_var("ELASTOS_TERM_COLS", value),
-            None => std::env::remove_var("ELASTOS_TERM_COLS"),
-        }
-        match &self.rows_prev {
-            Some(value) => std::env::set_var("ELASTOS_TERM_ROWS", value),
-            None => std::env::remove_var("ELASTOS_TERM_ROWS"),
-        }
-    }
-}
-
 async fn run_component_capsule(
     capsule_dir: PathBuf,
     coords: &crate::runtime_control::RuntimeCoords,
@@ -186,7 +144,6 @@ async fn run_component_capsule(
         },
     ));
 
-    let _term_env = ScopedTerminalEnv::capture();
     let _saved_termios = interactive.then(crate::runtime_control::enable_host_raw_mode_pub);
 
     let app = async {
@@ -212,11 +169,15 @@ pub async fn run_capsule(
 ) -> anyhow::Result<()> {
     let interactive_surface = takes_the_terminal(&lifecycle, interactive);
     let target_name = name.clone();
+    // A terminal Home that is left meanwhile does not end the program under the app.
+    let _using = interactive_surface
+        .then(|| crate::runtime_control::TerminalUse::begin(&default_data_dir()))
+        .transpose()?;
     let coords = runtime_for_capsule(interactive_surface).await?;
     crate::runtime_control::refuse_start_while_home_is_locked(&default_data_dir()).await?;
     let tokens = crate::runtime_control::attach_to_runtime(&coords).await?;
 
-    let client = elastos_server::tls_provider::reqwest_client();
+    let client = elastos_server::tls_provider::reqwest_loopback_client_builder().build()?;
     let resolve = supervisor_post(
         &client,
         &coords.api_url,

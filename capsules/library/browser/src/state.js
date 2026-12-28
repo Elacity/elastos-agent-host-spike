@@ -27,10 +27,13 @@ export function createLibraryState({ queryParams, storage, perfTarget }) {
     initialActionHandled: false,
     roots: [],
     currentUri: "",
+    listedUri: "", // the folder that `objects` are from
     currentObject: null,
     objects: [],
     objectsByUri: new Map(),
     objectsVersion: 0,
+    sortedCacheKey: "",
+    sortedCache: [],
     visibleCacheKey: "",
     visibleCache: [],
     folderCache: new Map(),
@@ -103,10 +106,15 @@ export function setLibraryObjects(state, objects) {
 
 export function cacheFolderListing(state, perf, uri, objects, object = null) {
   const safeObjects = Array.isArray(objects) ? objects : [];
+  let signature = "";
   const cached = {
     object,
     objects: safeObjects,
-    signature: `${folderListingSignature(safeObjects)}\u0000${folderObjectSignature(object)}`,
+    // Only a listing that is shown a second time is compared.
+    get signature() {
+      signature ||= `${folderListingSignature(safeObjects)}\u0000${folderObjectSignature(object)}`;
+      return signature;
+    },
   };
   state.folderCache.set(uri, cached);
   perf.folderCacheSize = state.folderCache.size;
@@ -124,24 +132,31 @@ function folderObjectSignature(object) {
   ].join("\u0001");
 }
 
+// One comparer for all names. Without it each comparison looks up the rules of
+// the person's language again.
+const byName = new Intl.Collator(undefined, { sensitivity: "base" });
+const byType = new Intl.Collator();
+
 export function visibleObjectsForState(state) {
+  const sorted = sortedObjectsForState(state);
+  const cacheKey = `${state.sortedCacheKey}\u0000${state.query}`;
+  if (state.visibleCacheKey === cacheKey) return state.visibleCache;
+  const query = searchable(state.query.trim());
+  state.visibleCache = query ? sorted.filter((object) => searchText(object).includes(query)) : sorted;
+  state.visibleCacheKey = cacheKey;
+  return state.visibleCache;
+}
+
+/** Sorted once for a listing. A search only leaves out, and keeps the order. */
+function sortedObjectsForState(state) {
   const cacheKey = [
     state.objectsVersion,
-    state.query,
     state.showHidden ? "hidden" : "visible",
     state.sort,
     state.sortOrder,
   ].join("\u0000");
-  if (state.visibleCacheKey === cacheKey) return state.visibleCache;
-  const query = state.query.trim().toLowerCase();
-  const objects = state.objects.filter((object) => {
-    if (!state.showHidden && String(object.name || "").startsWith(".")) return false;
-    if (!query) return true;
-    return [object.name, object.uri, object.mime, object.content_cid || "", object.published_cid || ""]
-      .join("\n")
-      .toLowerCase()
-      .includes(query);
-  });
+  if (state.sortedCacheKey === cacheKey) return state.sortedCache;
+  const objects = state.objects.filter((object) => state.showHidden || !String(object.name || "").startsWith("."));
   objects.sort((left, right) => {
     if (left.kind !== right.kind) {
       return left.kind === "directory" ? -1 : 1;
@@ -149,16 +164,32 @@ export function visibleObjectsForState(state) {
     let result = 0;
     if (state.sort === "modified") result = Number(left.modified_at || 0) - Number(right.modified_at || 0);
     else if (state.sort === "size") result = Number(left.size || 0) - Number(right.size || 0);
-    else if (state.sort === "type") result = String(left.mime || "").localeCompare(String(right.mime || ""));
-    else result = String(left.name || "").localeCompare(String(right.name || ""), undefined, { sensitivity: "base" });
+    else if (state.sort === "type") result = byType.compare(String(left.mime || ""), String(right.mime || ""));
+    else result = byName.compare(String(left.name || ""), String(right.name || ""));
     return state.sortOrder === "desc" ? -result : result;
   });
-  state.visibleCacheKey = cacheKey;
-  state.visibleCache = objects;
+  state.sortedCacheKey = cacheKey;
+  state.sortedCache = objects;
   return objects;
 }
 
+// The letters count, not how they are written: "ä" may be one character or two.
+const searchable = (text) => text.normalize("NFKC").toLowerCase();
+const searchTexts = new WeakMap();
+
+function searchText(object) {
+  let text = searchTexts.get(object);
+  if (text === undefined) {
+    text = searchable([object.name, object.uri, object.mime, object.content_cid || "", object.published_cid || ""]
+      .join("\n"));
+    searchTexts.set(object, text);
+  }
+  return text;
+}
+
 function invalidateVisibleCache(state) {
+  state.sortedCacheKey = "";
+  state.sortedCache = [];
   state.visibleCacheKey = "";
   state.visibleCache = [];
 }

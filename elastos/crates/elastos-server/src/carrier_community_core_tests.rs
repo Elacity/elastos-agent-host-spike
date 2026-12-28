@@ -32,6 +32,8 @@ struct LocalHub {
     closed: Arc<AtomicUsize>,
     home_shuffle_times: Arc<std::sync::Mutex<std::collections::VecDeque<tokio::time::Instant>>>,
     posts: Arc<std::sync::Mutex<Vec<String>>>,
+    /// What peers said about their own addresses, as it came over the wire.
+    peer_data: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     traffic: Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -50,6 +52,7 @@ impl LocalHub {
         let closed = Arc::new(AtomicUsize::new(0));
         let home_shuffle_times = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let posts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let peer_data = Arc::new(std::sync::Mutex::new(Vec::new()));
         let traffic = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
         let task = tokio::spawn({
             let endpoint = endpoint.clone();
@@ -59,6 +62,7 @@ impl LocalHub {
             let closed = closed.clone();
             let home_shuffle_times = home_shuffle_times.clone();
             let posts = posts.clone();
+            let peer_data = peer_data.clone();
             let traffic = traffic.clone();
             async move {
                 let mut state: State<iroh::EndpointId, StdRng> = State::new(
@@ -98,6 +102,9 @@ impl LocalHub {
                                 {
                                     posts.lock().unwrap().push(message.content);
                                 }
+                            }
+                            OutEvent::PeerData(_, data) => {
+                                peer_data.lock().unwrap().push(data.as_bytes().to_vec());
                             }
                             _ => {}
                         }
@@ -163,6 +170,7 @@ impl LocalHub {
             closed,
             home_shuffle_times,
             posts,
+            peer_data,
             traffic,
             task,
         }
@@ -425,6 +433,7 @@ struct Fixture {
     topic: String,
     connected: Arc<AtomicBool>,
     disconnected: Arc<AtomicUsize>,
+    membership: watch::Sender<bool>,
     shutdown: watch::Sender<bool>,
     logs: Arc<std::sync::Mutex<Vec<u8>>>,
     _log_subscriber: crate::isolated_test_subscriber::IsolatedTestSubscriber,
@@ -476,6 +485,7 @@ impl Fixture {
         .unwrap();
         let connected = Arc::new(AtomicBool::new(false));
         let disconnected = Arc::new(AtomicUsize::new(0));
+        let (membership, joined) = watch::channel(true);
         let (shutdown, rx) = watch::channel(false);
         let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = logs.clone();
@@ -493,7 +503,7 @@ impl Fixture {
             let disconnected = disconnected.clone();
             async move {
                 let connected_once = AtomicBool::new(false);
-                run_community_core_fixture(rx, &link, |state| {
+                run_community_core_fixture(rx, joined, &link, |state| {
                     if state {
                         connected_once.store(true, Ordering::SeqCst);
                     } else if connected_once.load(Ordering::SeqCst) {
@@ -518,6 +528,7 @@ impl Fixture {
             topic,
             connected,
             disconnected,
+            membership,
             shutdown,
             logs,
             _log_subscriber: log_subscriber,
@@ -611,6 +622,103 @@ async fn community_core_real_missing_topic_is_restored_and_delivers_exact_text()
     assert!(honest);
     assert!(healthy);
     posts.unwrap();
+}
+
+/// The addresses in a Join travel to every member of a topic, also to people
+/// this Home does not know.
+#[tokio::test]
+async fn gossip_tells_local_addresses_only_without_a_meeting_point() {
+    let topic = topic_hash("addresses-in-a-join");
+    let meeting_point: iroh::RelayUrl = "https://meeting.example:4433/".parse().unwrap();
+    for relay in [None, Some(meeting_point)] {
+        let hub = LocalHub::start(topic).await;
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let route = MemoryLookup::new();
+        let ticket = hub.bootstrap().connect_ticket;
+        for address in decode_ticket_endpoints(&ticket) {
+            route.add_endpoint_info(address);
+        }
+        endpoint.address_lookup().unwrap().add(route);
+        let local = |addr: &std::net::SocketAddr| !is_public_ip(addr.ip());
+        let mut own = endpoint.watch_addr();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !own.get().ip_addrs().any(local) {
+                own.updated().await.unwrap();
+            }
+        })
+        .await
+        .expect("this machine has a local address");
+
+        let gossip = spawn_carrier_gossip_for(&endpoint, false, relay.clone());
+        let joined = gossip
+            .subscribe(topic, vec![hub.endpoint.id()])
+            .await
+            .unwrap();
+        let told = wait_for(|| !hub.peer_data.lock().unwrap().is_empty(), 20).await;
+        let told = told.then(|| hub.peer_data.lock().unwrap()[0].clone());
+        drop(joined);
+        gossip.shutdown().await.unwrap();
+        endpoint.close().await;
+        hub.shutdown().await;
+
+        let (_, addresses): (
+            Option<iroh::RelayUrl>,
+            std::collections::BTreeSet<std::net::SocketAddr>,
+        ) = postcard::from_bytes(&told.expect("the Join carries this Home's addresses")).unwrap();
+        assert_eq!(
+            addresses.iter().any(local),
+            relay.is_none(),
+            "{relay:?}: {addresses:?}"
+        );
+    }
+}
+
+/// The owner's choice moves the real topic, on both ends of the wire.
+#[tokio::test]
+async fn community_core_real_leave_gives_up_the_topic_and_rejoin_brings_posts_back() {
+    let f = Fixture::start().await;
+    f.exchange("before leave").await.unwrap();
+    let joined = || async {
+        let state = f.home.gossip_state.lock().await;
+        state.joined_topics.contains(&f.topic)
+    };
+    assert!(joined().await, "this Home is in the topic");
+    f.membership.send_replace(false);
+    // The node sees this Home go.
+    let gone = wait_for(
+        || f.hub.closed.load(Ordering::SeqCst) == f.hub.accepted.load(Ordering::SeqCst),
+        20,
+    )
+    .await;
+    let listed_after_leave = joined().await;
+    let kept = {
+        let state = f.home.gossip_state.lock().await;
+        let buffers = state.buffers.lock().await;
+        state.senders.contains_key(&f.topic)
+            || state.receiver_tasks.contains_key(&f.topic)
+            || buffers.contains_key(&f.topic)
+    };
+    // Nothing watches the link while this Home is away.
+    f.connected.store(false, Ordering::SeqCst);
+    f.membership.send_replace(true);
+    // Sooner than the watchdog's first repair, which waits a minute.
+    let back = wait_for(|| f.connected.load(Ordering::SeqCst), 30).await;
+    let posts = f.exchange("rejoin").await;
+    let repairs = f.faults.repairs.load(Ordering::SeqCst);
+    f.stop().await;
+    assert!(gone, "the node still has this Home in the topic");
+    assert!(
+        !listed_after_leave,
+        "the topic is still among the joined ones"
+    );
+    assert!(!kept, "Carrier still sends or receives in the topic");
+    assert!(back, "rejoining takes the place again at once");
+    posts.unwrap();
+    assert_eq!(repairs, 0, "neither the leave nor the join is a repair");
 }
 
 #[tokio::test]

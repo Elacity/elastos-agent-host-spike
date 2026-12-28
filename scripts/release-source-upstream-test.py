@@ -178,6 +178,7 @@ esac
         self.engine_env = {**self.env, 'RUNNER_ENVIRONMENT': 'github-hosted',
                            'RUNNER_OS': 'Linux', 'RUNNER_ARCH': 'ARM64',
                            'RUNNER_TEMP': str(temporary), 'GITHUB_ENV': str(self.root / 'env'),
+                           'GITHUB_RUN_ATTEMPT': '1',
                            'REAL_ENGINE_VERIFIER': str(verifier),
                            'ENGINE_FIXTURE_ARCHIVE': str(fixture_archive),
                            'ENGINE_CALLS': str(self.root / 'engine-calls'),
@@ -202,7 +203,9 @@ esac
         bundle = self.engine_fixture(cached=True)
         original = {path.name: path.read_bytes() for path in bundle.iterdir()}
         self.assert_engine_ok(self.engine_step('bind engine cache to build recipe'))
-        release_key = self.output.read_text()
+        name, release_key = self.output.read_text().split('\n', 1)
+        # Other jobs find the engine by this output, also in a later attempt that does not build it again.
+        self.assertEqual(name, f'artifact=release-llama-arm64-{self.commit}-1')
         self.output.unlink()
         self.assert_engine_ok(self.engine_step('bind engine cache to build recipe', 'ci.yml'))
         self.assertEqual(self.output.read_text(), release_key)

@@ -223,7 +223,9 @@ pub(super) async fn signin_begin(
     let result = async {
         let local =
             super::super::auth_gateway::local_first_owner_registration(&headers, peer.map(|p| p.0));
-        let source = peer.map(|p| p.0.ip());
+        let source =
+            super::super::auth_gateway::signin_source(&state.data_dir, &headers, peer.map(|p| p.0))
+                .map(|peer| peer.ip());
         let _issue = gateway_walletconnect::issue_lock(&state).await;
         if input.connector == "wallet-walletconnect" {
             gateway_walletconnect::preflight(&state, local, None, None, source).await?;
@@ -283,18 +285,12 @@ pub(super) async fn signin_complete(
     .await;
     match result {
         Ok((grant, home_token, system_token)) => {
-            let cookie = home_session_cookie_header(
-                &state.data_dir,
-                &headers,
-                &home_token,
-                request_uses_tls(&headers),
-            );
             let mut response = response(Ok(
                 json!({"schema":auth::SCHEMA,"principal_id":grant.principal_id,"proof_binding_id":grant.proof_binding_id,"session_id":grant.session_id,"principal_did":grant.principal_did,"expires_at":grant.expires_at,"app_token":home_token,"home_token":home_token,"system_token":system_token}),
             ));
-            if let Ok(cookie) = cookie {
-                response.headers_mut().append(SET_COOKIE, cookie);
-            }
+            let secure = request_uses_tls(&headers);
+            let answer = response.headers_mut();
+            give_home_session_cookies(&state.data_dir, &headers, &home_token, secure, answer);
             response
         }
         Err(err) => response::<serde_json::Value>(Err(err)),

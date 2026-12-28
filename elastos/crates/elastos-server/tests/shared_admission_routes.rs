@@ -228,17 +228,49 @@ impl Home {
         format!("#!/bin/sh\necho \"{label} $*\" >> '{}'\n", report.display()).into_bytes()
     }
 
-    /// A stand-in kubo: it records every call, answers `init` with a
-    /// configuration, and keeps running as the daemon.
+    /// Where a stand-in kubo reports: the one folder of this Home that the
+    /// box of the storage engine lets it write to.
+    fn kubo_report(&self) -> PathBuf {
+        let data = self.data.canonicalize().unwrap();
+        data.join("ipfs-repo/calls-of-kubo")
+    }
+
+    /// The stand-in storage engine of the box tests, which first records each
+    /// call. It is compiled, because the box lets the engine start and no
+    /// shell. It answers its provider, so that one ends with its owner and
+    /// gives the start lock back to the next. The provider leaves its engine
+    /// running for the next one, so this one ends by itself after a minute.
     fn recording_kubo(&self, label: &str) -> Vec<u8> {
-        let mut program = self.recording_program(label);
-        program.extend_from_slice(
-            b"case \"$1\" in\n\
-              init) mkdir -p \"$IPFS_PATH\" && echo '{}' > \"$IPFS_PATH/config\" ;;\n\
-              daemon) exec sleep 60 ;;\n\
-              esac\n",
+        let scratch = tempfile::tempdir().unwrap();
+        let (source, program) = (scratch.path().join("kubo.c"), scratch.path().join("kubo"));
+        let text = concat!(
+            "#define main engine\n",
+            include_str!("../src/ipfs_exchange/engine.c"),
+            r#"
+#undef main
+int main(int count, char **words) {
+    life = 60;
+    FILE *report = fopen(REPORT, "a");
+    if (report) {
+        fputs(LABEL, report);
+        for (int n = 1; n < count; n++) fprintf(report, " %s", words[n]);
+        fputc('\n', report);
+        fclose(report);
+    }
+    return engine(count, words);
+}
+"#
         );
-        program
+        fs::write(&source, text).unwrap();
+        let built = Command::new("cc")
+            .arg(format!("-DLABEL={label:?}"))
+            .arg(format!("-DREPORT={:?}", self.kubo_report()))
+            .args(["-pthread", "-o"])
+            .args([&program, &source])
+            .status()
+            .unwrap();
+        assert!(built.success());
+        fs::read(&program).unwrap()
     }
 
     /// Install one capsule folder as setup does, and return its signed row.
@@ -1023,7 +1055,9 @@ fn an_http_launch_is_held_to_the_same_checks() {
     };
     let launch = || {
         client.block_on(async {
-            let answer = elastos_server::tls_provider::reqwest_client()
+            let answer = elastos_server::tls_provider::reqwest_loopback_client_builder()
+                .build()
+                .unwrap()
                 .post(format!("{api}/api/capsules"))
                 .bearer_auth(&token)
                 .json(&json!({"path": folder}))
@@ -1044,7 +1078,9 @@ fn an_http_launch_is_held_to_the_same_checks() {
         let deadline = Instant::now() + LIMIT;
         loop {
             let row = client.block_on(async {
-                let answer = elastos_server::tls_provider::reqwest_client()
+                let answer = elastos_server::tls_provider::reqwest_loopback_client_builder()
+                    .build()
+                    .unwrap()
                     .get(format!("{api}/api/capsules"))
                     .bearer_auth(&token)
                     .send()
@@ -1174,7 +1210,7 @@ fn a_provider_is_refused_with_its_own_program_or_the_one_it_starts() {
     let home = Home::new();
     let planted = home.recording_kubo("planted kubo");
     write(&home.root().join("planted-kubo"), &planted, 0o755);
-    let report = home.report();
+    let report = home.kubo_report();
     let kubo_ran = || fs::read_to_string(&report).unwrap_or_default();
     let run = || {
         let _ = fs::remove_file(&report);

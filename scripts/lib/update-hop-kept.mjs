@@ -37,7 +37,7 @@ export async function until(ask, message, limit = 120) {
 }
 
 // Home's own page asks the passkey, with the function that it uses for the Allow buttons of its apps.
-function stepUp(page, token, operation, request) {
+export function stepUp(page, token, operation, request) {
   return page.evaluate(async ({ token, operation, request }) => {
     const loaded = performance.getEntriesByType("resource").map((entry) => entry.name)
       .find((name) => new URL(name).pathname === "/home/shell-auth.js");
@@ -220,6 +220,7 @@ export function keptByUpdates({ page, folder, request, patience = 1, machine = `
   }
 
   return {
+    contact: contact.name,
     async check(name, launch) {
       const initial = name === "before";
       const contact_sha256 = await checkContact(name, launch, initial);
@@ -227,8 +228,9 @@ export function keptByUpdates({ page, folder, request, patience = 1, machine = `
       return { contact_sha256, app_yes_works: true, app_no_refuses: true, apps_ask_nothing_again: true, browser_offered: hasBrowser };
     },
 
-    // A message to the contact, whose Home still has the published release, and that person's answer.
-    async message(launch) {
+    // A message to the contact, whose Home still has the published release, and that person's answer. Then the link of
+    // the document that the person published before the update: the contact gets it, and says what arrived.
+    async message(launch, { link, sha256 }) {
       const chat = await launch("chat-room");
       const said = randomUUID();
       const sent = await request("chat-room/direct/messages/send", chat,
@@ -239,7 +241,12 @@ export function keptByUpdates({ page, folder, request, patience = 1, machine = `
         .some((row) => row.direction === direction && row.text === text && row.delivery_state === state);
       await until(has("outgoing", `Question ${said}`, "receipt_settled"), "The contact's Home did not confirm the message", 150);
       await until(has("incoming", `Answer ${said}`, "received"), "The contact's answer did not arrive", 150);
-      return { delivered: true, answered: true };
+      const given = await request("chat-room/direct/messages/send", chat,
+        { request_id: "upgrade:" + randomUUID(), conversation_id: conversation, text: `Document ${said} ${link}` });
+      need(given.status === 200, "Chat did not take the link of the published document", { status: given.status });
+      await until(has("incoming", `Received ${said} ${sha256}`, "received"),
+        "The contact did not get the document that was published before the update", 150 * patience);
+      return { delivered: true, answered: true, document_received: true };
     },
   };
 }

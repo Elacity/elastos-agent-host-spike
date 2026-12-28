@@ -174,8 +174,9 @@ fn chain_restart_requires_a_member_even_with_a_signed_host_binary() {
         .recheck_chain_restart(&home.data, &manifest.authority.unwrap())
         .unwrap_err();
     assert!(
-        error.contains("requires a signed chain-provider capsule member"),
-        "{error}"
+        matches!(&error, elastos_runtime::provider::RestartFailure::Final(reason)
+            if reason.contains("requires a signed chain-provider capsule member")),
+        "{error:?}"
     );
     assert!(!marker.exists());
 }
@@ -1003,7 +1004,7 @@ async fn signed_checked_provider_starts() {
     let fixture = std::sync::Arc::new(fixture);
     let checked = crate::binaries::checked_native_provider_with_data_dir(&fixture.data, &path);
     let bridge = crate::test_support::on_provider_runtime(
-        elastos_runtime::provider::ProviderBridge::spawn(&checked, Default::default()),
+        elastos_runtime::provider::ProviderBridge::spawn_stdio(&checked, Default::default()),
     )
     .await
     .unwrap();
@@ -1380,6 +1381,7 @@ fn installed_component_start_refuses_changed_manifest_before_exec() {
         "{error}"
     );
     assert!(error.contains(REPAIR), "{error}");
+    assert!(error.contains("run `elastos setup`"), "{error}");
     assert!(!marker.exists());
 }
 

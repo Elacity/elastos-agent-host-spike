@@ -6,8 +6,8 @@ export function createLibraryRuntime({ getHomeToken }) {
   const pickerId = new URLSearchParams(window.location.search).get("pickerRequestId") || "";
   let pickerDelivery = null;
 
-  async function providerApi(op, payload) {
-    const response = await fetch("/api/provider/object/" + encodeURIComponent(op), {
+  async function providerApi(op, payload, scheme = "object") {
+    const response = await fetch(`/api/provider/${scheme}/${encodeURIComponent(op)}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -17,18 +17,24 @@ export function createLibraryRuntime({ getHomeToken }) {
     });
     const envelope = await response.json().catch(() => ({}));
     if (!response.ok) {
-      throw codedError(envelope.message || envelope.error || `Library request failed: ${response.status}`, envelope);
+      throw codedError(envelope.message || envelope.error || `Library request failed: ${response.status}`, envelope, response.status);
     }
     if (envelope.status === "error") {
-      throw codedError(envelope.message || "Runtime object provider failed.", envelope);
+      throw codedError(envelope.message || "Runtime object provider failed.", envelope, response.status);
     }
     return envelope.data || envelope;
   }
 
+  // Documents keeps its own record of what an earlier release published.
+  function documentsApi(op, payload) {
+    return providerApi(op, payload, "documents");
+  }
+
   // The provider's error code and reason travel with the error so Library can
   // say what went wrong in plain words before any generic message replaces it.
-  function codedError(message, { code, reason } = {}) {
+  function codedError(message, { code, reason } = {}, status = 0) {
     const error = new Error(message);
+    error.refused = refusedBy(status);
     if (typeof code === "string" && code) error.code = code;
     if (typeof reason === "string" && reason) error.reason = reason;
     return error;
@@ -63,11 +69,11 @@ export function createLibraryRuntime({ getHomeToken }) {
           envelope = { message: xhr.responseText || "" };
         }
         if (xhr.status < 200 || xhr.status >= 300) {
-          reject(new Error(uploadFailureMessage(xhr, envelope)));
+          reject(uploadFailure(xhr, envelope));
           return;
         }
         if (envelope.status === "error") {
-          reject(new Error(envelope.message || "Runtime object provider upload failed."));
+          reject(uploadFailure(xhr, { message: "Runtime object provider upload failed.", ...envelope }));
           return;
         }
         resolve(envelope.data || envelope);
@@ -125,7 +131,7 @@ export function createLibraryRuntime({ getHomeToken }) {
     const text = await response.text();
     const envelope = parseEnvelope(text);
     if (!response.ok || envelope.status === "error") {
-      throw new Error(uploadFailureMessage(responseLike(response, text), envelope));
+      throw uploadFailure(responseLike(response, text), envelope);
     }
     return envelope.data || envelope;
   }
@@ -146,7 +152,7 @@ export function createLibraryRuntime({ getHomeToken }) {
       xhr.onload = () => {
         const envelope = parseEnvelope(xhr.responseText || "");
         if (xhr.status < 200 || xhr.status >= 300 || envelope.status === "error") {
-          reject(new Error(uploadFailureMessage(xhr, envelope)));
+          reject(uploadFailure(xhr, envelope));
           return;
         }
         resolve(envelope.data || envelope);
@@ -182,6 +188,18 @@ export function createLibraryRuntime({ getHomeToken }) {
       status: response.status,
       responseText: text,
     };
+  }
+
+  // `refused`: Home answered about this one file, so the next one can go. Without
+  // an answer, or when Home takes nothing from this window, it is not set.
+  function refusedBy(status) {
+    return status < 500 && ![0, 401, 403, 408, 429].includes(status);
+  }
+
+  function uploadFailure(xhr, envelope) {
+    const error = new Error(uploadFailureMessage(xhr, envelope));
+    error.refused = refusedBy(xhr.status);
+    return error;
   }
 
   function uploadFailureMessage(xhr, envelope) {
@@ -228,6 +246,12 @@ export function createLibraryRuntime({ getHomeToken }) {
   }
 
   function filenameFromContentDisposition(header) {
+    const whole = String(header || "").match(/filename\*=UTF-8''([^;\s]+)/i);
+    try {
+      if (whole) return decodeURIComponent(whole[1]);
+    } catch {
+      // The plain name below is still there.
+    }
     const match = String(header || "").match(/filename="([^"]+)"/);
     return match ? match[1] : "";
   }
@@ -275,6 +299,7 @@ export function createLibraryRuntime({ getHomeToken }) {
   }
 
   return {
+    documentsApi,
     providerApi,
     uploadObject,
     downloadObjectRaw,

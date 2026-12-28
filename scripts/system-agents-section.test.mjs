@@ -11,7 +11,8 @@ const REASON = "owner already has the most agents a Home allows";
 const NOT_BUILT = "agents are not built into this Runtime";
 const NOT_ON = "agents are not turned on for this Home";
 const NOT_TEXT = "This file is not text, so Home cannot show it here.";
-const NOT_OPENED = "Home could not open this file. It is missing, damaged or too large.";
+const NOT_OPENED = "Home could not open this file. It is damaged or too large.";
+const NOT_THERE = "This file is not there.";
 const CREATE_ON_REFUSED = "create_reply_that_is_on_is_refused";
 const AGENT_ID = "agent:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER_ID = "agent:v2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -66,6 +67,8 @@ function matches(node, selector) {
   if (state) return Boolean(node.dataset && node.dataset.agentState === state[1]);
   const files = selector.match(/^\[data-agent-files="(.*)"\]$/);
   if (files) return Boolean(node.dataset && node.dataset.agentFiles === files[1]);
+  const named = selector.match(/^\[data-agent-(task|plan)="(.*)"\]$/);
+  if (named) return Boolean(node.dataset && node.dataset[named[1] === "task" ? "agentTask" : "agentPlan"] === named[2]);
   const id = selector.match(/^\[data-agent-id="(.*)"\]$/);
   return Boolean(id && node.dataset && node.dataset.agentId === id[1]);
 }
@@ -98,7 +101,7 @@ function callOf(path, init = {}) {
 
 // `installed` is what the Home answers about its agent apps; the other
 // requests go to the test.
-function mount(request, confirmStepUp, installed = () => Promise.resolve({ apps: ["agent-host"] })) {
+function mount(request, confirmStepUp, installed = () => Promise.resolve({ apps: ["agent-host"] }), view = {}) {
   const nodes = {
     "#agent-apps": Object.assign(element("p"), { hidden: true }),
     "#agents-list": element("div"),
@@ -110,11 +113,12 @@ function mount(request, confirmStepUp, installed = () => Promise.resolve({ apps:
     "#agent-allow-note": Object.assign(element("p"), { hidden: true }),
     "#agent-allow": Object.assign(element("button"), { hidden: true }),
     "#agent-retry": Object.assign(element("button"), { hidden: true }),
+    "#agent-off": Object.assign(element("button"), { hidden: true }),
   };
   for (const [id, node] of Object.entries(nodes)) node.id = id.slice(1);
   const agentsNav = element("a");
   const doc = {
-    defaultView: { crypto: { randomUUID: () => "11111111-1111-4111-8111-111111111111" } },
+    defaultView: { crypto: { randomUUID: () => "11111111-1111-4111-8111-111111111111" }, ...view },
     createElement: element,
     querySelector: (selector) => nodes[selector] || query({ children: Object.values(nodes) }, selector),
     querySelectorAll: (selector) => (selector === '[data-settings="agents"]' ? [agentsNav] : []),
@@ -131,6 +135,7 @@ function mount(request, confirmStepUp, installed = () => Promise.resolve({ apps:
     allow: nodes["#agent-allow"],
     allowNote: nodes["#agent-allow-note"],
     retry: nodes["#agent-retry"],
+    off: nodes["#agent-off"],
     form: nodes["#agent-form"],
     list: nodes["#agents-list"],
     load: bound.load,
@@ -600,6 +605,114 @@ test("start shows the agent id before the passkey, then posts the launch", async
   assert.equal(calls[1].path, "/api/apps/system/agents/launch");
 });
 
+test("an agent that runs is shown as Running after Start and after a reload, until it stops", async () => {
+  let running = false;
+  const ui = mount((path) => {
+    if (path.endsWith("/launch")) {
+      running = true;
+      return Promise.resolve({ agent_id: AGENT_ID, session_id: "session-1", status: "starting" });
+    }
+    if (path.endsWith("/stop")) {
+      running = false;
+      return Promise.resolve({ agent_id: AGENT_ID, stopped: [{ session_id: "session-1", status: "stopped" }] });
+    }
+    const agent = { agent_id: AGENT_ID, display_name: "Helper", active: true };
+    return Promise.resolve({ agents: [running ? { ...agent, running } : agent, { ...agent, agent_id: OTHER_ID, active: false }] });
+  }, () => Promise.resolve("step-token"));
+  await ui.load();
+  ui.button("Start").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Running");
+  assert.equal(ui.button("Start").disabled, true);
+  await ui.load();
+  assert.equal(ui.state(AGENT_ID), "Running", "opening the page again");
+  assert.equal(ui.state(OTHER_ID), OFF);
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "On");
+  assert.equal(ui.button("Start").disabled, false);
+});
+
+test("agents are turned off on this Home with one button, and can be allowed again", async () => {
+  assert.match(agentsPage(), /<button id="agent-off"[^>]*hidden>Turn agents off on this Home</);
+  const calls = [];
+  let on = true;
+  const ui = mount((path, init = {}) => {
+    calls.push(callOf(path, init));
+    if (path.endsWith("/disable")) {
+      on = false;
+      return Promise.resolve({ enabled: false });
+    }
+    return on
+      ? Promise.resolve({ agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }] })
+      : Promise.reject(new Error(`request failed: 409 ${NOT_ON}`));
+  });
+  assert.equal(ui.off.hidden, true, "nothing is offered before the list says agents are on");
+  await ui.load();
+  assert.equal(ui.off.hidden, false);
+  ui.off.click();
+  await flush();
+  await flush();
+  assert.deepEqual(calls.filter((call) => call.method === "POST"),
+    [{ path: "/api/apps/system/agents/disable", method: "POST", body: null }]);
+  assert.equal(ui.status.textContent, "Agents are off for this Home");
+  assert.deepEqual([ui.off.hidden, ui.allow.hidden, ui.list.children.length], [true, false, 0]);
+});
+
+test("Remove agent asks first, then retires that agent and shows it no more", async () => {
+  const calls = [];
+  const agents = [AGENT_ID, OTHER_ID].map((agent_id) => ({ agent_id, display_name: "Helper", active: false, retired_at: null }));
+  const ui = mount((path, init = {}) => {
+    const call = callOf(path, init);
+    calls.push(call);
+    if (!path.endsWith("/retire")) return Promise.resolve({ agents });
+    const agent = agents.find((item) => item.agent_id === call.body.agent_id);
+    agent.retired_at = 1766500000;
+    return Promise.resolve(agent);
+  });
+  const posts = () => calls.filter((call) => call.method === "POST");
+  await ui.load();
+  ui.button("Remove agent").click();
+  assert.equal(ui.state(AGENT_ID), "Remove this agent? You can no longer open its files. This cannot be undone.");
+  assert.equal(ui.state(OTHER_ID), OFF);
+  ui.button("Cancel").click();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), OFF);
+  assert.deepEqual(posts(), [], "asking changes nothing");
+  ui.button("Remove agent").click();
+  ui.button("Remove agent").click();
+  await flush();
+  await flush();
+  assert.deepEqual(posts(), [{ path: "/api/apps/system/agents/retire", method: "POST", body: { agent_id: AGENT_ID } }]);
+  assert.equal(ui.agentId(AGENT_ID), "", "the list still has its record; the page has no row for it");
+  assert.equal(ui.agentId(OTHER_ID), OTHER_ID);
+  assert.equal(ui.status.textContent, "");
+});
+
+test("a failed first read keeps the page with its reason, and a later read fills it", async () => {
+  const refused = "agents are unavailable: agent file mode is wider than 0600";
+  for (const [error, says, retry] of [
+    [`request failed: 409 ${refused}`, refused, false],
+    ["request failed: 502 the gateway timed out", "the gateway timed out", true],
+    ["Failed to fetch", "The Home did not answer.", true],
+  ]) {
+    let fails = true;
+    const ui = mount(() => (fails ? Promise.reject(new Error(error)) : Promise.resolve({ agents: [] })));
+    await ui.load();
+    assert.equal(ui.nav.hidden, false, error);
+    assert.equal(ui.status.textContent, says);
+    assert.deepEqual([ui.retry.hidden, ui.form.hidden, ui.allow.hidden], [!retry, true, true]);
+    fails = false;
+    await ui.load();
+    assert.deepEqual([ui.nav.hidden, ui.status.textContent, ui.form.hidden], [false, "", false]);
+  }
+  const guest = mount(() => Promise.reject(new Error("request failed: 403 admin passkey required")));
+  await guest.load();
+  assert.equal(guest.nav.hidden, true, "a person who may not manage agents sees no page for them");
+});
+
 test("stop posts the agent id and does not ask for the passkey", async () => {
   const calls = [];
   let steps = 0;
@@ -1044,6 +1157,7 @@ test("the page's refusal sentences are the server's", () => {
   assert.equal(count(page, `const NOT_ON = "${NOT_ON}";`), 1);
   const files = readFileSync(new URL("../elastos/crates/elastos-server/src/api/gateway_agents.rs", import.meta.url), "utf8");
   for (const said of [NOT_TEXT, NOT_OPENED]) assert.ok(files.includes(`"${said}".into()`), said);
+  assert.ok(files.includes(`reason: "${NOT_THERE}"`), NOT_THERE);
 });
 
 test("the owner opens a file that the agent wrote, and closes the files again", async () => {
@@ -1091,4 +1205,117 @@ test("an agent without files says so, and a refused file shows the server's reas
   await flush();
   assert.equal(page.status.textContent, NOT_TEXT);
   assert.equal(page.retry.hidden, true);
+});
+
+// What the Home answers for a file that is not there (gateway_agents.rs).
+const NO_TASK = JSON.stringify({ code: "agent_document_missing", reason: "This file is not there." });
+
+test("a saved task opens when a hundred drafts fill the list, and one that Home cannot open is not shown as empty", async () => {
+  let damaged = false;
+  const page = mount(async (path, init) => {
+    if (path !== "/api/apps/system/agents/document") return { agents: [{ agent_id: AGENT_ID, active: true }] };
+    const body = JSON.parse(init.body);
+    // The Home sorts the names and gives the first hundred, so the task is not among them.
+    if (body.path === "Documents/") return { names: Array.from({ length: 100 }, (none, at) => `draft-${String(at).padStart(3, "0")}.md`) };
+    if (damaged) throw new Error("request failed: 409 Home could not open this file. It is damaged or too large.");
+    return { path: body.path, content: "Write a letter about the heating." };
+  });
+  const form = () => query(page.list, `[data-agent-task="${AGENT_ID}"]`);
+  await page.load();
+  page.button("Task").click();
+  await flush();
+  assert.equal(form().children.find((node) => node.tag === "textarea").value, "Write a letter about the heating.");
+  page.button("Close task").click();
+  damaged = true;
+  page.button("Task").click();
+  await flush();
+  assert.equal(form(), null, "a form over a task that is there would replace it");
+  assert.equal(page.status.textContent, "Home could not open this file. It is damaged or too large.");
+});
+
+test("the owner writes the task of an agent, reads it again, and it is not among the agent's files", async () => {
+  let kept = null;
+  const sent = [];
+  const page = mount(async (path, init) => {
+    if (path !== "/api/apps/system/agents/document") return { agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }] };
+    const body = JSON.parse(init.body);
+    if ("content" in body) {
+      sent.push(body);
+      kept = body.content;
+    }
+    if (body.path === "Documents/") return { names: kept === null ? ["a.md"] : ["a.md", "task.txt"] };
+    if (kept === null) throw new Error(`request failed: 409 ${NO_TASK}`);
+    return { path: body.path, content: kept };
+  });
+  const form = () => query(page.list, `[data-agent-task="${AGENT_ID}"]`);
+  const words = () => form().children.find((node) => node.tag === "textarea");
+  await page.load();
+  page.button("Task").click();
+  await flush();
+  assert.equal(words().value, "");
+  page.button("Save task").click();
+  await flush();
+  assert.equal(page.status.textContent, "Write what this agent should do.");
+  assert.deepEqual(sent, []);
+  words().value = "Write a letter about the heating.";
+  for (const fn of words().handlers.input) fn();
+  page.button("Save task").click();
+  await flush();
+  assert.deepEqual(sent, [{ agent_id: AGENT_ID, path: "Documents/task.txt", content: "Write a letter about the heating." }]);
+  assert.equal(form(), null);
+  assert.equal(page.status.textContent, "");
+  page.button("Task").click();
+  await flush();
+  assert.equal(words().value, "Write a letter about the heating.");
+  page.button("Files").click();
+  await flush();
+  assert.equal(form(), null);
+  assert.deepEqual(query(page.list, `[data-agent-files="${AGENT_ID}"]`).children.map((node) => node.textContent), ["a.md"]);
+});
+
+test("the row of an agent says how far its plan is, and the page looks again until the plan ended", async () => {
+  const says = ["Step 1 of 3 waits for your answer in Inbox.", "Home is at step 2 of 3.", "Its plan is done, all 3 steps."];
+  let looks = 0;
+  const later = [];
+  const page = mount(async () => {
+    const text = says[Math.min(looks, 2)];
+    looks += 1;
+    return { agents: [{ agent_id: AGENT_ID, active: true, plan: { text, open: text !== says[2] } }] };
+  }, undefined, undefined, { setTimeout: (fn, ms) => { assert.equal(ms, 3000); return later.push(fn); } });
+  const plan = () => query(page.list, `[data-agent-plan="${AGENT_ID}"]`).textContent;
+  await page.load();
+  assert.equal(plan(), says[0]);
+  for (const text of says.slice(1)) {
+    await later.shift()();
+    assert.equal(plan(), text);
+  }
+  assert.equal(later.length, 0, "an ended plan is still looked at");
+  assert.equal(looks, 3);
+});
+
+test("a later look leaves out a removed agent, and does not close a question", async () => {
+  const later = [];
+  const plan = { text: "Step 1 of 3 waits for your answer in Inbox.", open: true };
+  const removed = { agent_id: OTHER_ID, active: false, retired_at: 1 };
+  let looks = 0;
+  const page = mount(async () => {
+    looks += 1;
+    return { agents: [{ agent_id: AGENT_ID, active: true, running: looks > 1, plan }, removed] };
+  }, undefined, undefined, { setTimeout: (fn) => later.push(fn) });
+  await page.load();
+  await later.shift()();
+  assert.equal(looks, 2);
+  assert.equal(page.list.children.length, 1, "the removed agent has no row");
+  assert.equal(page.state(AGENT_ID), "Running");
+  page.button("Remove agent").click();
+  await flush();
+  await later.shift()();
+  assert.equal(looks, 2, "the question whether to remove the agent stays");
+  assert.match(page.state(AGENT_ID), /This cannot be undone\./);
+});
+
+test("the field for the app names one that this Home has", async () => {
+  const page = mount(async () => ({ agents: [] }), undefined, () => Promise.resolve({ apps: ["helper"] }));
+  await page.load();
+  assert.equal(page.host.value, "helper");
 });

@@ -3,10 +3,16 @@
 //! Manages public quick tunnels via cloudflared.
 //! Wire protocol: line-delimited JSON over stdin/stdout.
 
+// The standard-library file of elastos-common, by its path: this helper has no
+// other use for that crate.
+#[path = "../../../elastos/crates/elastos-common/src/held_child.rs"]
+mod held_child;
+
+use held_child::HeldChild;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -59,7 +65,7 @@ impl Response {
 }
 
 struct TunnelProvider {
-    child: Option<Child>,
+    child: Option<HeldChild>,
     cloudflared_path: Option<PathBuf>,
     url_slot: Arc<Mutex<Option<String>>>,
     last_log: Arc<Mutex<Option<String>>>,
@@ -139,13 +145,13 @@ impl TunnelProvider {
             *log = None;
         }
 
-        let mut child = match Command::new(&cloudflared)
+        let mut command = Command::new(&cloudflared);
+        command
             .args(["tunnel", "--url", target, "--no-autoupdate"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+            .stderr(Stdio::piped());
+        let mut child = match HeldChild::spawn(command) {
             Ok(c) => c,
             Err(e) => {
                 return Response::error(
@@ -268,24 +274,11 @@ impl TunnelProvider {
             }
         }
 
-        if let Some(home) = std::env::var_os("HOME") {
-            let p = PathBuf::from(home)
-                .join(".local/share/elastos/bin")
-                .join("cloudflared");
-            if p.is_file() {
-                return Ok(p);
-            }
-        }
-
         if let Ok(data_dir) = std::env::var("ELASTOS_DATA_DIR") {
             let p = PathBuf::from(data_dir).join("bin/cloudflared");
             if p.is_file() {
                 return Ok(p);
             }
-        }
-
-        if let Some(found) = find_in_path("cloudflared") {
-            return Ok(found);
         }
 
         Err("cloudflared not found. Run: elastos setup --with cloudflared".to_string())
@@ -296,18 +289,6 @@ fn cloudflared_beside(exe: Option<PathBuf>) -> Option<PathBuf> {
     exe.map(|exe| exe.with_file_name("cloudflared"))
         .filter(|cloudflared| cloudflared.is_file())
 }
-
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 fn platform_dir_name() -> &'static str {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("x86_64", "linux") => "x86_64-linux",

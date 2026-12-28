@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { birthOf } from "./lib/owned-test-worker.mjs";
 
 const scripts = dirname(fileURLToPath(import.meta.url));
 const runner = join(scripts, "run-node-tests.mjs");
@@ -27,7 +28,7 @@ function identity(pid) {
     const a = row.split(/\s+/);
     assert.ok(a.length >= 10, `unreadable process identity: ${row}`);
     if (a[8].includes("Z")) return null; // A zombie has exited; reaping belongs to its parent.
-    return { pid: Number(a[0]), parent: Number(a[1]), group: Number(a[2]), birth: a.slice(3, 8).join(" "), command: a.slice(9).join(" ") };
+    return { pid: Number(a[0]), parent: Number(a[1]), group: Number(a[2]), birth: birthOf(pid, a.slice(3, 8).join(" ")), command: a.slice(9).join(" ") };
   } catch (error) {
     // ps exits 1 with empty output for an absent PID. Inspection errors are
     // failures, never evidence that a worker exited.

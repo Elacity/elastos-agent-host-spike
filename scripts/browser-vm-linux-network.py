@@ -492,6 +492,8 @@ def main():
                         help='setup only: override automatic kernel or confined userspace selection')
     parser.add_argument('--data-dir', help='Home data directory (default: saved setup or the user data directory)')
     args = parser.parse_args()
+    # Every tool below belongs to the operating system.
+    os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     user = pwd.getpwnam(args.user) if args.user else pwd.getpwuid(os.getuid())
     if args.action in ['check', 'lease']:
         if user.pw_uid != os.getuid() or os.getuid() == 0:

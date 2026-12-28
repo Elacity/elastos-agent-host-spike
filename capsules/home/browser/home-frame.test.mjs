@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import vm from "node:vm";
 import { paintFrame, startHomeFrame } from "./home-frame.js";
 
 function element(tag, doc = null) {
@@ -367,7 +368,7 @@ test("a blank alt is not a name and only a blob: read is a picture", () => {
   paintFrame(panel, { nodes: [picture] }, () => "blob:one");
   const image = panel.children[1].children[0];
   assert.equal(image.tag, "img");
-  assert.equal(image.alt, "localhost://photo");
+  assert.equal(image.alt, "Picture");
   for (const shown of ["javascript:alert(1)", "https://x.example/a.png", "data:image/png;base64,AA", ""]) {
     paintFrame(panel, { nodes: [{ ...picture, alt: shown || "x" }] }, () => shown);
     const place = panel.children[1].children[0];
@@ -428,7 +429,7 @@ test("a script-shaped string is text and an empty image is only its name", () =>
   assert.equal(panel.children[0].children[0].textContent, "<script>alert(1)</script>");
   assert.equal(panel.children[0].children[0].tag, "span");
   assert.equal(panel.children[1].tag, "p");
-  assert.equal(panel.children[1].textContent, "localhost://photo");
+  assert.equal(panel.children[1].textContent, "Picture");
   assert.deepEqual(reads, []);
   paintFrame(
     panel,
@@ -441,7 +442,42 @@ test("a script-shaped string is text and an empty image is only its name", () =>
   paintFrame(panel, {
     nodes: [{ kind: "image", resource: "localhost://photo", alt: "", empty: false }],
   });
-  assert.equal(panel.children[0].textContent, "localhost://photo");
+  assert.equal(panel.children[0].textContent, "Picture");
+});
+
+test("Home's own page start says Picture for an image without a text, never where its file is", async () => {
+  // The start that Home's page runs, with exactly the options it passes.
+  const host = readFileSync(new URL("./home-shell-host.js", import.meta.url), "utf8");
+  const from = host.indexOf("if (homeV2Frame) {\n  const sendPanelInput");
+  assert.ok(from >= 0);
+  const start = host.slice(from, host.indexOf("\n}\n", from) + 2);
+  assert.match(start, /\n  startHomeFrame\(homeV2Frame, readHomeV2Frame, /);
+  for (const resource of ["localhost://Users/self/Pictures/cat.png", "shared-file:340282366920938463"]) {
+    const panel = root();
+    panel.dataset.app = "Docs";
+    panel.id = "home-v2-frame";
+    const image = { kind: "image", resource, alt: "", empty: false };
+    const nodes = [
+      image,
+      { ...image, alt: "  ", empty: true },
+      { kind: "list", ordered: false, items: [{ blocks: [image] }] },
+      { ...image, alt: "a cat" },
+    ];
+    vm.runInNewContext(start, {
+      startHomeFrame,
+      homeV2Frame: panel,
+      homeV2FrameStatus: element("p"),
+      readHomeV2Frame: async () => ({ revision: 1, nodes }),
+      createHomeAuthorityCheck: () => () => true,
+      pressHomeV2Frame: async () => {},
+      refreshV2Frame: null,
+      frameTimers: { setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {} },
+    });
+    await new Promise(setImmediate);
+    const body = panel.children[1];
+    assert.deepEqual(texts(body), ["Picture", "Picture", "Picture", "a cat"], resource);
+    assert.deepEqual(body.children.map((child) => child.tag), ["p", "p", "ul", "p"]);
+  }
 });
 
 test("a picture read names the app that presented the frame", () => {
@@ -461,7 +497,7 @@ test("a picture read names the app that presented the frame", () => {
   assert.deepEqual(reads, [["Docs", "localhost://photo"]]);
   const image = panel.children[1].children[0];
   assert.equal(image.tag, "img");
-  assert.equal(image.alt, "localhost://photo");
+  assert.equal(image.alt, "Picture");
   assert.equal(image.src, "blob:owner");
   paintFrame(
     panel,
@@ -1020,6 +1056,26 @@ test("a new revision with identical nodes updates the press revision without rep
   assert.equal(panel.ownerDocument.activeElement, button);
   button.click();
   assert.deepEqual(presses, [{ app: "docs-v2", revision: 9, action: "save" }]);
+});
+
+test("the next page of a text starts at its top, and a change below leaves the place", async () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  const send = async () => {};
+  const page = (first, ...rest) => [first, ...rest].map((text) => (
+    { kind: "paragraph", spans: [{ style: "plain", text }] }
+  )).concat({ kind: "button", action: "next", spans: [{ style: "plain", text: "Next" }], disabled: false });
+  const next = () => panel.children[1].children.find((node) => node.tag === "button");
+  paintFrame(panel, { revision: 1, nodes: page("Page one") }, undefined, send);
+  panel.scrollTop = 400;
+  paintFrame(panel, { revision: 2, nodes: page("Page one, written again") }, undefined, send);
+  assert.equal(panel.scrollTop, 400, "nobody pressed anything");
+  await next().click();
+  paintFrame(panel, { revision: 3, nodes: page("Page one, written again", "and a line") }, undefined, send);
+  assert.equal(panel.scrollTop, 400, "the beginning is the same");
+  await next().click();
+  paintFrame(panel, { revision: 4, nodes: page("Page two") }, undefined, send);
+  assert.equal(panel.scrollTop, 0);
 });
 
 function closeButton(panel) {
@@ -1663,6 +1719,36 @@ test("the Home picker browses owner folders and pages without settling the reque
   assert.deepEqual(w.sent, []);
 });
 
+test("the Home picker leads back to the files before, and names a file that it cannot share", async () => {
+  const w = widgets();
+  const calls = [];
+  w.paint(7, [{ kind: "file-picker-intent", spans: label("Attach a file"),
+    action: "attach", disabled: false }], async ({ choice }) => {
+    calls.push(choice);
+    const start = choice.start || 0;
+    const rows = [["Invoice #12.pdf", null], ["a.txt", "a.txt"], ["Old?", null, true], ["trailing ", null]];
+    return { entries: rows.slice(start, start + 2).map(([name, uri, directory = false]) => ({ name, uri, directory })),
+      next: start ? null : 2, previous: start ? 0 : null };
+  });
+  const named = (name) => w.find((node) => node.textContent === name);
+  const said = (name) => w.find((node) => node.children?.[0]?.textContent === name).children[1]?.textContent;
+  await w.find((node) => node["aria-haspopup"] === "dialog").onclick();
+  const [previous, more] = [named("Previous files"), named("More files")];
+  assert.deepEqual([previous.hidden, more.hidden], [true, false]);
+  assert.equal(said("Invoice #12.pdf"), " Home cannot share a name with #, ? or *. Rename it in Library first.");
+  assert.equal(said("a.txt"), undefined);
+  assert.deepEqual([named("Invoice #12.pdf").disabled, Boolean(named("a.txt").disabled)], [true, false]);
+  await more.onclick();
+  assert.deepEqual([previous.hidden, more.hidden], [false, true]);
+  assert.equal(named("Open folder Old?").disabled, true);
+  assert.equal(said("trailing "), " Home cannot share this name. Rename it in Library first.");
+  await previous.onclick();
+  assert.deepEqual([previous.hidden, more.hidden], [true, false]);
+  await named("a.txt").onclick();
+  assert.deepEqual(calls, [{ kind: "browse" }, { kind: "browse", start: 2 }, { kind: "browse" },
+    { kind: "selected", uri: "a.txt" }]);
+});
+
 test("a picture that Home sent before the window was hidden is not shown after it", async () => {
   const { panel } = widgets();
   let hidden = false, poll;
@@ -1792,6 +1878,40 @@ function frameStatus(panel) {
   panel.setAttribute("aria-describedby", status.id);
   return status;
 }
+
+test("an app that ended with an error leaves its reason in the panel until something else is opened", async () => {
+  const w = widgets();
+  const panel = w.panel;
+  const why = "The app ended: denied: <b>no camera</b>";
+  const hello = { revision: 3, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "Hello" }] }] };
+  const nothing = { revision: 0, nodes: [] };
+  let answer = hello;
+  let poll;
+  startHomeFrame(panel, async () => {
+    if (answer instanceof Error) throw answer;
+    return answer;
+  }, 60000, { hidden: () => !poll, setInterval(callback) { poll = callback; } });
+  const shown = () => (panel.hidden === "" ? "" : texts(panel.children[1]).join(""));
+  const sees = async (next, text) => {
+    answer = next;
+    await poll();
+    assert.equal(shown(), text);
+  };
+  await sees(hello, "Hello");
+  await sees({ ...nothing, ended: why }, why);
+  // Home has forgotten the app by now, and the person was away.
+  await sees(nothing, why);
+  // Whoever is signed out sees nothing of it, and neither does the next person.
+  await sees(Object.assign(new Error("signed out"), { status: 403 }), "");
+  await sees(nothing, "");
+  await sees({ ...nothing, ended: why }, why);
+  // Another opening is another app, also one that has painted nothing yet.
+  panel.dataset.opening = "the-next-one";
+  await sees(nothing, "");
+  await sees(hello, "Hello");
+  // An app that a person or Home stopped has no reason to tell.
+  await sees(nothing, "");
+});
 
 test("the frame drops retry messages from earlier revisions, including late replies", async () => {
   const w = widgets();

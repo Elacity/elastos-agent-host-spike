@@ -84,7 +84,10 @@ WindowProxy, opaque origin, active target, and launch token before handing that
 identifier to the frame. The identifier only correlates a principal-scoped GUI
 session with the same browser profile. It is not a
 capability, proof, launch fact, routing input, or authorization decision, and it
-is not added as a Runtime Home summary fact. The browser-state session payload
+is not added as a Runtime Home summary fact. Runtime keeps one window list for
+each identifier: `session` is the list saved last, and `other_sessions` holds
+up to eight of the person's other browsers, so a look at Home on a phone leaves
+the computer's open windows alone. The browser-state session payload
 stays in the principal’s browser-state.json file; Runtime encrypts writes after
 principal-root protection exists, and earlier writes can contain plain JSON.
 The saved layout, session and list of last used apps carry the identifier and the
@@ -125,7 +128,9 @@ that grant only on its internal content-open hop.
 `elastos home --cli-launch-token` asks the Home on this computer for one
 exported grant. The command creates a fresh secret, registers a bound request,
 and waits. While it waits, its error output prints `Approve terminal request
-ABCD-EFGH in Home`. That code is the first eight hex characters of the request
+ABCD-EFGH in Home`. Home takes such a request, a request to approve a
+publisher, and the call that fetches the answer only over this computer's own
+address. That code is the first eight hex characters of the request
 id, in upper case, with a hyphen after the fourth character. It is not the
 secret. Home shows that same code to the signed-in human admin. When one
 request is waiting, Home asks for a fresh passkey for that request. When more
@@ -258,6 +263,28 @@ window. It does not receive another capsule's authority token. App-to-app work
 remains a Runtime-gated intent and, for off-box effects, follows the provider and
 Carrier path described in [Capsule Interface Contract](CAPSULE_INTERFACE_CONTRACT.md).
 
+### Questions in the app's own window
+
+Browser and Chat can have Home put an open question where it belongs, with the
+message `home:ask-in-window`:
+
+| App | Exact keys beside `type` and `homeToken` | Where the question stands |
+| --- | --- | --- |
+| Browser | `question: "browser"`, `browser_request_id`, `site` | over the Browser window |
+| Chat | `question: "community"`, `place` (`left`, `top`, `width`, `height`, or null) | in the part of the window that Chat leaves free |
+
+The desktop also puts a contact request into its notice. In every case the
+person sees Inbox's own page with that one request
+(`presentation=question&question=browser|community|contact`), in a frame of its
+own with an Inbox launch. The app asks for a place and hears only whether the
+question stands (`elastos:window-question`). The app and the desktop cannot
+answer: Runtime takes the answer from an Inbox launch, and the passkey is asked
+for as before. When the page cannot stand there, Inbox shows the request.
+
+Runtime marks such a request with `asked_in`, the app that asks it. It is not
+counted at the bell, raises no notice, and Inbox lists it only when somebody was
+sent there for it.
+
 ### First-party Clipboard edge
 
 First-party capsule Clipboard access terminates in the trusted top-level Home
@@ -285,17 +312,30 @@ The purpose policy is closed. Browser may read or write bounded `text/plain`
 for `browser.text`. Wallet may write addresses and Wallet Recovery Keys.
 MetaMask, UniSat, and WalletConnect may write linked Wallet addresses.
 WalletConnect may also write a pairing link, bounded to 2048 UTF-8 bytes, for
-opening a wallet on the same computer. Home confirms that write through its
-own Clipboard prompt. Library
+opening a wallet on the same computer. Library
 may write resource URIs and bounded technical identifiers under separate
 purposes; Documents may write resource URIs. No non-Browser target may read
 the OS Clipboard, and no caller-supplied purpose widens its target's policy.
 
-Every OS Clipboard read or write requires a new click on the visible,
-top-level, Home-owned Clipboard prompt. Only that prompt continuation invokes
-`navigator.clipboard.readText()` or `navigator.clipboard.writeText()`. The
-prompt identifies the operation and purpose without displaying Clipboard
-payload. A Wallet Recovery Key prompt explicitly identifies secret material
+Every OS Clipboard read or write needs the person's own press. For a write,
+the press on Copy inside the asking window is enough when the browser itself
+says so: the client sends the request with `includeUserActivation`, and Home
+reads `event.userActivation.isActive` from the message it received. The browser
+sets that value for the sending frame; the capsule cannot, no request field
+carries it, and a press in another window or in Home does not count for it.
+Home then writes at once and answers, and the app shows its tick. The browser
+counts a press for a few seconds, so one press can cover more than one copy
+from that same window.
+
+Home asks through its visible, top-level Clipboard prompt, and does nothing
+before a new click on it, in every other case: for every read; for a Wallet
+Recovery Key, whatever was pressed; when the browser says nothing about the
+press, as Safari and Firefox do; when the press is over or was elsewhere; and
+when the browser refuses a write without a press on Home itself. While Home has
+another sheet on the screen, a request is refused as `busy` in both ways. Only
+these two continuations invoke `navigator.clipboard.readText()` or
+`navigator.clipboard.writeText()`. The prompt identifies the operation and
+purpose without displaying Clipboard payload. A Wallet Recovery Key prompt explicitly identifies secret material
 but never displays, logs, persists, or audits the secret. A Library identifier
 prompt identifies technical identifier material without displaying it. Home
 never persists, logs, audits, or sends Clipboard text to any other capsule,
@@ -1269,6 +1309,12 @@ after every Wallet key in use was made or imported here. Otherwise readiness is
 `setup_required` with the reason `recovery_kit_outdated`, and System names what
 is missing. Wallet asks for a new kit after each new or imported address. When
 Home cannot read its Wallet keys, readiness is `unavailable` and System says so.
+
+A complete import makes its kit the current one when that kit holds the Profile and
+every Wallet key of this Home. Until every Wallet account of an imported kit is
+here, readiness is `setup_required` with the reason `recovery_unfinished`: Home asks
+for the same kit again, and a newly saved kit does not change that. A kit that a
+person saved without a part Home could not read is never the current one.
 
 ## Recovery And Cleanup
 

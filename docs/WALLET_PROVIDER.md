@@ -144,6 +144,12 @@ intent and returns no signature. Runtime resolves and supplies the exact
 principal-owned account, chain namespace, intent, resource, reason, payload, and
 expiry before invoking the private adapter.
 
+Each person can have 100 active requests. A payment that a built-in key signed
+is active until its chain outcome is recorded. When Runtime finds on the chain
+that the address used the payment's number for another one, it tells Wallet with
+`RejectApproval` and the reason `TRANSACTION_NUMBER_USED_REASON`: the record
+stays `completed` with its signature, keeps that reason, and is active no more.
+
 ### Lock and unlock
 
 The provider starts locked. Each `init` clears the previous key before it
@@ -173,9 +179,12 @@ Revoking a managed account while unlocked also saves a missing tag.
 
 ### Access to wallet files
 
-On macOS the localhost helper's Seatbelt allows `ElastOS` and then denies
-`ElastOS/SystemServices/Wallet`. macOS localhost start creates that directory when it is missing, at mode 0700, so the deny has a directory to name. Linux Landlock cannot exclude a child of a granted directory. The Linux localhost fence still includes that wallet
-directory because it grants `ElastOS`. The object helper's root is
+Of the
+`ElastOS` folder, the localhost helper is granted `Documents` only, on macOS and
+on Linux, so it reaches neither the wallet directory nor its key. On macOS its
+Seatbelt profile also denies `ElastOS/SystemServices/Wallet` by name; the start
+creates that directory when it is missing, at mode 0700, so that the deny has a
+directory to name. The object helper's root is
 `ElastOS/System`, which does not include the wallet directory. On macOS the
 object profile also has a `file-read-metadata` literal for the `ElastOS`
 directory itself, so the auth-state walk can reject a symlink there. That
@@ -265,6 +274,22 @@ connectors can use it. Wallet and Inbox can reject pending requests.
 App capsules still cannot call wallet RPC or receive signatures without the
 provider approval path.
 
+A built-in address gives a site its `personal_sign` and typed-data signatures
+with 27 or 28 as the last byte, the only forms that contracts accept. Home's
+own checks read 0 and 1 too.
+
+Runtime takes a site's transaction whole or refuses it: `input` counts as
+`data`, and a request is refused when both differ, when `chainId` is not the
+selected chain, or when an amount or instruction is not text.
+
+Send shows a payment only when the address can pay the amount and the highest
+fee. Otherwise `send/review` answers with what the address has, the fee and the
+most it can send, and Runtime keeps nothing that could be signed.
+
+When a person opens Activity, `POST /api/apps/wallet/wallet/activity/check` asks
+the chain once about each payment that Runtime signed for this person and could
+not confirm, at most the 12 newest. It signs and sends nothing.
+
 For built-in EVM transaction requests, wallet-provider only signs
 `elastos.chain.unsigned_transaction_intent/v1` payloads produced by
 chain-provider with `transaction_type=eip155_legacy`, nonce, gas price, gas
@@ -293,10 +318,11 @@ approval only after wallet-provider verifies the signature against the linked
 address, selected proof type, and stored Runtime challenge. Neither Wallet nor
 the opaque connector frame handles a free-form message or returned signature.
 
-Wallet price data is also treated as an external effect. The temporary
-CoinGecko HTTP source is disabled until Wallet raises an Inbox request and an
-admin approves the local price-source policy. Actual HTTP fetch attempts then
-emit `wallet.price_source.fetch.*` audit events for requested, completed, or
+Wallet price data is also treated as an external effect. Home asks the
+temporary CoinGecko HTTP source only while the owner's web access list names its
+address. Wallet names that address itself, and an owner allows it there with a
+passkey; Inbox has no second question for it. HTTP fetch attempts emit
+`wallet.price_source.fetch.*` audit events for requested, completed, or
 failed/blocked use. The target remains a typed oracle/price provider with
 signed receipts instead of a raw HTTP dependency.
 
@@ -669,7 +695,10 @@ transaction matches the payload.
 **Today.** Handoff consumes a pending request before the wallet answers.
 An outside refusal records the terminal wallet outcome described above. MetaMask approval expires at its
 original request expiry (maximum 30 minutes); WalletConnect alone has its
-existing grace/Dismiss rule. The active limit is 100 per principal. The
+existing grace/Dismiss rule. The active limit is 100 per principal. A signed
+payment that the chain has not confirmed counts toward it for 24 hours. After
+that it stays in the history, in a list of its own with room for 100 per
+principal, and a later chain outcome is still recorded. The
 provider's replay helper does not yet make hash completion idempotent.
 
 **After this work — proposal for the human review of N1/N2.** Runtime/navigation

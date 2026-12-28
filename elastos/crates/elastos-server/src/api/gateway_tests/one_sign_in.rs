@@ -1,11 +1,12 @@
 //! Signing in as a person does it: a real passkey answer over Home's own routes,
-//! in a browser that keeps the one session cookie it was last given.
+//! in a browser that keeps the cookies it was last given.
 
 use super::wallet_key_custody::TrackingWallet;
 use super::wallet_migration::{home, phrase_body, register, router, wrap_home, PHRASE};
 use super::wallet_signin::{install_real_approver, new_passkey_response, signed_assertion};
 use axum::body::Body;
 use axum::http::StatusCode;
+use axum::response::Response;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -16,8 +17,10 @@ const OWNER: &str = "person:local:alice";
 const SIGN_OUT: &str = "/api/auth/sessions/sign-out";
 /// Answers only a signed-in person.
 const PASSKEYS: &str = "/api/auth/passkeys";
+const REFRESH: &str = "/api/auth/sessions/refresh";
 
-/// Home's page in one browser: the cookie, and the token the page got with it.
+/// Home's page in one browser: the cookies, and the token the page got with them.
+#[derive(Clone)]
 struct Browser {
     app: axum::Router,
     cookie: String,
@@ -31,6 +34,13 @@ impl Browser {
     }
 
     async fn call(&mut self, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let answer = self.ask(path, body).await;
+        self.keep(&answer);
+        read(answer).await
+    }
+
+    /// Home's answer, before this browser has it.
+    async fn ask(&self, path: &str, body: Option<Value>) -> Response {
         let mut request = super::test_browser_request("localhost:61180", "http://localhost:61180")
             .method(if body.is_some() { "POST" } else { "GET" })
             .uri(path)
@@ -47,8 +57,12 @@ impl Browser {
         let request = request
             .body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
-        let response = self.app.clone().oneshot(request).await.unwrap();
-        let cookies = response.headers().get_all("set-cookie").iter();
+        self.app.clone().oneshot(request).await.unwrap()
+    }
+
+    /// The answer arrives, and the browser does what it says about cookies.
+    fn keep(&mut self, answer: &Response) {
+        let cookies = answer.headers().get_all("set-cookie").iter();
         for cookie in cookies.map(|value| value.to_str().unwrap().split(';').next().unwrap()) {
             let (name, value) = cookie.split_once('=').unwrap();
             let kept = self.cookie.split("; ").filter(|had| {
@@ -60,15 +74,21 @@ impl Browser {
             }
             self.cookie = kept.join("; ");
         }
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let text = || json!(String::from_utf8_lossy(&bytes));
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or_else(|_| text()),
-        )
+    }
+
+    /// How many cookies of a Home session this browser has.
+    fn sessions(&self) -> usize {
+        self.cookie.matches("home-session-").count()
+    }
+
+    /// A page that has just been loaded: it has the cookies and nothing else.
+    /// The session that Home gives it, or how Home refused.
+    async fn loaded_again(&self) -> Result<String, StatusCode> {
+        let mut page = self.clone();
+        page.token.clear();
+        let (status, answer) = page.call(REFRESH, Some(json!({}))).await;
+        let session = answer["session_id"].as_str().map(str::to_owned);
+        session.ok_or(status)
     }
 
     async fn post(&mut self, path: &str, body: Value) -> Value {
@@ -95,6 +115,16 @@ impl Browser {
             .await;
         done["session_id"].as_str().unwrap().to_owned()
     }
+}
+
+async fn read(answer: Response) -> (StatusCode, Value) {
+    let status = answer.status();
+    let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let text = || json!(String::from_utf8_lossy(&bytes));
+    let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| text());
+    (status, value)
 }
 
 fn unlocked(root: &Path) -> bool {
@@ -147,11 +177,7 @@ async fn opened() -> Opened {
 #[tokio::test]
 async fn signing_in_again_leaves_one_session_and_sign_out_locks_home() {
     let mut home = opened().await;
-    let mut before = Browser {
-        app: home.browser.app.clone(),
-        cookie: home.browser.cookie.clone(),
-        token: home.browser.token.clone(),
-    };
+    let mut before = home.browser.clone();
     let (status, body) = before.call(PASSKEYS, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let next = home.browser.sign_in(&home.credential, 3).await;
@@ -380,8 +406,7 @@ async fn a_damaged_wallet_sign_in_file_keeps_nobody_with_a_passkey_out() {
     // The open windows of the person, their next sign-in, and their sign-out.
     let (status, body) = home.browser.call(PASSKEYS, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let refresh = "/api/auth/sessions/refresh";
-    home.browser.post(refresh, json!({})).await;
+    home.browser.post(REFRESH, json!({})).await;
     assert!(crate::home_key_custody::active_session(
         &home.root, &home.root
     ));
@@ -478,4 +503,289 @@ async fn an_open_home_makes_nobody_admin_without_the_owners_passkey() {
     let approval = approved("auth.account.promote", &target);
     let status = send(promote, json!({}), approval).await;
     assert_eq!((status, admin()), (StatusCode::OK, true));
+}
+
+/// Sign Out in one tab, while Home still stops the apps. It answers when `next`
+/// is through with the same browser in another tab, and that answer comes last.
+async fn sign_out_answered_after<T>(
+    home: &mut Opened,
+    next: impl AsyncFnOnce(&mut Browser) -> T,
+) -> T {
+    let bound = std::time::Duration::from_secs(30);
+    let stopping = crate::wallet_key_custody::operation(&home.root);
+    let stopping = stopping.lock_owned().await;
+    let tab = home.browser.clone();
+    let late = tokio::spawn(async move { tab.ask(SIGN_OUT, Some(json!({}))).await });
+    let ended = async {
+        while active(&home.root, &home.session) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(bound, ended).await.unwrap();
+    home.browser.token.clear();
+    let done = next(&mut home.browser).await;
+    drop(stopping);
+    let late = tokio::time::timeout(bound, late).await.unwrap().unwrap();
+    home.browser.keep(&late);
+    let (status, body) = read(late).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["session_id"], home.session);
+    done
+}
+
+/// The owner signs out in one tab and in again in another one, and only then
+/// the answer to the sign-out comes. It ends nothing but its own session.
+#[tokio::test]
+async fn a_late_answer_to_a_sign_out_keeps_the_next_sign_in() {
+    let mut home = opened().await;
+    let old = home.browser.clone();
+    let credential = home.credential.clone();
+    let next = sign_out_answered_after(&mut home, async |tab| tab.sign_in(&credential, 3).await);
+    let next = next.await;
+    assert_eq!(home.browser.loaded_again().await.as_ref(), Ok(&next));
+    assert!(!active(&home.root, &home.session) && active(&home.root, &next));
+    let gone = Err(StatusCode::FORBIDDEN);
+    assert_eq!(old.loaded_again().await, gone);
+
+    // A tab that still has the ended session cannot sign the newer one out, and
+    // does not take it out of the browser either: the next try can end it.
+    let mut stale = home.browser.clone();
+    stale.token = old.token.clone();
+    let (status, body) = stale.call(SIGN_OUT, Some(json!({}))).await;
+    assert!(!status.is_success(), "{body}");
+    assert_eq!(stale.loaded_again().await.as_ref(), Ok(&next));
+
+    // A sign-out stays one: the browser keeps nothing, and what it had is worth nothing.
+    let had = home.browser.clone();
+    home.browser.post(SIGN_OUT, json!({})).await;
+    assert_eq!(home.browser.sessions(), 0, "{}", home.browser.cookie);
+    assert!(!active(&home.root, &next) && !unlocked(&home.root));
+    for browser in [&home.browser, &had, &old] {
+        assert_eq!(browser.loaded_again().await, gone);
+    }
+}
+
+/// The same with a second person at the computer. The browser is theirs, and
+/// the cookies of the first person, from a copy or left there, open nothing.
+#[tokio::test]
+async fn a_late_answer_to_a_sign_out_keeps_the_next_person_and_only_them() {
+    let mut home = opened().await;
+    let other = "person:local:bob";
+    let (_, credential) = install_real_approver(&home.root, other, b"one-sign-in-other");
+    home.browser.app = router(&home.root).0;
+    let old = home.browser.clone();
+    let next = sign_out_answered_after(&mut home, async |tab| tab.sign_in(&credential, 1).await);
+    let next = next.await;
+    assert_eq!(home.browser.loaded_again().await.as_ref(), Ok(&next));
+    let person = |session: &str| {
+        let now = crate::auth::now_ts();
+        crate::auth::load_active_session_grant(&home.root, session, now).map(|one| one.principal_id)
+    };
+    assert_eq!(person(&next).unwrap(), other);
+    assert!(person(&home.session).is_err());
+
+    // In any order, the ended session is never the one that counts.
+    for cookie in [
+        format!("{}; {}", old.cookie, home.browser.cookie),
+        format!("{}; {}", home.browser.cookie, old.cookie),
+    ] {
+        let mut both = Browser {
+            cookie,
+            ..home.browser.clone()
+        };
+        assert_eq!(both.loaded_again().await.as_ref(), Ok(&next));
+        both.token.clone_from(&old.token);
+        let (status, body) = both.call(PASSKEYS, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    home.browser.post(SIGN_OUT, json!({})).await;
+    let left = Browser {
+        cookie: old.cookie.clone(),
+        ..home.browser.clone()
+    };
+    for browser in [&home.browser, &left, &old] {
+        assert_eq!(browser.loaded_again().await, Err(StatusCode::FORBIDDEN));
+    }
+}
+
+/// The answer to a sign-out never comes, so its cookies stay in the browser.
+/// They open nothing, also after a restart, and the next sign-in clears them.
+#[tokio::test]
+async fn a_sign_out_whose_answer_is_lost_stays_a_sign_out() {
+    let mut home = opened().await;
+    drop(home.browser.ask(SIGN_OUT, Some(json!({}))).await);
+    assert!(!active(&home.root, &home.session) && !unlocked(&home.root));
+    assert!(home.browser.sessions() > 0);
+    let gone = Err(StatusCode::FORBIDDEN);
+    assert_eq!(home.browser.loaded_again().await, gone);
+    let (status, body) = home.browser.call(PASSKEYS, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    home.browser.app = router(&home.root).0;
+    assert_eq!(home.browser.loaded_again().await, gone);
+    let old = home.browser.clone();
+
+    let fresh = Browser::new(home.browser.app.clone());
+    let mut fresh = Browser {
+        cookie: String::new(),
+        ..fresh
+    };
+    fresh.sign_in(&home.credential, 3).await;
+    home.browser.token.clear();
+    let next = home.browser.sign_in(&home.credential, 4).await;
+    assert_eq!(home.browser.loaded_again().await.as_ref(), Ok(&next));
+    assert_eq!(
+        home.browser.sessions(),
+        fresh.sessions(),
+        "no old cookie stays"
+    );
+    assert_eq!(old.loaded_again().await, gone);
+}
+
+/// A tab asks for a new token, and that answer comes after a sign-out and the
+/// next sign-in. It brings the ended session back into neither.
+#[tokio::test]
+async fn a_late_renewal_does_not_replace_the_next_sign_in() {
+    let mut home = opened().await;
+    let late = home.browser.ask(REFRESH, Some(json!({}))).await;
+    assert_eq!(late.status(), StatusCode::OK);
+    home.browser.post(SIGN_OUT, json!({})).await;
+    home.browser.token.clear();
+    let next = home.browser.sign_in(&home.credential, 3).await;
+    home.browser.keep(&late);
+    assert_eq!(home.browser.loaded_again().await.as_ref(), Ok(&next));
+    home.browser.post(SIGN_OUT, json!({})).await;
+    assert_eq!(home.browser.sessions(), 0, "{}", home.browser.cookie);
+}
+
+/// Two tabs sign in at the same moment, so Home does not see that they are one
+/// browser. The answer to the second sign-in comes last, or that to a renewal
+/// which the first tab asked for before.
+async fn two_sign_ins_at_once(home: &mut Opened, second_last: bool) -> (String, String) {
+    home.browser.post(SIGN_OUT, json!({})).await;
+    home.browser.token.clear();
+    let mut other = home.browser.clone();
+    let first = home.browser.sign_in(&home.credential, 3).await;
+    let begin = "/api/auth/passkey/authenticate/begin";
+    let begin = other.post(begin, json!({})).await;
+    let challenge = &begin["options"]["publicKey"]["challenge"];
+    let answer = json!({
+        "ceremony_id": begin["ceremony_id"],
+        "response": signed_assertion(challenge, &home.credential, 4),
+    });
+    let complete = "/api/auth/passkey/authenticate/complete";
+    let second = other.ask(complete, Some(answer)).await;
+    let renewal = home.browser.ask(REFRESH, Some(json!({}))).await;
+    assert_eq!(renewal.status(), StatusCode::OK);
+    home.browser.keep(&second);
+    if !second_last {
+        home.browser.keep(&renewal);
+    }
+    let (_, second) = read(second).await;
+    home.browser.token = second["home_token"].as_str().unwrap().to_owned();
+    let second = second["session_id"].as_str().unwrap().to_owned();
+    assert!(first != second && active(&home.root, &first) && active(&home.root, &second));
+    (first, second)
+}
+
+fn shared_name() -> String {
+    let mut headers = super::HeaderMap::new();
+    headers.insert("host", "localhost:61180".parse().unwrap());
+    super::super::gateway_home_token::home_session_cookie_name(&headers).unwrap()
+}
+
+/// Of two sessions in one browser, a sign-out ends the last one, and the other
+/// does not come up instead.
+#[tokio::test]
+async fn a_sign_out_leaves_no_other_session_in_the_browser() {
+    let mut home = opened().await;
+    let (_, second) = two_sign_ins_at_once(&mut home, true).await;
+    assert_eq!(home.browser.loaded_again().await.as_ref(), Ok(&second));
+    home.browser.post(SIGN_OUT, json!({})).await;
+    assert!(!active(&home.root, &second));
+    assert_eq!(home.browser.sessions(), 0, "{}", home.browser.cookie);
+    let gone = Err(StatusCode::FORBIDDEN);
+    assert_eq!(home.browser.loaded_again().await, gone);
+}
+
+/// The session of the last sign-in is taken back, and nothing answers this
+/// browser about it. The older one stays out, whichever answer came last.
+#[tokio::test]
+async fn a_revoked_session_brings_no_older_one_back() {
+    for second_last in [true, false] {
+        let mut home = opened().await;
+        let (first, second) = two_sign_ins_at_once(&mut home, second_last).await;
+        assert_eq!(home.browser.loaded_again().await.as_ref(), Ok(&second));
+        let phrase = serde_json::from_str(&phrase_body()).unwrap();
+        home.browser.post("/api/auth/home/unlock", phrase).await;
+        let revoke = format!("/api/auth/sessions/{second}/revoke");
+        let had = home.browser.cookie.clone();
+        home.browser.post(&revoke, json!({})).await;
+        assert_eq!(home.browser.cookie, had);
+        assert!(!active(&home.root, &second) && active(&home.root, &first));
+        let gone = Err(StatusCode::FORBIDDEN);
+        assert_eq!(home.browser.loaded_again().await, gone, "{second_last}");
+        home.browser.token.clear();
+        let (status, body) = home.browser.call(PASSKEYS, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // The same when Home has started again since, and there the person
+        // comes in with a new sign-in, which leaves no old cookie.
+        let own = home.browser.cookie.rsplit_once('=').unwrap().0;
+        let start = own.rsplit('-').nth(1).unwrap().to_owned();
+        home.browser.cookie = home.browser.cookie.replace(&start, &"0".repeat(16));
+        assert_ne!(home.browser.cookie, had);
+        assert_eq!(home.browser.loaded_again().await, gone, "{second_last}");
+        let next = home.browser.sign_in(&home.credential, 5).await;
+        assert_eq!(home.browser.sessions(), 2, "{}", home.browser.cookie);
+        assert_eq!(home.browser.loaded_again().await.as_ref(), Ok(&next));
+    }
+}
+
+/// The published release knows the shared cookie alone. A person goes back to
+/// it, signs in and out there, and updates again: their session from before
+/// does not come up. With nothing but a new start between, they stay signed in.
+#[tokio::test]
+async fn an_own_cookie_from_an_earlier_start_opens_nothing_alone() {
+    let mut home = opened().await;
+    let own = home.browser.cookie.rsplit_once('=').unwrap().0;
+    let start = own.rsplit('-').nth(1).unwrap().to_owned();
+    home.browser.cookie = home.browser.cookie.replace(&start, &"0".repeat(16));
+    assert_eq!(home.browser.loaded_again().await, Ok(home.session.clone()));
+    let shared = format!("{}=", shared_name());
+    let own = home.browser.cookie.split("; ");
+    let own: Vec<_> = own.filter(|had| !had.starts_with(&shared)).collect();
+    let own = Browser {
+        cookie: own.join("; "),
+        ..home.browser.clone()
+    };
+    assert!(own.sessions() == 1 && active(&home.root, &home.session));
+    assert_eq!(own.loaded_again().await, Err(StatusCode::FORBIDDEN));
+}
+
+/// A press in a frame goes on with the token of the person whom Home checked.
+/// Another session of the same browser ends meanwhile, and nothing changes.
+#[tokio::test]
+async fn a_frame_gets_the_token_of_the_session_that_was_checked() {
+    let mut home = opened().await;
+    let (first, second) = two_sign_ins_at_once(&mut home, false).await;
+    let mut headers = super::HeaderMap::new();
+    headers.insert("host", "localhost:61180".parse().unwrap());
+    headers.insert("origin", "http://localhost:61180".parse().unwrap());
+    headers.insert("cookie", home.browser.cookie.parse().unwrap());
+    let launch = || {
+        use super::super::gateway_home_token as token;
+        let (person, token) = token::require_frame_launch(&home.root, &headers)?;
+        let home_app = &[super::HOME_CAPSULE_ID];
+        let carried = token::require_carried_home_launch_token(&home.root, &token, home_app)?;
+        assert_eq!(carried.context, person);
+        anyhow::Ok(person.session_id)
+    };
+    let end = |session: &str| {
+        crate::auth::revoke_session_grant(&home.root, session, crate::auth::now_ts()).unwrap();
+    };
+    assert_eq!(launch().unwrap(), second);
+    end(&first);
+    assert_eq!(launch().unwrap(), second);
+    end(&second);
+    assert!(launch().is_err());
 }

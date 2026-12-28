@@ -22,49 +22,91 @@ def alive(pid):
         return False
 
 
-def worker(directory, spawn_only=False, provider=False, inherited=False):
+def worker(directory, spawn_only=False, provider=False, inherited=False, node=None):
+    def write_launcher(path, text):
+        if provider and sys.platform == "linux":
+            # The confined provider can create a private executable in its
+            # scratch directory. It has no general chmod permission.
+            with open(path, "x", opener=lambda name, flags: os.open(name, flags, 0o700)) as out:
+                out.write(text)
+        else:
+            path.write_text(text)
+            path.chmod(0o700)
+
     directory = Path(directory)
     if provider or inherited:
         reader = int(os.environ["ELASTOS_UPDATE_PARENT_PIPE"].split(":")[0])
     else:
         reader, writer = os.pipe()  # writer remains with this Runtime stand-in
     stat = os.fstat(reader)
-    node = shutil.which("node")
+    if node is None:
+        node = shutil.which("node")
     service = directory / "service"
+    control = directory / "control.sock"
+    listen = probe = ""
     if spawn_only:
         helper = directory / "helper.mjs"
+        if provider and sys.platform == "linux":
+            # Keep the launcher alive through bind and the first request,
+            # as in the supervisor's real control service startup.
+            listen = f"""
+import http from 'node:http';
+const server = http.createServer((request, response) => {{
+  request.resume();
+  response.setHeader('Connection', 'close');
+  response.end(JSON.stringify({{pid: process.pid}}));
+  server.close();
+}});
+await new Promise((resolve, reject) =>
+  server.once('error', reject).listen({json.dumps(str(control))}, resolve));
+"""
+            probe = f"""
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import {{setTimeout as delay}} from 'node:timers/promises';
+import {{postJsonOverUnix}} from '{ROOT}/scripts/browser-vm-engine-supervisor.mjs';
+const other = {json.dumps(str(directory / "other.sock"))};
+await assert.rejects(new Promise((resolve, reject) =>
+  net.createServer().once('error', reject).listen(other, resolve)), {{code: 'EACCES'}});
+await assert.rejects(postJsonOverUnix(other, '/status', {{}}, 1000), {{code: 'EACCES'}});
+const pidFile = {json.dumps(str(directory / "helper.pid"))};
+const deadline = Date.now() + 3000;
+while (!fs.existsSync(pidFile) && Date.now() < deadline) await delay(20);
+const reply = await postJsonOverUnix({json.dumps(str(control))}, '/status', {{}}, 1000);
+assert.equal(reply.pid, Number(fs.readFileSync(pidFile, 'utf8')));
+"""
         helper.write_text(f"""import fs from 'node:fs';
 import {{watchParentPipe}} from '{ROOT}/scripts/browser-vm-control-service.mjs';
 watchParentPipe(() => {{ fs.writeFileSync('{directory}/clean-stop', 'clean'); process.exit(0); }}, 1000);
-fs.writeFileSync('{directory}/helper.pid.new', String(process.pid));
+{listen}fs.writeFileSync('{directory}/helper.pid.new', String(process.pid));
 fs.renameSync('{directory}/helper.pid.new', '{directory}/helper.pid');
 setInterval(() => {{}}, 1000);
 """)
-        service.write_text(f'#!/bin/sh\nexec "{node}" "{helper}"\n')
+        write_launcher(service, f'#!/bin/sh\nexec "{node}" "{helper}"\n')
     else:
-        service.write_text(f'#!/bin/sh\nexec "{node}" "{ROOT}/scripts/browser-vm-control-service.mjs"\n')
-    service.chmod(0o700)
+        write_launcher(service, f'#!/bin/sh\nexec "{node}" "{ROOT}/scripts/browser-vm-control-service.mjs"\n')
     launcher = directory / "launcher"
-    launcher.write_text("#!/bin/sh\nexit 1\n")  # prewarm starts no guest VM
-    launcher.chmod(0o700)
+    write_launcher(launcher, "#!/bin/sh\nexit 1\n")  # prewarm starts no guest VM
     environment = {
         **os.environ,
         "ELASTOS_UPDATE_PARENT_PIPE": f"{reader}:{stat.st_dev}:{stat.st_ino}",
         "ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE": "1",
         "ELASTOS_BROWSER_VM_CONTROL_SERVICE": str(service),
         "ELASTOS_BROWSER_VM_CONTROL_LAUNCHER": str(launcher),
-        "ELASTOS_BROWSER_VM_CONTROL_SOCKET": str(directory / "control.sock"),
+        "ELASTOS_BROWSER_VM_CONTROL_SOCKET": str(control),
         "ELASTOS_BROWSER_VM_DATA_DIR": str(directory),
         "ELASTOS_BROWSER_VM_ROOT": str(directory / "vms"),
     }
     command = [node, str(ROOT / "scripts/browser-vm-engine-supervisor.mjs")]
     if spawn_only:
-        # Exercise the production spawn and EOF watcher without opening a socket.
+        # Exercise the production spawn and EOF watcher. The confined Linux
+        # provider also checks the configured control stream before readiness.
         command = [node, "--input-type=module", "-e", f"""
 import {{startLocalVmControlService}} from '{ROOT}/scripts/browser-vm-engine-supervisor.mjs';
 startLocalVmControlService({{controlSocket:'{directory}/control.sock', dataDir:'{directory}',
   platform:process.platform+'-'+process.arch, root:'{directory}/vms'}});
-"""]
+{probe}"""]
     result = subprocess.run(
         command,
         env=environment, pass_fds=(reader,), capture_output=True, text=True, timeout=15,
@@ -101,6 +143,20 @@ startLocalVmControlService({{controlSocket:'{directory}/control.sock', dataDir:'
 
 
 class BrowserHelperLifetime(unittest.TestCase):
+    def test_provider_uses_the_named_node_for_both_launches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            node = Path(directory) / "fixture-node"
+            node.write_text("#!/bin/sh\necho 'fixture node startup error' >&2\nexit 1\n")
+            node.chmod(0o700)
+            result = subprocess.run(
+                [sys.executable, "-S", __file__, "--provider", directory, str(node)],
+                env={**os.environ, "PATH": "", "ELASTOS_UPDATE_PARENT_PIPE": "0"},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("RuntimeError: fixture node startup error", result.stderr)
+            self.assertIn(f'exec "{node}" ', (Path(directory) / "service").read_text())
+
     def test_real_spawn_stops_after_term_int_and_crash(self):
         self.check_parent_loss(spawn_only=True)
 
@@ -157,7 +213,9 @@ class BrowserHelperLifetime(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] in ("--worker", "--spawn-worker", "--provider", "--owned-worker"):
+    if len(sys.argv) == 4 and sys.argv[1] == "--provider":
+        worker(sys.argv[2], spawn_only=True, provider=True, node=sys.argv[3])
+    elif len(sys.argv) == 3 and sys.argv[1] in ("--worker", "--spawn-worker", "--provider", "--owned-worker"):
         worker(sys.argv[2], spawn_only=sys.argv[1] != "--worker", provider=sys.argv[1] == "--provider", inherited=sys.argv[1] == "--owned-worker")
     else:
         unittest.main()

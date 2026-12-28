@@ -20,7 +20,7 @@ pub mod home_lock_gateway;
 #[cfg(unix)]
 pub use capsule_inventory::preparation::{
     append_admitted_model_startup_offers, complete_admitted_model_startup,
-    settle_pending_model_startup,
+    ensure_model_preparation_inventory, settle_pending_model_startup,
 };
 pub mod gateway;
 #[cfg(unix)]
@@ -54,6 +54,7 @@ pub(crate) use model_provider_config::{
 pub(crate) use model_provider_egress_decision::{approved_for_owner, plant_offer_approval};
 #[cfg(unix)]
 pub(crate) mod opened_archives;
+mod recovery_note;
 pub mod routes;
 pub mod server;
 pub mod viewer_gateway;

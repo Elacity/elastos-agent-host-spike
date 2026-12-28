@@ -27,6 +27,9 @@ const MAX_ENTRIES = 50;
 const WEEKDAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 const HOME_SETUP_KIND = "home_setup";
 let notificationHistory = [];
+/* Cleared entries by id, with the time they had: Home keeps sending an entry
+   until Inbox settles it. */
+const clearedNotifications = new Map();
 let homeSetupNotificationHandler = null;
 
 /* Bound by bindNotificationCenter() once the lazy GUI template is in the DOM. */
@@ -45,8 +48,15 @@ function loadHistory() {
   return [...notificationHistory];
 }
 
+/* What carries no time stands first, so it is neither dated nor lost below. */
 function saveHistory(entries) {
-  notificationHistory = entries.slice(0, MAX_ENTRIES);
+  notificationHistory = [...entries].sort((a, b) => !b.seenAt - !a.seenAt || b.seenAt - a.seenAt).slice(0, MAX_ENTRIES);
+}
+
+/* Home says when a thing happened, in seconds. 0 means that no time is known:
+   the history then shows none, and never this page's own clock. */
+function happenedAt(entry) {
+  return entry?.created_at > 0 ? entry.created_at * 1000 : 0;
 }
 
 export function setHomeSetupNotificationHandler(handler) {
@@ -59,7 +69,7 @@ export function rememberChromeNotification(entry) {
     return;
   }
   const history = loadHistory();
-  if (history.some((item) => item.id === id)) {
+  if (clearedNotifications.has(id) || history.some((item) => item.id === id)) {
     return;
   }
   history.unshift({
@@ -67,7 +77,7 @@ export function rememberChromeNotification(entry) {
     kind: typeof entry.kind === "string" ? entry.kind : "",
     title: typeof entry.title === "string" && entry.title.trim() ? entry.title.trim() : "Notification",
     body: typeof entry.body === "string" ? entry.body : "",
-    seenAt: Date.now(),
+    seenAt: 0,
   });
   saveHistory(history);
   if (panel && !panel.hidden) {
@@ -80,6 +90,7 @@ export function forgetChromeNotification(id) {
   if (!target) {
     return;
   }
+  clearedNotifications.delete(target);
   const history = loadHistory();
   const next = history.filter((item) => item.id !== target);
   if (next.length === history.length) {
@@ -92,7 +103,9 @@ export function forgetChromeNotification(id) {
 }
 
 /* Called on every summary poll: remember entries we have not seen before,
-   newest first. The summary is the source; this buffer is only the memory. */
+   newest first. The summary is the source; this buffer is only the memory.
+   A conversation keeps one entry: a new message gives it a newer time, and it
+   is news again, also after Clear. */
 export function recordNotifications(summary) {
   const entries = Array.isArray(summary?.notifications?.entries)
     ? summary.notifications.entries
@@ -100,26 +113,26 @@ export function recordNotifications(summary) {
   if (entries.length === 0) {
     return;
   }
-  const history = loadHistory();
-  const known = new Set(history.map((item) => item.id));
+  const history = new Map(loadHistory().map((item) => [item.id, item]));
   let changed = false;
   for (const entry of entries) {
     const id = String(entry?.id || entry?.action_ref?.action_id || "");
-    if (!id || known.has(id)) {
+    const at = happenedAt(entry);
+    const last = history.get(id)?.seenAt ?? clearedNotifications.get(id);
+    if (!id || (last !== undefined && at <= last)) {
       continue;
     }
-    history.unshift({
+    history.set(id, {
       id,
       kind: String(entry?.kind || ""),
       title: String(entry?.title || "Notification"),
       body: String(entry?.body || ""),
-      seenAt: Date.now(),
+      seenAt: at,
     });
-    known.add(id);
     changed = true;
   }
   if (changed) {
-    saveHistory(history);
+    saveHistory([...history.values()]);
     if (panel && !panel.hidden) {
       renderNotificationCenter();
     }
@@ -133,7 +146,9 @@ function timeLabel(seenAt) {
   if (sameDay) {
     return new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" }).format(seen);
   }
-  return new Intl.DateTimeFormat([], { weekday: "short", hour: "numeric", minute: "2-digit" }).format(seen);
+  // A weekday names one day only within the last week.
+  const day = now - seen < 6 * 86_400_000 ? { weekday: "short" } : { day: "numeric", month: "short" };
+  return new Intl.DateTimeFormat([], { ...day, hour: "numeric", minute: "2-digit" }).format(seen);
 }
 
 function isToday(seenAt) {
@@ -244,7 +259,7 @@ function renderNotificationCenter() {
   }
   let renderedSection = "";
   for (const item of history) {
-    const section = isToday(item.seenAt) ? "Today" : "Earlier";
+    const section = !item.seenAt ? "" : isToday(item.seenAt) ? "Today" : "Earlier";
     if (section !== renderedSection) {
       const heading = document.createElement("h3");
       heading.className = "notification-center-section";
@@ -262,7 +277,7 @@ function renderNotificationCenter() {
     title.textContent = item.title;
     const when = document.createElement("span");
     when.className = "notification-center-item-time";
-    when.textContent = timeLabel(item.seenAt);
+    when.textContent = item.seenAt ? timeLabel(item.seenAt) : "";
     head.append(title, when);
     card.appendChild(head);
     if (item.body) {
@@ -376,6 +391,9 @@ export function bindNotificationCenter() {
     toggleNotificationCenter();
   });
   clearButton?.addEventListener("click", () => {
+    for (const item of loadHistory()) {
+      clearedNotifications.set(item.id, item.seenAt);
+    }
     saveHistory([]);
     renderNotificationCenter();
   });

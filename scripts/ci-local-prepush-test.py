@@ -492,6 +492,27 @@ class PrepushTests(unittest.TestCase):
         self.assertTrue(any(c["args"][:3] == ["test", "-p", "other"] for c in commands))
         self.assertFalse(any("wallet-provider" in str(c) for c in commands if c["args"][0] != "metadata"))
 
+    def test_a_change_of_the_file_store_helper_runs_its_tests_with_the_real_kubo(self):
+        script = "scripts/ipfs-provider-kubo-test.sh"
+        self.write(script, '#!/bin/sh\necho "fixture real Kubo run"\n[ -z "$PREPUSH_KUBO_FAIL" ]\n')
+        (self.root / script).chmod(0o755)
+        self.write("capsules/ipfs-provider/Cargo.toml", '[package]\nname = "ipfs-provider"\n')
+        self.write("capsules/ipfs-provider/Cargo.lock", "version = 4\n")
+        self.write("capsules/ipfs-provider/src/main.rs", "// fixture\n")
+        self.commit()
+        self.git("push", "-q", "origin", "HEAD:develop")
+        self.write("capsules/chain-provider/src/main.rs", "// changed binary\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("fixture real Kubo run", result.stdout)
+        self.write("capsules/ipfs-provider/src/main.rs", "// changed helper\n")
+        self.commit()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("fixture real Kubo run"), 1)
+        self.assert_stopped(self.invoke(extra={"PREPUSH_KUBO_FAIL": "1"}), script)
+
     def test_runtime_input_checks_direct_and_transitive_path_consumers(self):
         self.git("reset", "--hard", "HEAD~1")
         self.write("elastos/crates/common/src/lib.rs", "// changed Runtime common crate\n")

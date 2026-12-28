@@ -198,6 +198,9 @@ try {
   const origin = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  // Home's question belongs to this check. It stands in a browser that does not
+  // tell which window was pressed; home-copy-just-copies.test.mjs has the rest.
+  await context.addInitScript(() => { delete MessageEvent.prototype.userActivation; });
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
   const open = async (document, query = "") => {
     fixture.stored = { schema, revision: 1, document: structuredClone(document) };
@@ -328,23 +331,29 @@ try {
       // measured after the confirmation click returns.
       await feedback.evaluate(node => new Promise((resolve, reject) => {
         let frame, timer;
-        const visible = () => node.isConnected && node.textContent === "Copied" &&
-          node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+        const there = () => node.isConnected && node.textContent === "Copied";
+        const visible = () => there() && node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
         const finish = error => {
           clearTimeout(timer); cancelAnimationFrame(frame); observer.disconnect();
           if (error) reject(error); else resolve();
         };
-        const check = () => {
-          if (!visible()) { finish(new Error("Copied disappeared before 300 ms")); return; }
-          frame = requestAnimationFrame(check);
+        // The word fades in. Its 300 ms begin when it is first seen; gone before that, it was never there to read.
+        let seen = false;
+        const look = () => {
+          if (visible()) {
+            if (!seen) timer = setTimeout(() => finish(visible() ? null : new Error("Copied disappeared before 300 ms")), 300);
+            seen = true;
+          } else if (seen || !there()) {
+            finish(new Error(seen ? "Copied disappeared before 300 ms" : "Copied was never seen"));
+            return false;
+          }
+          return true;
         };
-        const observer = new MutationObserver(() => {
-          if (!visible()) finish(new Error("Copied disappeared before 300 ms"));
-        });
+        const check = () => { if (look()) frame = requestAnimationFrame(check); };
+        const observer = new MutationObserver(look);
         observer.observe(node.ownerDocument.documentElement, {
           childList: true, subtree: true, attributes: true, characterData: true,
         });
-        timer = setTimeout(() => finish(visible() ? null : new Error("Copied disappeared before 300 ms")), 300);
         check();
       }), undefined, { timeout: 10000 });
     } catch (error) {

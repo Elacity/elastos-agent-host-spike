@@ -21,6 +21,7 @@ import mmap
 import os
 import platform
 import re
+import runpy
 import shutil
 import signal
 import socket
@@ -35,13 +36,49 @@ from pathlib import Path
 if not __debug__:
     raise SystemExit("Python runs without assertions here, so no test could fail; unset PYTHONOPTIMIZE")
 
+own_port = runpy.run_path(str(Path(__file__).resolve().parents[1] / "fixture_port.py"))["own_port"]
 ROOT = Path(os.environ.get("V3_TREE") or Path(__file__).resolve().parents[2])  # the tree under test
 LIMIT = 600  # seconds to wait for a real sign. A busy machine is slow, not wrong: running out is NO RESULT
+STOP_LIMIT = 15  # seconds that Home and its programs have to end
 PAGES = ("home", "home-gui", "system", "inbox")
 PERSON = os.environ.get("V3_START", "gateway") == "home"
 PERSON_PORT = 8090  # fixed by the program for this start
 PASSPHRASE = "the passphrase of a test Home"
 HOMES = []  # every Home of this test
+# A stand-in for kubo, compiled, because the box of ipfs-provider starts no script. It writes each call into its storage
+# folder, the one place where that box lets it write.
+KUBO = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(int count, char **words) {
+  const char *folder = getenv("IPFS_PATH");
+  char path[4096];
+  if (!folder || count < 2) return 2;
+  mkdir(folder, 0700);
+  snprintf(path, sizeof path, "%s/kubo-ran", folder);
+  FILE *notes = fopen(path, "a");
+  if (!notes) return 3;
+  fprintf(notes, LABEL " kubo");
+  for (int n = 1; n < count; n++) fprintf(notes, " %s", words[n]);
+  fprintf(notes, "\n");
+  fclose(notes);
+  if (!strcmp(words[1], "init")) {
+    snprintf(path, sizeof path, "%s/config", folder);
+    FILE *config = fopen(path, "w");
+    return config && fputs("{}\n", config) >= 0 && !fclose(config) ? 0 : 3;
+  }
+  if (strcmp(words[1], "daemon")) return 0;
+  if (*SAYS) {
+    fprintf(stderr, "%s\n", SAYS);
+    return 1;
+  }
+  sleep(86400);
+  return 0;
+}
+"""
 CURRENT = ["-"]  # the check that runs now
 
 
@@ -64,6 +101,14 @@ def let_macos_check(program):
     if sys.platform == "darwin":
         with open(program, "rb") as file, contextlib.suppress(OSError):  # it is checked, not loaded
             mmap.mmap(file.fileno(), 1, mmap.MAP_PRIVATE, mmap.PROT_READ | mmap.PROT_EXEC).close()
+
+
+def stand_in_kubo(program, label="stand-in", says=""):
+    """Put that stand-in there. As a daemon it only runs, or says these words and ends."""
+    subprocess.run(["cc", "-x", "c", "-o", str(program), f'-DLABEL="{label}"', f'-DSAYS="{says}"', "-"], input=KUBO,
+                   text=True, check=True)
+    program.chmod(0o755)
+    let_macos_check(program)
 
 
 def sha(path):
@@ -101,7 +146,7 @@ class Outside(NoResult):
     """No result for a reason that lies outside Home, one of a short list. Only such a run may be set aside when another
     run of the same commit on the same system passes. Whatever may be Home's own doing is an ordinary NoResult: a wait
     that ran out, a hang, a crash, a program that was left running."""
-    KINDS = ("port", "service", "tool")  # run.OUTSIDE says what each one means
+    KINDS = ("port", "service", "tool", "kvm", "builder")  # run.OUTSIDE says what each one means
 
     def __init__(self, kind, why):
         assert kind in self.KINDS, kind
@@ -156,13 +201,19 @@ class Case:
     def __exit__(self, kind, error, _trace):
         for home in self.homes:
             home.stop()
-        # An error outside the checks, such as a last look at the end, takes every PASS of this file back.
+        # An error outside the checks, such as a last look at the end, takes every PASS of this file back. So does a Home
+        # that did not stop in order or crashed, and then no reason outside Home counts either.
         state = "FAIL" if kind and issubclass(kind, AssertionError) else "NO RESULT"
         why = f"the test stopped outside a check: {kind.__name__}: {error}" if kind else "the test said nothing"
         for check in list(self.open):
             self.say(check, state, why)
+        faults = [fault for home in HOMES for fault in home.faults]
         for check, (found, reason) in self.rows.items():
-            found, reason = (state, one_line(why)) if kind and found == "PASS" else (found, reason)
+            if found == "PASS" and kind:
+                found, reason = state, one_line(why)
+            if faults and (found == "PASS" or found == "NO RESULT" and re.match(r"\[\w+\] ", reason)):
+                found, reason = min(faults)  # a crash, which is a FAIL, before the rest
+                reason = one_line(reason)
             print(f"RESULT\t{check}\t{found}\t{reason}", flush=True)
         return kind is None or issubclass(kind, Exception)
 
@@ -178,6 +229,12 @@ def said(text):
     lines = [line for line in lines if line and not re.match(r"\d{4}-\d\d-\d\dT\S+ ", line)]
     errors = [n for n, line in enumerate(lines) if re.match(r"(?i)error", line)]
     return one_line(" ".join(lines[errors[-1]:] if errors else lines[-2:]))
+
+
+def no_root():
+    """Whether this Linux user cannot act as root. A test that needs it then says nothing about Home."""
+    return sys.platform == "linux" and os.getuid() != 0 and (
+        not shutil.which("sudo") or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0)
 
 
 def table_of_processes():
@@ -261,7 +318,8 @@ class Home:
         self.jar = http.cookiejar.CookieJar()
         self.missing, self.approved, self.trusted, self.opened = [], [], set(), set()
         self.log, self.way, self.opener, self.told = folder / "home.log", None, None, set()
-        self.kubo = "exec sleep 86400"  # what the stand-in for kubo does when it should serve; see complete()
+        self.kubo = ""  # what the stand-in for kubo says and ends with when it should serve; see complete()
+        self.faults = []  # what went wrong when this Home stopped: (state, words)
         HOMES.append(self)
 
     # -- install ----------------------------------------------------------------------------------
@@ -306,17 +364,14 @@ class Home:
 
     def complete(self):
         """A person's start refuses a release in which a part is missing. These tests build no kubo, so
-        ipfs-provider gets a stand-in that starts and does nothing, unless the test sets `kubo` before. The model
-        catalogue would have to be fetched, so it is left out."""
+        ipfs-provider gets a stand-in that starts and does nothing, or ends at once when the test sets `kubo` before.
+        The model catalogue would have to be fetched, so it is left out."""
         place = self.data / "components.json"
         manifest = json.loads(place.read_text())
         manifest.pop("model_catalog", None)
         if "ipfs-provider" in manifest["external"] and "kubo" not in manifest["external"]:
             program, folder = self.data / "bin/kubo", self.data / "capsules/kubo"
-            program.write_text('#!/bin/sh\ncase "$1" in\n'
-                               'init) mkdir -p "$IPFS_PATH" && echo "{}" > "$IPFS_PATH/config" ;;\n'
-                               f'daemon) {self.kubo} ;;\nesac\n')
-            program.chmod(0o755)
+            stand_in_kubo(program, says=self.kubo)
             folder.mkdir(parents=True)
             shutil.copy(program, folder / "ipfs")
             (folder / "capsule.json").write_text(json.dumps({
@@ -352,7 +407,7 @@ class Home:
             if place != f"bin/{name}" or key not in entry.get("platforms", {}):
                 continue
             if not (source / name).is_file():
-                if entry.get("provider_runtime"):
+                if "source" not in entry["platforms"][key]:  # that names a script, which no build makes
                     self.missing.append(name)
                 continue
             shutil.copy2(source / name, self.data / place)
@@ -368,6 +423,8 @@ class Home:
             shutil.copytree(ROOT / "capsules" / name, self.data / "capsules" / name,
                             ignore=shutil.ignore_patterns("*.test.mjs", "node_modules", "target"))
             kept[name] = shipped["external"][name]
+        if self.missing and os.environ.get("V3_BUILD") == "shipped":  # a quick build may lack some and closes no check
+            raise NoResult(f"the build made no {', '.join(self.missing)}, so this is not the Home that a release gives")
         return dict(shipped, external=kept, capsules={}, profiles={})
 
     def sign_release(self):
@@ -437,9 +494,7 @@ class Home:
                     raise NoResult(why)
                 raise Outside("port", why)
         else:
-            with contextlib.closing(socket.socket()) as probe:
-                probe.bind(("127.0.0.1", 0))
-                self.port = probe.getsockname()[1]
+            self.port = own_port()
             arguments = "gateway", "--addr", f"127.0.0.1:{self.port}"
         self.started_as(way, f"settings {', '.join(lost)}" if lost else "")
         self.running = self.installed()  # an update may replace the file while this program goes on running
@@ -548,23 +603,41 @@ class Home:
                 (pid in found or mine in rows[pid][1] or of_its_session(pid))]
 
     def stop(self):
+        """Stop Home with one signal, as a person does, and then end whatever is still there. Home ends its programs itself
+        and does not crash: anything else goes to `faults`, and Case takes the PASS back for it."""
         if not self.process:
             return
-        left, rows = [pid for pid, _ in self.children()], table_of_processes()
+        mine, rows = dict(self.children()), table_of_processes()
         # After a person's start Home itself has a process group of its own, which its controller ends.
-        hosts = {pid: rows[pid] for pid in rows if self.way == "home" and rows[pid][0] == self.process.pid}
-        for action, wait in ((signal.SIGTERM, 15), (signal.SIGKILL, 5)):
-            with contextlib.suppress(ProcessLookupError, PermissionError):
+        mine.update({pid: rows[pid][1] for pid in rows if self.way == "home" and rows[pid][0] == self.process.pid})
+
+        def still():
+            """What ran before and runs now: {pid: command}. A program that ended may wait for a moment to be cleared away."""
+            rows, now = table_of_processes(), dict(self.children())
+            return {pid: rows[pid][1] for pid, command in mine.items() if pid in rows
+                    and (rows[pid][1] == command or pid in now) and not rows[pid][1].endswith("<defunct>")}
+        deadline = time.monotonic() + STOP_LIMIT
+        for action, wait in ((signal.SIGTERM, STOP_LIMIT), (signal.SIGKILL, 5)):
+            try:
                 os.killpg(self.process.pid, action)
+            except (ProcessLookupError, PermissionError):  # it has ended, or a test started it without a group of its own
+                self.process.send_signal(action)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 self.process.wait(wait)
                 break
-        rows = table_of_processes()
-        still = {pid for pid, _ in self.children()} & set(left)
-        still |= {pid for pid in hosts if pid in rows and rows[pid][1] == hosts[pid][1]}
-        for pid in still:
+        if action == signal.SIGKILL:
+            self.faults.append(("NO RESULT", f"Home did not stop within {STOP_LIMIT} s and was ended by force: {self.last_log()}"))
+        elif not self.until(lambda: not still(), max(0, deadline - time.monotonic())):
+            self.faults.append(("NO RESULT", f"Home stopped, and {STOP_LIMIT} s later these programs of it still ran: "
+                                             f"{'; '.join(still().values())}"))
+        for pid in still():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
+        for log in sorted({self.folder / "home.log", *self.data.rglob("*.log")}):
+            with contextlib.suppress(OSError):
+                crash = re.search(r".*panicked at.*(?:\n.*)?", log.read_text(errors="replace"))
+                if crash:
+                    self.faults.append(("FAIL", f"a program of Home crashed, {log.name} says: {crash[0]}"))
         self.process = self.way = None
 
     # -- HTTP as Home's page sends it -------------------------------------------------------------
@@ -659,6 +732,20 @@ class Home:
             self.jar = jar
         assert opened["locked"] is False, f"the passphrase does not open Home: {opened}"
 
+    def come_again(self):
+        """The person signs out, which ends their apps, and signs in again."""
+        self.ok("/api/auth/sessions/sign-out", {})
+        self.jar, self.token = http.cookiejar.CookieJar(), ""
+        begin = self.ok("/api/auth/passkey/authenticate/begin", {}, token="",
+                        headers={"x-elastos-passkey-secret": os.urandom(32).hex()})
+        done = self.ok("/api/auth/passkey/authenticate/complete", {
+            "ceremony_id": begin["ceremony_id"],
+            "response": self.passkey.sign(begin["options"]["publicKey"], self.origin)}, token="")
+        self.token, self.system_token = done["home_token"], done["system_token"]
+        self.opener = self.token, self.jar
+        if self.ok("/api/auth/home/lock-status")["locked"]:  # the last person who signed out locked Home
+            self.open_keys()
+
     def step_up(self, operation, request, app_token=None):
         """The fresh passkey approval Home asks for before an important change. For a change in an app,
         `app_token` is what open_app(name) gave."""
@@ -668,6 +755,17 @@ class Home:
         return self.ok("/api/auth/passkey-step-up/complete", {
             "schema": "elastos.auth.passkey-step-up.complete.request/v1", "ceremony_id": begin["ceremony_id"],
             "response": self.passkey.sign(begin["options"]["publicKey"], self.origin)})["step_up_token"]
+
+    def import_kit(self, request, token=None):
+        """Bring in a Recovery Kit: the passkey approves exactly these bytes, then they are sent. With the `token` that
+        open_app("system") gave, as System does it. Without one, as the sign-in page does it after a recovery."""
+        request = dict(request, schema="elastos.full-recovery-bundle.import.request/v1")
+        digest = hashlib.sha256(json.dumps(request).encode()).hexdigest()  # send() writes the body the same way
+        proof = {"x-elastos-step-up-token": self.step_up("auth.full-recovery-bundle.import", {
+            "schema": "elastos.full-recovery-bundle.import.step-up-intent/v1", "request_sha256": f"sha256:{digest}"},
+            app_token=token)}
+        path = "/api/auth/recovery/full-import"
+        return self.app(path, request, token=token, headers=proof) if token else self.send(path, request, headers=proof)
 
     # -- apps -------------------------------------------------------------------------------------
     def new_app(self, name="notes-demo", title=None):
@@ -774,7 +872,18 @@ class Home:
 
     def open_from_launcher(self, name, cid):
         """Open an app as a person does: find it among the apps that Home shows, and open that one. Its app id.
+        Home shows the copy that runs already. One from before says nothing about opening an app, so it ends first.
         Check the screen afterwards: a name alone does not say which app was opened."""
+        app = self.press_in_launcher(name, cid)
+        if app in self.opened:
+            self.come_again()
+            app = self.press_in_launcher(name, cid)
+        if app in self.opened:
+            raise NoResult("the launcher answered with an app that was open before, so it shows nothing about opening one")
+        self.opened.add(app)
+        return app
+
+    def press_in_launcher(self, name, cid):
         shown = [entry for entry in self.ok("/api/apps/home/summary")["targets"]
                  if entry.get("role") != "shell" and (entry["target"] == name or cid in json.dumps(entry))]
         if not shown:
@@ -785,9 +894,6 @@ class Home:
         app = opened.get("capsule_id")
         assert app and opened.get("attach_kind") == "component" and \
             opened.get("launch_status") in (None, "", "launched"), f"Home does not open the app: {one_line(opened)}"
-        if app in self.opened:
-            raise NoResult("the launcher answered with an app that was open before, so it shows nothing about opening one")
-        self.opened.add(app)
         return app
 
     def frame(self, app, want=None, seconds=LIMIT):

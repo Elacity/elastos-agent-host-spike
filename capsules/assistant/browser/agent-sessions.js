@@ -11,8 +11,9 @@ import {
   persistAgentWorkspaceSoon, captureActiveSessionState, restoreSessionState, serializeSessionForPersist,
 } from "./agent-workspace.js";
 import { closeHarnessPage } from "./agent-configure.js";
-import { clearBackendReports } from "./agent-live.js";
+import { clearBackendReports, cancelModelTurn } from "./agent-live.js";
 import {
+  keepReplaced,
   renderActiveSession,
   renderFollowUpQueue,
   stopAgentStream,
@@ -127,7 +128,7 @@ export function renderSessionSearchResults(query = "") {
   host.replaceChildren();
   const q = String(query || "").trim().toLowerCase();
   const matches = ctx.sessions.filter((session) => {
-    if (session.archived && !q.startsWith("archived:")) {
+    if (session.archived && !q) {
       return false;
     }
     let needle = q;
@@ -179,7 +180,7 @@ export function renderSessionSearchResults(query = "") {
       `<span class="agent-session-search-row-when"></span>`;
     row.querySelector(".agent-session-search-row-title").textContent = session.title;
     row.querySelector(".agent-session-search-row-when").textContent =
-      session.group || "";
+      session.archived ? "Archived" : session.group || "";
     host.append(row);
   }
 }
@@ -335,6 +336,7 @@ export function renderSessions() {
   if (!list) {
     return;
   }
+  const archiveOpen = list.querySelector("[data-archived-chats]")?.open === true;
   list.replaceChildren();
   renderProjectsNav();
   const ungrouped = ctx.sessions.filter((s) => !s.projectId && !s.archived);
@@ -361,6 +363,20 @@ export function renderSessions() {
         appendSessionRow(list, session);
       }
     }
+  }
+  const archived = ctx.sessions.filter((s) => s.archived);
+  if (archived.length) {
+    const group = document.createElement("details");
+    group.dataset.archivedChats = "1";
+    group.open = archiveOpen;
+    const label = document.createElement("summary");
+    label.className = "agent-harness-group-label";
+    label.textContent = "Archived";
+    group.append(label);
+    for (const session of archived) {
+      appendSessionRow(group, session);
+    }
+    list.append(group);
   }
 }
 
@@ -437,6 +453,7 @@ export function ensureSessionForPrompt(prompt) {
   if (ctx.activeSessionId) {
     const existing = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
     if (existing) {
+      keepReplaced(existing);
       if (existing.messages.length === 0 || existing.title === "New chat") {
         existing.title = titleFromPrompt(prompt);
       }
@@ -473,7 +490,8 @@ export function newChat() {
   captureActiveSessionState();
   clearBackendReports();
   const previous = ctx.sessions.find(session => session.id === ctx.activeSessionId);
-  const recoveryDraft = previous?.lastTurn && !previous.lastTurn.completedAt &&
+  // A chat with waiting messages is not stuck: they stay in its own draft.
+  const recoveryDraft = !ctx.followUpQueue.length && previous?.lastTurn && !previous.lastTurn.completedAt &&
     !["completed", "failed", "stopped"].includes(previous.lastTurn.state)
     ? structuredClone(previous.composerDraft || {text: "", parts: []}) : null;
   stopAgentStream({ keepPartial: true, cancelRun: false });
@@ -549,6 +567,7 @@ export function forkSession(sessionId) {
 }
 
 export function deleteSession(sessionId) {
+  cancelModelTurn(ctx.sessions.find((s) => s.id === sessionId)?.lastTurn);
   ctx.sessions = ctx.sessions.filter((s) => s.id !== sessionId);
   if (ctx.activeSessionId === sessionId) {
     stopAgentStream({ keepPartial: true, cancelRun: false });
@@ -662,9 +681,37 @@ export function openSessionActions(sessionId, anchor) {
   menu.focus?.({ preventScroll: true });
 }
 
+/* The menu itself asks: this page cannot open a dialog. */
+function askDeleteSession() {
+  const menu = sessionActionsEl();
+  const question = document.createElement("p");
+  question.className = "agent-session-actions-question";
+  question.setAttribute("role", "alert");
+  question.textContent = "Delete this chat? This cannot be undone.";
+  const [cancel, confirm] = [["Cancel", "delete-cancel"], ["Delete", "delete-confirm"]].map(([label, action]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "agent-session-action";
+    btn.role = "menuitem";
+    btn.dataset.sessionAction = action;
+    btn.textContent = label;
+    return btn;
+  });
+  confirm.classList.add("is-danger");
+  // Cancel comes last, where the first press was: a second one deletes nothing.
+  menu.querySelector("[data-session-actions-list]").replaceChildren(question, confirm, cancel);
+  host.positionFloatingMenu(menu, document.querySelector("[data-session-menu][aria-expanded='true']"),
+    { minWidth: 200, maxWidth: 260, preferRight: true });
+  cancel.focus({ preventScroll: true });
+}
+
 export function runSessionAction(action) {
   const id = sessionActionsId;
   const session = ctx.sessions.find((s) => s.id === id);
+  if (session && action === "delete") {
+    askDeleteSession();
+    return;
+  }
   closeSessionActions();
   if (!session || !action) {
     return;
@@ -713,7 +760,7 @@ export function runSessionAction(action) {
     exportActiveSessionJson(id);
     return;
   }
-  if (action === "delete") {
+  if (action === "delete-confirm") {
     deleteSession(id);
   }
 }

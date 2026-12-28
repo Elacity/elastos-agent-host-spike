@@ -98,6 +98,36 @@ pub struct BrowserViewport {
     pub height: u32,
 }
 
+/// The time zone and the languages of the person's own device. A page in Browser
+/// shows its hours and its words as it does in the person's other browsers.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserViewer {
+    #[serde(default)]
+    pub time_zone: Option<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+impl BrowserViewer {
+    /// Keeps what a device can report. The rest is left out, and the page opens.
+    pub fn checked(mut self) -> Self {
+        let plain = |text: &str, other: &[u8]| {
+            text.starts_with(|first: char| first.is_ascii_alphabetic())
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || other.contains(&byte))
+        };
+        self.time_zone = self
+            .time_zone
+            .filter(|zone| zone.len() <= 64 && plain(zone, b"/_+-"));
+        self.languages
+            .retain(|language| (2..=35).contains(&language.len()) && plain(language, b"-"));
+        self.languages.truncate(8);
+        self
+    }
+}
+
 /// Capsule/operator requests contain intent. Runtime obtains the principal,
 /// session, provider route and profile authority from the verified launch grant.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -114,6 +144,8 @@ pub struct BrowserOpenRequest {
     pub browser_instance: Option<String>,
     #[serde(default)]
     pub viewport: Option<BrowserViewport>,
+    #[serde(default)]
+    pub viewer: Option<BrowserViewer>,
     pub display_mode: BrowserDisplayMode,
     pub guarantee_level: BrowserGuaranteeLevel,
     #[serde(default)]
@@ -688,6 +720,44 @@ fn safe_id(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::BrowserViewer;
+
+    #[test]
+    fn a_viewer_keeps_only_what_a_device_can_report() {
+        let checked = |zone: &str, languages: &[&str]| {
+            let viewer = BrowserViewer {
+                time_zone: Some(zone.into()),
+                languages: languages.iter().map(|text| text.to_string()).collect(),
+            }
+            .checked();
+            (viewer.time_zone, viewer.languages)
+        };
+        for zone in [
+            "Europe/Berlin",
+            "America/Argentina/Buenos_Aires",
+            "Etc/GMT+3",
+            "UTC",
+        ] {
+            assert_eq!(checked(zone, &[]).0.as_deref(), Some(zone));
+        }
+        for zone in [
+            "",
+            "../etc",
+            "Europe/Berlin\n",
+            "Europe Berlin",
+            "é",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(checked(zone, &[]).0, None, "{zone:?}");
+        }
+        let languages = ["zh-Hans-CN", "de", "x", "de;q=1", "en\r\n", "-de"];
+        assert_eq!(checked("", &languages).1, ["zh-Hans-CN", "de"]);
+        assert_eq!(checked("", &["de"; 20]).1.len(), 8);
+    }
+}
 
 #[cfg(test)]
 mod display_attach_tests {

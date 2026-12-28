@@ -134,7 +134,7 @@ test("a new or imported address asks for a new Recovery Kit until the person clo
     openFlowModal: (title, detail, rows, actions) => { open.splice(0, 1, { title, detail, rows, actions }); },
     fetchJson: async () => { if (refused) throw new Error("Wallet is closed."); return {}; },
     flowRow: (_title, _detail, action) => action, modalButton: (label, action) => ({ label, action }),
-    modalNode: { querySelector: () => null }, nextAccountName: () => "Savings", notifyHomeSummaryChanged() {},
+    flowHost: () => ({ querySelector: () => null }), nextAccountName: () => "Savings", notifyHomeSummaryChanged() {},
     readText: (value) => String(value || "").trim(), refreshWalletState: async () => {},
     requestPasskeyStepUp: async () => "step-up", setBusy() {}, shellHeaders: (headers) => headers, showStatus() {},
   });

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CC-1: a developer makes an app with the installed `elastos` only, and uses it in a preview.
+"""CC-1: a script makes an app as a developer does, with the installed `elastos` only, and uses it in a preview.
 
 create -> build -> sign -> preview -> press a button -> send text -> stop, then the apps a preview must refuse, and a
 second round after a change. path-11 runs the same steps beside an installed Home and on a clean machine, and also opens
@@ -113,7 +113,7 @@ class Preview:
             if frame["revision"] > after and all(text in seen for text in wanted):
                 return frame
             log = (self.tmp.parent / f"{self.tmp.name}.log").read_text(errors="replace")
-            assert "run ended" not in log, f"the app stopped by itself: {one_line(log[log.index('run ended'):])}"
+            assert "The app ended" not in log, f"the app stopped by itself: {one_line(log[log.index('The app ended'):])}"
             time.sleep(0.1)
         raise TimeoutError(f"the preview never showed {wanted}: {one_line(seen)}")
 

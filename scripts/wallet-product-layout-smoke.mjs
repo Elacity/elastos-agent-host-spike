@@ -704,11 +704,11 @@ async function run(engine) {
     await frame.locator('#wallet-send').click();
     await frame.locator('.wallet-flow-row').filter({hasText:'1.5 ETH'}).filter({hasText:'Base'}).click();
     await frame.locator('input[name="amount"]').fill('0.25');await frame.locator('input[name="to"]').fill(sendAddress);await frame.getByRole('button',{name:'Review',exact:true}).click();
-    // The person sees all that is signed before Sign is there.
-    await frame.getByRole('button',{name:'Sign',exact:true}).waitFor();const sendReview=await frame.locator('.wallet-request-review').innerText();
-    for(const shown of [sendAddress,'0.25 ETH','Base','0.000021 ETH','5 (counted by Home'])assert(sendReview.includes(shown),`Send shows ${shown} before Sign`,sendReview);
+    // The person sees all that is signed before the button for it is there.
+    await frame.getByRole('button',{name:'Send 0.25 ETH',exact:true}).waitFor();const sendReview=await frame.locator('.wallet-request-review').innerText();
+    for(const shown of [sendAddress,'0.25 ETH','Base','0.000021 ETH','5 (counted by Home'])assert(sendReview.includes(shown),`Send shows ${shown} before Send`,sendReview);
     assert(server.state.sendReviews.length===1&&server.state.sendBodies.length===0,'Review sends nothing');
-    await assertNoHorizontalOverflow(frame,'Send review');await frame.getByRole('button',{name:'Sign',exact:true}).click();
+    await assertNoHorizontalOverflow(frame,'Send review');await frame.getByRole('button',{name:'Send 0.25 ETH',exact:true}).click();
     await waitForCondition(()=>server.state.sendBodies.length===1,5000,'exact Base send');assert(server.state.sendBodies[0].account_id==='acc-base'&&server.state.sendBodies[0].chain_namespace==='eip155:8453','Send binds the selected Base record');
     assert(server.state.sendBodies[0].review_hash===server.state.sendReviews[0].hash,'Send names the payment that was shown');
     assert((await fixtureState(page)).stepUps.at(-1)?.request?.review_hash===server.state.sendReviews[0].hash,'the passkey stands for the shown payment');
@@ -754,15 +754,15 @@ async function run(engine) {
     server.state.accounts=structuredClone(defaultState().accounts);
     const pressed=await pageWithErrors({width:1280,height:900});await pressed.goto(server.baseUrl+'/fixture-host.html?mode=window',{waitUntil:'networkidle'});const pressedFrame=await walletFrame(pressed);await pressedFrame.locator('.wallet-account').waitFor();
     await assertPressesSurviveRedraws(pressed,server,pressedFrame);await pressed.__waitForWalletIdle();await assertNoErrors(pressed,server,'presses across redraws');await pressed.close();
-    // "Review in Wallet" opens a request at its title and warning, however long the instruction below them is.
+    // "Review in Wallet" opens a request at its warning and the button that says no, however long the instruction below them is.
     server.state.accounts=structuredClone(defaultState().accounts);server.state.approvals=[{...defaultState().approvals[0],request_id:'long-instruction',status:'pending',
       proof_type:'managed_evm',connector_id:undefined,intent:'transaction_intent',address:groupAddress,chain_namespace:'eip155:20',expires_at:Math.floor(Date.now()/1000)+600,review_hash:`0x${'ab'.repeat(32)}`,
       review:{kind:'payment',transaction:{chain_id:20,to:sendAddress,value:'0x0',nonce:'0x5',gas_limit:'0x5208',gas_price:'0x3b9aca00',data:`0x${'5a'.repeat(30*1024)}`}}}];
     const small=await pageWithErrors({width:390,height:480});await small.goto(server.baseUrl+'/fixture-host.html?mode=review',{waitUntil:'networkidle'});const smallFrame=await walletFrame(small);
-    const inView=()=>smallFrame.locator('.wallet-request-review').evaluate(review=>[review.querySelector('h3'),review.querySelector('.wallet-signing-warning')].map(node=>{const box=node.getBoundingClientRect();return {text:node.textContent,top:box.top,bottom:box.bottom,height:innerHeight,shown:box.top>=0&&box.bottom<=innerHeight&&node.contains(document.elementFromPoint(box.left+box.width/2,box.top+box.height/2))};}));
+    const inView=()=>smallFrame.locator('.wallet-request').evaluate(card=>[card.querySelector('.wallet-danger h2'),card.querySelector('.wallet-danger p'),card.querySelector('[data-wallet-request-reject]')].map(node=>{const box=node.getBoundingClientRect();return {text:node.textContent,top:box.top,bottom:box.bottom,height:innerHeight,shown:box.top>=0&&box.bottom<=innerHeight&&node.contains(document.elementFromPoint(box.left+box.width/2,box.top+box.height/2))};}));
     await smallFrame.locator('.wallet-request-review').waitFor();let last='';
     await waitForCondition(async()=>{const now=JSON.stringify(await inView());const still=now===last;last=now;await new Promise(done=>setTimeout(done,300));return still;},10000,'the opened request stands still');
-    const shownFirst=await inView();assert(shownFirst[0].text==='Instruction to a contract'&&shownFirst[1].text.startsWith('This tells a contract to do something.')&&shownFirst.every(part=>part.shown),'the title and the warning of a long instruction are in view',shownFirst);
+    const shownFirst=await inView();assert(shownFirst[0].text==='This could take your money'&&shownFirst[1].text.includes('wants you to sign something Wallet cannot explain.')&&shownFirst[2].text==='Don’t sign'&&shownFirst.every(part=>part.shown),'the warning of a long instruction and the button that says no are in view',shownFirst);
     assert(await smallFrame.locator('.wallet-signing-text').evaluate(node=>node.getBoundingClientRect().bottom>4*innerHeight),'the instruction is far longer than the window');
     await assertNoHorizontalOverflow(smallFrame,'long instruction');await small.__waitForWalletIdle();await assertNoErrors(small,server,'long instruction');await small.close();
     server.state.accounts=structuredClone(defaultState().accounts);server.state.approvals=[{...defaultState().approvals[0],request_id:'approved-send',status:'approved',approved_at:Math.floor(Date.now()/1000),proof_type:'siwe',intent:'transaction_intent',connector_id:'wallet-walletconnect',transaction_hash:'0x'+'ab'.repeat(32),reason:'Payment result needs checking'}];

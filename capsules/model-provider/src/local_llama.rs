@@ -225,6 +225,11 @@ impl LocalLlamaEngines {
         *self.runtime_sockets.write().await = sockets;
         *self.runtime_aliases.write().await = aliases;
     }
+    /// Takes the one engine for the next run, or nothing while another run has
+    /// it. Of two runs that ask at the same moment only one gets it.
+    pub(crate) fn free_turn(&self) -> Option<OwnedSemaphorePermit> {
+        self.execution.clone().try_acquire_owned().ok()
+    }
     pub(crate) async fn begin_run(&self) -> Result<LocalRun, LocalLlamaFault> {
         let permit = self
             .execution
@@ -232,16 +237,19 @@ impl LocalLlamaEngines {
             .acquire_owned()
             .await
             .map_err(|_| LocalLlamaFault::Failed)?;
+        Ok(self.begin_turn(permit).await)
+    }
+    pub(crate) async fn begin_turn(&self, permit: OwnedSemaphorePermit) -> LocalRun {
         self.cancel_idle_release();
         {
             let _engines = self.engines.lock().await;
             *self.exit_fault.lock().unwrap_or_else(|p| p.into_inner()) = None;
         }
-        Ok(LocalRun {
+        LocalRun {
             engines: self.clone(),
             pressure: PressureWatch::new(self.read_memory_pressure, self.pressure_interval),
             _permit: permit,
-        })
+        }
     }
     fn cancel_idle_release(&self) {
         if let Some(task) = self
@@ -311,9 +319,8 @@ impl LocalLlamaEngines {
         drop(engines);
         let client = client(&socket)?;
         let ensure = async {
-            let response = client
-                .get("http://localhost/v1/models")
-                .send()
+            let request = client.get("http://localhost/v1/models");
+            let response = crate::runtime_socket::send(request, Some(&socket), REQUEST_LIMIT)
                 .await
                 .map_err(ensure_transport_fault)?;
             if !response.status().is_success() {
@@ -412,10 +419,11 @@ fn ensure_transport_fault(err: reqwest::Error) -> LocalLlamaFault {
         LocalLlamaFault::StartFailed
     }
 }
+const REQUEST_LIMIT: Duration = Duration::from_secs(125);
 fn client(socket: &str) -> Result<reqwest::Client, LocalLlamaFault> {
     let builder = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(125))
+        .timeout(REQUEST_LIMIT)
         .use_preconfigured_tls(crate::outbound_tls::outbound_https_config());
     #[cfg(unix)]
     let builder = builder.unix_socket(socket);
@@ -433,10 +441,10 @@ async fn release(
     reason: &str,
 ) -> Result<(), LocalLlamaFault> {
     if let Some(socket) = engines.get(id) {
-        let response = client(socket)?
+        let request = client(socket)?
             .post("http://localhost/release")
-            .json(&serde_json::json!({"reason": reason}))
-            .send()
+            .json(&serde_json::json!({"reason": reason}));
+        let response = crate::runtime_socket::send(request, Some(socket), REQUEST_LIMIT)
             .await
             .map_err(|_| LocalLlamaFault::Failed)?;
         if response.status() != reqwest::StatusCode::NO_CONTENT {
@@ -984,13 +992,12 @@ mod tests {
                 .unwrap(),
             "idle"
         );
-        // Wait on the same lock until the acknowledged release removed ownership.
-        for _ in 0..100 {
-            if !engines.retains_artifacts().await {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        // The timer's task ends when the acknowledged release removed ownership.
+        let idle = engines.idle_release.lock().unwrap().take().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), idle)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!engines.retains_artifacts().await);
         let next = engines.begin_run().await.unwrap();
         warm(&engines).await;

@@ -713,7 +713,7 @@ pub(super) fn active_connection(
     })
 }
 
-#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn connection_state(
     data_dir: &Path,
     scope: &EgressScope,

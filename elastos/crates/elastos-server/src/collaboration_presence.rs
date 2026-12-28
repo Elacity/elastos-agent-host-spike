@@ -87,7 +87,22 @@ pub enum CollaborationPresenceProjectionOutcome {
     Unchanged,
     Superseded,
     Expired,
+    /// Every place is taken by somebody who is here now, so this person is
+    /// not shown. Their next presence asks again.
+    NoRoom,
 }
+
+/// The read model refuses a new person while every place is taken.
+#[derive(Debug)]
+struct NoRoomForPresence;
+
+impl std::fmt::Display for NoRoomForPresence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("presence read model record capacity is exhausted")
+    }
+}
+
+impl std::error::Error for NoRoomForPresence {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollaborationPresenceSnapshot {
@@ -166,6 +181,10 @@ struct PresenceReadModel {
     core: Arc<CollaborationCore>,
     state_dir: PathBuf,
     mutation_mutex: Mutex<()>,
+    /// The newest received record of each listed sender since the last save.
+    /// Every other Home renews its record every 15 s and it is valid for 45 s,
+    /// so a renewal is not saved. The next save takes these along.
+    renewed: Mutex<std::collections::HashMap<String, PresenceRecord>>,
 }
 
 struct VerifiedPresence {
@@ -687,7 +706,17 @@ impl CollaborationPresenceProductPort {
         now: u64,
     ) -> anyhow::Result<CollaborationPresenceProjectionOutcome> {
         self.require_handoff(handoff)?;
-        let outcome = self.read_model.project(&handoff.envelope_bytes, now)?;
+        // Posts and presence wait in one small intake. A presence there is no
+        // room for leaves it at once, so the posts behind it still arrive.
+        let outcome = match self
+            .read_model
+            .project_received(&handoff.envelope_bytes, now)
+        {
+            Err(error) if error.is::<NoRoomForPresence>() => {
+                CollaborationPresenceProjectionOutcome::NoRoom
+            }
+            projected => projected?,
+        };
         self.core
             .acknowledge_product_handoff(&handoff.envelope_sha256)?;
         Ok(outcome)
@@ -987,7 +1016,16 @@ impl PresenceReadModel {
             core,
             state_dir,
             mutation_mutex: Mutex::new(()),
+            renewed: Mutex::default(),
         }
+    }
+
+    fn renewed(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, PresenceRecord>> {
+        self.renewed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[cfg(test)]
@@ -1019,6 +1057,24 @@ impl PresenceReadModel {
         &self,
         envelope_bytes: &[u8],
         now: u64,
+    ) -> anyhow::Result<CollaborationPresenceProjectionOutcome> {
+        self.project_record(envelope_bytes, now, false)
+    }
+
+    /// Presence from another Home. Only a sender who is not listed is saved.
+    fn project_received(
+        &self,
+        envelope_bytes: &[u8],
+        now: u64,
+    ) -> anyhow::Result<CollaborationPresenceProjectionOutcome> {
+        self.project_record(envelope_bytes, now, true)
+    }
+
+    fn project_record(
+        &self,
+        envelope_bytes: &[u8],
+        now: u64,
+        received: bool,
     ) -> anyhow::Result<CollaborationPresenceProjectionOutcome> {
         let incoming = self.verify_envelope(envelope_bytes)?;
         if incoming.issued_at > now.saturating_add(MAX_COLLABORATION_CLOCK_SKEW_SECS) {
@@ -1063,13 +1119,21 @@ impl PresenceReadModel {
             }
         } else {
             if state.records.len() >= MAX_PRESENCE_RECORDS {
-                anyhow::bail!("presence read model record capacity is exhausted");
+                return Err(NoRoomForPresence.into());
             }
             state.records.push(PresenceRecord { envelope });
             (true, CollaborationPresenceProjectionOutcome::Applied)
         };
 
-        if changed || pruned {
+        if received && existing.is_some() {
+            if changed {
+                self.validate_state(&state)?;
+                let sender = incoming.sender_profile_did;
+                let renewed = String::from_utf8(envelope_bytes.to_vec())?;
+                self.renewed()
+                    .insert(sender, PresenceRecord { envelope: renewed });
+            }
+        } else if changed || pruned {
             let mut keyed = state
                 .records
                 .drain(..)
@@ -1080,6 +1144,9 @@ impl PresenceReadModel {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             keyed.sort_by(|left, right| left.0.cmp(&right.0));
             state.records = keyed.into_iter().map(|(_, record)| record).collect();
+            if canonical_state_bytes(&state)?.len() > MAX_PRESENCE_STATE_BYTES {
+                return Err(NoRoomForPresence.into());
+            }
             self.validate_state(&state)?;
             self.write_state(&state)?;
         }
@@ -1132,7 +1199,27 @@ impl PresenceReadModel {
         self.verify_envelope(record.envelope.as_bytes())
     }
 
+    /// The saved list with what was renewed since. A sender who left the saved
+    /// list stays away.
     fn load_state(&self) -> anyhow::Result<Option<PresenceState>> {
+        let Some(mut state) = self.load_saved_state()? else {
+            return Ok(None);
+        };
+        let renewed = self.renewed().clone();
+        if !renewed.is_empty() {
+            for record in &mut state.records {
+                let saved = self.verify_record(record)?;
+                if let Some(newer) = renewed.get(&saved.sender_profile_did) {
+                    if self.verify_record(newer)?.issued_at > saved.issued_at {
+                        *record = newer.clone();
+                    }
+                }
+            }
+        }
+        Ok(Some(state))
+    }
+
+    fn load_saved_state(&self) -> anyhow::Result<Option<PresenceState>> {
         if !self.validate_existing_ancestors()? {
             return Ok(None);
         }
@@ -1271,6 +1358,7 @@ impl PresenceReadModel {
             }
             fs::rename(&temp, self.state_path())?;
             renamed = true;
+            self.renewed().clear();
             File::open(&self.state_dir)?.sync_all()?;
             Ok(())
         })();
@@ -2217,6 +2305,102 @@ mod tests {
             .exists());
     }
 
+    /// Other Homes say every 15 s that they are still there. Only their first
+    /// word is saved; the list follows each of them all the same.
+    #[test]
+    fn renewed_presence_of_other_homes_saves_nothing() {
+        fn saved(folder: &Path, into: &mut Vec<(PathBuf, u64, Vec<u8>)>) {
+            use std::os::unix::fs::MetadataExt;
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let metadata = fs::metadata(&path).unwrap();
+                match metadata.is_dir() {
+                    true => saved(&path, into),
+                    // Each save puts another file in the place of this one.
+                    false => into.push((path.clone(), metadata.ino(), fs::read(&path).unwrap())),
+                }
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = fixture_at(temp.path());
+        let folder = fixture.data_root.join("collaboration");
+        let files = || {
+            let mut files = Vec::new();
+            saved(&folder, &mut files);
+            files.sort();
+            files
+        };
+        let homes: Vec<_> = ["Anna", "Ben"]
+            .map(|name| remote_authority(&fixture, name, None))
+            .into_iter()
+            .collect();
+        let announce = |(remote, profile): &(_, _), now: u64| {
+            let remote: &DefaultConversationDeviceAuthority = remote;
+            remote
+                .prepare_profile_outgoing(
+                    profile,
+                    CHAT_SERVICE,
+                    PRESENCE_PAYLOAD_TYPE,
+                    serde_json::json!({}),
+                    now,
+                    PRESENCE_TTL_SECS,
+                )
+                .unwrap()
+        };
+        let receive = |now: u64| {
+            for home in &homes {
+                let message = announce(home, now);
+                let accept = || {
+                    let bytes = message.envelope_bytes();
+                    let core = &fixture.core;
+                    core.accept_incoming_from_signed_source_for_test(bytes, now)
+                };
+                assert!(accept().unwrap().product_handoff_pending());
+                assert!(accept().unwrap().product_handoff_pending(), "it waits once");
+            }
+            let summary = fixture.core.summary().unwrap();
+            assert_eq!(summary.pending_product_handoffs, homes.len());
+            for handoff in fixture.presence.pending_presences().unwrap() {
+                let outcome = fixture.presence.project_handoff(&handoff, now).unwrap();
+                assert_eq!(outcome, CollaborationPresenceProjectionOutcome::Applied);
+            }
+            assert!(fixture.presence.pending_presences().unwrap().is_empty());
+        };
+        receive(NOW);
+        let before = files();
+        assert!(before.len() >= 2, "the first word of each Home is saved");
+        for round in 1..=50 {
+            receive(NOW + round * 15);
+        }
+        assert_eq!(files(), before, "100 announcements saved something");
+        let now = NOW + 50 * 15;
+        let snapshot = fixture.presence.snapshot(now).unwrap();
+        assert_eq!(snapshot.records().len(), 2);
+        assert!(snapshot.records().iter().all(|r| r.last_seen_at() == now));
+        assert_eq!(fixture.presence.seen_device_dids(now).unwrap().len(), 2);
+
+        // A late older word does not turn the list back, and a Home that is no
+        // longer allowed leaves it.
+        let late = announce(&homes[0], now - 5);
+        let core = &fixture.core;
+        core.accept_incoming_from_signed_source_for_test(late.envelope_bytes(), now)
+            .unwrap();
+        let handoff = fixture.presence.pending_presences().unwrap().remove(0);
+        assert_eq!(
+            fixture.presence.project_handoff(&handoff, now).unwrap(),
+            CollaborationPresenceProjectionOutcome::Superseded
+        );
+        let gone = &homes[1].1.document().profile_did;
+        assert!(fixture
+            .presence
+            .read_model
+            .remove_sender(gone, None)
+            .unwrap());
+        let snapshot = fixture.presence.snapshot(now).unwrap();
+        assert_eq!(snapshot.records().len(), 1);
+        assert_eq!(snapshot.records()[0].last_seen_at(), now);
+    }
+
     /// A member seen live in presence yields their device DID, never their
     /// Profile DID, until the presence expires.
     #[test]
@@ -2308,6 +2492,90 @@ mod tests {
             fs::read(fixture.presence.read_model.state_path()).unwrap(),
             oversized
         );
+    }
+
+    /// Home's list is full, by people or by the size of their Profiles, and
+    /// 40 more people arrive. Those already shown stay, and a post written
+    /// after that still reaches Chat.
+    #[tokio::test]
+    async fn a_post_arrives_while_more_people_are_here_than_home_can_show() {
+        for devices in [1, 8] {
+            let temp = tempfile::tempdir().unwrap();
+            let fixture = fixture_at(temp.path());
+            let sent = |name: &str, payload_type: &str, payload: serde_json::Value, ttl: u64| {
+                let (device, _) = generate_keypair();
+                let endpoints = std::iter::once(device.clone())
+                    .chain((1..devices).map(|_| generate_keypair().0))
+                    .map(|key| crate::crypto::encode_signing_key_did(&key))
+                    .collect();
+                let profile =
+                    crate::collaboration_profile_authority::signed_profile_document_for_test(
+                        &generate_keypair().0,
+                        name,
+                        None,
+                        1,
+                        None,
+                        NOW,
+                        endpoints,
+                    )
+                    .unwrap();
+                DefaultConversationDeviceAuthority::new(
+                    device,
+                    fixture.profile.clone(),
+                    fixture.grant.clone(),
+                )
+                .unwrap()
+                .prepare_profile_outgoing(&profile, CHAT_SERVICE, payload_type, payload, NOW, ttl)
+                .unwrap()
+            };
+            let here = |name: &str| {
+                sent(
+                    name,
+                    PRESENCE_PAYLOAD_TYPE,
+                    serde_json::json!({}),
+                    PRESENCE_TTL_SECS,
+                )
+            };
+            let refused = loop {
+                let message = here("Shown");
+                let book = &fixture.presence.read_model;
+                if let Err(error) = book.project(message.envelope_bytes(), NOW) {
+                    break error;
+                }
+            };
+            assert!(refused.is::<NoRoomForPresence>(), "{refused:#}");
+            let shown = fixture.presence.snapshot(NOW).unwrap();
+            assert_eq!(shown.records().len() == MAX_PRESENCE_RECORDS, devices == 1);
+
+            for late in 0..40 {
+                let message = here("Later");
+                fixture
+                    .core
+                    .accept_incoming_from_signed_source_for_test(message.envelope_bytes(), NOW)
+                    .unwrap_or_else(|error| panic!("late person {late}: {error:#}"));
+                // The worker projects what waits, and goes on after a refusal.
+                for handoff in fixture.presence.pending_presences().unwrap() {
+                    let _ = fixture
+                        .presence
+                        .project_authorized_handoff(&handoff, NOW)
+                        .await;
+                }
+            }
+            assert!(fixture.presence.pending_presences().unwrap().is_empty());
+            assert_eq!(fixture.presence.snapshot(NOW).unwrap(), shown);
+
+            let post = sent(
+                "Author",
+                "elastos.chat.message/v1",
+                serde_json::json!({ "body": "still here" }),
+                crate::collaboration_product::CHAT_MESSAGE_TTL_SECS,
+            );
+            fixture
+                .core
+                .accept_incoming_from_signed_source_for_test(post.envelope_bytes(), NOW)
+                .unwrap();
+            assert_eq!(fixture.chat.pending_messages().unwrap().len(), 1);
+        }
     }
 
     #[test]

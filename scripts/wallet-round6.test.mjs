@@ -1,4 +1,5 @@
 import { historicalTestSource } from './lib/historical-test-source.mjs';
+import {pressSeen} from './lib/home-pages-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir} from 'node:fs/promises';
@@ -29,7 +30,7 @@ for(const engine of ['chromium','webkit'])for(const name of ['Rabby Wallet','Bra
   assert.equal(await wallet.locator('.wallet-method-head .wallet-method-metamask').count(),0);
   await shot(page,`chooser-${engine}-${name.split(' ')[0]}-1280`);await page.setViewportSize({width:390,height:900});await shot(page,`chooser-${engine}-${name.split(' ')[0]}-390`);
   await page.evaluate(()=>walletFixture.mode='pending');
-  await wallet.locator('.connection-option').filter({hasText:name}).click();
+  await pressSeen(wallet.locator('.connection-option').filter({hasText:name}));
   await wallet.locator('.signin-dialog[data-state=connecting]').waitFor();assert.match(await wallet.locator('.signin-dialog').innerText(),/Continue in/);
   await shot(page,`connecting-${engine}-${name.split(' ')[0]}-390`);await page.setViewportSize({width:1280,height:900});await shot(page,`connecting-${engine}-${name.split(' ')[0]}-1280`);await page.setViewportSize({width:390,height:900});
   await page.waitForFunction(()=>walletFixture.pending.length>0);await page.evaluate(()=>{walletFixture.mode='normal';for(const job of walletFixture.pending.splice(0))job.resolve(job.result);});

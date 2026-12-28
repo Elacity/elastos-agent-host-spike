@@ -51,18 +51,20 @@ fn describe_ask(resource: &str, actions: &[&str]) -> String {
     }
 }
 
+/// The word for one action, the same in Marketplace and on a card of Inbox.
+pub(crate) fn action_word(action: &str) -> String {
+    match action {
+        "read" | "write" | "delete" | "message" => action.into(),
+        "execute" => "run".into(),
+        "admin" => "administer".into(),
+        "buy" => "buy through".into(),
+        "" => "use (empty)".into(),
+        other => format!("use ({})", esc(other)),
+    }
+}
+
 fn lead_words(actions: &[&str]) -> String {
-    let words: Vec<String> = actions
-        .iter()
-        .map(|&a| match a {
-            "read" | "write" | "delete" | "message" => a.into(),
-            "execute" => "run".into(),
-            "admin" => "administer".into(),
-            "buy" => "buy through".into(),
-            "" => "use (empty)".into(),
-            other => format!("use ({})", esc(other)),
-        })
-        .collect();
+    let words: Vec<String> = actions.iter().map(|&action| action_word(action)).collect();
     let mut lead = match words.as_slice() {
         [] => "use".into(),
         [one] => one.clone(),

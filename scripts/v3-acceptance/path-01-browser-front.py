@@ -1,4 +1,9 @@
-"""Path 1: the part of Home that talks to the browser holds no keys (CORE-2).
+"""Path 1: the first start of a Home, and what each of its programs can reach (CORE-2, SEC-CON-2).
+
+CORE-2: The part of Home that talks to the browser holds no keys. Home itself still holds them. The rest of this file is
+that test.
+SEC-CON-2: each helper that Home starts runs in a box, which refuses it the owner's keys and what the other helpers
+keep. That test is helper_boxes.py.
 
 Home starts as a person starts it. This test opens a connection to Home as a browser does, and asks the system which
 running program holds the other end of it. Then it looks into that program, from outside:
@@ -25,6 +30,7 @@ import sys
 import time
 from pathlib import Path
 
+import helper_boxes
 import v3home
 from v3home import PASSPHRASE, Case, NoResult, confined, script, table_of_processes
 
@@ -238,7 +244,7 @@ def answers(home):
         return False
 
 
-with Case("CORE-2") as case:
+with Case("CORE-2", "SEC-CON-2") as case:
     with case.check("CORE-2") as proven:
         if not v3home.PERSON:
             raise NoResult("this check needs a person's start (V3_START=home); `elastos gateway` is an operator's command")
@@ -275,4 +281,7 @@ with Case("CORE-2") as case:
         assert v3home.port_is_free(home.port), "Home's port is still taken after Home has stopped"
         seen = ("its memory holds none of the five keys and it was refused every call it tried" if LINUX else
                 "macOS lets it open no file of Home, start no program and reach no other program's socket")
-        proven(f"another program than Home answers the browser: {seen}, before the sign-in, with Home open, and after a kill")
+        proven(f"another program than Home answers the browser: {seen}, before the sign-in, with Home open, and after a kill; "
+               "Home itself still holds the keys")
+    with case.check("SEC-CON-2") as proven:
+        helper_boxes.helpers_confined(case, proven)

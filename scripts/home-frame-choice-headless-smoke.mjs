@@ -24,7 +24,9 @@ try {
   const toggle = page.getByRole("checkbox", { name: "Alerts" });
   const select = page.getByRole("combobox", { name: "Mode" });
   await toggle.press("Space");
-  await select.press("ArrowDown");
+  // The first letter chooses on every system. On a Mac an arrow key opens the
+  // system's own menu and changes nothing yet; on Linux it changes the value.
+  await select.press("l");
   await page.evaluate(() => window.repaint(2));
   await toggle.click();
   // Expose the native options in the viewport so the pointer can click one

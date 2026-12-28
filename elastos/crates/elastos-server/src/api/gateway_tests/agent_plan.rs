@@ -9,6 +9,9 @@ use super::*;
 use crate::api::gateway::submit_pending_agent_plan;
 use std::path::Path;
 
+#[path = "agent_plan_steps.rs"]
+mod steps;
+
 static PLAN_REGISTRIES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<ProviderRegistry>>>,
 > = std::sync::OnceLock::new();

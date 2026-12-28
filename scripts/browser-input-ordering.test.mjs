@@ -44,7 +44,7 @@ function harness() {
     currentPageGeneration: 1, currentDisplayMode: "webrtc_remote_display", currentView: { width: 1280, height: 720 },
     libraryPickerRequest: null, runtimePageOwner, sameRuntimePageOwner, selkiesMessagesForInput,
     PAGE_STATUS_AFTER_INPUT_DELAY_MS: 1, PAGE_STATUS_AFTER_SCROLL_DELAY_MS: 1,
-    DATACHANNEL_INPUT_SETTLE_MS, setTimeout, Date, resizeFrameFence: { reset() {} },
+    DATACHANNEL_INPUT_SETTLE_MS, setTimeout, performance, resizeFrameFence: { reset() {} },
     remoteDisplay: {
       inputChannelOpen: () => channel.open,
       inputBufferedAmount: () => channel.buffered,
@@ -384,7 +384,9 @@ for (const [name, first, messages] of [
   // Advance the guest settle clock explicitly: a busy suite can delay a real
   // sleep beyond the barrier before the assertion gets to observe it.
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
-  const h = harness(), results = [h.submit(first), h.submit(text("x"))];
+  const h = harness();
+  h.state.performance = { now: () => Date.now() }; // The mocked time drives both.
+  const results = [h.submit(first), h.submit(text("x"))];
   await nextTurn();
   assert.deepEqual(h.sends, messages);
   t.mock.timers.tick(DATACHANNEL_INPUT_SETTLE_MS - 1);
@@ -489,7 +491,7 @@ test("settle starts at the observed drain, not at the first check", async () => 
   await h.submit(release);
   await sleep(190);
   h.channel.buffered = 0;
-  h.channel.drainedAt = Date.now();
+  h.channel.drainedAt = performance.now();
   await sleep(10);
   const typed = h.submit(text("x"));
   await sleep(DATACHANNEL_INPUT_SETTLE_MS - 40);

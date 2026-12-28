@@ -1996,7 +1996,35 @@ pub(crate) const LOCALHOST_FILES_CHECKING: &str = elastos_server::local_apps::LO
 pub(crate) const LOCALHOST_FILES_PENDING_UPDATE: &str =
     "Local apps come back on when the update finishes.";
 
+/// The folders of `ElastOS` that Home does not use itself. Only their names are
+/// read: an app of an older Home may have saved files there.
+fn folders_of_older_apps(data_dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut found: Vec<_> = std::fs::read_dir(data_dir.join("ElastOS"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name())
+        .filter(|name| {
+            !elastos_common::localhost::SYSTEM_FOLDERS
+                .iter()
+                .any(|own| name == own)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
 pub(crate) fn localhost_bringup(data_dir: &Path, device_key: &[u8; 32]) -> LocalhostBringup {
+    static LOOKED: std::sync::Once = std::sync::Once::new();
+    LOOKED.call_once(|| {
+        for folder in folders_of_older_apps(data_dir) {
+            tracing::warn!(
+                ?folder,
+                "the ElastOS folder holds a folder that is no longer open to apps; its files stay on this computer"
+            );
+        }
+    });
     match localhost_provider_bridge_config(data_dir, device_key) {
         Ok(config) => LocalhostBringup::Start(config),
         Err(err) => refused(data_dir, err.to_string()),
@@ -2179,6 +2207,20 @@ mod tests {
         localhost_provider_bridge_config, relative_os_path, relative_path, set_migration_root,
         take_localhost_migration_bytes_read, take_localhost_migration_opens,
     };
+
+    #[test]
+    fn a_folder_of_an_older_app_is_named_and_home_s_own_are_not() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(super::folders_of_older_apps(home.path()).is_empty());
+        let system = home.path().join("ElastOS");
+        for own in elastos_common::localhost::SYSTEM_FOLDERS {
+            std::fs::create_dir_all(system.join(own)).unwrap();
+        }
+        std::fs::write(system.join("a-file"), b"x").unwrap();
+        assert!(super::folders_of_older_apps(home.path()).is_empty());
+        std::fs::create_dir(system.join("Notes")).unwrap();
+        assert_eq!(super::folders_of_older_apps(home.path()), ["Notes"]);
+    }
 
     #[test]
     fn two_invalid_utf8_names_stay_distinct_os_paths() {

@@ -6,7 +6,24 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
+/// The most bytes of a signed envelope, in every domain but [`REVIEW_DOMAIN`].
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
+/// The domain of the signed security review.
+pub const REVIEW_DOMAIN: &str = "elastos.security-audit.v1";
+/// The most bytes of a signed security review. One that names every file of the scope, with
+/// all six families and 60 findings in the longest words of SECURITY.md and SCOPE.json,
+/// takes about 84,800 bytes; the limit is that and a quarter more, for files to come.
+/// Only a file that a person names on the command line is this large. What arrives from
+/// other Homes, such as an app catalog, keeps the smaller limit above.
+pub const MAX_REVIEW_BYTES: usize = 104 * 1024;
+
+fn max_bytes(domain: &str) -> usize {
+    if domain == REVIEW_DOMAIN {
+        MAX_REVIEW_BYTES
+    } else {
+        MAX_ENVELOPE_BYTES
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +75,9 @@ pub fn sign_envelope(
     payload: &[u8],
     domain: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(payload.len() <= MAX_ENVELOPE_BYTES, "oversize payload");
+    let max_bytes = max_bytes(domain);
+    let encoded = base64::encoded_len(payload.len(), false);
+    anyhow::ensure!(encoded.is_some_and(|n| n <= max_bytes), "oversize payload");
     let signature = key.sign(&digest(payload, domain)?);
     let envelope = EnvelopeV1 {
         v: 1,
@@ -71,7 +90,7 @@ pub fn sign_envelope(
         signer_did: elastos_identity::encode_signing_key_did(key),
     };
     let bytes = serde_json::to_vec(&envelope)?;
-    anyhow::ensure!(bytes.len() <= MAX_ENVELOPE_BYTES, "oversize envelope");
+    anyhow::ensure!(bytes.len() <= max_bytes, "oversize envelope");
     Ok(bytes)
 }
 
@@ -80,7 +99,7 @@ pub fn verify_envelope(
     domain: &str,
     policy: &SignaturePolicy<'_>,
 ) -> anyhow::Result<(Vec<u8>, String)> {
-    anyhow::ensure!(bytes.len() <= MAX_ENVELOPE_BYTES, "oversize envelope");
+    anyhow::ensure!(bytes.len() <= max_bytes(domain), "oversize envelope");
     let envelope: EnvelopeV1 = serde_json::from_slice(bytes)?;
     anyhow::ensure!(envelope.v == 1, "unsupported envelope version");
     anyhow::ensure!(
@@ -261,6 +280,33 @@ mod tests {
             })
             .collect();
         assert!(verify_envelope(&serde_json::to_vec(&five).unwrap(), DOMAIN, &POLICY).is_err());
+    }
+
+    /// The review has the larger limit, and no other domain gets it.
+    #[test]
+    fn each_domain_ends_at_its_own_limit() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[43; 32]);
+        let refusal = |bytes: &[u8], domain| {
+            let refused = verify_envelope(bytes, domain, &POLICY).unwrap_err();
+            refused.to_string()
+        };
+        for (domain, limit) in [
+            (DOMAIN, MAX_ENVELOPE_BYTES),
+            ("elastos.capsule.catalog.v1", MAX_ENVELOPE_BYTES),
+            (REVIEW_DOMAIN, MAX_REVIEW_BYTES),
+        ] {
+            let around = sign_envelope(&key, b"", domain).unwrap().len();
+            let mut payload = vec![b' '; (limit - around) * 3 / 4];
+            let mut full = sign_envelope(&key, &payload, domain).unwrap();
+            full.resize(limit, b' ');
+            assert_eq!(verify_envelope(&full, domain, &POLICY).unwrap().0, payload);
+            full.push(b' ');
+            assert_eq!(refusal(&full, domain), "oversize envelope");
+            // Refused for its size, before anybody looks whether it is JSON.
+            assert_eq!(refusal(&vec![0; limit + 1], domain), "oversize envelope");
+            payload.push(b' ');
+            assert!(sign_envelope(&key, &payload, domain).is_err());
+        }
     }
 
     #[test]

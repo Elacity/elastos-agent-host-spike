@@ -138,6 +138,7 @@ function harness({ replies, now = 1_000_000, render = () => async () => ({ relea
       "reader-previous",
       "reader-next",
       "reader-position",
+      "reader-page",
     ].map((id) => [id, element(id)]),
   );
   const documentObject = {
@@ -1044,4 +1045,85 @@ test("a pool refusal after the approval shows Try again and opens nothing on its
     2,
   );
   assert.equal(world.controller.getState().failed, false);
+});
+
+/** A book of `count` pages whose pages in `damaged` cannot be shown. */
+async function openPages(count, damaged) {
+  const shown = [];
+  const world = harness({
+    replies: [sizedOpenReply(1, 5), sizedPartReply(0, 5)],
+    render: () => async ({ stage }) => {
+      stage.appendChild({ hidden: false, childNodes: [], textContent: "sheet" });
+      return {
+        pager: {
+          count,
+          unit: "Page",
+          async show(index) {
+            if (damaged.includes(index + 1)) throw new Error("This archive is damaged.");
+            shown.push(index + 1);
+          },
+        },
+        release() {},
+      };
+    },
+  });
+  await world.controller.open();
+  const press = async (id) => {
+    for (const handler of world.elements.get(id).listeners.click) handler();
+    await settle();
+  };
+  return {
+    world,
+    shown,
+    press,
+    state: () => world.controller.getState(),
+    async type(value) {
+      const field = world.elements.get("reader-page");
+      field.value = value;
+      for (const handler of field.listeners.change) handler();
+      await settle();
+      return field.value;
+    },
+  };
+}
+
+test("a damaged page says so in its place, and the pages around it stay", async () => {
+  const { world, shown, press, state } = await openPages(3, [2]);
+  const stage = world.elements.get("reader-stage");
+  await press("reader-next");
+  assert.deepEqual([state().failed, state().index], [false, 1]);
+  assert.equal(world.elements.get("reader-controls").hidden, false);
+  assert.equal(world.elements.get("reader-position").textContent, "Page 2 of 3");
+  assert.equal(stage.childNodes[0].hidden, true, "the page before it is not shown as this one");
+  assert.match(stage.childNodes[1].childNodes[0].textContent, /damaged/);
+  assert.match(world.statusText(), /damaged/);
+  await press("reader-next");
+  assert.deepEqual(shown, [1, 3]);
+  assert.equal(world.elements.get("reader-position").textContent, "Page 3 of 3");
+  assert.deepEqual(stage.childNodes.map((node) => [node.textContent, node.hidden]), [["sheet", false]]);
+  assert.equal(world.statusText(), "");
+  assert.equal(world.requests.some((request) => request.url.endsWith("close_viewer")), false, "the book stays open");
+});
+
+test("a book opens when its first page is damaged, and a file of one page says so with a retry", async () => {
+  const book = await openPages(3, [1]);
+  assert.equal(book.state().failed, false);
+  assert.match(book.world.statusText(), /damaged/);
+  await book.press("reader-next");
+  assert.deepEqual(book.shown, [2]);
+
+  const single = await openPages(1, [1]);
+  assert.deepEqual([single.state().failed, single.state().retryOffered], [true, true]);
+});
+
+test("a page number goes to that page, and another number changes nothing", async () => {
+  const { world, shown, state, type } = await openPages(200, [57]);
+  const field = world.elements.get("reader-page");
+  assert.deepEqual([field.value, field.max, field.hidden], ["1", "200", false]);
+  await type("56");
+  await type("58");
+  assert.deepEqual(shown, [1, 56, 58]);
+  for (const wrong of ["0", "201", "", "2.5"]) assert.equal(await type(wrong), "58", wrong);
+  assert.equal(state().index, 57);
+  assert.deepEqual(shown, [1, 56, 58]);
 });

@@ -418,7 +418,7 @@ pub async fn run_serve(
                 folders.root_cid == web_cid,
                 "bundle_cid_mismatch: web folder changed after admission"
             );
-            return crate::serve_web_capsule(runtime, folders, &addr, false, None).await;
+            return crate::serve_web_capsule(runtime, folders, &addr, false).await;
         }
 
         let setup = crate::setup_server_infrastructure(&runtime);
@@ -645,6 +645,7 @@ async fn load_serve_microvm(
     admitted_cid: Option<&str>,
 ) -> anyhow::Result<elastos_compute::CapsuleHandle> {
     check_entrypoint_file(capsule_dir, &manifest.entrypoint).await?;
+    let files = elastos_crosvm::BootFiles::of_folder(capsule_dir, Some(&manifest)).await;
     let checked = runtime
         .admit_folder_with_signer(capsule_dir, expected_cid)
         .await?;
@@ -652,8 +653,11 @@ async fn load_serve_microvm(
         admitted_cid.is_none_or(|cid| checked.cid() == cid) && checked.manifest() == manifest_bytes,
         "bundle_cid_mismatch: MicroVM manifest changed before load"
     );
-    provider
-        .load(capsule_dir, manifest)
+    let loaded = async {
+        let machine = provider.load(capsule_dir, manifest).await?;
+        files.admit(provider, machine).await
+    };
+    loaded
         .await
         .map_err(|e| anyhow::anyhow!("Failed to load capsule: {}", e))
 }
@@ -1005,6 +1009,105 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Compute whose load finds the image changed since it was checked.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct ChangedAtLoad(LoadCounter, std::sync::atomic::AtomicUsize);
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl ComputeProvider for ChangedAtLoad {
+        async fn load(
+            &self,
+            path: &std::path::Path,
+            manifest: elastos_common::CapsuleManifest,
+        ) -> elastos_common::Result<elastos_compute::CapsuleHandle> {
+            std::fs::write(path.join("rootfs.ext4"), b"b")?;
+            self.0.load(path, manifest).await
+        }
+        async fn start(&self, _: &elastos_compute::CapsuleHandle) -> elastos_common::Result<()> {
+            unreachable!()
+        }
+        async fn stop(&self, _: &elastos_compute::CapsuleHandle) -> elastos_common::Result<()> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn status(
+            &self,
+            _: &elastos_compute::CapsuleHandle,
+        ) -> elastos_common::Result<elastos_common::CapsuleStatus> {
+            unreachable!()
+        }
+        async fn info(
+            &self,
+            _: &elastos_compute::CapsuleHandle,
+        ) -> elastos_common::Result<elastos_compute::CapsuleInfo> {
+            unreachable!()
+        }
+        fn supports(&self, _: &elastos_common::CapsuleType) -> bool {
+            true
+        }
+    }
+
+    /// Both ways to a machine through compute: `serve`, and the start of a
+    /// folder by the Runtime.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_machine_keeps_only_the_image_that_was_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path();
+        let capsule = store.join("capsule");
+        std::fs::create_dir(&capsule).unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(store.join("storage"))
+                .await
+                .unwrap(),
+        );
+        let provider = Arc::new(ChangedAtLoad::default());
+        let runtime = elastos_server::runtime::Runtime::new(storage, provider.clone());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[29; 32]);
+        let keys = [hex::encode(key.verifying_key().to_bytes())];
+        runtime
+            .configure_capsule_admission(store, &keys, false)
+            .await
+            .unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema":"elastos.capsule/v1", "version":"0.1.0", "name":"serve-test",
+            "role":"app", "type":"microvm", "entrypoint":"rootfs.ext4"
+        }))
+        .unwrap();
+        std::fs::write(capsule.join("capsule.json"), &bytes).unwrap();
+        for (turn, by_runtime) in [(1, false), (2, true)] {
+            std::fs::write(capsule.join("rootfs.ext4"), b"a").unwrap();
+            let cid = crate::tests::sign_folder(store, &capsule, &key);
+            let error = if by_runtime {
+                let started = runtime
+                    .run_signed_folder(&capsule, Vec::new(), Some(&cid))
+                    .await;
+                format!("{:#}", started.map(drop).unwrap_err())
+            } else {
+                let manifest = serde_json::from_slice(&bytes).unwrap();
+                let compute = provider.as_ref();
+                load_serve_microvm(
+                    &runtime,
+                    compute,
+                    &capsule,
+                    manifest,
+                    &bytes,
+                    Some(&cid),
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+            };
+            assert!(error.contains("rootfs.ext4 changed while"), "{error}");
+            let count =
+                |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!((count(&provider.0 .0), count(&provider.1)), (turn, turn));
+        }
     }
 
     #[cfg(unix)]

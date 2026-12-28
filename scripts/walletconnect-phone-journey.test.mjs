@@ -13,6 +13,16 @@ test('B16 the shown account must match eth_accounts before Home receives a proof
  assert.equal(result.routes.some(call=>call.path.endsWith('/challenge')||call.path.endsWith('/verify')),false);
 });
 async function until(fn,message,ms=20000){const end=Date.now()+ms;while(!fn()){assert.ok(Date.now()<end,message);await delay(25);}}
+test('a phone that is switched off waits for no page any more',{timeout:60000},async t=>{
+ const fixture=await windowFixture();t.after(()=>fixture.stop());
+ const start=()=>scriptedPhoneWallet({projectId:'fixture-project',relayUrl:fixture.origin.replace('http','ws')});
+ const phone=await start(),page=await start();
+ const {uri,approval}=await page.client.connect({optionalNamespaces:{eip155:{chains:['eip155:8453'],methods:['personal_sign'],events:['accountsChanged','chainChanged']}}});
+ await phone.pair(uri);await approval();await page.stop();
+ const told=phone.changeAccount().then(()=>'acknowledged',error=>error.message);
+ await until(()=>phone.client.engine.events.eventNames().some(name=>String(name).startsWith('session_update')),'the phone waits for the page');
+ await phone.stop();assert.equal(await told,'The phone is switched off.');
+});
 async function setup(t){
  const fixture=await windowFixture();const peer=await scriptedPhoneWallet({projectId:'fixture-project',relayUrl:fixture.origin.replace('http','ws')});
  const engine=process.env.WALLETCONNECT_TEST_ENGINE || 'chromium';const engines=await importProductSmokePlaywright();const browser=await engines[engine].launch({headless:true,...(engine==='chromium'?productSmokeLaunchOptions():{})});

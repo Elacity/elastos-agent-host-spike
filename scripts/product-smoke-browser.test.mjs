@@ -477,7 +477,9 @@ for (const reason of ["process exit signal=SIGSEGV", "Target page, context or br
     const context = {};
     const options = { headless: true };
     let calls = 0;
-    let failedAt;
+    // Started before the pause itself and just as long, so it ends first. No clock is asked:
+    // a clock can be put back.
+    let paused = false;
     const chromium = {
       async launchPersistentContext(actualProfile, actualOptions) {
         calls += 1;
@@ -485,10 +487,10 @@ for (const reason of ["process exit signal=SIGSEGV", "Target page, context or br
         assert.equal(actualOptions, options);
         if (calls === 1) {
           writeFileSync(join(profile, "crashed-profile"), "stale");
-          failedAt = Date.now();
+          setTimeout(() => { paused = true; }, 2000);
           throw new Error(reason);
         }
-        assert.ok(Date.now() - failedAt >= 2000);
+        assert.ok(paused, "the second start waits two seconds");
         assert.deepEqual(readdirSync(profile), []);
         return context;
       },

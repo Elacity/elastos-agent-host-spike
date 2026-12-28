@@ -459,20 +459,32 @@ pub(crate) struct KuboStandIn {
 
 impl KuboStandIn {
     pub(crate) fn spawn(data_dir: &Path, gate: Option<&Path>) -> Self {
+        Self::spawn_with(data_dir, PUBLIC_REPO_DIR, gate, false)
+    }
+
+    /// Started as the provider starts Kubo: the repo is in its environment.
+    #[cfg(target_os = "linux")]
+    fn spawn_on_repo(data_dir: &Path, gate: Option<&Path>) -> Self {
+        Self::spawn_with(data_dir, PUBLIC_REPO_DIR, gate, true)
+    }
+
+    /// `place` is where this Home keeps its public repo.
+    fn spawn_with(data_dir: &Path, place: &str, gate: Option<&Path>, on_repo: bool) -> Self {
         use std::os::unix::process::ExitStatusExt as _;
 
-        let repo = data_dir.join(PUBLIC_REPO_DIR);
+        let repo = data_dir.join(place);
         std::fs::create_dir_all(&repo).unwrap();
         // The provider's markers (IP5): the repo's store mode and the
         // startup lock both say `public`.
         std::fs::write(repo.join(PUBLIC_REPO_MODE_MARKER), PUBLIC_MARKER).unwrap();
-        std::fs::write(data_dir.join(PUBLIC_STARTUP_LOCK), PUBLIC_MARKER).unwrap();
+        std::fs::write(public_startup_lock_path(data_dir), PUBLIC_MARKER).unwrap();
         let tag = rand::random::<u64>();
         let started = data_dir.join(format!("stand-in-started-{tag}"));
         let held = data_dir.join(format!("stand-in-held-{tag}"));
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args([STAND_IN_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .envs(on_repo.then_some(("IPFS_PATH", &repo)))
             .env(STAND_IN_LOCK_ENV, repo.join(PUBLIC_REPO_LOCK))
             .env(STAND_IN_STARTED_ENV, &started)
             .env(STAND_IN_HELD_ENV, &held)
@@ -1038,6 +1050,96 @@ async fn public_start_on_settling_is_not_ready() {
     );
 }
 
+/// A graceful provider stop leaves the legacy coord empty. `read_public_coord`
+/// sees that file on stop and on the next start. The inode stays: the
+/// provider cannot unlink it.
+#[tokio::test]
+async fn public_legacy_empty_coord_stops_and_starts_again() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let home = home();
+    let store = FakeStore::install(&home.data_dir, no_configure());
+    std::fs::create_dir_all(home.data_dir.join(PUBLIC_REPO_DIR)).unwrap();
+    let guard = guard(&home.data_dir).await;
+    PublicIpfsStore::start(&home.registry, &home.data_dir, &guard)
+        .await
+        .unwrap();
+    assert_eq!(store.launches(), 1);
+
+    // The real provider truncates this inode in its shutdown. The fake bridge
+    // does not, so the test leaves the same bytes.
+    let coord = home.data_dir.join(PUBLIC_COORD_FILE);
+    std::fs::write(&coord, b"").unwrap();
+    let ino = coord.metadata().unwrap().ino();
+    assert_eq!(
+        PublicIpfsStore::stop(&home.registry, &home.data_dir, &guard).await,
+        StopOutcome::Stopped
+    );
+    assert_eq!(std::fs::read(&coord).unwrap(), b"");
+    assert_eq!(coord.metadata().unwrap().ino(), ino);
+    assert!(store.signals().is_empty(), "an empty coord names no Kubo");
+    assert!(!registered(&home.registry).await);
+
+    PublicIpfsStore::start(&home.registry, &home.data_dir, &guard)
+        .await
+        .unwrap();
+    assert_eq!(store.launches(), 2);
+    assert_eq!(std::fs::read(&coord).unwrap(), b"");
+    assert_eq!(coord.metadata().unwrap().ino(), ino);
+    assert!(store.signals().is_empty());
+}
+
+/// Only a zero-length legacy coord, with no current-layout coord beside it,
+/// is absent. Whitespace, non-JSON, an empty current coord, and an empty
+/// legacy coord that hides a current coord all stay refused.
+#[tokio::test]
+async fn public_empty_coord_refusal_stays_closed() {
+    async fn refused(label: &str, relative: &str, bytes: &[u8], sibling: bool) {
+        let home = home();
+        let store = FakeStore::install(&home.data_dir, no_configure());
+        let path = home.data_dir.join(relative);
+        if path.parent() != Some(home.data_dir.as_path()) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&path, bytes).unwrap();
+        if sibling {
+            let current = home.data_dir.join(CURRENT_PUBLIC_COORD_FILE);
+            std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+            std::fs::write(&current, br#"{"mode":"public","pid":1,"identity":"kept"}"#).unwrap();
+        }
+        let guard = guard(&home.data_dir).await;
+        let error = PublicIpfsStore::start(&home.registry, &home.data_dir, &guard)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), PublicMetadataErrorCode::NotReady, "{label}");
+        assert!(
+            error.detail().contains("malformed"),
+            "{label}: {}",
+            error.detail()
+        );
+        match PublicIpfsStore::stop(&home.registry, &home.data_dir, &guard).await {
+            StopOutcome::Pending(reason) => {
+                assert!(reason.contains("malformed"), "{label}: {reason}");
+            }
+            StopOutcome::Stopped => panic!("{label}: stop completed on a bad coord"),
+        }
+        assert_eq!(store.launches(), 0, "{label}");
+        assert!(store.signals().is_empty(), "{label}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{label}");
+        if sibling {
+            assert_eq!(
+                std::fs::read(home.data_dir.join(CURRENT_PUBLIC_COORD_FILE)).unwrap(),
+                br#"{"mode":"public","pid":1,"identity":"kept"}"#
+            );
+        }
+    }
+
+    refused("spaces", PUBLIC_COORD_FILE, b"   ", false).await;
+    refused("not-json", PUBLIC_COORD_FILE, b"not-json", false).await;
+    refused("current empty", CURRENT_PUBLIC_COORD_FILE, b"", false).await;
+    refused("legacy empty beside current", PUBLIC_COORD_FILE, b"", true).await;
+}
+
 #[tokio::test]
 async fn public_supervisor_starts_when_enabled() {
     let home = home();
@@ -1352,6 +1454,8 @@ async fn public_stop_owned_child_with_unreadable_identity_is_pending() {
         panic!("an unreadable identity must keep Stop pending");
     };
     assert!(reason.contains("cannot be checked"), "{reason}");
+    assert!(reason.contains("it is not known whether"), "{reason}");
+    assert!(reason.contains("Restart this computer"), "{reason}");
     assert!(store.signals().is_empty());
     assert!(coord_exists(&home.data_dir));
     let marker = read_withdrawal_marker(&home.data_dir).unwrap().unwrap();
@@ -1403,6 +1507,38 @@ async fn public_stop_marker_empty_registry_orphan() {
     assert!(orphan.exit_status().is_some());
     assert_eq!(public_repo_lock_holder(&home.data_dir).unwrap(), None);
     assert!(!marker_exists(&home.data_dir));
+}
+
+/// The engine has ended, and its parent has not asked about it: its number is
+/// still taken, and Stop needs no signal and no wait for it.
+#[tokio::test]
+async fn public_stop_does_not_wait_for_an_ended_engine_that_nobody_asked_about() {
+    let home = home();
+    let store = FakeStore::install(&home.data_dir, no_configure());
+    record_consent(&home.data_dir, ConsentState::Enabled).await;
+    let repo = home.data_dir.join(PUBLIC_REPO_DIR);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(PUBLIC_REPO_MODE_MARKER), PUBLIC_MARKER).unwrap();
+    std::fs::write(public_startup_lock_path(&home.data_dir), PUBLIC_MARKER).unwrap();
+    let mut engine = std::process::Command::new("sleep");
+    let mut engine = engine.arg("60").spawn().unwrap();
+    let pid = engine.id();
+    let identity = elastos_common::process_identity::process_identity(pid);
+    let coord = json!({"mode":"public","pid":pid,"identity":identity.unwrap()});
+    std::fs::write(home.data_dir.join(PUBLIC_COORD_FILE), coord.to_string()).unwrap();
+    engine.kill().unwrap();
+    eventually("the engine ends", || {
+        matches!(
+            elastos_common::process_identity::observe_exit(pid),
+            Ok(Some(_))
+        )
+    })
+    .await;
+
+    assert_eq!(withdraw(&home).await, StopOutcome::Stopped);
+    assert!(store.signals().is_empty());
+    assert!(!coord_exists(&home.data_dir) && !marker_exists(&home.data_dir));
+    engine.wait().unwrap();
 }
 
 /// A-F1 (IP5): a lock holder at the public paths whose repo or startup-lock
@@ -1584,6 +1720,121 @@ async fn public_stop_unkillable_holder_is_pending() {
         public_repo_lock_holder(&home.data_dir).unwrap(),
         Some(holder.pid as i32)
     );
+}
+
+/// The engine still runs, its lock file is gone, and the coord says only what
+/// the confined provider can say, or is gone as well. Home finds the engine.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn public_stop_finds_a_running_engine_without_its_lock_file() {
+    for coord in [Some("linux:held-by-provider"), None] {
+        let home = home();
+        let store = FakeStore::install(&home.data_dir, no_configure());
+        record_consent(&home.data_dir, ConsentState::Enabled).await;
+        let gate = home.data_dir.join("stand-in-gate");
+        let mut kubo = KuboStandIn::spawn_on_repo(&home.data_dir, Some(&gate));
+        if let Some(identity) = coord {
+            kubo.write_coord(&home.data_dir, identity);
+        }
+        let lock = home.data_dir.join(PUBLIC_REPO_DIR).join(PUBLIC_REPO_LOCK);
+        assert!(!lock.exists());
+
+        assert_eq!(withdraw(&home).await, StopOutcome::Stopped);
+        assert_eq!(store.signals(), [(kubo.pid as i32, libc::SIGTERM)]);
+        assert!(
+            kubo.exit_status().is_some(),
+            "stopped was said of a running engine"
+        );
+        assert!(!coord_exists(&home.data_dir));
+    }
+}
+
+/// The provider removed the records and renamed the store of its running
+/// engine. No marker is left that permits a signal, so Stop stays pending.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn public_stop_is_not_said_while_the_engine_of_a_renamed_store_runs() {
+    for place in [PUBLIC_REPO_DIR, CURRENT_PUBLIC_REPO_DIR] {
+        for link in [false, true] {
+            let home = home();
+            let store = FakeStore::install(&home.data_dir, no_configure());
+            record_consent(&home.data_dir, ConsentState::Enabled).await;
+            let repo = home.data_dir.join(place);
+            let gate = home.data_dir.join("never-opened");
+            let mut kubo = KuboStandIn::spawn_with(&home.data_dir, place, Some(&gate), true);
+            let moved = home.data_dir.join("moved");
+            std::fs::rename(&repo, &moved).unwrap();
+            if link {
+                std::os::unix::fs::symlink(&moved, &repo).unwrap();
+                std::fs::remove_file(moved.join(PUBLIC_REPO_MODE_MARKER)).unwrap();
+            }
+            assert!(!coord_exists(&home.data_dir));
+            assert_eq!(public_repo_lock_holder(&home.data_dir).unwrap(), None);
+
+            assert!(public_state_exists(&home.registry, &home.data_dir).await);
+            let outcome = withdraw(&home).await;
+            assert!(matches!(outcome, StopOutcome::Pending(_)), "{outcome:?}");
+            assert!(marker_exists(&home.data_dir));
+            assert!(store.signals().is_empty());
+            assert!(kubo.exit_status().is_none());
+        }
+    }
+}
+
+/// Nothing names the engine at the first look, as when it is only starting.
+/// Stop says so and ends it the next time.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn public_stop_is_not_said_of_an_engine_that_the_first_look_missed() {
+    let home = home();
+    let gate = home.data_dir.join("never-opened");
+    let mut kubo = KuboStandIn::spawn_on_repo(&home.data_dir, Some(&gate));
+    let (missed, engine) = (AtomicBool::new(false), kubo.pid);
+    let late: test_seams::Identity = Arc::new(move |pid| {
+        if pid == engine && !missed.swap(true, Ordering::SeqCst) {
+            return Ok(None);
+        }
+        elastos_common::process_identity::process_identity(pid)
+    });
+    let store = FakeStore::install_with(&home.data_dir, no_configure(), false, Some(late));
+    record_consent(&home.data_dir, ConsentState::Enabled).await;
+
+    let StopOutcome::Pending(reason) = withdraw(&home).await else {
+        panic!("stopped was said of a running engine");
+    };
+    assert!(reason.contains("still runs"), "{reason}");
+    assert!(marker_exists(&home.data_dir));
+    assert!(store.signals().is_empty());
+
+    assert_eq!(withdraw(&home).await, StopOutcome::Stopped);
+    assert!(kubo.exit_status().is_some());
+}
+
+#[tokio::test]
+async fn a_home_that_is_not_there_has_no_public_store_and_stays_away() {
+    let home = home();
+    let absent = home.data_dir.join("absent");
+    assert!(!public_state_exists(&home.registry, &absent).await);
+    stop_closed_gate(&home.registry, &absent).await;
+    assert!(!absent.exists());
+}
+
+/// The number in the coord now belongs to another Home's engine.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn public_stop_leaves_another_homes_engine() {
+    let (home, other) = (home(), home());
+    let store = FakeStore::install(&home.data_dir, no_configure());
+    record_consent(&home.data_dir, ConsentState::Enabled).await;
+    std::fs::create_dir_all(home.data_dir.join(PUBLIC_REPO_DIR)).unwrap();
+    let gate = other.data_dir.join("never-opened");
+    let mut unrelated = KuboStandIn::spawn_on_repo(&other.data_dir, Some(&gate));
+    unrelated.write_coord(&home.data_dir, "linux:held-by-provider");
+
+    assert_eq!(withdraw(&home).await, StopOutcome::Stopped);
+    assert!(store.signals().is_empty());
+    assert!(unrelated.exit_status().is_none());
+    assert!(!coord_exists(&home.data_dir));
 }
 
 #[tokio::test]

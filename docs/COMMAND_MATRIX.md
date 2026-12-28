@@ -28,22 +28,23 @@ it when it starts. A command must not silently start a competing host.
 
 | Command | Class | Actual behavior |
 | --- | --- | --- |
-| `elastos`, `elastos home` | Managed user lane | Opens Home, only on a Home without a passphrase (see the next row). `elastos home` starts or reuses the managed Home runtime. It does not attach to an operator runtime that already owns the same home. |
+| `elastos`, `elastos home` | Managed user lane | Opens Home, only on a Home without a passphrase (see the next row). `elastos home` starts or reuses the managed Home runtime. It does not attach to an operator runtime that already owns the same home. When you leave Home, the runtime that it started ends too, unless another terminal still uses it. |
 | `elastos home`, `elastos chat`, `elastos capsule` with `--interactive` or `--lifecycle interactive`, `elastos serve` with `--capsule` or `--cid`, `elastos open` of shared content, `elastos run` with `--cid`, of a data folder or of a provider, on a Home with a passphrase | Refused | Only Home itself takes the passphrase, so these commands start nothing, whether Home is stopped, locked or open. They say to open Home with `elastos home --browser`, or, when it already runs, where its page is. Beside a Home of `elastos serve` they say to stop that one first. An app that this Home already has runs with `elastos run --bundle <cid>`. The rows below for these commands are about a Home without a passphrase. |
 | `elastos home --browser [--no-open]` | Service | Starts the local browser Home in the foreground. `--no-open` keeps the default browser closed; the installed controller retains this choice for update and restart recovery. The starter stays open while Home runs. See [app-window startup](INSTALL.md#install-from-the-publisher) for readiness and Undo. |
-| `elastos security status`, `lock`, `unlock`, `wrap-keys` | Managed user lane | Uses the running Home gateway. Start Home and sign in as an owner. For each change, match the request code in Home and approve it with your passkey. Enter the passphrase in the terminal for `wrap-keys` and `unlock`. |
-| `elastos home --status`, `elastos home --json` | Self-contained | Reads runtime coordinates to see whether a runtime is live, and prints that Home-state probe. A coordinate file that fails the live check is removed. It does not start Home. |
+| `elastos security status`, `lock`, `unlock`, `wrap-keys` | Managed user lane | Uses the running Home gateway. Start Home and sign in as an owner. For each change, match the request code in Home and approve it with your passkey. Enter the passphrase in the terminal for `wrap-keys` and `unlock`. `wrap-keys` asks for it twice, and changes nothing when the two differ. |
+| `elastos home --status`, `elastos home --json` | Self-contained | Reads runtime coordinates to see whether a runtime is live, and prints that Home-state probe. The first line of `--status` says whether Home is stopped, locked or unlocked, and where it is. A coordinate file that fails the live check is removed. It does not start Home and creates no file. |
 | `elastos run <path>` or `elastos run --cid <cid>`, `type=data` | Self-contained | Admits the signed passive capsule and its installed or signed viewer. For Documents, the preview server renders the declared document as a read-only page. The server remains active until stopped. |
 | `elastos run <path>` or `elastos run --cid <cid>`, Component | Self-contained start; operator Bus | Accepts only `type=wasm` with `runtime_abi="elastos.component/v1"`. The folder selects a CID; Runtime starts the checked bundle from this Home's staged store after CID, publisher signature, and pinned closure checks. A missing bundle requires `elastos stage-bundle <folder> --signature <file>`. It captures terminal size and raw input while the guest runs. A guest Bus call attaches to this Home's operator Runtime and uses the admitted manifest ceiling; it fails if that Runtime is unavailable. |
 | `elastos run --dev-unsigned-component <path>` | Operator lane | Requires a live operator runtime started with `elastos serve`, checked first. Starts an unsigned local Component only in a source or CI Home with `dev_mode=true`. An installed signed release refuses this path even when its config enables dev mode. A guest Bus call attaches to this Home's operator Runtime and uses the active manifest ceiling. |
-| `elastos run <path>` or `elastos run --cid <cid>`, microVM | Operator lane | Uses the operator runtime supervisor to launch and stop the microVM. |
+| `elastos run <path>` or `elastos run --cid <cid>`, microVM | Operator lane | Not available in this release: the guest kernel is published for no computer. The operator runtime refuses the start and says so. |
 | `elastos run`, other manifest types or no manifest | Self-contained | Falls through to the local runner. This is outside the supported capsule-authoring contract. A non-Component WASM manifest is rejected. |
 | `elastos run` of an app, on a Home with a passphrase | Running Home | Asks the running Home whether it is open, before the start. A locked Home, or one that does not run, starts nothing, and the command says how to unlock it. While the app runs, the command asks Home every few seconds and ends the app when Home is locked or gone. An app of `elastos capsule` ends the same way. A Home without a passphrase is not asked. |
 | `elastos capsule init <name>` | Self-contained | Creates a Bus v2 app project with the app library in `lib/`, and names any tool that is missing. `--with-part` adds a part that the app runs. |
 | `elastos capsule build [dir]` | Self-contained | Compiles the project with its locked dependencies and writes a clean bundle to `dist/bundle`. `--replace` builds over an earlier build of the same app. Compiles the parts in `parts/` too, and signs an app with parts with this person's publisher key. |
-| `elastos capsule renew [dir]` | Self-contained | Replaces the project's copy of the app library and the interface with the ones of this elastos. Refuses a copy that was changed by hand, and a project whose source uses the whole Bus v2 file itself. |
+| `elastos capsule renew [dir]` | Self-contained | Replaces the project's copy of the app library and the interface with the ones of this elastos. Refuses a copy that was changed by hand or that a newer elastos wrote, and a project whose source uses the whole Bus v2 file itself. |
 | `elastos capsule sign [folder]` | Self-contained | Signs the bundle's CID with this person's publisher key, made at first use, and writes the signature beside the folder. Unavailable on Windows. |
-| `elastos capsule dev [bundle]` | Needs the installed app worker | Admits the signed bundle into a temporary store, runs it in that worker and shows it on a loopback address until Ctrl-C. Trusts only the key saved by `capsule sign` on this computer. Attaches to no Home and gives the app no providers. Unavailable on Windows. |
+| `elastos capsule dev [bundle]` | Needs the installed app worker | Admits the signed bundle into a temporary store, runs it in that worker and shows it on a loopback address until Ctrl-C. Says why the app ended when it ends with an error. Trusts only the key saved by `capsule sign` on this computer. Attaches to no Home and gives the app no providers. Unavailable on Windows. |
+| `elastos capsule remove-service <cid>` | Managed user lane | Removes one service that the owner approved in Inbox: the running Home stops it and deletes its approval and its program. An approved update and the version it replaces go together. Its saved data stays. The owner approves exactly this removal in Home with a passkey. |
 | `elastos capsule <name>` with `--lifecycle interactive` or `--interactive` | Managed user lane | Reuses an active operator, managed Home, or managed Chat runtime recorded for the same data home. If none is recorded, it starts the managed Home runtime. Either option selects the interactive runtime path; `--interactive` also sets the capsule launch flag. |
 | `elastos capsule <name>` without an interactive option, Component | Operator lane | Resolves and installs through the operator runtime, then executes the Component locally with Runtime Bus authorization and waits for it. |
 | `elastos capsule <name>` without an interactive option, other supported types | Operator lane | Resolves, installs, launches, and waits through the operator supervisor. |
@@ -73,9 +74,12 @@ unlocking and approving a command from this computer work. Running apps are
 stopped. Open terminals, live updates and Browser pages end. A Wallet that is
 stopped or damaged stays closed, `wallet_closed` says why, and the rest of Home
 still opens. A Home with a passphrase starts locked, and locks when the last owner signs out or the session
-ends. After a restart or power cut it waits until the owner unlocks it, also
-from another device. `elastos security wrap-keys` sets the passphrase from a
-terminal and leaves Home locked.
+ends. After a restart or power cut, start Home on its computer; it then waits
+until the owner unlocks it. Home does not start by itself, and
+`elastos home --browser` answers only on its own computer. Another one reaches it
+through an [SSH tunnel](INSTALL.md#set-up-home-on-a-board-without-a-passkey).
+`elastos security wrap-keys` sets the passphrase from a terminal and leaves Home
+locked.
 
 A passkey approves each of these commands once the Home has an owner. Before
 that, and for a Home started with `elastos serve`, the command talks to the
@@ -85,12 +89,17 @@ The macOS Keychain and the Linux Secret Service do not unlock Home in this build
 
 Home locks when the last owner session ends. A browser has one session: signing
 in there again, with a passkey or a wallet, signs out the one it had. Set
-`ELASTOS_HOME_LOCK_IDLE_SECS` on the gateway to lock Home sooner, when no owner
-session was renewed for that long. An open Home page renews its session every
-ten minutes, also when nobody is there. So above 600 seconds Home stays open
-beside an owner's open page, and below that it can lock while an owner works. A
-successful unlock restarts the idle timer for the approving session. The session
-keeps its original expiry time.
+`ELASTOS_HOME_LOCK_IDLE_SECS` on the gateway to lock Home sooner after an owner's
+last open page. Home cannot see whether somebody is there: an open page renews its
+session every 10 minutes by itself, and each renewal restarts the timer. With a
+longer time, Home stays open while an owner's page is open and locks that long
+after the last renewal. With a shorter time, Home can lock while an owner works,
+and that stops the running apps. Use at least 1200 (20 minutes), and lock Home
+yourself when you leave a page open. Anything but a number from 1 to 43200 (12
+hours) counts as 12 hours. A successful unlock restarts the idle timer for the
+approving session. The session keeps its original expiry time. When the
+clock is put back by more than one minute, an owner signs in again, and the
+earlier sign-in no longer keeps Home open.
 
 All devices share one limit for `unlock` and `wrap-keys` on the same Home.
 The gateway accepts up to four attempts in one minute and eight in five
@@ -105,12 +114,12 @@ target.
 | --- | --- | --- |
 | CLI information | `elastos --help`, `elastos --version`, `elastos version` | Reads no runtime coordinates. |
 | Setup | `elastos setup`, `elastos setup --list`; hidden developer flags `--profile`, `--with`, and `--without` | Installs Home or lists components and external dependencies. |
-| Project creation | `elastos init <name>`, `elastos init <name> --type content` | Creates files in the current directory. |
-| Configuration | `elastos config show`, `elastos config set` | Reads or writes local configuration. |
+| Project creation | `elastos init <name>`, `elastos init <name> --type content` | Creates files in the current directory. Without `--type` it makes the same project as `elastos capsule init <name>`. |
+| Configuration | `elastos config show`, `elastos config set` | Reads or writes local configuration. `set` refuses a name that Home does not know and shows the names it knows. |
 | Identity | `elastos identity show`, `elastos identity nickname get`, `elastos identity nickname set`, `elastos identity arm-owner`, `elastos identity arm-owner-recovery` | Reads or updates the local DID-backed profile. `nickname set` prompts only when no value is supplied and a TTY is available. `arm-owner` admits one first-owner passkey at an exact public HTTPS Home address. `arm-owner-recovery` prints a one-time code for recovering this Home's admin with the Recovery Kit; use the command shown on the sign-in screen. |
-| TLS | `elastos tls trust`, `elastos tls regen` | Prints trust instructions or regenerates the local leaf certificate. |
-| Emergency | `elastos emergency rotate` | Reports success after Runtime saves the new signing key and epoch. If either update fails, the command exits with an error. The rotation is added to this Home's signed audit record; when that fails, no key changes unless the command has `--without-record`. Restart Home to load the new key. See [key rotation and recovery](../SECURITY.md#capability-state-and-key-rotation-are-not-restart-safe). |
-| Trusted sources | `elastos source add`, `elastos source list`, `elastos source show`, `elastos source switch-channel`, `elastos source verify` | Manages local trusted-release source state. |
+| TLS | `elastos tls trust`, `elastos tls regen` | `trust` shows where the certificate of `elastos serve --capsule` is and says that nobody has to trust it: Home's pages do not use it. `regen` regenerates the local leaf certificate. |
+| Emergency | `elastos emergency rotate` | Reports success after Runtime saves the new signing key and epoch. If either update fails, the command exits with an error. The rotation is added to this Home's signed audit record; when that fails, no key changes unless the command has `--without-record`. Restart Home to load the new key: only then do the earlier permissions end. Sign-ins stay as they are. See [key rotation and recovery](../SECURITY.md#capability-state-and-key-rotation-are-not-restart-safe). |
+| Trusted sources | `elastos source add`, `elastos source list`, `elastos source show`, `elastos source switch-channel`, `elastos source verify` | Manages local trusted-release source state. `switch-channel <channel>` changes the default source; `--name` names another one. |
 | Updates | `elastos update` | Checks the trusted source over Carrier only. No local runtime is required. See [INSTALL.md](INSTALL.md#how-updates-reach-your-home). |
 | Offline principal-root maintenance | hidden `elastos principal-root-migrate`, hidden `elastos principal-root-upgrade` | Operates on an explicit data directory. The Runtime must be offline and the command requires explicit backup inputs. |
 
@@ -126,15 +135,31 @@ The host operator sets accepted public gateway authorities with
 `elastos config set gateway_allowed_hosts '["home.example.com"]'`, then restarts
 the gateway. Each authority includes its port when it uses a non-default port.
 The gateway also accepts its configured bind authority and exact-port loopback
-aliases. A public publisher can expose the Carrier ticket and node ID with
+aliases. Whatever addresses it accepts, Home takes a terminal's request for the
+owner only on the computer that runs it. A passkey works only at the address where
+it was made, so nobody can sign in at the new address with a passkey from the
+first one, and System cannot add one for another address. The owner moves with their Recovery Kit, as
+[after losing every passkey](INSTALL.md#data-keys-and-backups), with the new
+address in the command. That ends the owner's older passkeys and wallet sign-in
+methods, also at the first address.
+A public publisher can expose the Carrier ticket and node ID with
 `elastos config set gateway_public_publisher_bootstrap true`; its publisher
 bootstrap omits the Runtime DID. The default bootstrap requires caller authority.
+
+When a proxy stands in front of Home, for example for HTTPS, name its IP address
+as Home sees it: `elastos config set gateway_trusted_proxy 127.0.0.1` for a proxy
+on the same computer. Home then counts sign-in, sign-up and recovery attempts for
+each visitor, by the last address in `X-Forwarded-For`, and this computer keeps a
+limit of its own. Without the setting everybody behind the proxy shares one
+limit. The proxy must add the visitor's address to that header itself. For nginx:
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. The setting
+applies from the next attempt. An empty value turns it off.
 
 ## Trust, content, and publishing
 
 | Command family | Class | Included behavior |
 | --- | --- | --- |
-| `elastos keys generate`, `elastos keys node-id` | Self-contained | `generate` writes a keypair. `node-id` loads or creates the local Runtime device identity and prints its DID. |
+| `elastos keys generate`, `elastos keys node-id` | Self-contained | `generate` writes a keypair, and refuses a folder that already has `private.key` or `public.key`. `node-id` loads or creates the local Runtime device identity and prints its DID. |
 | `elastos capsule build [--hermetic]` | Self-contained | Builds a [Bus v2 bundle](CAPSULE_AUTHORING.md#build-a-bus-v2-bundle) and reports its CID. Reads no Runtime coordinates. `--hermetic` uses a pinned local builder image and compiles offline. |
 | `elastos sign` | Self-contained | Validates and signs a local capsule manifest and entrypoint. |
 | `elastos verify` | Self-contained | Verifies a local capsule signature. With `--cid`, it fetches and verifies provenance through the content provider. |
@@ -142,11 +167,13 @@ bootstrap omits the Runtime DID. The default bootstrap requires caller authority
 | `elastos security verify-audit <file> --custodian <key> [--repo <dir>]` | Self-contained | Checks a custodian-signed internal AI security review against a source folder (default: the current one). The files the review covers must match `docs/security-audit/SCOPE.json`. Repeat `--custodian` to accept more than one signer. |
 | `elastos security sign-review <record> --key <file> --out <file> [--repo <dir>]` | Self-contained | Shows a person the review they are about to sign: the commit, the reports, who read and who judged each area, and every open finding with its severity. It signs only after the person types SIGN in a terminal, and only a review that matches the source folder. See [the review rules](security-audit/PROTOCOL.md#the-signed-record). |
 | `elastos sign-payload` | Self-contained | Reads bytes from stdin and writes a domain-separated Ed25519 signature and signer DID as JSON. |
-| `elastos publish <path>` | Self-contained | Validates the manifest, checks that the resolved entrypoint path exists, then publishes through the content provider. A microVM uses the explicitly installed local `ipfs-provider`. [Capsule authoring](CAPSULE_AUTHORING.md#publish-with-the-right-gate) owns the exact validation limits. |
+| `elastos publish <path>` | Self-contained | Validates the manifest, checks that the resolved entrypoint path exists, then publishes through the content provider. A microVM uses the explicitly installed local `ipfs-provider`. Refuses a folder that is or holds a symlink. [Capsule authoring](CAPSULE_AUTHORING.md#publish-with-the-right-gate) owns the exact validation limits. |
+| `elastos publish <folder> --bundle` | Self-contained | Signs a copy of an app with this Home's publisher key, stores it and adds it to the signed catalog. The running Home offers it to other Homes, which show it in Marketplace. [Publish an app](CAPSULE_AUTHORING.md#publish-an-app-for-other-people) has the whole way, with new versions. |
+| `elastos catalog publish <folder>`, `elastos catalog revoke <cid> --reason <text>`, `elastos catalog refresh --publisher <did>` | Self-contained | `publish` offers a new version to Homes that have the app, and nothing in Marketplace. `revoke` withdraws a published version. `refresh` gets a trusted publisher's new versions and withdrawals. |
 | `elastos publish-release` | Self-contained | Prepares unsigned native inputs or imports a frozen signed set against an operator-approved public DID. The separate custodian tool owns signing. Dry-run and preflight modes keep publication unchanged. |
-| `elastos share <path>` | Self-contained | Publishes a file or directory, provenance, and a signed channel head unless disabled by flags. Records a signed preview for the publishing Home. |
+| `elastos share <path>` | Self-contained | Publishes a file or directory, provenance, and a signed channel head unless disabled by flags. Records a signed preview for the publishing Home. Refuses a channel that its owner revoked, unless `--reactivate` is given. Refuses a path that is or holds a symlink. |
 | `elastos share <path> --public` | Self-contained | Adds an immediate tunnel and remains active until interrupted. It is not a Runtime host. |
-| `elastos content publish-object`, `elastos content repair-worker`, `elastos content status` | Self-contained | Each command starts the installed content and IPFS provider path directly. |
+| `elastos content publish-object`, `elastos content repair-worker`, `elastos content status` | Self-contained | Each command starts the installed content and IPFS provider path directly. `publish-object` refuses a path that is or holds a symlink. |
 | `elastos open <uri>` | Self-contained | Materializes shared content. The publishing Home checks its signed preview against the local share record. Other launchable content still requires normal bundle admission. A release object prints a verified summary. An open preview remains active until stopped. |
 | `elastos attest` | Self-contained | Creates provenance for a CID and may fetch the share digest through the content provider. |
 | `elastos shares list`, `elastos shares history`, `elastos shares delete-local`, `elastos shares archive`, `elastos shares unarchive`, `elastos shares revoke`, `elastos shares set-did`, `elastos shares head` | Self-contained | Manages the local share catalog and signed channel heads. |
@@ -173,7 +200,7 @@ local result.
 | Local room gateway | Operator lane | `elastos room open` requires the room capsule and a live operator runtime. It asks that runtime to start the room gateway. |
 | Local node state | Self-contained | `elastos node info`, `elastos node peer add`, `elastos node peer list`, `elastos node peer remove` |
 | Remote node reads | Self-contained locally | `elastos node status`, `elastos node room show`, `elastos node room pending`. The target peer needs a reachable operator runtime and the matching allowlisted action. |
-| Remote node control | Self-contained locally | `elastos node room approve`, `elastos node room deny`, `elastos node room open`, `elastos node update --check`, `elastos node update --apply --yes`. The target operator runtime enforces its allowlist. |
+| Remote node control | Self-contained locally | `elastos node room approve`, `elastos node room deny`, `elastos node room open`, `elastos node update --check`. The target operator runtime enforces its allowlist. A running Home refuses `elastos node update --apply --yes`, because the update would close it; update it at its own computer, in System or with `elastos update`. |
 
 Command classification does not grant capsule authority. Host-side provider
 commands are explicit CLI tools; App and viewer effects still cross Runtime
@@ -191,8 +218,8 @@ capability, provider, and audit boundaries.
    widen or replace a managed policy.
 6. Host-side provider bridge commands are explicit operator tooling, not app-capsule authority.
 7. `elastos run` is the explicit path for arbitrary path or CID input. Data and
-   Component starts run locally; Component Bus calls and microVM starts use the
-   operator lane.
+   Component starts run locally; Component Bus calls use the operator lane.
+   MicroVM starts are not available in this release.
 8. `elastos` and `elastos serve` are separate lanes for one data home and must
    not own it concurrently.
 

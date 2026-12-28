@@ -33,16 +33,18 @@ static READS: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
 
 pub(super) struct ReadSlot((PathBuf, String));
 
-/// How a Home before 3.0 asks for a shared file: one reply with all of it. It
+/// How a Home before 3.0 asks for a whole file: one reply with all of it. It
 /// takes the same read capacity as a file stream, and no second copy in memory.
-/// That Home never asks for more than a shared file may have.
+/// That Home names a limit only for a file that a contact shares, and never more
+/// than such a file may have. Every other whole file it asks for without one.
 pub(super) fn asks_for_one_reply(data: &serde_json::Value) -> bool {
     let request = &data["request"];
     data["transfer"] == "stream"
         && request["local_only"] == true
         && request.get("bounded_read").is_none()
-        && request["whole_max_bytes"].as_u64().is_some_and(|max| {
-            (1..=crate::content::HOME_SHARED_CONTENT_MAX_BYTES as u64).contains(&max)
+        && request.get("whole_max_bytes").is_none_or(|max| {
+            let shared = 1..=crate::content::HOME_SHARED_CONTENT_MAX_BYTES as u64;
+            max.as_u64().is_some_and(|max| shared.contains(&max))
         })
 }
 

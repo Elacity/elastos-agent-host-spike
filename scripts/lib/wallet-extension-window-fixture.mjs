@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 const baseFixture = JSON.parse(await readFile(new URL('../fixtures/wallet-extension-window-base.json', import.meta.url), 'utf8'));
 for (const file of Object.values(baseFixture.files)) assert.equal(createHash('sha256').update(file.source).digest('hex'), file.sha256);
 import { installScriptedExtension, replayInput } from '../wallet-extension-test/index.mjs';
+import { watchSteps } from './browser-standstill.mjs';
 const root = resolve('.');
 const A = '0x' + '1'.repeat(40), U = 'bc1q' + 'a'.repeat(38);
 // Runtime handoff is one-use: wallet-provider/src/approval.rs:486-490 marks
@@ -66,7 +67,8 @@ function installProvider({ kind, address, dualAlt = false, wallets }) {
 
 export async function fixture(browser, kind, { saved = false, requests = false, recording, mutate, oldHost = false, oldWindow = false, readFailure = null, launch = true, noHomeWallet = false, extraHomeAccount = false, pictures = true, pictureContext = null, dualAlt = false, wallets, hostSource, realExtension = false, stateTimeout = 3000 } = {}) {
   const address = kind === 'metamask' ? A : U;
-  const context = await browser.newContext({ viewport: { width: 480, height: 560 }, colorScheme: 'dark' });
+  const steps = watchSteps(browser);
+  const context = await steps.step('browser.newContext', browser.newContext({ viewport: { width: 480, height: 560 }, colorScheme: 'dark', logger: steps.logger }));
   const replay = recording ? await replayInput(recording) : null;
   const firstCase = replay?.fixture.cases.find(c => c.id === replay.spec.calls[0]?.id);
   const peerElapsed = firstCase?.snapshots.filter(s => s.call).at(-1)?.call.elapsed_ms;
@@ -114,6 +116,7 @@ state.linked=${saved};
 if(${JSON.stringify(requests)}) state.requests=[{request_id:'approval-1',status:'pending',intent:${JSON.stringify(requests)}==='transaction'?'transaction_intent':${JSON.stringify(requests)}==='typed'?'browser_typed_data_sign':kind==='metamask'?'browser_personal_sign':'bitcoin_bip322_proof',proof_type:kind==='metamask'?'siwe':'bip322_simple',capsule_id:'browser',reason:'Test signing',requesting_origin:'https://shop.example.com',connector_id:id,address:state.address,chain_namespace:kind==='metamask'?(${JSON.stringify(requests)}==='transaction'?'eip155:20':'eip155:1'):'bip122:000000000019d6689c085ae165831e93',expires_at:Math.floor(Date.now()/1000)+300}];
 if(${JSON.stringify(requests)}==='multiple') state.requests.push({...state.requests[0],request_id:'approval-2',reason:'Second test signing'});
 const lifetime={retired:false,generation:'document-1'}, walletEffectState={inFlight:false,requestIds:new Set()};
+window.homeWorks=()=>Boolean(walletEffectState.inFlight);
 addEventListener('message',event=>{
  if(event.source!==document.querySelector('iframe')?.contentWindow) return;
  const data=event.data;
@@ -186,12 +189,17 @@ export function renderConnection(document,view) {
   });
   await top.goto('https://extensions.test/');
   const frame = top.frames().find(f => f !== top.mainFrame());
+  // The window starts with what it has read from Home. Its state is due once that read has ended.
+  if (!oldWindow && launch) await frame.waitForFunction(() => window.__windowReadsFinished > 0);
   await frame.waitForSelector(oldWindow ? '#wallet-connect' : 'main[data-state]', { timeout: stateTimeout });
   // Home opens a 480 by 560 window with a 38px title bar (design's -window PNGs).
   assert.deepEqual(await frame.evaluate(() => ({width:innerWidth,height:innerHeight})), {width:480,height:522});
   if (recording) await top.evaluate(() => __walletReplay.advance(1000));
   const action = id => frame.locator(`[data-action="${id}"]`);
-  const state = async expected => { try { await frame.locator(`main[data-state="${expected}"]`).waitFor({ timeout: stateTimeout }); } catch (e) { throw Error(e.message + JSON.stringify(await frame.locator('body').innerText()) + JSON.stringify(await top.evaluate(() => ({effects:testState.effects,calls:testState.calls,receipts:testState.receipts})))) }
+  // While Home and the wallet still work on what the window asked for, their turn takes as long as it takes. The time below
+  // is for the window's own turn. In a recording the test itself moves the time.
+  const othersTurn = async () => recording || await top.waitForFunction(() => testState.mode === 'pending' || !window.homeWorks());
+  const state = async expected => { await othersTurn(); try { await frame.locator(`main[data-state="${expected}"]`).waitFor({ timeout: stateTimeout }); } catch (e) { throw Error(e.message + JSON.stringify(await frame.locator('body').innerText()) + JSON.stringify(await top.evaluate(() => ({effects:testState.effects,calls:testState.calls,receipts:testState.receipts})))) }
     if (process.env.EXTENSION_WINDOW_PICTURES && pictures && !mutate && !oldHost && !oldWindow) {
       const receipts = process.env.EXTENSION_WINDOW_RECEIPTS || process.env.EXTENSION_WINDOW_PICTURES;
       const dir = join(receipts, 'window-extensions-captures', randomUUID());

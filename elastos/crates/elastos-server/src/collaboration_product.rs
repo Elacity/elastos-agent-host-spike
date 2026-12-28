@@ -169,6 +169,8 @@ impl CollaborationChatProductPort {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let view = recovery.snapshot();
+        let clock_detail = (joined && self.core.this_clock_seems_wrong())
+            .then(|| crate::collaboration_clock::CLOCK_SEEMS_WRONG_DETAIL.to_string());
         crate::room_service::RoomTransportView {
             configured: true,
             available: joined && view.connected,
@@ -177,9 +179,15 @@ impl CollaborationChatProductPort {
             status: Some(if !joined {
                 crate::collaboration_release_network::COMMUNITY_LEFT_DETAIL.to_string()
             } else {
-                view.detail
+                clock_detail.clone().unwrap_or(view.detail)
             }),
-            history: self.history_status.lock().ok().map(|status| status.clone()),
+            history: match clock_detail {
+                Some(detail) => Some(crate::room_service::RoomHistoryView {
+                    status: "unavailable".to_string(),
+                    detail,
+                }),
+                None => self.history_status.lock().ok().map(|status| status.clone()),
+            },
         }
     }
 
@@ -424,6 +432,9 @@ impl CollaborationChatProductPort {
         now: u64,
     ) -> anyhow::Result<()> {
         let pending = self.core.pending_history_projection(now)?;
+        if pending.is_empty() {
+            return Ok(());
+        }
         self.project_history(data_dir, &pending, now)
     }
 

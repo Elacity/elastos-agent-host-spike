@@ -4,10 +4,11 @@
 //! - Agents stay on their owner's Home. A Runtime whose sign-in store is not
 //!   its own data folder is a child of another Runtime and creates none.
 //! - The Agent Host an agent is created for is installed from this Home's
-//!   signed release, at the path that release records, and its manifest is
-//!   signed by the one key that signed that release. An unsigned package is
+//!   signed release, at the path that release records, and it is signed for
+//!   agents by the one key that signed that release: in its own manifest, or in
+//!   the release's `agent_apps` for exactly this folder. An unsigned package is
 //!   refused whatever `dev_mode` says, and so is one the release records but
-//!   no key signed. Other configured publisher keys, and keys trusted only by
+//!   no key signed for agents. Other configured publisher keys, and keys trusted only by
 //!   this Home's own configuration, are not asked. That same release key is
 //!   the trust for the host's dependency closure.
 //! - The Runtime names the host's bytes itself: one walk, the same one staging
@@ -513,17 +514,21 @@ pub(crate) async fn close_walked_launch(
                 .publisher
                 .ok_or(BundleRefusal::SignatureNotAccepted)?;
             if let Some(pins) = pins {
-                let key = manifest_signed_by_release(
-                    &pins.trust()?,
-                    &walked.manifest_bytes,
-                    &hash_content(&walked.entrypoint),
-                    None,
-                )
-                .ok_or(BundleRefusal::SignatureNotAccepted)?;
-                anyhow::ensure!(
-                    crate::crypto::encode_did_key(&key)? == did,
-                    BundleRefusal::SignatureNotAccepted
-                );
+                let name = walked.manifest.name.as_str();
+                let signer = match pins.agent_app_signer(name, &walked.bundle_cid) {
+                    Some(publisher) => publisher.to_string(),
+                    None => {
+                        let key = manifest_signed_by_release(
+                            &pins.trust()?,
+                            &walked.manifest_bytes,
+                            &hash_content(&walked.entrypoint),
+                            None,
+                        )
+                        .ok_or(BundleRefusal::SignatureNotAccepted)?;
+                        crate::crypto::encode_did_key(&key)?
+                    }
+                };
+                anyhow::ensure!(signer == did, BundleRefusal::SignatureNotAccepted);
             }
             Ok(crate::runtime::Signer::Key { did })
         }
@@ -630,15 +635,21 @@ pub(crate) fn verify_agent_host(
     let Some(content) = bundle.entry(entrypoint_name) else {
         return Err(refuse("has no entrypoint file"));
     };
-    // The signature covers the manifest as signed, including any requires
+    // The release's own statement names this folder by its CID. Without one,
+    // the signature covers the manifest as signed, including any requires
     // cid, before the ordinary manifest takes that cid off.
-    if manifest_signed_by_release(
-        &verifier,
-        manifest_bytes,
-        &hash_content(content),
-        Some(&[release_key]),
-    )
-    .is_none()
+    let bundle_cid = bundle.cid().to_string();
+    let named = pins
+        .as_deref()
+        .is_some_and(|pins| pins.agent_app_signer(agent_host, &bundle_cid).is_some());
+    if !named
+        && manifest_signed_by_release(
+            &verifier,
+            manifest_bytes,
+            &hash_content(content),
+            Some(&[release_key]),
+        )
+        .is_none()
     {
         return Err(refuse(
             "is not signed by the key that signed its installed release",
@@ -659,7 +670,7 @@ pub(crate) fn verify_agent_host(
         package: AgentHostPackage {
             name: agent_host.to_string(),
             registry_cid,
-            bundle_cid: bundle.cid().to_string(),
+            bundle_cid,
         },
         directory: dir,
     })
@@ -747,6 +758,12 @@ pub(crate) mod tests {
     /// signature boundary instead of failing the installed-folder check first.
     /// The dependency's record and detached signature name its installed folder.
     pub(crate) fn publish_agent_folders(home: &mut Fixture) {
+        publish_agent_folders_with(home, |_| serde_json::json!({}));
+    }
+
+    /// The same, with more fields in the release. `more` gets the CID of the
+    /// Agent Host's folder.
+    fn publish_agent_folders_with(home: &mut Fixture, more: impl Fn(&str) -> serde_json::Value) {
         let publisher = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
         let mut external = serde_json::Map::new();
         let mut records = Vec::new();
@@ -801,13 +818,15 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(home.data.join("components.json"), &components).unwrap();
-        let release = signed_release(
-            crate::capsule_record::with_record_fields(
-                serde_json::json!({"schema":"elastos.release/v1", "version":"0.7.0", "channel":"stable",
+        let host = crate::stage_cmd::bundle_cid(&home.data.join("capsules").join(AGENT_HOST));
+        let release = crate::capsule_record::with_record_fields(
+            serde_json::json!({"schema":"elastos.release/v1", "version":"0.7.0", "channel":"stable",
             "platforms":{(crate::update::detect_release_platform()):{
                 "binary":descriptor(&std::fs::read(home.data.join("runtime")).unwrap()), "components":descriptor(&components)}}}),
-                crate::capsule_record::record_release_fields(&publisher, records),
-            ),
+            crate::capsule_record::record_release_fields(&publisher, records),
+        );
+        let release = signed_release(
+            crate::capsule_record::with_record_fields(release, more(&host.unwrap())),
             "elastos.release.v1",
         );
         let head = signed_release(
@@ -875,6 +894,90 @@ pub(crate) mod tests {
             refusal(&home.data, AGENT_HOST),
             "agent host 'agent-host' is not signed by the key that signed its installed release"
         );
+    }
+
+    /// The release's builders have no key, so the package they pack carries no
+    /// signature of its own. The publisher signs for it in the release.
+    #[tokio::test]
+    async fn a_release_can_sign_that_an_agent_runs_as_exactly_this_folder() {
+        const DOMAIN: &str = "elastos.capsule.agent.v1";
+        let statement = |key: u8, domain: &str, change: &dyn Fn(&mut serde_json::Value)| {
+            let key = elastos_runtime::signature::SigningKey::from_bytes(&[key; 32]);
+            let did = crate::crypto::encode_signing_key_did(&key);
+            let mut payload = serde_json::json!({
+                "schema": "elastos.capsule.agent/v1", "name": AGENT_HOST,
+                "bundle_cid": "", "signer_did": did,
+            });
+            change(&mut payload);
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            let (signature, signer) = crate::crypto::domain_separated_sign(&key, domain, &bytes);
+            serde_json::json!({"payload": payload, "signature": signature, "signer_did": signer})
+        };
+        let mut home = installed_agent_host(Signed::No);
+        #[cfg(not(elastos_unsupported_os_check))]
+        let dir = home.data.join("capsules").join(AGENT_HOST);
+        publish_agent_folders_with(&mut home, |cid| {
+            let right = statement(71, DOMAIN, &|app| app["bundle_cid"] = cid.into());
+            // One that is not read takes nothing from the others.
+            serde_json::json!({"agent_apps": [{"payload": 7}, right]})
+        });
+        let host = verify_agent_host(&home.data, AGENT_HOST).unwrap();
+        assert_eq!(host.package().name, AGENT_HOST);
+        #[cfg(not(elastos_unsupported_os_check))]
+        {
+            let walked = walk_launch(&dir).unwrap();
+            assert_eq!(host.package().bundle_cid, walked.bundle_cid);
+            let (_, members) = close_walked_launch(&home.data, walked, &SignatureVerifier::new())
+                .await
+                .expect("the launch stands on the same statement");
+            assert!(!members.is_empty());
+        }
+
+        type Change = fn(&mut serde_json::Value, &str);
+        let wrong: [(&str, u8, &str, Change); 6] = [
+            ("another key", 9, DOMAIN, |app, cid| {
+                app["bundle_cid"] = cid.into()
+            }),
+            (
+                "a record's domain",
+                71,
+                "elastos.capsule.record.v2",
+                |app, cid| app["bundle_cid"] = cid.into(),
+            ),
+            ("another folder", 71, DOMAIN, |app, _| {
+                app["bundle_cid"] = AGENT_HOST_CID.into()
+            }),
+            ("another name", 71, DOMAIN, |app, cid| {
+                app["bundle_cid"] = cid.into();
+                app["name"] = "agent-hosts".into();
+            }),
+            ("another schema", 71, DOMAIN, |app, cid| {
+                app["bundle_cid"] = cid.into();
+                app["schema"] = "elastos.capsule.record/v2".into();
+            }),
+            ("a field nobody knows", 71, DOMAIN, |app, cid| {
+                app["bundle_cid"] = cid.into();
+                app["more"] = true.into();
+            }),
+        ];
+        for (what, key, domain, change) in wrong {
+            publish_agent_folders_with(&mut home, |cid| {
+                let said = statement(key, domain, &|app| change(app, cid));
+                serde_json::json!({"agent_apps": [said]})
+            });
+            assert_eq!(
+                refusal(&home.data, AGENT_HOST),
+                "agent host 'agent-host' is not signed by the key that signed its installed release",
+                "{what}"
+            );
+            #[cfg(not(elastos_unsupported_os_check))]
+            {
+                let walked = walk_launch(&dir).unwrap();
+                let trust = SignatureVerifier::new();
+                let closed = close_walked_launch(&home.data, walked, &trust).await;
+                assert!(closed.is_err(), "{what}");
+            }
+        }
     }
 
     #[test]

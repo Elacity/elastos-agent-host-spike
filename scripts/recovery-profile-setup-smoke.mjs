@@ -65,23 +65,54 @@ Object.assign(context, {
   showRecoveryStatus: (text, kind) => outcomes.push({ text, kind }),
   showRecoveryNote: (text, kind) => outcomes.push({ text, kind }),
   downloadRecoveryKit: (kit) => { outcomes.push("download"); return context.recoveryKitFileName(kit); }, recoveryPasswordInput: null,
+  recoveryPasswordRepeat: null, recoveryPasswordProblem: () => "", clearRecoveryPassword() {},
   notifyHomeSummaryChanged: () => outcomes.push("refresh-home"),
   refreshSystemSummary: async () => { throw new Error("summary failed"); },
+  refreshRecoveryStatus: async () => status,
+  recoveryKitGiven: null, recoverySavingNode: { hidden: true }, recoverySavingTextNode: { textContent: "" },
+  recoveryHaveFileButton: { disabled: false },
 });
-vm.runInContext(functionSource(system, "onRecoveryDownload"), context);
-vm.runInContext(functionSource(system, "recoveryRefusal"), context);
+vm.runInContext(["recoveryRefusal", "onRecoveryDownload", "askForRecoveryKitFile", "onRecoveryKitSaved"].map((name) => functionSource(system, name)).join("\n"), context);
 vm.runInContext(functionSource(system, "recoveryKitFileName"), context);
 const longPrincipal = "did:elastos:iqTKjH4ZKXbM4hnZtYV8M2pnf6Ag7Lqb9zW";
 assert.equal(context.recoveryKitFileName({ principal_id: longPrincipal }),
   "elastos-recovery-did-elastos-iqTKjH4ZKXbM4hnZtYV8M2pnf6Ag7Lqb9zW.json");
 assert.equal(context.recoveryKitFileName({}), "elastos-recovery-principal.json");
-context.exportFullRecoveryBundle = async () => ({ principal_id: longPrincipal, included: { people_identity: true } });
+context.exportFullRecoveryBundle = async () => ({ bundle_id: "bundle:first", principal_id: longPrincipal, included: { people_identity: true } });
 context.fetchJson = async () => status;
 await context.onRecoveryDownload();
 assert(outcomes.includes("download"));
 assert(outcomes.includes("refresh-home"));
 assert(!outcomes.some((outcome) => outcome.kind === "error"));
-assert(outcomes.some((outcome) => outcome.text?.includes("Recovery Kit downloaded as elastos-recovery-did-elastos-iqTKjH4ZKXbM4hnZtYV8M2pnf6Ag7Lqb9zW.json")));
+const kitFile = "elastos-recovery-did-elastos-iqTKjH4ZKXbM4hnZtYV8M2pnf6Ag7Lqb9zW.json";
+assert.equal(context.recoverySavingTextNode.textContent,
+  `Your browser is saving ${kitFile}. Do you have the file? Until you say so, Home keeps asking for a kit.`);
+assert.equal(context.recoverySavingNode.hidden, false);
+assert(!outcomes.some((outcome) => outcome.kind === "success"), "a page cannot know that the file was saved");
+// Home does not know this kit any more: nothing counts, and the question stays.
+const said = [];
+const answers = [Object.assign(new Error("request failed: 409"), { status: 409 }), { saved: true }];
+context.fetchJson = async (url, init) => {
+  said.push([url, JSON.parse(init.body)]);
+  const answer = answers.shift();
+  if (answer instanceof Error) throw answer;
+  return answer;
+};
+outcomes.length = 0;
+await context.onRecoveryKitSaved();
+assert.deepEqual(outcomes, [{ text: "Home does not know this Recovery Kit file any more. Save the kit again.", kind: "error" }]);
+assert.equal(context.recoverySavingNode.hidden, false);
+outcomes.length = 0;
+await context.onRecoveryKitSaved();
+assert.deepEqual(said[1], ["/api/auth/recovery/kit-saved",
+  { schema: "elastos.full-recovery-bundle.saved.request/v1", bundle_id: "bundle:first" }]);
+assert(outcomes.some((outcome) => outcome.kind === "success"
+  && outcome.text === `Recovery Kit saved as ${kitFile}. Store it offline. It includes your Profile.`));
+assert(outcomes.includes("refresh-home"));
+assert.equal(context.recoverySavingNode.hidden, true);
+await context.onRecoveryKitSaved();
+assert.equal(said.length, 2, "without a kit there is nothing to say");
+context.fetchJson = async () => status;
 let releaseExport;
 let exportCount = 0;
 vm.runInContext(functionSource(system, "setRecoveryButton"), context);
@@ -141,7 +172,7 @@ const summary = { authority: { signed_in: true }, identity: {
 } };
 assert.equal(home.homeSetupNeedsAct(summary), true, "existing Profile still needs an exported kit covering it");
 let shown = 0;
-Object.assign(home, { SETUP_HOLD_TARGETS: new Set(["chat-room"]), shellState: { currentSummary: summary }, showSetupSheet: () => { shown += 1; } });
+Object.assign(home, { SETUP_HOLD_TARGETS: new Set(["chat-room"]), shellState: { currentSummary: summary }, endSetupSheet() {}, openRecoveryAct: () => { shown += 1; } });
 vm.runInContext(functionSource(setup, "holdHomeSetupAct"), home);
 assert.equal(home.holdHomeSetupAct("chat-room"), false, "kit coverage reminder does not block an existing Profile's Chat");
 for (const status of ["setup_required", "unavailable"]) {
@@ -208,23 +239,21 @@ const later = vm.createContext({
   RECOVERY_READINESS_SCHEMA: "elastos.recovery.readiness/v1",
   SETUP_REMINDER_ID: "setup",
   shellState: { currentSummary: laterSummary, shellLayoutState: {} },
-  sheet: { hidden: false, inert: false, setAttribute() {} },
-  dismissedThisSession: false, drag: null,
-  restoreSetupSheetOverlay() {},
+  sheet: { hidden: false, inert: false, setAttribute() {} }, showHomeReminderToast() {},
   showSetupSheet: () => { reopenedSheets += 1; },
   rememberChromeNotification: (item) => reminders.push(item),
   saveShellLayoutState: () => { savedLayout = { ...later.shellState.shellLayoutState }; },
 });
-vm.runInContext(["typedReadinessStatus", "homeSetupStatus", "homeRecoveryStatus", "setupFinished", "homeSetupNeedsAct", "setupSheetOpen", "rememberSetupReminder", "hideSetupSheet", "syncSetupSheet"].map((name) => functionSource(setup, name)).join("\n"), later);
-later.hideSetupSheet({ restoreFocus: false });
-assert.equal(savedLayout.setupReminderDismissed, true, "Later persists its dismissal");
+vm.runInContext(["typedReadinessStatus", "homeSetupStatus", "homeRecoveryStatus", "setupFinished", "homeSetupNeedsAct", "setupSheetOpen", "rememberSetupReminder", "endSetupSheet", "hideSetupSheet", "syncSetupSheet"].map((name) => functionSource(setup, name)).join("\n"), later);
+later.endSetupSheet({ restoreFocus: false });
+assert.equal(savedLayout.setupReminderDismissed, true, "Just look around persists its dismissal");
+assert.equal(savedLayout.firstWishDue, false);
 assert.equal(later.sheet.hidden, true);
 assert.equal(later.sheet.inert, true);
 later.shellState.shellLayoutState = { ...savedLayout };
-later.dismissedThisSession = false;
 reminders.length = 0;
 later.syncSetupSheet(null, laterSummary);
-assert.equal(reopenedSheets, 0, "Later stays a quiet reminder after reload");
+assert.equal(reopenedSheets, 0, "the kit stays a reminder after reload");
 assert.equal(reminders.length, 1);
 assert.equal(laterSummary.identity.recovery_readiness.status, "setup_required", "dismissal preserves the pending Recovery Kit requirement");
 assert(read("capsules/home-gui/browser/shell-core.js").includes("setupReminderDismissed: stored?.setupReminderDismissed === true"));

@@ -36,6 +36,8 @@ struct Preview {
     token: String,
     loader: dev_loader::EmbeddedLoaderReceipt,
     info: Value,
+    /// Why the app is over, once it is. The page and the terminal both say it.
+    ended: sync::watch::Receiver<Option<String>>,
     requests: sync::Semaphore,
     #[cfg(test)]
     store: PathBuf,
@@ -274,7 +276,14 @@ impl DevHost {
             "capsule_id": handle.id.0, "component_sha256": digest,
             "loader_sha256": loader.loader_sha256(), "loader_verified": true,
         });
+        let (over, ended) = sync::watch::channel(None);
+        let (watched, id) = (runtime.clone(), handle.id.0.clone());
+        tokio::spawn(async move {
+            let app = watched.until_ended(&id).await;
+            over.send_replace(Some(end_of(app)));
+        });
         let preview = Arc::new(Preview {
+            ended,
             runtime: runtime.clone(),
             provider,
             id: handle.id.0.clone(),
@@ -338,6 +347,13 @@ impl DevHost {
         }
     }
 
+    /// Wait until the app is over. The answer says why.
+    pub async fn ended(&self) -> String {
+        let mut ended = self.preview.ended.clone();
+        let why = ended.wait_for(Option::is_some).await;
+        why.ok().and_then(|why| why.clone()).unwrap_or_default()
+    }
+
     pub fn router(&self) -> Router {
         let state = self.preview.clone();
         let small = DefaultBodyLimit::max(4096);
@@ -362,6 +378,15 @@ impl DevHost {
             task.await??;
         }
         stopped
+    }
+}
+
+/// What the developer reads when the app is over.
+fn end_of(app: Option<runtime::RunningCapsuleInfo>) -> String {
+    let words = app.as_ref().and_then(|app| app.last_words());
+    match app.and_then(|app| app.cause).as_deref() {
+        None | Some(runtime::CAUSE_COMPLETED) => "The app ended.".into(),
+        Some(cause) => words.unwrap_or_else(|| format!("The app ended: {cause}")),
     }
 }
 
@@ -407,7 +432,10 @@ type Refusal = (Code, &'static str);
 async fn frame(State(p): State<Session>) -> Result<impl axum::response::IntoResponse, Refusal> {
     let screens = p.runtime.host_state();
     let bytes = match screens.read_v2_frame(Some(BridgePrincipal::DEV_ID), &p.id) {
-        None => br#"{"revision":0,"nodes":[]}"#.to_vec(),
+        None => match p.ended.borrow().as_deref() {
+            Some(why) => routes::ended_frame(why).to_string().into_bytes(),
+            None => br#"{"revision":0,"nodes":[]}"#.to_vec(),
+        },
         Some(frame) => component::v2_frame_answer(&frame)
             .map_err(|reason| (Code::PAYLOAD_TOO_LARGE, reason))?,
     };
@@ -707,6 +735,46 @@ mod tests {
         assert!(!store.exists());
         let ended = runtime::tests::wait_v2_status(&runtime, id, false).await;
         assert_eq!(ended.status, "stopped");
+    }
+
+    /// The button of this app ends it with an error of its own, as `?` does on
+    /// a permission that nobody gave. The page and the terminal name the error.
+    #[tokio::test]
+    async fn an_app_that_ends_with_an_error_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = fixture(dir.path());
+        let app = include_str!("../../../tests/fixtures/components/v2-preview-app.wat")
+            .replace("\"g\")", "\"g\") (data (i32.const 400) \"no camera here\")")
+            .replace(
+                "i32.const 6 i32.eq if i32.const 8 call $show",
+                "i32.const 6 i32.eq if i32.const 1 i32.const 0 i32.const 400 i32.const 14 \
+                 call $done i32.const 0",
+            );
+        let app = wat::parse_str(app).unwrap();
+        fs::write(c.bundle_dir.join("app.component.wasm"), app).unwrap();
+        let cid = stage_cmd::bundle_cid(&c.bundle_dir).unwrap();
+        c.signature_path = dir.path().join("ends.sig.json");
+        fs::write(&c.signature_path, signed(&cid, &key(42))).unwrap();
+        let host = DevHost::prepare(c, dev_loader::verify_embedded_loader())
+            .await
+            .unwrap();
+        let router = host.router();
+        let addr = "127.0.0.1:0";
+        let send = |r: Builder, b, s| fetch(&router, r.header("host", addr).body(b).unwrap(), s);
+        let read = || send(Request::get("/api/dev/frame"), Body::empty(), 200);
+        assert!(host.first_screen(Duration::from_secs(60)).await.unwrap());
+        let first = read().await;
+        assert_eq!(first.get("ended"), None, "{first}");
+
+        let press = json!({"app": host.preview.id, "revision": first["revision"], "action": "g"});
+        let post = Request::post("/api/dev/frame/press")
+            .header("x-elastos-dev-token", &host.preview.token);
+        send(post, Body::from(press.to_string()), 204).await;
+        let why = "The app ended: denied: no camera here";
+        assert_eq!(host.ended().await, why);
+        let last = json!({"revision": 0, "nodes": [], "ended": why});
+        assert_eq!(read().await, last);
+        host.shutdown().await.unwrap();
     }
 
     #[tokio::test]

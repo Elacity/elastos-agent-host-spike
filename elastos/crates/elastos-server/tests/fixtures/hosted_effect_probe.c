@@ -6,6 +6,36 @@
 #include <unistd.h>
 #include <fcntl.h>
 
+/* A connection to one of Runtime's sockets. On Linux the box refuses connect,
+ * and Runtime hands the open connection over on the channel that Init names. */
+#ifdef __linux__
+static int channel = -1;
+
+static int open_runtime_socket(const char *path) {
+    char byte, space[CMSG_SPACE(sizeof(int))];
+    struct iovec part = {.iov_base = &byte, .iov_len = 1};
+    struct msghdr answer = {.msg_iov = &part, .msg_iovlen = 1,
+                            .msg_control = space, .msg_controllen = sizeof(space)};
+    if (write(channel, path, strlen(path)) < 0 || recvmsg(channel, &answer, 0) != 1) return -1;
+    struct cmsghdr *header = CMSG_FIRSTHDR(&answer);
+    if (!header || header->cmsg_type != SCM_RIGHTS) return -1;
+    int client;
+    memcpy(&client, CMSG_DATA(header), sizeof(client));
+    int flags = fcntl(client, F_GETFL);
+    if (flags < 0 || fcntl(client, F_SETFL, flags & ~O_NONBLOCK) < 0) return -1;
+    return client;
+}
+#else
+static int open_runtime_socket(const char *path) {
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    if (strlen(path) >= sizeof(address.sun_path)) return -1;
+    memcpy(address.sun_path, path, strlen(path) + 1);
+    if (connect(client, (struct sockaddr *)&address, sizeof(address)) != 0) return -1;
+    return client;
+}
+#endif
+
 static int nibble(char value) {
     if (value >= '0' && value <= '9') return value - '0';
     if (value >= 'a' && value <= 'f') return value - 'a' + 10;
@@ -26,6 +56,10 @@ int main(void) {
         if (strstr(line, "\"op\":\"init\"") ||
             strstr(line, "\"op\":\"runs_create\"") ||
             strstr(line, "\"op\":\"shutdown\"")) {
+#ifdef __linux__
+            char *named = strstr(line, "\"runtime_connections\":");
+            if (named) channel = atoi(named + strlen("\"runtime_connections\":"));
+#endif
             puts("{\"status\":\"ok\"}"); fflush(stdout);
             if (strstr(line, "\"op\":\"shutdown\"")) return 0;
             continue;
@@ -61,11 +95,8 @@ int main(void) {
                               "X-Elastos-Run-Id: %s\r\nX-Elastos-Request-Id: %s\r\n\r\n%s",
                               body_len, offer, run, request, body);
         if (length < 0 || (size_t)length >= sizeof(message)) return 6;
-        int client = socket(AF_UNIX, SOCK_STREAM, 0);
-        struct sockaddr_un address = {.sun_family = AF_UNIX};
-        if (strlen(socket_path) >= sizeof(address.sun_path)) return 7;
-        memcpy(address.sun_path, socket_path, strlen(socket_path) + 1);
-        if (connect(client, (struct sockaddr *)&address, sizeof(address)) != 0) return 7;
+        int client = open_runtime_socket(socket_path);
+        if (client < 0) return 7;
         size_t sent = 0;
         while (sent < (size_t)length) {
             ssize_t count = write(client, message + sent, (size_t)length - sent);

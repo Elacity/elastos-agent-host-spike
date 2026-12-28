@@ -1096,6 +1096,21 @@
         }
       }
     },
+    "helper": {
+      "agent_app": true,
+      "install_path": "capsules/helper",
+      "description": "Helper Bus v2 component, an agent app that does one written task after its owner approved the plan",
+      "platforms": {
+        "*": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "helper.tar.gz",
+          "extract_path": "helper",
+          "install_path": "capsules/helper"
+        }
+      }
+    },
     "library": {
       "install_path": "capsules/library",
       "description": "Library capsule for Runtime-mediated file and object management",
@@ -1613,6 +1628,7 @@
         "ipfs-provider",
         "browser",
         "documents",
+        "helper",
         "library",
         "marketplace",
         "archive-manager",

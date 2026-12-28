@@ -121,7 +121,7 @@ async function setScenario(page) {
       engine.add(new Option("Local Browser Engine", "engine/local"));
     }
     if (exit.options.length === 1) {
-      exit.add(new Option("This device", "exit/local"));
+      exit.add(new Option("This Home", "exit/local"));
     }
     renderEmpty.hidden = false;
     renderEmpty.innerHTML = "<strong>Browser stage ready</strong>";

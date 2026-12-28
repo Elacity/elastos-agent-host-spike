@@ -718,7 +718,7 @@ fn test_market_catalog_reads_each_price_in_its_own_scale() {
 
 /// What the directory test server does with one accepted connection.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-enum DirectoryReply {
+pub(super) enum DirectoryReply {
     /// Accept and never answer: the request times out, as the first catalog
     /// read after a page load did on the installed Home (R49).
     Stall,
@@ -729,7 +729,7 @@ enum DirectoryReply {
 /// A local GraphQL endpoint answering each accepted connection in turn, and
 /// how many connections it accepted.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn spawn_directory_server(
+pub(super) async fn spawn_directory_server(
     replies: Vec<DirectoryReply>,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -807,7 +807,6 @@ fn approved_market_directory() -> tempfile::TempDir {
 #[tokio::test]
 async fn test_page_reads_ask_a_listed_name_only_at_a_public_address() {
     let dir = approved_market_directory();
-    store_wallet_price_http_policy(dir.path(), "owner", 1).unwrap();
     crate::carrier_www::set_policy(dir.path(), true, Some(vec!["prices.example".into()])).unwrap();
     crate::tls_provider::TEST_LOOKUP.set(|name| {
         assert_eq!(name, "prices.example");
@@ -843,7 +842,6 @@ async fn test_page_reads_ask_a_listed_name_only_at_a_public_address() {
 async fn test_page_reads_follow_no_redirect_and_end_with_the_permission() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = approved_market_directory();
-    store_wallet_price_http_policy(dir.path(), "owner", 1).unwrap();
     let allow = |hosts: Vec<String>| {
         crate::carrier_www::set_policy(dir.path(), true, Some(hosts)).unwrap();
     };
@@ -913,6 +911,33 @@ async fn test_directory_needs_its_address_on_the_web_access_list() {
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
     crate::carrier_www::set_policy(dir.path(), true, Some(vec!["127.0.0.1".into()])).unwrap();
     ask().await.expect("the owner allowed the address");
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Prices need one yes: their address on the owner's web access list.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn test_wallet_prices_need_only_their_address_on_the_web_access_list() {
+    let answer = r#"{"bitcoin":{"usd":67800.12,"usd_24h_change":1.84}}"#;
+    let (endpoint, accepted) =
+        spawn_directory_server(vec![DirectoryReply::Answer(200, answer)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ask = || fetch_wallet_prices_at(dir.path(), 1, &endpoint);
+    for list in [None, Some("other.example")] {
+        if let Some(host) = list {
+            crate::carrier_www::set_policy(dir.path(), true, Some(vec![host.into()])).unwrap();
+        }
+        let error = ask().await.map(drop).expect_err("not on the list");
+        let error = error.to_string();
+        assert!(
+            error.contains("does not allow web access to 127.0.0.1"),
+            "{error}"
+        );
+    }
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    crate::carrier_www::set_policy(dir.path(), true, Some(vec!["127.0.0.1".into()])).unwrap();
+    let prices = ask().await.expect("the owner allowed the address");
+    assert_eq!(prices["BTC"].usd, 67800.12);
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 

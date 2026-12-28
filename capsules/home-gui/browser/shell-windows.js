@@ -13,8 +13,6 @@ import {
   mountGlyph,
   glyphTone,
   rememberRecentTarget,
-  clampDesktopLayoutToViewport,
-  saveShellLayoutState,
   sendWaitingHomeState,
   loadShellSessionState,
   saveShellSessionState,
@@ -26,6 +24,7 @@ import {
 } from "./shell-core.js?v=home-20261101d";
 import {
   fitWindowBounds,
+  fitWindowsToScreen,
   fitBrowserWindow,
   applyWindowPlacement,
   rememberWindowRestoreBounds,
@@ -55,6 +54,7 @@ import {
   windowVisibleOnActiveSpace,
 } from "./shell-stages.js?v=home-20261101d";
 import { postShellLayout, shellLayout, capsuleFrameVisible } from "./shell-capsule-layout.js?v=home-20261101d";
+import { FORM_FACTORS, measuredFormFactor } from "./shell-form-factor.js?v=home-20261101d";
 import { showAssistantFace } from "./shell-assistant-face.js?v=home-20261101d";
 
 let windowHooks = null;
@@ -257,7 +257,7 @@ async function requestSelectionWindow(entry, query) {
   const frame = entry.node.querySelector(".window-frame");
   const record = { entry, query: { [field]: query[field] }, frame, source: frame?.contentWindow,
     route: frame?.dataset.route, target: entry.targetId, sent: false,
-    requestId: window.crypto.randomUUID(), expiresAt: Date.now() + 15000,
+    requestId: window.crypto.randomUUID(), endsAt: window.performance.now() + 15000,
     sequence: (entry.selectionRequestSequence || 0) + 1 };
   record.homeToken = browserLaunchAuthority(record.route)?.homeToken;
   if (!Number.isSafeInteger(record.sequence)) return false;
@@ -311,10 +311,12 @@ function handleSelectionWindowMessage(record, event) {
     }
     record.sent = true;
     record.documentNonce = data.documentNonce;
+    // The app compares with the computer's clock, which may have been put back while its window opened.
+    const left = Math.floor(record.endsAt - window.performance.now());
     record.source.postMessage({ type: `elastos:${record.target}-chrome-command`,
       cmd: record.target === "inbox" ? "select-notification" : Object.hasOwn(record.query, "wallet_entry") ? "open-entry" : "review-request",
       homeToken: record.homeToken, requestId: record.requestId, documentNonce: record.documentNonce,
-      sequence: record.sequence, expiresAt: record.expiresAt, query: record.query }, "*");
+      sequence: record.sequence, expiresAt: Date.now() + left, query: record.query }, "*");
   } else if (record.sent && data.type === `elastos.${record.target}.window.result/v1`
     && hasExactKeys(data, ["type", "homeToken", "requestId", "documentNonce", "ok"])
     && data.requestId === record.requestId && data.documentNonce === record.documentNonce
@@ -875,6 +877,9 @@ function removeWindowEntries(entries) {
   if (entries.length === 0) {
     return false;
   }
+  // Who closes a window and presses its icon again wants it back: that press is
+  // no second one of a double press (ignoreRepeatedAction).
+  shellState.recentUiAction = { key: "", at: 0 };
   const removedActiveWindow = entries.some(
     (entry) => shellState.activeWindowId === entry.id,
   );
@@ -1158,7 +1163,7 @@ function handleBrowserWindowCloseResult(event) {
 // "pending" from the frame, and never later than BROWSER_WINDOW_CLOSE_CAP_MS.
 function armBrowserWindowCloseTimeout(record) {
   window.clearTimeout(record.timeout);
-  const remaining = record.startedAt + BROWSER_WINDOW_CLOSE_CAP_MS - Date.now();
+  const remaining = record.startedAt + BROWSER_WINDOW_CLOSE_CAP_MS - performance.now();
   record.timeout = window.setTimeout(() => {
     settleBrowserWindowClose(record, false);
   }, Math.max(0, Math.min(BROWSER_WINDOW_CLOSE_TIMEOUT_MS, remaining)));
@@ -1185,7 +1190,7 @@ function requestBrowserWindowClose(entry) {
     requestId,
     resolve: resolveRequest,
     timeout: 0,
-    startedAt: Date.now(),
+    startedAt: performance.now(),
   };
   armBrowserWindowCloseTimeout(record);
   entry.browserCloseRequest = record;
@@ -1410,6 +1415,11 @@ function activateWindowEntry(entry) {
   }
   focusWindow(entry.id);
   return true;
+}
+
+/* Shows a window wherever it is: on another Desktop, fullscreen or minimised. */
+export function activateWindow(id) {
+  return activateWindowEntry(shellState.windows.get(id));
 }
 
 export function hideAllTargetWindows(targetId) {
@@ -1768,13 +1778,55 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
   return entry;
 }
 
+/* What a press shows at once: the place, the name and the icon of the window,
+   while Home checks and starts the app. It is a picture and no window: nothing
+   counts, saves, focuses or presses it. The answer of the launch takes it away,
+   whatever it says. An app opens just as well without its picture. */
+function showWindowOpening(targetId) {
+  if (targetById(shellState.currentSummary, targetId)?.attach_kind !== "iframe") return null;
+  const bounds = fitWindowBounds(browserWindowSpec({ target: targetId }, browserWindowEntries().length));
+  const node = windowTemplate.content.firstElementChild.cloneNode(true);
+  node.classList.add("window-opening");
+  node.dataset.openingTarget = targetId;
+  node.dataset.maximized = String(shouldOpenMaximizedByDefault());
+  node.removeAttribute("role");
+  node.inert = true;
+  node.style.left = `${bounds.x}px`;
+  node.style.top = `${bounds.y}px`;
+  node.style.width = `${bounds.width}px`;
+  node.style.height = `${bounds.height}px`;
+  // Over the windows that are there. The next one that is focused lies over it.
+  node.style.zIndex = String(shellState.zIndexCounter);
+  node.querySelector(".window-head-title").textContent = targetTitle(shellState.currentSummary, targetId);
+  mountGlyph(node.querySelector(".window-head-icon"), targetId, glyphTone(targetId));
+  // Windows with a sidebar have no name in their head, so the icon stands in the middle.
+  const mark = document.createElement("span");
+  mark.className = "app-glyph window-opening-mark";
+  mountGlyph(mark, targetId, glyphTone(targetId));
+  const body = node.querySelector(".window-body");
+  body.classList.add("window-body-frame");
+  body.appendChild(mark);
+  applyWindowChrome(node, targetId);
+  windowHostContainer().appendChild(node);
+  return node;
+}
+
 async function createBrowserTargetWindow(targetId, options = {}) {
   const launchQuery = targetId === "browser"
     ? withBrowserInstanceQuery({ query: { ...options.query, browser_restore: options.restoredPlacement ? "1" : "0" } }).query
     : normalizedLaunchQuery(options.query);
-  const launched = options.authorizedLaunch
-    ? { ...options.authorizedLaunch }
-    : await requireWindowHooks().launchTarget(targetId, launchQuery);
+  let launched;
+  if (options.authorizedLaunch) {
+    launched = { ...options.authorizedLaunch };
+  } else {
+    const answer = requireWindowHooks().launchTarget(targetId, launchQuery);
+    const picture = options.restoredPlacement ? null : showWindowOpening(targetId);
+    try {
+      launched = await answer;
+    } finally {
+      picture?.remove();
+    }
+  }
   launched.title = canonicalTargetTitle(launched.target, launched.title);
   if (launched.attach_kind === "component") {
     if (launchDidFail(launched)) {
@@ -1930,11 +1982,15 @@ function launchFailureError(launched) {
     error.userMessage = "This app is too large to open.";
   } else if (detail.includes("app_not_prepared:")) {
     error.userMessage = "This app could not be prepared. Open it again.";
+  } else if (detail.includes("app_worker_unavailable:")) {
+    error.userMessage = "Home could not start the program that runs apps. The disk may be full, or a file of Home was changed.";
+  } else if (detail.includes("v2 resident cap")) {
+    error.userMessage = "This Home is already running as many apps as it can. Try again later.";
   } else if (detail.startsWith("runtime launch failed (")) {
     error.userMessage = "Runtime refused to open this app.";
   }
   // Home wrote these sentences for the person. Other details stay in the console.
-  if (["publisher_changed", "closed_to_visitors"].includes(launched.launch_status)) {
+  if (["publisher_changed", "closed_to_visitors", "runtime_left_running"].includes(launched.launch_status)) {
     error.userMessage = detail;
   }
   return error;
@@ -1965,6 +2021,21 @@ function launchDidFail(launched) {
     launched.launch_status.trim() !== "" &&
     launched.launch_status !== "launched"
   );
+}
+
+/* What the Assistant's room says when the Assistant did not open: a sentence
+   from Home, never a code or the browser's own words. Those stay in the console. */
+export function assistantLaunchErrorText(error) {
+  if (error?.launchUnconfirmed) {
+    return "It may still be opening. If it does not appear, try again.";
+  }
+  const message = typeof error?.message === "string" ? error.message.trim() : "";
+  // What each browser engine calls a request that nobody answered.
+  const unanswered = /^(failed to fetch|load failed|networkerror)/i.test(message);
+  const answer = unanswered ? "runtime_unavailable" : refusalText(error) || message;
+  const known = launchFailureError({ target: HOME_AGENT_TARGET_ID, launch_status: "failed", launch_detail: answer });
+  const sentence = error?.name === "Error" && /^[A-Z]/.test(answer) ? answer : "";
+  return known.userMessage || sentence || "The Assistant did not start. Try again.";
 }
 
 // The frame starts transparent so a capsule never flashes white before it
@@ -2504,6 +2575,7 @@ function restoreSessionSpaces(storedSession, restoredEntries) {
 bindStageWindowHooks({
   focusWindow,
   persistSession: persistBrowserSession,
+  refreshWindowUi,
 });
 
 export function cleanupBeforeUnload() {
@@ -2519,14 +2591,15 @@ export function cleanupBeforeUnload() {
 
 export function handleShellResize() {
   hideWindowSnapPreview();
+  // A phone shows a window over the whole stage; its place on the desktop stays.
+  if (measuredFormFactor() !== FORM_FACTORS.phone) {
+    fitWindowsToScreen(Array.from(shellState.windows.values(), (entry) => entry.node));
+  }
   for (const entry of shellState.windows.values()) {
     if (entry.kind !== "browser") {
       continue;
     }
     fitLaunchedWindow(entry);
-  }
-  if (clampDesktopLayoutToViewport()) {
-    saveShellLayoutState();
   }
   rerenderShellSurfaces({ desktop: true, taskbar: true });
   persistBrowserSession();

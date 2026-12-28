@@ -1,6 +1,6 @@
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
-import { homeAnswered, readHomeOrigin } from "./wallet-api.js?v=wallet-20261224d";
-import { pendingRequests } from "./wallet-activity.js?v=wallet-20261224d";
+import { homeAnswered, readHomeOrigin } from "./wallet-api.js?v=wallet-20261224e";
+import { pendingRequests } from "./wallet-activity.js?v=wallet-20261224e";
 import {
   isBitcoinProofRequest,
   isManagedRequest,
@@ -10,9 +10,10 @@ import {
   shortAddress,
   chainLabel,
   requestingAppName,
-} from "./wallet-format.js?v=wallet-20260523a";
-import { hasReviewHash, signingReview } from "./wallet-signing-review.js?v=wallet-20261224c";
-import { actionButton, setBusy, showChildren, textNode } from "./wallet-render.js?v=wallet-20261224a";
+} from "./wallet-format.js?v=wallet-20261225a";
+import { metamaskPayment } from "./transaction-text.js?v=transaction-text-1";
+import { couldTakeMoney, hasReviewHash, signingReview } from "./wallet-signing-review.js?v=wallet-20261224e";
+import { actionButton, setBusy, showChildren, textNode } from "./wallet-render.js?v=wallet-20261225a";
 
 export function createWalletRequests({
   fetchJson,
@@ -137,6 +138,13 @@ export function createWalletRequests({
       main.append(accountAccessReview);
     }
     if (signing && !answered) main.append(signing);
+    // Everything else in Home is quiet, so this can be loud: the danger is the
+    // headline, no is the large button, and Approve stands below the full text.
+    const danger = Boolean(signing) && !answered && couldTakeMoney(request);
+    if (danger) {
+      card.classList.toggle("wallet-request-danger", true);
+      card.append(dangerNotice(request, site));
+    }
     if (approvedTransaction && !answered) {
       main.append(textNode("small", "This transaction may already have been sent. Check your wallet before sending again. Dismiss closes this request but does not cancel the transaction in your wallet."));
     }
@@ -162,6 +170,7 @@ export function createWalletRequests({
         accountAccess ? "Allow" : "Approve",
         "walletRequestManagedApprove",
         requestId,
+        danger,
       );
       approve.dataset.walletRequestIntent = readText(request.intent);
       // The passkey stands for exactly what this card shows.
@@ -178,7 +187,7 @@ export function createWalletRequests({
         .then(({request_id, requesting_app, transaction:t, payload_hash:payloadHash, expires_at}) => {
           if (!current() || request_id !== requestId || !/^0x[0-9a-f]{64}$/.test(payloadHash) || expires_at*1000 <= Date.now()) throw Error();
           const review = textNode("div", "", "wallet-transaction");
-          elastosSheet.fill(review, ["App ", { name: requesting_app }, ` · Chain ${t.chain_id}\nFrom ${t.from}\nTo ${t.to}\nAmount ${BigInt(t.value)} wei · Nonce ${BigInt(t.nonce)}\nGas limit ${BigInt(t.gas_limit)} units · Gas price ${BigInt(t.gas_price)} wei per gas\nData ${t.data}\nHash ${payloadHash}`]);
+          elastosSheet.fill(review, ["App ", { name: requesting_app }, metamaskPayment(t, payloadHash)]);
           main.append(review);
           button.disabled = false;
           button.onclick = () => current() && window.top.postMessage({type:"home:review-transaction",homeToken,requestId,payloadHash},readHomeOrigin());
@@ -186,11 +195,27 @@ export function createWalletRequests({
     } else if (connectorId === "wallet-metamask") {
       actions.append(actionButton("Open MetaMask", "walletOpenMethod", connectorId));
     }
-    const reject = actionButton(approvedTransaction ? "Dismiss" : "Reject", "walletRequestReject", requestId, true);
+    const reject = actionButton(approvedTransaction ? "Dismiss" : danger ? "Don’t sign" : "Reject", "walletRequestReject", requestId, !danger);
     if (approvedTransaction) reject.dataset.walletApprovedTransaction = "true";
     actions.append(reject);
     card.append(actions);
     return card;
+  }
+
+  function dangerNotice(request, site) {
+    const requestId = readText(request.request_id);
+    const notice = document.createElement("div");
+    notice.className = "wallet-danger";
+    const sign = textNode("span", "!", "wallet-danger-sign");
+    sign.setAttribute?.("aria-hidden", "true");
+    const asker = textNode("p", "", "wallet-danger-asker");
+    elastosSheet.fill(asker, ["Asked by ", { name: site ? new URL(request.requesting_origin).host : requestingAppName(request) }]);
+    const read = actionButton("Read all of it first", "walletReadAll", requestId, true);
+    read.className = "wallet-danger-read";
+    notice.append(sign, textNode("h2", "This could take your money"),
+      textNode("p", `${site ? "A website" : "An app"} wants you to sign something Wallet cannot explain. If you did not expect this, say no.`),
+      asker, actionButton("Don’t sign", "walletRequestReject", requestId), read);
+    return notice;
   }
 
   function requestAccountAccessReview(review) {
@@ -255,6 +280,13 @@ export function createWalletRequests({
     const managedApprove = event.target && event.target.closest("[data-wallet-request-managed-approve]");
     if (managedApprove) {
       await approveManagedRequest(managedApprove);
+      return;
+    }
+    const readAll = event.target && event.target.closest("[data-wallet-read-all]");
+    if (readAll) {
+      const text = readAll.closest(".wallet-request")?.querySelector(".wallet-request-review");
+      text?.scrollIntoView({ block: "start" });
+      text?.focus({ preventScroll: true });
       return;
     }
     const reject = event.target && event.target.closest("[data-wallet-request-reject]");

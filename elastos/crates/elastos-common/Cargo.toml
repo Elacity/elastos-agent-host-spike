@@ -18,6 +18,10 @@ hex = "0.4"
 libc = "=0.2.189"
 rustix = { version = "=1.1.4", features = ["fs", "process"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Hands an open connection to a program in a box (`handed_socket`).
+rustix = { version = "=1.1.4", features = ["net"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Exact pin at the locked version (rust-dkms rule 4); sets errno before each libproc read.
 errno = "=0.3.14"

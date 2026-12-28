@@ -52,7 +52,7 @@ test("the owner confirms the switch and exact hosts, including empty and unrestr
   await save.onclick();
   const intent = { enabled: false, allowed_hosts: ["a.example", "b.example", "c.example"] };
   assert.deepEqual(approvals, [["system.www.set", intent]]);
-  assert.deepEqual(posts, [{ ...intent, step_up_token: "proof" }]);
+  assert.deepEqual(posts, [{ ...intent, shown: { enabled: true, allowed_hosts: null }, step_up_token: "proof" }]);
   assert.equal(hosts.value, intent.allowed_hosts.join("\n"));
   assert.equal(status.textContent, "Web access saved.");
   enabled.checked = true;
@@ -62,7 +62,36 @@ test("the owner confirms the switch and exact hosts, including empty and unrestr
   mode.value = "all";
   mode.onchange();
   await save.onclick();
-  assert.deepEqual(posts[2], { enabled: true, allowed_hosts: null, step_up_token: "proof" });
+  assert.deepEqual(posts[2], { enabled: true, allowed_hosts: null, shown: { enabled: true, allowed_hosts: [] }, step_up_token: "proof" });
+});
+
+test("a list that changed meanwhile is shown again and not written over", async () => {
+  const { section, enabled, hosts, save, status, api, posts, load } = panel();
+  api.policy = { enabled: true, allowed_hosts: ["a.example"] };
+  await load();
+  hosts.value = "a.example\nb.example";
+  section.oninput();
+  // Wallet allowed an address in the meantime.
+  api.policy = { enabled: true, allowed_hosts: ["a.example", "wallet.example"] };
+  api.saveError = 409;
+  await save.onclick();
+  assert.deepEqual(posts[0].shown, { enabled: true, allowed_hosts: ["a.example"] });
+  assert.equal(section.hidden, false);
+  assert.equal(enabled.checked, true);
+  assert.equal(hosts.value, "a.example\nwallet.example");
+  assert.match(status.textContent, /The list changed/);
+  api.saveError = 0;
+  hosts.value += "\nb.example";
+  section.oninput();
+  await save.onclick();
+  assert.deepEqual(posts[1], { enabled: true, allowed_hosts: ["a.example", "wallet.example", "b.example"], shown: api.policy, step_up_token: "proof" });
+  assert.equal(status.textContent, "Web access saved.");
+
+  // A list that Home cannot read has nothing to compare: new settings replace it.
+  api.readError = 503;
+  await load();
+  await save.onclick();
+  assert.equal("shown" in posts[2], false);
 });
 
 test("Web access stays hidden for a non-admin and explains storage failures on read and save", async () => {
@@ -136,7 +165,7 @@ test("Inbox renders the host refusal as information and Open System focuses the 
     document, window: { parent, top, addEventListener(type, fn) { events[type] = fn; } },
     frameHomeToken: "system", apiHomeToken: "system", initialRecoveryState: Promise.resolve(),
     recoveryDocumentNonce: "nonce", ALLOWED_SETTINGS_TABS: new Set(["models"]),
-    models: { setVisible() {} }, syncSearchHit() {}, loadWebAccess: load,
+    models: { setVisible() {} }, syncSearchHit() {}, loadWebAccess: load, showChainNetworks() {},
   });
   await events.message({ source: parent, origin: "null", data: { type: "elastos.system.window.request/v1",
     homeToken: "system", requestId: "open", documentNonce: "nonce", sequence: 1,

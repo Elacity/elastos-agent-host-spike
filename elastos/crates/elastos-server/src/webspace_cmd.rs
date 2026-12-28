@@ -537,7 +537,7 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        WebspaceCommand::RegisterAdapter {
+        WebspaceCommand::RegisterAdapter(crate::RegisterAdapterArgs {
             resolver,
             label,
             endpoint_uri,
@@ -547,7 +547,7 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             mutable_default,
             description,
             json,
-        } => {
+        }) => {
             let receipt = bridge
                 .register_adapter(
                     resolver,
@@ -598,14 +598,14 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        WebspaceCommand::CheckAdapter {
+        WebspaceCommand::CheckAdapter(crate::CheckAdapterArgs {
             resolver,
             result,
             state,
             error_code,
             capabilities,
             json,
-        } => {
+        }) => {
             let receipt = bridge
                 .check_adapter(resolver, result, state, error_code, capabilities)
                 .await?;
@@ -697,7 +697,7 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        WebspaceCommand::Mount {
+        WebspaceCommand::Mount(crate::MountArgs {
             moniker,
             target_uri,
             namespace_uri,
@@ -707,7 +707,7 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             cache_policy,
             sync_policy,
             json,
-        } => {
+        }) => {
             let receipt = bridge
                 .mount(
                     moniker,
@@ -1002,7 +1002,7 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        WebspaceCommand::Fork {
+        WebspaceCommand::Fork(crate::ForkArgs {
             source,
             moniker,
             target_uri,
@@ -1012,7 +1012,7 @@ pub(crate) async fn run(cmd: WebspaceCommand) -> anyhow::Result<()> {
             cache_policy,
             sync_policy,
             json,
-        } => {
+        }) => {
             let receipt = bridge
                 .fork(
                     source,
@@ -1109,7 +1109,7 @@ async fn spawn_webspace_bridge() -> anyhow::Result<WebSpaceBridge> {
         read_only: false,
         ..BridgeProviderConfig::default()
     };
-    let bridge = ProviderBridge::spawn(&binary, config)
+    let bridge = ProviderBridge::spawn_webspace(&binary, config)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn webspace-provider: {}", e))?;
     Ok(WebSpaceBridge { bridge })

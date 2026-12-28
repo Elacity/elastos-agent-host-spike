@@ -12,6 +12,8 @@ use std::fs::File;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
+use std::{collections::VecDeque, sync::Mutex};
 
 #[cfg(unix)]
 use std::os::{
@@ -28,6 +30,59 @@ pub(super) struct IdentityFiles {
 
 #[cfg(not(unix))]
 pub(super) use portable::IdentityFiles;
+
+/// Which file or folder this is and when it last changed. A new, renamed or
+/// removed entry changes the times of its folder.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    file: (u64, u64, u64),
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+impl Stamp {
+    fn of(found: &std::fs::Metadata) -> Self {
+        Self {
+            file: (found.dev(), found.ino(), found.size()),
+            modified: (found.mtime(), found.mtime_nsec()),
+            changed: (found.ctime(), found.ctime_nsec()),
+        }
+    }
+}
+
+/// The identity folder, its key and its credentials.
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct Entries([Option<Stamp>; 3]);
+
+#[cfg(unix)]
+impl Entries {
+    fn settled(&self) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.map_or(0, |now| now.as_secs() as i64);
+        #[cfg(test)]
+        let now = now + LATER.with(std::cell::Cell::get);
+        self.0
+            .iter()
+            .flatten()
+            .all(|stamp| stamp.changed.0 + 2 < now)
+    }
+}
+
+/// What this process has forced to the disk, for the few Homes it serves.
+#[cfg(unix)]
+static FORCED: Mutex<VecDeque<Entries>> = Mutex::new(VecDeque::new());
+#[cfg(unix)]
+const FORCED_FOLDERS: usize = 8;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static FORCED_SAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Seconds that a test's clock is ahead of the files it has just made.
+    static LATER: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(unix)]
 impl IdentityFiles {
@@ -131,10 +186,48 @@ impl IdentityFiles {
 
     pub(super) fn sync(&self) -> anyhow::Result<()> {
         self.ensure_attached()?;
+        #[cfg(test)]
+        FORCED_SAVES.with(|saves| saves.set(saves.get() + 1));
         self.directory
             .sync_all()
             .map_err(|_| anyhow::anyhow!("identity replacement durability indeterminate"))?;
         Ok(())
+    }
+
+    /// The same, unless this process has already forced this very folder with
+    /// these very files to the disk. Everything that Home signs reads the key,
+    /// a dozen times for one opening of an app, and each time it waited for
+    /// the disk to save a folder in which nothing had changed.
+    pub(super) fn sync_changes(&self) -> anyhow::Result<()> {
+        let found = self.entries()?;
+        if FORCED.lock().is_ok_and(|forced| forced.contains(&found)) {
+            return self.ensure_attached();
+        }
+        self.sync()?;
+        // A file system can give two changes of one moment the same time. What
+        // changed just now is forced again until it is clearly older.
+        if found.settled() && self.entries()? == found {
+            if let Ok(mut forced) = FORCED.lock() {
+                forced.push_back(found);
+                if forced.len() > FORCED_FOLDERS {
+                    forced.pop_front();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn entries(&self) -> anyhow::Result<Entries> {
+        let stamp = |name| match open_at(&self.directory, name, libc::O_RDONLY | libc::O_NONBLOCK) {
+            Ok(file) => file.metadata().map(|found| Some(Stamp::of(&found))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        Ok(Entries([
+            Some(Stamp::of(&self.directory.metadata()?)),
+            stamp(c"device.key")?,
+            stamp(c"credentials.json")?,
+        ]))
     }
 
     pub(super) fn read(&self, name: &std::ffi::CStr) -> anyhow::Result<Option<Vec<u8>>> {
@@ -346,6 +439,11 @@ mod portable {
         #[cfg(not(unix))]
         pub(crate) fn read(&self, _name: &CStr) -> anyhow::Result<Option<Vec<u8>>> {
             Err(unsupported_identity_files())
+        }
+
+        #[cfg(not(unix))]
+        pub(crate) fn sync_changes(&self) -> anyhow::Result<()> {
+            self.sync()
         }
 
         #[cfg(not(unix))]
@@ -678,6 +776,46 @@ mod tests {
         set(root.path(), 0o777);
         assert!(IdentityFiles::open_existing(root.path()).is_err());
         set(root.path(), 0o700);
+    }
+
+    /// Home reads its key for everything it signs. Reading it waits for the
+    /// disk only while the folder holds something that this process has not
+    /// forced there yet.
+    #[test]
+    fn a_folder_that_did_not_change_is_forced_to_the_disk_once() {
+        let root = tempfile::tempdir().unwrap();
+        let saves = |loads: usize| {
+            let before = FORCED_SAVES.with(std::cell::Cell::get);
+            let keys: Vec<_> = (0..loads)
+                .map(|_| crate::store::load_or_create_device_key(root.path()).unwrap())
+                .collect();
+            assert!(keys.iter().all(|key| key == &keys[0]));
+            (FORCED_SAVES.with(std::cell::Cell::get) - before, *keys[0])
+        };
+        // The first load makes the key, which has a forced save of its own.
+        // Files of this very moment could change once more without a trace.
+        let (forced, key) = saves(5);
+        assert_eq!(forced, 4);
+        LATER.with(|later| later.set(10));
+        assert_eq!(saves(20), (1, key));
+
+        // Whatever changes in the folder is forced again: the credentials, and
+        // a key that another program put there.
+        let files = IdentityFiles::open(root.path()).unwrap();
+        let credentials = root.path().join("identity/credentials.json");
+        let sealed = crate::store::encrypt_data(&key, b"{}").unwrap();
+        files.replace(c"credentials.json", &sealed, None).unwrap();
+        drop(files);
+        assert_eq!(saves(20), (1, key));
+        std::fs::remove_file(credentials).unwrap();
+        assert_eq!(saves(20), (1, key));
+        let other = root.path().join("identity/other.key");
+        std::fs::write(&other, [9; 32]).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&other, root.path().join("identity/device.key")).unwrap();
+        assert_eq!(saves(20), (1, [9; 32]));
+        LATER.with(|later| later.set(0));
+        assert_eq!(saves(3), (0, [9; 32]));
     }
 
     #[test]

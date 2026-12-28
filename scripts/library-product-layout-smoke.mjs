@@ -161,7 +161,7 @@ function createAppServer() {
       res.write('event: library-events\ndata: {"schema":"elastos.library.events/v1","events":[]}\n\n');
       return;
     }
-    const providerMatch = url.pathname.match(/^\/api\/provider\/object\/([^/]+)$/);
+    const providerMatch = url.pathname.match(/^\/api\/provider\/(?:object|documents)\/([^/]+)$/);
     if (providerMatch) {
       const op = decodeURIComponent(providerMatch[1]);
       let body = "";

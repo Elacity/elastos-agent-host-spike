@@ -1,9 +1,10 @@
 use super::super::*;
-use super::signature::{sign_evm_message, sign_evm_prehash};
+use super::signature::sign_evm_prehash_for_site;
 use super::typed_data::eip712_payload_hash;
 use super::validation::{
     validate_browser_personal_sign_payload, validate_browser_typed_data_sign_payload,
 };
+use elastos_auth::ethereum_signed_message_hash;
 use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 
@@ -34,7 +35,8 @@ pub(crate) fn sign_browser_personal_sign_approval(
         .get("message")
         .and_then(Value::as_str)
         .ok_or_else(|| "Browser wallet signature payload missing message".to_string())?;
-    let signature = sign_evm_message(signing_key, &browser_personal_sign_message_bytes(message)?)?;
+    let hash = ethereum_signed_message_hash(&browser_personal_sign_message_bytes(message)?);
+    let signature = sign_evm_prehash_for_site(signing_key, &hash)?;
     Ok((
         signature.clone(),
         browser_personal_sign_result(request, &signature).unwrap_or_else(|| json!({})),
@@ -97,7 +99,7 @@ pub(crate) fn sign_browser_typed_data_approval(
         },
     )?;
     let hash = eip712_payload_hash(&request.payload)?;
-    let signature = sign_evm_prehash(signing_key, &hash)?;
+    let signature = sign_evm_prehash_for_site(signing_key, &hash)?;
     Ok((
         signature.clone(),
         browser_typed_data_sign_result(request, &signature).unwrap_or_else(|| json!({})),

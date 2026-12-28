@@ -13,16 +13,20 @@ reach those apps' authority. The target limits Home to delegation and gives each
 app a separate, revocable capability. The WASM Component authoring path runs in
 Wasmtime with memory and fuel limits and Runtime Bus hostcalls.
 
-Providers run as native operating-system processes with the Runtime user's
-rights. The did, wallet and model providers are confined as SECURITY.md states.
-The others are not. The trusted shell helper
-also runs as a native host process. Terminal in the browser is a
+Providers run as native operating-system processes under the Runtime user's
+account. Each starts in an operating-system box, or not at all, as SECURITY.md
+states. The Browser's virtual machine has a box that hides Home's private folders
+and does not list every right. Terminal in the browser is a
 sealed app without rights of its own; no page starts a program on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.
-Passkeys and added wallets control sign-in; passkeys approve changes. Stored data
-and keys remain accessible to the Runtime
-account and root while Home is locked. Protection against hosted operators and
+Passkeys and added wallets control sign-in; passkeys approve changes.
+The Runtime account and root can read the files on the
+disk also while Home is locked. Once the owner has set a Home passphrase, the keys
+to private files and to the Wallet accounts that Home made are encrypted with it;
+until then, an updated Home keeps them readable beside the data.
+[Stored keys and recovery](../SECURITY.md#stored-keys-and-recovery) says which
+data stays plain. Protection against hosted operators and
 root, and against other software or OS users while a self-hosted Home is locked,
 is the target of [hosted protection](https://github.com/elastos/elastos-runtime/issues/209)
 and [locked Home protection](https://github.com/elastos/elastos-runtime/issues/210).

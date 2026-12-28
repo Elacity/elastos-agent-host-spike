@@ -1,4 +1,7 @@
-"""Path 13: find, install and update an app that another person published (CC-3)."""
+"""Path 13: find, install and update an app that another person published (CC-3).
+
+CC-3: An app that one Home publishes is found, installed and updated on another Home. An app from another person cannot
+bring a helper program of its own yet. That refusal is tried by the tests of the installer in elastos-server, not here."""
 import hashlib
 import json
 import os
@@ -98,6 +101,8 @@ def click_through(home, offer, update=None):
         capture_output=True, text=True, timeout=600, env=dict(os.environ, HOME=real))
     if failed:
         raise failed[0]
+    if "BROWSER DID NOT START" in done.stderr:
+        raise Outside("tool", f"the browser for tests did not start: {one_line(done.stderr)}")
     assert done.returncode == 0, f"the clicks in a real browser stopped: {(done.stderr or done.stdout)[-1500:]}"
     assert (home.data / "capsules/by-cid" / offer["bundle_cid"]).is_dir(), "the clicked app is not on this Home"
     told = [line for line in done.stdout.splitlines() if line.startswith("finds the app")]

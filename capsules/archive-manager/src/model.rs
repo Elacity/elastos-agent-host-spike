@@ -83,6 +83,8 @@ pub struct Model {
     failed: Option<String>,
     /// What the last copy did.
     notice: Option<String>,
+    /// What Home says about how the archive writes its names.
+    note: Option<String>,
     revision: String,
     entries: Vec<Entry>,
     truncated: bool,
@@ -117,11 +119,8 @@ impl Model {
                 _ => {}
             },
             Event::ToggleChanged((action, on)) if action == "archive.choose" => {
-                if let Some(look) = &self.look {
-                    match on {
-                        true => self.chosen.insert(look.entry),
-                        false => self.chosen.remove(&look.entry),
-                    };
+                if let Some(at) = self.look.as_ref().map(|look| look.entry) {
+                    self.choose(at, *on);
                 }
             }
             Event::Pressed(action) => match action.as_str() {
@@ -195,6 +194,40 @@ impl Model {
         Some(self.ask("archive_preview_entry", "read", json!({ "entry": path })))
     }
 
+    /// Whether `folder` is a folder that has `at` in it.
+    fn holds(&self, folder: usize, at: usize) -> bool {
+        let (folder, entry) = (&self.entries[folder], &self.entries[at]);
+        let rest = entry.path.strip_prefix(folder.path.trim_end_matches('/'));
+        folder.folder && rest.is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+    }
+
+    /// A chosen folder is copied with all that is in it.
+    fn is_chosen(&self, at: usize) -> bool {
+        let mut chosen = self.chosen.iter();
+        !self.entries[at].blocked && chosen.any(|one| *one == at || self.holds(*one, at))
+    }
+
+    /// A folder stands for all that is in it. When one item of a chosen folder is
+    /// not chosen any more, the others that the list has take the folder's place.
+    fn choose(&mut self, at: usize, on: bool) {
+        let above = self.chosen.iter().copied();
+        let above: Vec<_> = above.filter(|one| self.holds(*one, at)).collect();
+        let mut chosen = std::mem::take(&mut self.chosen);
+        chosen.retain(|one| *one != at && !self.holds(at, *one) && (on || !above.contains(one)));
+        self.chosen = chosen;
+        if on {
+            self.chosen.insert(at);
+            return;
+        }
+        for other in 0..self.entries.len() {
+            let left = above.iter().any(|folder| self.holds(*folder, other));
+            let stays = other != at && !self.holds(other, at) && !self.holds(at, other);
+            if left && stays && !self.entries[other].blocked && !self.is_chosen(other) {
+                self.chosen.insert(other);
+            }
+        }
+    }
+
     fn extract(&mut self) -> Option<Question> {
         let entries = self.to_copy();
         let folder = self.folders.get(self.folder)?;
@@ -252,6 +285,12 @@ impl Model {
                         said.push_str(&format!(" {} {why}.", items(count(name))));
                     }
                 }
+                let first = &done["first_blocked"];
+                if let (Some(path), Some(reason)) =
+                    (first["path"].as_str(), first["reason"].as_str())
+                {
+                    said.push_str(&format!(" First blocked: {path}. {reason}."));
+                }
                 self.notice = Some(said);
                 self.chosen.clear();
             }
@@ -263,6 +302,7 @@ impl Model {
         let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
         let rows = |name: &str| list[name].as_array().cloned().unwrap_or_default();
         self.revision = text(&list["revision"]);
+        self.note = list["note"].as_str().map(readable);
         self.truncated = list["truncated"] == true;
         self.entries = rows("entries")
             .iter()
@@ -347,6 +387,9 @@ impl Model {
         if let Some(notice) = &self.notice {
             page.push(says(notice));
         }
+        if let Some(note) = &self.note {
+            page.push(says(note));
+        }
         let found = self.found();
         let shown = &found[self.page * ROWS..found.len().min((self.page + 1) * ROWS)];
         page.push(says(&self.summary(&found, shown.len())));
@@ -418,7 +461,7 @@ impl Model {
                 (_, true) => "folder".to_string(),
                 _ => entry.size.map_or_else(String::new, bytes),
             };
-            let size = match (self.chosen.contains(at), size.is_empty()) {
+            let size = match (self.is_chosen(*at), size.is_empty()) {
                 (true, false) => format!("{size}, chosen"),
                 (true, true) => "chosen".to_string(),
                 _ => size,
@@ -480,7 +523,7 @@ impl Model {
         if !entry.blocked {
             page.push(Block::Choice(Choice {
                 control: button("archive.choose", "Choose this item for Extract"),
-                state: ChoiceState::Toggle(self.chosen.contains(&look.entry)),
+                state: ChoiceState::Toggle(self.is_chosen(look.entry)),
             }));
         }
         if let Some(said) = &look.said {

@@ -150,7 +150,7 @@ for (const engine of ['chromium', 'webkit']) {
         await page.route('**/*', route => new URL(route.request().url()).origin === f.origin
           ? route.continue() : route.abort());
         await page.goto(`${f.origin}/apps/home/`);
-        await page.waitForFunction(() => document.body.dataset.homeStatus === 'ready');
+        await page.waitForFunction(() => document.body?.dataset.homeStatus === 'ready');
         await page.evaluate(() => {
           window.routeRequests = [];
           addEventListener('message', event => {
@@ -159,7 +159,7 @@ for (const engine of ['chromium', 'webkit']) {
         });
         const shell = page.frameLocator('#active-shell-frame');
         const frame = await (await page.locator('#active-shell-frame').elementHandle()).contentFrame();
-        await frame.waitForFunction(() => document.body.dataset.homeStatus === 'ready');
+        await frame.waitForFunction(() => document.body?.dataset.homeStatus === 'ready');
         await frame.evaluate(async ({ version, state }) => {
           const windows = await import(`./shell-windows.js?v=${version}`);
           const stages = await import(`./shell-stages.js?v=${version}`);
@@ -198,7 +198,7 @@ for (const engine of ['chromium', 'webkit']) {
         }
         await frame.evaluate(() => window.routeFixture.windows.openTarget('assistant'));
         const assistant = shell.frameLocator('#assistant-space-frame');
-        await frame.waitForFunction(() => document.body.dataset.activeStage === 'agent'
+        await frame.waitForFunction(() => document.body?.dataset.activeStage === 'agent'
           && !document.querySelector('.taskbar')?.dataset.assistantMorph);
         await assistant.locator('#agent-model-picker').click();
         await frame.evaluate(() => { window.routeFixture.stageChanges = []; });

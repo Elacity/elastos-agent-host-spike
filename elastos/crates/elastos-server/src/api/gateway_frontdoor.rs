@@ -3,6 +3,8 @@ use super::*;
 use axum::http::{header::HOST, Method};
 use std::collections::BTreeSet;
 
+const ASK_ON_THIS_COMPUTER: &str = "Ask for this on the computer that runs Home.";
+
 #[derive(Clone, Default)]
 pub(super) struct GatewayFrontDoor {
     authorities: BTreeSet<String>,
@@ -130,16 +132,26 @@ pub(super) fn cli_mint_request_origin_allowed(headers: &HeaderMap) -> bool {
     }
 }
 
-fn cli_mint_request(path: &str, method: &Method, headers: &HeaderMap) -> bool {
-    method == Method::POST
-        && matches!(
-            path,
-            "/api/home/cli-mint/request"
-                | "/api/home/cli-mint/claim"
-                | "/api/home/publisher-trust/request"
-                | "/api/home/publisher-trust/claim"
-        )
-        && cli_mint_request_origin_allowed(headers)
+/// Calls that put a question on the owner's screen, or fetch its answer.
+fn asks_the_owner(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/home/cli-mint/request"
+            | "/api/home/cli-mint/claim"
+            | "/api/home/publisher-trust/request"
+            | "/api/home/publisher-trust/claim"
+    )
+}
+
+/// Only a program on the computer that runs Home asks its owner. This is the
+/// rule for creating the first owner, and here the Host alone names Home.
+fn from_this_computer(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> bool {
+    let mut headers = headers.clone();
+    headers.remove("origin");
+    headers.remove("referer");
+    // A socket for both address families shows an IPv4 sender in IPv6 form.
+    let peer = peer.map(|peer| (peer.ip().to_canonical(), peer.port()).into());
+    super::super::auth_gateway::local_first_owner_registration(&headers, peer)
 }
 
 /// Only the Home sign-in journey can begin without an existing launch.
@@ -233,6 +245,10 @@ pub(super) async fn gateway_admission(
         };
         request.headers_mut().insert("x-elastos-home-token", token);
     }
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|peer| peer.0);
     let headers = request.headers();
     let path = request.uri().path();
     let method = request.method();
@@ -357,7 +373,11 @@ pub(super) async fn gateway_admission(
     // or claim its one grant, without a launch grant. Begin, approve, cancel,
     // and the waiting list stay on the launch gate.
     let mut browser_launch_renewal = None;
-    let cli_mint_request = cli_mint_request(path, method, headers);
+    if asks_the_owner(path) && !from_this_computer(headers, peer) {
+        return (StatusCode::FORBIDDEN, ASK_ON_THIS_COMPUTER).into_response();
+    }
+    let cli_mint_request =
+        asks_the_owner(path) && method == Method::POST && cli_mint_request_origin_allowed(headers);
     // The wallet attempt and WalletConnect transport routes skip this gate;
     // each checks its own admission, and the launch-token binding they reach
     // refuses an agent principal.
@@ -452,12 +472,9 @@ pub(super) async fn gateway_admission(
         return locked_response();
     }
     if (sign_in || home_keys) && method == Method::POST {
-        let peer = request
-            .extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|peer| peer.0);
+        let source = super::super::auth_gateway::signin_source(&state.data_dir, headers, peer);
         if let Err(response) =
-            super::super::auth_gateway::admit_passkey_begin(&state.data_dir, peer, path)
+            super::super::auth_gateway::admit_passkey_begin(&state.data_dir, source, path)
         {
             return *response;
         }
@@ -698,6 +715,7 @@ fn a_locked_home_answers_only_sign_in_and_unlock() {
         (Method::POST, "/api/auth/passkey/add/begin"),
         (Method::GET, "/api/auth/recovery/status"),
         (Method::POST, "/api/auth/recovery/full-export"),
+        (Method::POST, "/api/auth/recovery/kit-saved"),
         (Method::GET, "/api/auth/wallet-methods"),
         (Method::POST, "/api/capsules/interfaces/invoke"),
         (Method::GET, "/api/apps/wallet/wallet/inventory"),

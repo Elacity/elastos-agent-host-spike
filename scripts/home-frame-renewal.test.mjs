@@ -143,7 +143,7 @@ async function fixture(target = "chat-room", enabled = true, { readyState = "" }
 }
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 
-const RENEWING_TARGETS = ["chat-room", "assistant", "library",
+const RENEWING_TARGETS = ["system", "inbox", "chat-room", "assistant", "library",
   "creator", "custody", "marketplace", "elacity-player", "elacity-reader"];
 
 for (const target of RENEWING_TARGETS) {
@@ -323,12 +323,38 @@ test("Home GUI renews the open window of every app Home renews, and of no other"
     });
     const launched = { target, attach_kind: "iframe", launch_status: "launched", route: route("fresh") };
     assert.equal(gui.renewHomeGuiFrameAuthority("old", launched, homeOrigin, false), renews, target);
+    // Nothing that a person was asked for in this window is cut off.
+    for (const pending of ["systemRequest", "selectionRequest"]) {
+      const entry = shell.shellState.windows.get("window");
+      entry[pending] = {};
+      assert.equal(gui.renewHomeGuiFrameAuthority("old", launched, homeOrigin, false), false, `${target} ${pending}`);
+      entry[pending] = null;
+    }
   }
+  // Assistant's room and the Inbox behind the bell stay loaded and are no windows.
+  shell.shellState.windows.clear();
+  const found = documentStub.querySelector;
+  for (const [target, id] of [["assistant", "#assistant-space-frame"], ["inbox", "#inbox-rail-frame"]]) {
+    const route = token => `${homeOrigin}/apps/${target}/?home_origin=x#home_token=${token}`;
+    const frame = { contentWindow: {}, dataset: { route: route("old") } };
+    documentStub.querySelector = selector => selector === id ? frame : element();
+    const launched = { target, attach_kind: "iframe", launch_status: "launched", route: `/apps/${target}/#home_token=fresh` };
+    assert.equal(gui.renewHomeGuiFrameAuthority("another", launched, homeOrigin), false);
+    assert.equal(gui.renewHomeGuiFrameAuthority("old", { ...launched, target: "library" }, homeOrigin), false);
+    assert.equal(gui.renewHomeGuiFrameAuthority("old", launched, homeOrigin, false), true);
+    assert.equal(frame.dataset.route, route("old"), "nothing changes before Home says so");
+    assert.equal(gui.renewHomeGuiFrameAuthority("old", launched, homeOrigin), true);
+    assert.equal(frame.dataset.route, launched.route);
+    assert.equal(gui.renewHomeGuiFrameAuthority("old", launched, homeOrigin), false, "the old access is over");
+  }
+  documentStub.querySelector = found;
 });
 
 test("Home's own refused authority leaves the registered app unchanged", async () => {
   const f = await fixture(); f.authority.signed_in = false;
   await assert.rejects(f.client.renewAuthority(), /Sign in to Home/);
+  // Home empties every window when a sign-in ends, so no app promises a text.
+  await assert.rejects(f.client.renewAuthority(), /^Error: Sign in to Home\. Text you have not saved or sent may be lost\.$/);
   assert.equal(f.token(), "old-frame");
   assert.equal(f.frames.has("fresh-frame"), false);
 });

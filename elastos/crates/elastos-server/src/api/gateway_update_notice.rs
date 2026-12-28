@@ -10,7 +10,7 @@ const FIRST_WAIT: u64 = 3 * 60;
 const CHECK_INTERVAL: u64 = 6 * 60 * 60;
 const MAX_SPREAD: u64 = 60 * 60;
 const SWITCH_LABEL: &str = "Check for updates automatically";
-const ON_TEXT: &str = "Home tries to check for updates about every 6 to 7 hours while it runs. The update server can see your internet address and when you check, but not your name or installed version.";
+const ON_TEXT: &str = "Home tries to check for updates about every 6 to 7 hours while it runs. The update server can see the address your Home connects from and when it checks. The check does not say your name or installed version.";
 const OFF_TEXT: &str =
     "Automatic update checks are off. System checks for updates while it is open.";
 const SAVE_ERROR: &str =
@@ -211,12 +211,14 @@ pub(super) async fn set_background(
                     .into_response()
             }
         };
-    if require_admin_principal(&state.data_dir, &launch.context).is_err() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error":"Ask an admin of this Home to change this."})),
-        )
-            .into_response();
+    if let Err(refusal) = require_owner_passkey(&state.data_dir, &launch.context) {
+        let error = if refusal.to_string() == SIGN_IN_WITH_PASSKEY {
+            SIGN_IN_WITH_PASSKEY
+        } else {
+            "Ask an admin of this Home to change this."
+        };
+        let body = Json(serde_json::json!({ "error": error }));
+        return (StatusCode::FORBIDDEN, body).into_response();
     }
     let result = (|| -> anyhow::Result<()> {
         let (path, _lock) = locked_path(&state.data_dir)?;
@@ -298,8 +300,10 @@ pub(super) async fn notification_with_cache(
         created_at: offer.observed_at,
         action_ref: None,
         request_binding: None,
+        step_bindings: Vec::new(),
         secondary_action_ref: None,
         passkey_approval: false,
+        asked_in: None,
         step_up_request: None,
     })
 }
@@ -309,7 +313,11 @@ pub(super) async fn acknowledge(
     context: &HomeLaunchTokenContext,
     action: &str,
 ) -> anyhow::Result<String> {
-    require_admin_principal(data_dir, context)?;
+    // Every owner sees this notice, so every owner may put it away. That
+    // installs nothing, and it changes the notice of this person only.
+    if require_admin_signin_principal(data_dir, context).is_err() {
+        require_admin_principal(data_dir, context)?;
+    }
     let (release, dismiss) =
         if let Some(release) = action.strip_prefix("notification-read:home-update:") {
             (release, false)
@@ -415,7 +423,11 @@ pub(super) async fn run<F, O>(
             changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { return; } }
             _ = tick.tick() => {}
         }
-        if clock() < due || preference(&data_dir)["enabled"] != true {
+        // A check further away than the longest wait was noted before the clock was put back.
+        let wait = due.saturating_sub(clock());
+        if (1..=CHECK_INTERVAL + MAX_SPREAD).contains(&wait)
+            || preference(&data_dir)["enabled"] != true
+        {
             continue;
         }
         let delay = CHECK_INTERVAL + spread().min(MAX_SPREAD);

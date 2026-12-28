@@ -20,6 +20,28 @@ spec.loader.exec_module(network)
 trusted_json = network.trusted_json
 
 
+class SystemToolsTest(unittest.TestCase):
+    def test_the_callers_search_path_selects_no_system_tool(self):
+        with tempfile.TemporaryDirectory() as directory:
+            other = Path(directory) / 'uname'
+            other.write_text('#!/bin/sh\necho other\n')
+            other.chmod(0o755)
+            seen = []
+
+            def check(_uid):
+                seen.extend([shutil.which('uname'), network.run('uname').stdout])
+
+            with patch.dict(network.os.environ, PATH=directory), \
+                    patch.object(network.sys, 'argv', ['network', 'check']), \
+                    patch.object(network.os, 'getuid', return_value=1000), \
+                    patch.object(network.pwd, 'getpwuid', return_value=SimpleNamespace(pw_uid=1000)), \
+                    patch.object(network, 'check', check), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(shutil.which('uname'), str(other))
+                network.main()
+            self.assertIn(seen[0], ['/usr/bin/uname', '/bin/uname'])
+            self.assertNotEqual(seen[1], 'other\n')
+
+
 class NetworkTest(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()

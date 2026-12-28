@@ -177,16 +177,40 @@ fn recorded(dir: &Path) -> Result<Option<Recorded>> {
     }))
 }
 
+/// A build from source is `X.Y.Z-dev` before and after the release `X.Y.Z`, so
+/// it counts as that release.
+fn is_newer_release(ours: &str, written_by: &str) -> bool {
+    let ours = ours.strip_suffix("-dev").unwrap_or(ours);
+    crate::update::compare_release_versions(ours, written_by).is_ok_and(|order| order.is_gt())
+}
+
+impl Recorded {
+    /// A newer elastos wrote this copy, and it is another library than ours.
+    fn is_newer(&self) -> bool {
+        let written_by = self.version.strip_prefix("elastos ").unwrap_or_default();
+        self.digest != own_digest(&self.version) && is_newer_release(ELASTOS_VERSION, written_by)
+    }
+
+    fn newer_than_ours(&self) -> String {
+        let version = &self.version;
+        format!(
+            "This app uses the app library of {version}, which is newer than your \
+             elastos {ELASTOS_VERSION}. Update elastos first."
+        )
+    }
+}
+
 /// One line for `capsule build` when this program has another library.
 pub fn renewal_hint(dir: &Path) -> Result<Option<String>> {
     Ok(recorded(dir)?
         .filter(|copy| copy.digest != own_digest(&copy.version))
-        .map(|copy| {
-            format!(
+        .map(|copy| match copy.is_newer() {
+            true => copy.newer_than_ours(),
+            false => format!(
                 "This app uses the app library of {}; yours is elastos {ELASTOS_VERSION}. \
                  To renew the app's copy: elastos capsule renew",
                 copy.version
-            )
+            ),
         }))
 }
 
@@ -293,6 +317,28 @@ fn digest_of(version: &str, files: &[(String, Vec<u8>)]) -> String {
     )
 }
 
+/// The file that somebody changed, added or took away, when that can be known:
+/// one that is new in any copy, and every other one in a copy of our own library.
+fn changed_file(copy: &Recorded, files: &[(String, Vec<u8>)]) -> Option<String> {
+    if copy.text != version_text(&copy.version, &copy.digest).as_bytes() {
+        return Some(VERSION_FILE.into());
+    }
+    for (added, _) in files {
+        let mut others = files.to_vec();
+        others.retain(|(path, _)| path != added);
+        if digest_of(&copy.version, &others) == copy.digest {
+            return Some(added.clone());
+        }
+    }
+    let own = (copy.digest == own_digest(&copy.version)).then(own_files)?;
+    let same = |path: &str, bytes: &[u8]| own.iter().any(|it| it.0 == path && it.1 == bytes);
+    let there = |path: &str| files.iter().any(|it| it.0 == path);
+    let changed = files.iter().find(|(path, bytes)| !same(path, bytes));
+    let changed = changed.map(|(path, _)| path);
+    let gone = own.iter().map(|(path, _)| path).find(|path| !there(path));
+    changed.or(gone).cloned()
+}
+
 /// Replace an unchanged copy with this program's library and interfaces. Returns
 /// the version it replaced, or None when the copy is this program's already.
 ///
@@ -314,14 +360,25 @@ fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<Strin
     }
     let copy = recorded(&dir)?
         .context("this folder has no app library to renew; `elastos capsule init` writes one")?;
+    ensure!(
+        !copy.is_newer(),
+        "{} Nothing was changed.",
+        copy.newer_than_ours()
+    );
     let places = library_places(&dir);
     let old = library_files(&dir, &places)?;
-    ensure!(
-        copy.text == version_text(&copy.version, &copy.digest).as_bytes()
-            && digest_of(&copy.version, &old) == copy.digest,
-        "lib/ or wit/ was changed by hand, and renewing would lose that. \
-         Move your change to src/, or keep this copy"
-    );
+    if copy.text != version_text(&copy.version, &copy.digest).as_bytes()
+        || digest_of(&copy.version, &old) != copy.digest
+    {
+        let file = changed_file(&copy, &old);
+        let file = file.map_or(String::new(), |file| {
+            format!(" The first changed file is {file}.")
+        });
+        anyhow::bail!(
+            "lib/ or wit/ was changed by hand, and renewing would lose that.{file} \
+             Move your change to src/, or keep this copy"
+        );
+    }
     if copy.digest == own_digest(&copy.version) {
         return Ok(None);
     }
@@ -407,6 +464,10 @@ fn read_tree(dir: &Path, folder: &str, files: &mut Vec<(String, Vec<u8>)>) -> Re
             .to_str()
             .with_context(|| format!("{folder} holds a file that elastos did not write"))?;
         let path = format!("{folder}/{name}");
+        // The Finder of a Mac leaves this one in each folder that a person opens.
+        if name == ".DS_Store" && entry.file_type()?.is_file() {
+            continue;
+        }
         if entry.file_type()?.is_dir() {
             read_tree(dir, &path, files)?;
         } else {
@@ -567,6 +628,133 @@ mod tests {
             name.to_string_lossy().starts_with(".renew-")
         });
         assert_eq!(left.count(), 0);
+    }
+
+    /// Everything that `renew` could touch in a project.
+    fn all_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files = vec![(MANIFEST.into(), fs::read(dir.join(MANIFEST)).unwrap())];
+        for folder in ["lib", "wit"] {
+            read_tree(dir, folder, &mut files).unwrap();
+        }
+        files
+    }
+
+    /// A newer elastos wrote this copy, and brought an interface that this one
+    /// does not know. `build` and `renew` say what helps, and nothing changes.
+    #[test]
+    fn renew_never_puts_an_older_library_over_a_newer_one() {
+        let (_temp, dir) = earlier_project(false);
+        for interface in [None, Some("wit/later-0.1/package.wit")] {
+            let mut files = library_files(&dir, &library_places(&dir)).unwrap();
+            if let Some(path) = interface {
+                files.push((path.into(), b"// later\n".to_vec()));
+                fs::create_dir(dir.join(path).parent().unwrap()).unwrap();
+                fs::write(dir.join(path), "// later\n").unwrap();
+            }
+            files.sort();
+            let digest = digest_of("elastos 99.0.0", &files);
+            let text = version_text("elastos 99.0.0", &digest);
+            fs::write(dir.join(VERSION_FILE), text).unwrap();
+            let before = all_of(&dir);
+            let hint = renewal_hint(&dir).unwrap().unwrap();
+            let said = renew(&dir).unwrap_err().to_string();
+            for told in [hint, said] {
+                assert!(told.contains("elastos 99.0.0"), "{told}");
+                assert!(told.contains("Update elastos first."), "{told}");
+                assert!(!told.contains("capsule renew"), "{told}");
+            }
+            assert!(all_of(&dir) == before);
+        }
+    }
+
+    /// The release of this number wrote the copy, and the library in the source is
+    /// another one by now: `build` offers to renew, and `renew` does it.
+    #[test]
+    fn a_build_from_source_renews_a_copy_of_the_release_of_its_number() {
+        let (_temp, dir) = earlier_project(false);
+        let number = ELASTOS_VERSION.trim_end_matches("-dev");
+        let release = format!("elastos {number}");
+        let files = library_files(&dir, &library_places(&dir)).unwrap();
+        let text = version_text(&release, &digest_of(&release, &files));
+        fs::write(dir.join(VERSION_FILE), text).unwrap();
+        let hint = renewal_hint(&dir).unwrap().unwrap();
+        assert!(hint.contains("elastos capsule renew"), "{hint}");
+        assert_eq!(renew(&dir).unwrap(), Some(release));
+        assert_eq!(renewal_hint(&dir).unwrap(), None);
+    }
+
+    #[test]
+    fn a_build_from_source_counts_as_the_release_of_its_number() {
+        for (ours, written_by, newer) in [
+            ("2.0.2-dev", "2.0.2", false),
+            ("2.0.2-dev", "2.0.2-rc.1", false),
+            ("2.0.2-dev", "2.0.2-dev", false),
+            ("2.0.2-dev", "2.0.3", true),
+            ("2.0.2-dev", "2.0.3-rc.1", true),
+            ("2.0.2-dev", "2.0.3-dev", true),
+            ("2.0.2-rc.1", "2.0.2", true),
+            ("2.0.2", "2.0.3-dev", true),
+            ("2.0.2", "2.0.2-dev", false),
+        ] {
+            let found = is_newer_release(ours, written_by);
+            assert_eq!(found, newer, "{ours} and {written_by}");
+        }
+    }
+
+    /// Finder leaves its own file in a folder that a person opened on a Mac.
+    #[test]
+    fn a_file_that_finder_left_does_not_stop_renewing() {
+        let (_temp, dir) = earlier_project(false);
+        for folder in [
+            "lib",
+            FOLDERS[0],
+            "lib/elastos-capsule-os/src",
+            "wit/core-0.1",
+        ] {
+            fs::write(dir.join(folder).join(".DS_Store"), "Bud1").unwrap();
+        }
+        assert_eq!(renew(&dir).unwrap().as_deref(), Some("elastos 1.0"));
+        for (path, bytes) in own_files() {
+            assert_eq!(fs::read(dir.join(&path)).unwrap(), bytes, "{path}");
+        }
+        fs::write(dir.join(FOLDERS[1]).join(".DS_Store"), "Bud1").unwrap();
+        assert_eq!(renew(&dir).unwrap(), None);
+    }
+
+    #[test]
+    fn renew_names_the_file_that_somebody_changed() {
+        let named = |dir: &Path| {
+            let said = renew(dir).unwrap_err().to_string();
+            assert!(said.contains("changed by hand"), "{said}");
+            let named = said.split_once("The first changed file is ");
+            named.map(|(_, rest)| rest.split_once(". ").unwrap().0.to_string())
+        };
+        let ui = "lib/elastos-capsule-os/src/ui.rs";
+        let new = "lib/elastos-frame-rules/src/new.rs";
+        let temp = tempfile::tempdir().unwrap();
+        crate::init::init_bus2_capsule_in(temp.path(), "hello").unwrap();
+        let dir = temp.path().join("hello");
+        let own = fs::read(dir.join(ui)).unwrap();
+        fs::write(dir.join(ui), "// mine").unwrap();
+        assert_eq!(named(&dir).as_deref(), Some(ui));
+        fs::remove_file(dir.join(ui)).unwrap();
+        assert_eq!(named(&dir).as_deref(), Some(ui));
+        fs::write(dir.join(ui), own).unwrap();
+        fs::write(dir.join(new), "// mine").unwrap();
+        assert_eq!(named(&dir).as_deref(), Some(new));
+        fs::remove_file(dir.join(new)).unwrap();
+        let text = fs::read_to_string(dir.join(VERSION_FILE)).unwrap();
+        fs::write(dir.join(VERSION_FILE), text + "my note\n").unwrap();
+        assert_eq!(named(&dir).as_deref(), Some(VERSION_FILE));
+
+        // Another elastos wrote this copy. A new file is known there too; which
+        // of the others changed is not, and then no file is named.
+        let (_temp, dir) = earlier_project(false);
+        fs::write(dir.join(new), "// mine").unwrap();
+        assert_eq!(named(&dir).as_deref(), Some(new));
+        fs::remove_file(dir.join(new)).unwrap();
+        fs::write(dir.join(ui), "// mine").unwrap();
+        assert_eq!(named(&dir), None);
     }
 
     #[test]

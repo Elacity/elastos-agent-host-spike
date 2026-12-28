@@ -128,6 +128,8 @@ class FakeElement {
 
   set src(value) {
     this.attributes.set("src", String(value));
+    // A frame says when its page and all files of it have come.
+    setTimeout(() => this.listeners.get("load")?.forEach((callback) => callback({ target: this })), 0);
   }
 
   addEventListener(type, callback) {
@@ -800,6 +802,9 @@ assert(systemMessages.some(({ message, origin }) => origin === "*" &&
   message.type === "elastos:runtime-events" && message.schema === "elastos.home.runtime-events/v1" &&
   message.events[0]?.kind === "home.summary.changed" && message.events[0]?.scope === "home"),
 "event reconnect did not notify the existing System frame");
+const told = shellMessages.findLast(({ message }) => message.type === "elastos:runtime-events").message;
+assert(told.summary_comes === true, "the shell would ask for the summary that it has just been given", told);
+assert(systemMessages.every(({ message }) => !("summary_comes" in message)), "an app got the shell's own note");
 
 initialStream.onerror({});
 assert(initialStream.closed, "Home left its failed event stream open");

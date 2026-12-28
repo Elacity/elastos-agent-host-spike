@@ -52,5 +52,5 @@ export function createHomeBackgroundImage({ homeOrigin, homeToken, apply, onErro
   }
 
   window.addEventListener("pagehide", () => { cancel(); key = ""; replace(""); });
-  return { update };
+  return { update, setHomeToken(value) { homeToken = value; } };
 }

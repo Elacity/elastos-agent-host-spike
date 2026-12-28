@@ -86,7 +86,7 @@ fn state(path: &Path) -> anyhow::Result<Option<String>> {
         if meta.uid() != unsafe { libc::geteuid() }
             || meta.mode() & 0o7022 != 0 && !meta.file_type().is_symlink()
         {
-            bail!("unsafe release support ownership or mode at {}. Keep recovery files for operator repair.", path.display());
+            bail!(concat!("unsafe release support ownership or mode at {}. Keep the recovery files and ask for help at ", help_address!(), "."), path.display());
         }
         hash.update((meta.mode() & 0o777).to_le_bytes());
         if meta.file_type().is_symlink() {
@@ -171,8 +171,9 @@ pub(super) fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
             return Err(std::io::Error::last_os_error().into());
         }
     } else if meta.is_dir() {
+        // Open for the copy: the source can be a folder that Home sealed.
         fs::DirBuilder::new()
-            .mode(meta.mode() & 0o777)
+            .mode(meta.mode() & 0o777 | 0o700)
             .create(dest)?;
         for child in fs::read_dir(source)? {
             let child = child?;
@@ -214,12 +215,90 @@ pub(super) fn copy_tree(_source: &Path, _dest: &Path) -> anyhow::Result<()> {
 
 fn remove(path: &Path) -> anyhow::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path)?,
+        Ok(meta) if meta.is_dir() => crate::setup::remove_tree(path)?,
         Ok(_) => fs::remove_file(path)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     Ok(())
+}
+
+// Home seals the local AI engine: its folders have no write permission. Such a folder
+// can get another name beside itself, but it cannot go to another parent, because that
+// writes to the folder. So it passes through one reserved name beside its live path.
+// A stop then leaves the live path whole or absent, which recovery accepts, and
+// `restore` clears the reserved name.
+
+#[cfg(unix)]
+fn is_sealed(path: &Path) -> anyhow::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok(meta.is_dir() && meta.mode() & 0o200 == 0)
+}
+
+/// The reserved name beside `live`, cleared of what an earlier stop left there.
+#[cfg(unix)]
+fn beside(live: &Path) -> anyhow::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (live.parent(), live.file_name()) else {
+        bail!("release support has no parent: {}", live.display());
+    };
+    let path = crate::setup::replacement_scratch(parent, name);
+    anyhow::ensure!(
+        crate::setup::remove_replacement_leftover(&path, unsafe { libc::geteuid() })?,
+        "cannot move {}: its replacement name is taken",
+        live.display()
+    );
+    Ok(path)
+}
+
+/// Moves a sealed folder to another parent, and seals it again there.
+#[cfg(unix)]
+fn move_sealed(from: &Path, to: &Path) -> anyhow::Result<()> {
+    let mode = fs::symlink_metadata(from)?.mode() & 0o777;
+    fs::set_permissions(from, fs::Permissions::from_mode(mode | 0o200))?;
+    step()?;
+    fs::rename(from, to)?;
+    step()?;
+    fs::set_permissions(to, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// Takes a tree off its live path in one step.
+#[cfg(unix)]
+fn take_off(live: &Path, to: &Path) -> anyhow::Result<()> {
+    if !is_sealed(live)? {
+        return Ok(fs::rename(live, to)?);
+    }
+    let beside = beside(live)?;
+    fs::rename(live, &beside)?;
+    step()?;
+    move_sealed(&beside, to)
+}
+
+/// Gives a tree its live path in one step. `copy` leaves a sealed `from` as it is
+/// recorded: until the update is decided, recovery accepts no change to it.
+#[cfg(unix)]
+fn put_live(from: &Path, live: &Path, copy: bool) -> anyhow::Result<()> {
+    if !is_sealed(from)? {
+        return Ok(fs::rename(from, live)?);
+    }
+    let beside = beside(live)?;
+    if copy {
+        copy_tree(from, &beside)?;
+    } else {
+        move_sealed(from, &beside)?;
+    }
+    step()?;
+    Ok(fs::rename(&beside, live)?)
+}
+
+#[cfg(windows)]
+fn take_off(live: &Path, to: &Path) -> anyhow::Result<()> {
+    Ok(fs::rename(live, to)?)
+}
+
+#[cfg(windows)]
+fn put_live(from: &Path, live: &Path, _copy: bool) -> anyhow::Result<()> {
+    Ok(fs::rename(from, live)?)
 }
 
 pub(super) fn prepare(
@@ -442,7 +521,7 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
                                     entry.original.clone()
                                 }
                                 || parked && state(&scratch(tx, index, false))? == entry.original,
-                            "release support scratch changed at {}. Keep recovery files for operator repair.", item.path().display()
+                            concat!("release support scratch changed at {}. Keep the recovery files and ask for help at ", help_address!(), "."), item.path().display()
                         );
                     }
                     found = true;
@@ -475,7 +554,7 @@ pub(super) fn activate(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Re
             // Park the whole tree atomically. The snapshot stays independent of live handles.
             let previous = delivery(tx, index, false);
             anyhow::ensure!(state(&previous)?.is_none(), "support restore path occupied");
-            fs::rename(&destination, &previous)?;
+            take_off(&destination, &previous)?;
             sync_directory(destination.parent().unwrap())?;
             sync_directory(previous.parent().unwrap())?;
             anyhow::ensure!(state(&previous)? == entry.original, "support changed");
@@ -483,14 +562,12 @@ pub(super) fn activate(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Re
         if entry.candidate.is_some() {
             let prepared = delivery(tx, index, true);
             // Journals from older controllers have only the stage copy.
-            fs::rename(
-                if fs::symlink_metadata(&prepared).is_ok() {
-                    prepared
-                } else {
-                    scratch(tx, index, true)
-                },
-                &destination,
-            )?;
+            let prepared = if fs::symlink_metadata(&prepared).is_ok() {
+                prepared
+            } else {
+                scratch(tx, index, true)
+            };
+            put_live(&prepared, &destination, true)?;
         }
         sync_directory(destination.parent().unwrap())?;
     }
@@ -595,13 +672,13 @@ pub(super) fn validate_restore(tx: &InstallTransaction, entries: &[Entry]) -> an
                 || current == entry.candidate
                 || allow_missing && current.is_none()
                 || has_recorded_cache_repair(tx, index, entry)?,
-            "Release support at {} changed. Keep the recovery files and ask the operator to restore this path from its verified release before starting Home again.",
+            concat!("Release support at {} changed. This path needs its verified release before Home starts again. Keep the recovery files and ask for help at ", help_address!(), "."),
             tx.data_dir.join(&entry.path).display()
         );
         if current != entry.original {
             anyhow::ensure!(
                 state(&scratch(tx, index, false))? == entry.original,
-                "release support rollback changed at {}. Keep recovery files for operator repair.",
+                concat!("release support rollback changed at {}. Keep the recovery files and ask for help at ", help_address!(), "."),
                 scratch(tx, index, false).display()
             );
         }
@@ -613,6 +690,10 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
     validate_restore(tx, entries)?;
     for (index, entry) in entries.iter().enumerate() {
         let destination = tx.data_dir.join(&entry.path);
+        // What a stop left under the reserved name. Restoring needs that name only for a
+        // sealed folder, and then `beside` refuses a name that stays taken.
+        #[cfg(unix)]
+        let _ = beside(&destination);
         if state(&destination)? == entry.original {
             continue;
         }
@@ -637,7 +718,7 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
                 let discarded = delivery(tx, index, true);
                 if state(&destination)?.is_some() {
                     remove(&discarded)?;
-                    fs::rename(&destination, &discarded)?;
+                    take_off(&destination, &discarded)?;
                     sync_directory(discarded.parent().unwrap())?;
                 }
                 Ok(())
@@ -647,11 +728,11 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
             }
             discard()?;
             if entry.original.is_some() {
-                fs::rename(&parked, &destination)?;
+                put_live(&parked, &destination, false)?;
                 if state(&destination)? != entry.original {
                     refill()?;
                     discard()?;
-                    fs::rename(&parked, &destination)?;
+                    put_live(&parked, &destination, false)?;
                 }
                 sync_directory(recorded.parent().unwrap())?;
             }
@@ -667,7 +748,11 @@ fn repair_cache_tree(current: &Path, recorded: &Path) -> anyhow::Result<()> {
     }
     anyhow::ensure!(
         cache_drift_only(current, recorded)?,
-        "Release support changed at {}. Keep recovery files for operator repair.",
+        concat!(
+            "Release support changed at {}. Keep the recovery files and ask for help at ",
+            help_address!(),
+            "."
+        ),
         current.display()
     );
     if current
@@ -713,7 +798,7 @@ pub(super) fn repair_installed(
         let source = scratch(tx, index, !previous);
         anyhow::ensure!(expected.is_some() && state(&source)? == *expected
             && cache_drift_only(&destination, &source)?,
-            "Release support at {} needs repair. Keep the recovery files and restore this path from its verified release before starting Home again.", destination.display());
+            concat!("Release support at {} needs repair. This path needs its verified release before Home starts again. Keep the recovery files and ask for help at ", help_address!(), "."), destination.display());
         repairs.push((source, destination));
     }
     for (source, destination) in repairs {

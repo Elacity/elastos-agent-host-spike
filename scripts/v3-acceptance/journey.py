@@ -1,4 +1,4 @@
-"""A person's whole journey, step by step, for paths 21 to 24.
+"""A person's whole journey, step by step, for paths 10 and 21 to 24.
 
 run.JOURNEYS names the steps of each one. A step that passes, breaks or is not offered yet gets a word of its own in the
 result, and the journey goes on after a step that is not offered yet. Steps come from the path file, from the browser script

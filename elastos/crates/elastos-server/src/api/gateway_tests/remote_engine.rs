@@ -65,12 +65,18 @@ impl Provider for RemoteEngineFixture {
             response["data"]["display_session"]["offerer"] = json!("engine");
             // Use the same strict request fields as the native adapter. Runtime
             // metadata, remote tickets and consumer file paths have been consumed.
-            let keys = request
+            let mut keys = request
                 .as_object()
                 .unwrap()
                 .keys()
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>();
+            if keys.remove("viewer") {
+                serde_json::from_value::<elastos_common::browser_protocol::BrowserViewer>(
+                    request["viewer"].clone(),
+                )
+                .unwrap();
+            }
             assert_eq!(
                 keys,
                 BTreeSet::from([
@@ -278,7 +284,7 @@ async fn remote_engine_launch_response(
         .store(missing_launch_status, SeqCst);
     let launch = json!({"op":"launch","principal_id":grant.requester_principal_id,
         "grant_id":grant.grant_id,"page_id":page_id,"lifecycle_generation":generation});
-    let result = timeout_in_home_time(Duration::from_secs(2), call(launch))
+    let result = timeout_on_a_still_clock(Duration::from_secs(2), call(launch))
         .await
         .expect("invoke must wake after the detached launch worker completes");
     assert_eq!(
@@ -357,6 +363,7 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
         "vm_id":format!("browser-vm-{}",hex::encode(Sha256::digest(format!("{generation}\nvm")))),
         "profile_key":elastos_common::browser_profile_key_from_value(&grant.requester_principal_id),"adapter_id":"mock-browser-engine",
         "stream_id":"stream:remote-engine-test","target":"tls://example.com:443","url":"https://example.com/",
+        "viewer":{"time_zone":"../etc","languages":["de-DE","de;q=1"]},
         "viewport":{"width":1280,"height":720},"display_mode":"webrtc_remote_display","guarantee_level":"mechanism_microvm"});
     let owner = RemoteEngineOwner::from_launch(&grant, &prepare).unwrap();
     let call = |request: Value| {
@@ -380,6 +387,9 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
     };
     let mut injected = prepare.clone();
     injected["profile"] = json!({"disk_path":"/private/foreign"});
+    assert!(call(injected).await.is_err());
+    let mut injected = prepare.clone();
+    injected["viewer"]["disk_path"] = json!("/private/foreign");
     assert!(call(injected).await.is_err());
     assert!(provider.calls.lock().await.is_empty());
     let prepared = call(prepare.clone()).await.unwrap();
@@ -455,6 +465,11 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
         .unwrap()
         .starts_with(root.path().to_str().unwrap()));
     assert_eq!(native["profile"]["profile_key"], prepare["profile_key"]);
+    assert_eq!(
+        native["viewer"],
+        json!({"time_zone":null,"languages":["de-DE"]}),
+        "the serving Home checks what the other Home sends"
+    );
     assert_eq!(
         native["wallet"]["schema"],
         "elastos.browser.wallet-consumer-mediation/v1"
@@ -641,14 +656,14 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
     let race_base = json!({"op":"launch","principal_id":grant.requester_principal_id,"grant_id":grant.grant_id,"page_id":race_page,"lifecycle_generation":generation});
     let before = provider.calls.lock().await.len();
     let mut launching = tokio::spawn(call(race_base.clone()));
-    timeout_in_home_time(Duration::from_secs(2), launch_pause.entered.notified())
+    timeout_on_a_still_clock(Duration::from_secs(2), launch_pause.entered.notified())
         .await
         .unwrap();
     let mut cancel = race_base;
     cancel["op"] = json!("close_page");
     cancel["cancel_preparation"] = json!(true);
     let mut cancelling = tokio::spawn(call(cancel));
-    timeout_in_home_time(Duration::from_secs(2), cancel_pause.entered.notified())
+    timeout_on_a_still_clock(Duration::from_secs(2), cancel_pause.entered.notified())
         .await
         .unwrap();
     launch_pause.resume.notify_one();
@@ -661,7 +676,7 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
     // for a lock that other tests use too. So the clock stands still, and the
     // test moves it by one look at a time, up to the same 2 s. Each step has
     // real time in which the machine can work.
-    let still = StillClock::new();
+    let still = StillClock::new(Duration::from_secs(20));
     let limit = tokio::time::Instant::now() + Duration::from_secs(2);
     let cancelled = loop {
         let step = || std::thread::sleep(Duration::from_millis(50));
@@ -705,9 +720,25 @@ pub(super) async fn exercise_consumer_http_remote_engine(
     let consumer_root = &gateway.data_dir;
     // Only the consumer Runtime owns the public TURN ingress. The serving
     // Engine retains its loopback native TURN authority and exact cleanup owner.
-    // Let Runtime bind directly below the usual ephemeral port range. A port
-    // probed and released here can be taken by a parallel test before open.
-    let viewer_ports = 28100u16..=28115;
+    // Home binds these ports itself, and the test takes each one again after a
+    // page closed. The system hands out no port this low by itself, and the
+    // listener on the port before them keeps other test programs off.
+    let (_claim, viewer_ports) = (28_000..32_000u16)
+        .step_by(16)
+        .find_map(|first| {
+            let claim = std::net::TcpListener::bind(("127.0.0.1", first)).ok()?;
+            Some((claim, first + 1..=first + 15))
+        })
+        .expect("a block of ports");
+    // Home's own listener is gone by now. A copy of it in a program that another
+    // test is just starting may go a moment later.
+    let released = |address: (std::net::Ipv4Addr, u16)| async move {
+        let address = std::net::SocketAddr::from(address).to_string();
+        let gone = crate::supervisor::claim_lifecycle_tests::released(&address);
+        tokio::time::timeout(Duration::from_secs(20), gone)
+            .await
+            .expect("the port of a closed page is free");
+    };
     std::fs::create_dir_all(consumer_root.join("config")).unwrap();
     std::fs::write(
         consumer_root.join("config/browser-viewer-ingress.json"),
@@ -770,16 +801,23 @@ pub(super) async fn exercise_consumer_http_remote_engine(
             serde_json::from_slice::<Value>(&bytes).unwrap()
         }
     };
+    let viewer = json!({"time_zone":"Europe/Berlin","languages":["de-DE","de"]});
+    let last_launch = || async {
+        let calls = native_calls.lock().await;
+        let launch = calls.iter().rev().find(|call| call["op"] == "launch");
+        launch.unwrap().clone()
+    };
     let opened = request(
         "POST",
         "/api/apps/browser/open".into(),
         json!({
-            "url":"https://example.com/", "adapter_id":adapter,
+            "url":"https://example.com/", "adapter_id":adapter, "viewer":viewer,
             "viewport":{"width":1280,"height":720}, "display_mode":"webrtc_remote_display",
             "guarantee_level":"mechanism_microvm"
         }),
     )
     .await;
+    assert_eq!(last_launch().await["viewer"], viewer);
     let page = opened["engine_page"]["page_id"].as_str().unwrap();
     let cleanup_id = opened["runtime_cleanup"]["id"].as_str().unwrap().to_owned();
     let stream_id = opened["stream_session"]["stream_id"].as_str().unwrap();
@@ -850,9 +888,7 @@ pub(super) async fn exercise_consumer_http_remote_engine(
     assert_eq!(closes[0]["stream_id"], stream_id);
     drop(calls);
     assert!(!socket.exists());
-    let listener =
-        std::net::TcpListener::bind(address).expect("consumer ingress closed with owner");
-    drop(listener);
+    released(address).await;
 
     // Native and Exit close succeed, but the terminal consumer route cannot be
     // deleted. The real lifecycle sweep must retry only that durable retirement.
@@ -975,23 +1011,32 @@ pub(super) async fn exercise_consumer_http_remote_engine(
     .unwrap()
     .is_none());
     assert!(!socket.exists());
-    drop(
-        std::net::TcpListener::bind(address)
-            .expect("ingress remains closed after retirement retry"),
-    );
+    released(address).await;
 
+    // The contact's Home is an earlier one. The page opens there all the same.
+    gateway
+        .provider_registry
+        .as_ref()
+        .unwrap()
+        .set_carrier_invoker(Arc::new(EarlierContactHome(
+            crate::carrier::CarrierProviderInvoker::with_carrier_endpoint(
+                gateway.carrier_endpoint.clone().unwrap(),
+            ),
+        )))
+        .await;
     // The person's sessions end while a page shows: its picture and sound
     // close at once, and the page can still be closed.
     let opened = request(
         "POST",
         "/api/apps/browser/open".into(),
         json!({
-            "url":"https://example.com/", "adapter_id":adapter,
+            "url":"https://example.com/", "adapter_id":adapter, "viewer":viewer,
             "viewport":{"width":1280,"height":720}, "display_mode":"webrtc_remote_display",
             "guarantee_level":"mechanism_microvm"
         }),
     )
     .await;
+    assert!(last_launch().await.get("viewer").is_none());
     let page = opened["engine_page"]["page_id"].as_str().unwrap();
     let address = ingress_address(&opened);
     crate::api::gateway::end_holds_of_principal(gateway, principal)
@@ -1088,6 +1133,36 @@ pub(super) async fn exercise_signed_remote_engine_carrier(
     assert_eq!(receipt["data"]["native_dispatch"], false);
     assert_eq!(call("close_page", canceled.clone()).await.unwrap(), receipt);
     assert!(call("launch", canceled).await.is_err());
+}
+
+/// A Home from before `viewer`: it does not offer it, and refuses the field.
+struct EarlierContactHome(crate::carrier::CarrierProviderInvoker);
+#[async_trait::async_trait]
+impl ProviderCarrierInvoker for EarlierContactHome {
+    async fn remember_peer_ticket(&self, peer: &str, ticket: &str) -> Result<(), ProviderError> {
+        self.0.remember_peer_ticket(peer, ticket).await
+    }
+
+    async fn invoke_carrier_provider(
+        &self,
+        route: &ProviderCarrierRoute,
+        invocation: &ProviderInvocation,
+        request: Value,
+    ) -> Result<Value, ProviderError> {
+        if request.get("viewer").is_some() {
+            return Err(ProviderError::Provider(
+                "Engine intent contains fields outside its Runtime grant".into(),
+            ));
+        }
+        let mut answer = self
+            .0
+            .invoke_carrier_provider(route, invocation, request)
+            .await?;
+        if let Some(data) = answer["data"].as_object_mut() {
+            data.remove("viewer_supported");
+        }
+        Ok(answer)
+    }
 }
 
 struct FailFirstPreparationCancel {
@@ -1512,7 +1587,7 @@ async fn remote_launch_refuses_a_selection_changed_after_prepare() {
     .unwrap();
     let launch = json!({"op":"launch","principal_id":grant.requester_principal_id,
         "grant_id":grant.grant_id,"page_id":page_id,"lifecycle_generation":generation});
-    let result = timeout_in_home_time(Duration::from_secs(2), call(launch))
+    let result = timeout_on_a_still_clock(Duration::from_secs(2), call(launch))
         .await
         .expect("invoke must wake after the detached launch worker completes");
     let value = result.expect("remote launch returns the Engine refusal");

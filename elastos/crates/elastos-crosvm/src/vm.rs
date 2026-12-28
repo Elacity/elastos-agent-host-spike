@@ -24,12 +24,10 @@ pub struct RunningVm {
     /// crosvm control socket path (for `crosvm stop`)
     pub socket_path: PathBuf,
 
-    /// crosvm process handle
+    /// crosvm process handle. It alone knows the process number: once the exit
+    /// is taken, the number may belong to somebody else's process.
     process: Option<Child>,
     _executable: Option<std::sync::Arc<elastos_runtime::provider::PreparedExecutable>>,
-
-    /// Process ID (for signal sending)
-    pid: Option<u32>,
 
     /// Path to crosvm binary (for `crosvm stop`)
     crosvm_bin: Option<PathBuf>,
@@ -46,7 +44,6 @@ impl RunningVm {
             socket_path,
             process: None,
             _executable: None,
-            pid: None,
             crosvm_bin: None,
             data_dir: PathBuf::new(),
         }
@@ -192,7 +189,6 @@ impl RunningVm {
             }
         }
 
-        self.pid = child.id();
         self.process = Some(child);
         self._executable = Some(executable);
         self.status = CapsuleStatus::Running;
@@ -201,7 +197,7 @@ impl RunningVm {
         tracing::info!(
             "crosvm VM '{}' started (pid: {:?})",
             self.manifest.name,
-            self.pid,
+            self.pid(),
         );
 
         Ok(())
@@ -252,7 +248,7 @@ impl RunningVm {
                     "crosvm control stop refused or failed: {:?}; sending SIGTERM",
                     result
                 );
-                if let Some(pid) = self.pid {
+                if let Some(pid) = self.pid() {
                     if let Err(error) = signal::kill(Pid::from_raw(pid as i32), Signal::SIGTERM) {
                         tracing::warn!("Failed to send SIGTERM to VM: {error}");
                     }
@@ -282,7 +278,6 @@ impl RunningVm {
 
         self.process = None;
         self._executable = None;
-        self.pid = None;
         self.status = CapsuleStatus::Stopped;
 
         // Clean up socket
@@ -296,7 +291,7 @@ impl RunningVm {
 
     /// Force kill the VM
     pub async fn kill(&mut self) -> Result<()> {
-        if let Some(pid) = self.pid {
+        if let Some(pid) = self.pid() {
             let nix_pid = Pid::from_raw(pid as i32);
             if let Err(e) = signal::kill(nix_pid, Signal::SIGKILL) {
                 tracing::warn!("Failed to send SIGKILL to VM: {}", e);
@@ -309,7 +304,6 @@ impl RunningVm {
 
         self.process = None;
         self._executable = None;
-        self.pid = None;
         self.status = CapsuleStatus::Stopped;
 
         // Clean up socket
@@ -321,7 +315,6 @@ impl RunningVm {
         Ok(())
     }
 
-    /// Check if the VM is running
     /// Wait for the VM process to exit. Returns the exit status.
     pub async fn wait_for_exit(&mut self) -> Result<std::process::ExitStatus> {
         match self.process.as_mut() {
@@ -333,12 +326,18 @@ impl RunningVm {
         }
     }
 
+    /// Check if the VM is running. One that ended is not, also while nobody has
+    /// taken its exit yet; this look leaves the exit for `wait_for_exit`.
     pub fn is_running(&self) -> bool {
-        if let Some(pid) = self.pid {
-            let nix_pid = Pid::from_raw(pid as i32);
-            signal::kill(nix_pid, None).is_ok()
-        } else {
-            false
+        let Some(pid) = self.pid() else {
+            return false;
+        };
+        // SAFETY: waitid writes only the structure that this function owns.
+        unsafe {
+            let mut ended: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut ended, options) == 0
+                && ended.si_signo == 0
         }
     }
 
@@ -347,16 +346,16 @@ impl RunningVm {
         self.config.http_port
     }
 
-    /// Get the VM's process ID
+    /// Get the VM's process ID, until its exit is taken
     pub fn pid(&self) -> Option<u32> {
-        self.pid
+        self.process.as_ref().and_then(Child::id)
     }
 }
 
 impl Drop for RunningVm {
     fn drop(&mut self) {
         // Try to clean up the VM if it's still running
-        if let Some(pid) = self.pid {
+        if let Some(pid) = self.pid() {
             let nix_pid = Pid::from_raw(pid as i32);
             let _ = signal::kill(nix_pid, Signal::SIGKILL);
         }
@@ -518,6 +517,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_vm_that_ended_has_no_process_number_and_keeps_its_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = fixture(root.path().join("vm.sock"));
+        assert!(vm.pid().is_none());
+        assert!(!vm.is_running());
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read line; exit 7"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let held = child.stdin.take();
+        vm.process = Some(child);
+        assert!(vm.is_running());
+        assert_eq!(vm.pid(), pid);
+
+        // Nobody waits for it. It is over all the same, and its exit is still there.
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while vm.is_running() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a process that ended is not running");
+        assert_eq!(vm.pid(), pid);
+        assert_eq!(vm.wait_for_exit().await.unwrap().code(), Some(7));
+
+        // From here on the number is free for any other process of this computer.
+        assert_eq!(vm.pid(), None);
+        assert!(!vm.is_running());
+        assert_eq!(vm.wait_for_exit().await.unwrap().code(), Some(7));
+        vm.kill().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn stop_reaps_running_process_when_control_executable_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("vm.sock");
@@ -526,7 +561,6 @@ mod tests {
         let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
         let pid = child.id().unwrap();
         vm.process = Some(child);
-        vm.pid = Some(pid);
         vm.crosvm_bin = Some(PathBuf::from("unchecked-crosvm"));
         vm.status = CapsuleStatus::Running;
         tokio::time::timeout(std::time::Duration::from_secs(15), vm.stop())
@@ -534,7 +568,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(vm.process.is_none());
-        assert!(vm.pid.is_none());
+        assert!(vm.pid().is_none());
         assert_eq!(vm.status, CapsuleStatus::Stopped);
         assert!(!socket.exists());
         assert_eq!(

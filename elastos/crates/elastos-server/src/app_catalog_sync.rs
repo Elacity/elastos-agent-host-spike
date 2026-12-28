@@ -6,11 +6,12 @@ use crate::{
     bundle_revocation, carrier,
     host_lock::FileLock,
     runtime::{shared_home_bundle_and_trust_dir, Runtime},
-    sources::TrustedSource,
+    sources::{load_trusted_sources, TrustedSource},
     stage_cmd,
     update::compare_release_versions,
 };
 use anyhow::{ensure, Context, Result};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,12 +21,15 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use tokio::time::{timeout_at, Instant};
 
 const FILE: &str = "ElastOS/System/Auth/publisher-catalog-cursors.json";
 #[cfg(unix)]
 const SCHEMA: &str = "elastos.apps.catalog-cursors/v1";
 const MAX_CURSORS: usize = 128;
 const MAX_CURSOR_BYTES: usize = 256 * 1024;
+/// After one place has given a catalog, the others have this long for theirs.
+const OTHERS_WAIT: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 60 });
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -214,40 +218,204 @@ async fn pin_already_staged(runtime: &Runtime, dir: &Path, cid_text: &str) -> Re
         .is_ok())
 }
 
+/// Every place that Home has saved for a publisher's files: where their apps came
+/// from, then the sources that the owner has for them.
+pub fn saved_places(
+    data_dir: &Path,
+    publisher_did: &str,
+    named: Option<&str>,
+) -> Result<Vec<TrustedSource>> {
+    let mut sources = load_trusted_sources(data_dir)?.sources;
+    sources.retain(|source| {
+        named == Some(source.name.as_str())
+            || source.publisher_dids.iter().any(|did| did == publisher_did)
+    });
+    let app = app_install::publisher_source(data_dir, publisher_did);
+    // A withdrawal from a source arrives also when the list of apps is damaged.
+    let app = if sources.is_empty() {
+        app?
+    } else {
+        app.unwrap_or_default()
+    };
+    Ok(app.into_iter().chain(sources).collect())
+}
+
+/// One place where a refresh reads the publisher's files.
+pub(crate) enum Origin<'a> {
+    /// The saved addresses of a source, over a connection made for this.
+    Source(&'a TrustedSource),
+    /// This device, over the connections of the running Home. An install
+    /// reaches the publisher the same way.
+    Home(&'a iroh::Endpoint, iroh::EndpointAddr),
+}
+
+/// Every place that Home knows for a publisher's files. With `carrier`, the
+/// connections of the running Home, it finds the publisher as an install does,
+/// also under another address or on another device.
+pub(crate) async fn places_of<'a>(
+    carrier: Option<&'a iroh::Endpoint>,
+    publisher_did: &str,
+    saved: &'a [TrustedSource],
+) -> Vec<Origin<'a>> {
+    let mut saved: Vec<_> = saved.iter().collect();
+    let mut places = Vec::new();
+    if let Some(endpoint) = carrier {
+        let devices = carrier::publisher_devices(endpoint, publisher_did, &saved).await;
+        let devices = devices.into_iter();
+        places.extend(devices.map(|device| Origin::Home(endpoint, device)));
+        // What is left names no device, and is read over a connection of its own.
+        saved.retain(|source| carrier::decode_ticket_endpoints(&source.connect_ticket).is_empty());
+    }
+    places.extend(saved.into_iter().map(Origin::Source));
+    places
+}
+
+/// The file from the first of these places that has it.
 async fn fetch(
     dir: &Path,
-    source: &TrustedSource,
+    places: &[Origin<'_>],
+    path: &str,
+    size: carrier::FileSize,
+) -> Result<fs::File> {
+    let mut failed = None;
+    for place in places {
+        match fetch_from(dir, place, path, size).await {
+            Ok(file) => return Ok(file),
+            Err(error) => failed = failed.or(Some(error)),
+        }
+    }
+    Err(failed.unwrap_or_else(|| RefreshError::Download.into()))
+}
+
+async fn fetch_from(
+    dir: &Path,
+    place: &Origin<'_>,
     path: &str,
     size: carrier::FileSize,
 ) -> Result<fs::File> {
     let mut file = tokio::fs::File::from_std(tempfile::tempfile_in(dir)?);
-    carrier::fetch_file_from_trusted_source_to_bound(
-        source,
-        path,
-        &mut file,
-        size,
-        &mut |_, _| Ok(()),
-        None,
-    )
-    .await
+    match place {
+        Origin::Source(source) => {
+            carrier::fetch_file_from_trusted_source_to_bound(
+                source,
+                path,
+                &mut file,
+                size,
+                &mut |_, _| Ok(()),
+                None,
+            )
+            .await
+        }
+        // Only one of the two ways is used, so the refresh does not hold this one.
+        Origin::Home(endpoint, device) => {
+            let read = carrier::fetch_file_through_home(endpoint, device, path, &mut file, size);
+            Box::pin(read).await
+        }
+    }
     .context(RefreshError::Download)?;
     let mut file = file.into_std().await;
     file.rewind()?;
     Ok(file)
 }
 
-/// Where Home asks for this publisher's catalog: the source that its owner
-/// added, or else the address that an installed app came from.
-pub fn publisher_catalog_source(dir: &Path, publisher_did: &str) -> Result<TrustedSource> {
-    let named = crate::sources::load_trusted_sources(dir)?
-        .sources
-        .into_iter()
-        .find(|source| source.publisher_dids.iter().any(|did| did == publisher_did));
-    match named {
-        Some(source) => Ok(source),
-        None => app_install::publisher_source(dir, publisher_did)?
-            .context("No trusted source for this publisher"),
+/// The publisher's catalog as this place has it, and its hash.
+async fn read_catalog(
+    dir: &Path,
+    place: &Origin<'_>,
+    publisher_did: &str,
+) -> Result<(AppCatalogPayload, String)> {
+    let size = carrier::FileSize::AtMost(MAX_CATALOG_BYTES);
+    let mut bytes = Vec::new();
+    fetch_from(dir, place, "app-catalog.json", size)
+        .await?
+        .read_to_end(&mut bytes)?;
+    let catalog = verify_catalog_envelope(&bytes)?;
+    ensure!(
+        catalog.publisher_did == publisher_did,
+        "Unexpected catalog publisher"
+    );
+    Ok((catalog, hex::encode(Sha256::digest(&bytes))))
+}
+
+/// The catalogs of all these places, the newest first, each with the number of its
+/// place. A publisher can have more than one computer, and each of them answers
+/// with the catalog it has, so the first answer can be an older one.
+async fn read_catalogs(
+    dir: &Path,
+    places: &[Origin<'_>],
+    publisher_did: &str,
+) -> Result<Vec<(usize, AppCatalogPayload, String)>> {
+    let read = |(at, place)| async move { (at, read_catalog(dir, place, publisher_did).await) };
+    let mut reads: FuturesUnordered<_> = places.iter().enumerate().map(read).collect();
+    let (mut found, mut failed) = (Vec::new(), Vec::new());
+    let mut until = None;
+    loop {
+        let next = match until {
+            Some(until) => timeout_at(until, reads.next()).await.unwrap_or(None),
+            None => reads.next().await,
+        };
+        match next {
+            Some((at, Ok((catalog, sha256)))) => {
+                until.get_or_insert_with(|| Instant::now() + OTHERS_WAIT);
+                found.push((at, catalog, sha256));
+            }
+            Some((at, Err(error))) => {
+                tracing::warn!("a place of this publisher gave no catalog: {error:#}");
+                failed.push((at, error));
+            }
+            None => break,
+        }
     }
+    if found.is_empty() {
+        let first = failed.into_iter().min_by_key(|(at, _)| *at);
+        return Err(first.map_or(RefreshError::Download.into(), |(_, error)| error));
+    }
+    found.sort_by_key(|(at, catalog, _)| (std::cmp::Reverse(catalog.sequence), *at));
+    Ok(found)
+}
+
+/// Where a running Home takes the command, behind its attach secret.
+pub(crate) const REFRESH_PATH: &str = "/api/catalog/refresh";
+
+/// `elastos catalog refresh` while Home runs. Home does the work, because it
+/// knows where the publisher's devices are now. None when no such Home runs.
+pub async fn refresh_by_running_home(data_dir: &Path, publisher_did: &str) -> Result<Option<u64>> {
+    use crate::runtime_control::{self as control, AttachableRuntimeKind::Gateway};
+    let Some(home) = control::read_attachable_runtime_coords(data_dir, Gateway).await else {
+        return Ok(None);
+    };
+    let token = control::attach_shell_to_runtime(&home).await?;
+    let url = crate::local_http::LoopbackHttpBaseUrl::parse(&home.api_url)?.join(REFRESH_PATH)?;
+    let client = crate::tls_provider::reqwest_loopback_client_builder();
+    // An update can load for a long time. This wait ends when Home ends.
+    let response = client
+        .build()?
+        .post(url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({"publisher_did": publisher_did}))
+        .send()
+        .await
+        .context(
+            "Home stopped before the refresh ended. Start Home, then run this command again.",
+        )?;
+    if !response.status().is_success() {
+        anyhow::bail!(response.text().await?);
+    }
+    Ok(Some(response.json().await?))
+}
+
+/// What the command adds when no Home runs and the saved places do not answer.
+pub const HOME_FINDS_PUBLISHERS: &str = "The files of this publisher did not load from where Home saved them. Start Home, then run this command again. A running Home also finds a publisher who has a new address or a new computer.";
+
+/// The refresh of the command while no Home runs, from the saved places only.
+pub async fn refresh_publisher_catalog<'a>(
+    runtime: &Runtime,
+    data_dir: &Path,
+    publisher_did: &str,
+    saved: impl IntoIterator<Item = &'a TrustedSource>,
+) -> Result<u64> {
+    let places = saved.into_iter().map(Origin::Source).collect();
+    Box::pin(refresh_from(runtime, data_dir, publisher_did, places)).await
 }
 
 /// How long a running Home waits before it asks for withdrawals again.
@@ -259,17 +427,20 @@ const PUBLISHERS_AT_ONCE: usize = 8;
 /// Home learns by itself what the publishers of its installed apps withdrew:
 /// at once when it starts, and then after each wait. Nothing is updated here.
 /// A new version stays the owner's own step.
-pub(crate) async fn watch_withdrawals(data_dir: PathBuf, every: Duration) {
+pub(crate) async fn watch_withdrawals(
+    data_dir: PathBuf,
+    carrier: Option<iroh::Endpoint>,
+    every: Duration,
+) {
     loop {
-        if let Err(error) = ask_for_withdrawals(&data_dir).await {
+        if let Err(error) = ask_for_withdrawals(&data_dir, carrier.as_ref()).await {
             tracing::warn!("Home could not ask what publishers withdrew: {error:#}");
         }
         tokio::time::sleep(every).await;
     }
 }
 
-async fn ask_for_withdrawals(data_dir: &Path) -> Result<()> {
-    use futures_util::StreamExt;
+async fn ask_for_withdrawals(data_dir: &Path, carrier: Option<&iroh::Endpoint>) -> Result<()> {
     let dir = shared_home_bundle_and_trust_dir(data_dir);
     let apps = app_install::list_installed_apps(&dir)?;
     let publishers: BTreeSet<_> = apps.into_iter().map(|app| app.publisher_did).collect();
@@ -281,8 +452,10 @@ async fn ask_for_withdrawals(data_dir: &Path) -> Result<()> {
     futures_util::stream::iter(publishers)
         .for_each_concurrent(PUBLISHERS_AT_ONCE, |did| async move {
             let learned = async {
-                let source = publisher_catalog_source(dir, &did)?;
-                Box::pin(learn_withdrawals(runtime, dir, &did, &source)).await
+                let saved = saved_places(dir, &did, None)?;
+                let mut places = places_of(carrier, &did, &saved).await;
+                ensure!(!places.is_empty(), "No trusted source for this publisher");
+                Box::pin(learn_withdrawals(runtime, dir, &did, &mut places)).await
             };
             if let Err(error) = learned.await {
                 tracing::info!(publisher = %did, "Withdrawals not read, Home asks again later: {error:#}");
@@ -292,32 +465,26 @@ async fn ask_for_withdrawals(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read the publisher's catalog, keep what it withdrew and stop those apps.
+/// Read the publisher's catalog from all these places, keep what any of them
+/// withdrew and stop those apps. The place of the newest catalog comes first then.
 async fn learn_withdrawals(
     runtime: &Runtime,
     dir: &Path,
     publisher_did: &str,
-    source: &TrustedSource,
+    places: &mut [Origin<'_>],
 ) -> Result<(AppCatalogPayload, Cursor)> {
     trusted(runtime, publisher_did).await?;
-    let mut file = fetch(
-        dir,
-        source,
-        "app-catalog.json",
-        carrier::FileSize::AtMost(MAX_CATALOG_BYTES),
-    )
-    .await?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let catalog = verify_catalog_envelope(&bytes)?;
-    ensure!(
-        catalog.publisher_did == publisher_did,
-        "Unexpected catalog publisher"
-    );
+    let mut found = read_catalogs(dir, places, publisher_did).await?;
+    let withdrawals: Vec<_> = found
+        .iter()
+        .flat_map(|(_, catalog, _)| catalog.revocations.clone())
+        .collect();
+    let (newest, catalog, sha256) = found.swap_remove(0);
+    places.swap(0, newest);
     let cursor = Cursor {
         publisher_did: publisher_did.into(),
         last_verified_sequence: catalog.sequence,
-        sha256: hex::encode(Sha256::digest(&bytes)),
+        sha256,
     };
     let (lock, store) = lock_cursor(dir, cursor.clone()).await?;
     trusted(runtime, publisher_did).await?;
@@ -325,7 +492,7 @@ async fn learn_withdrawals(
     // watched agents. Sweep the caller too, even if a managed stop failed.
     let managed = Box::pin(crate::api::gateway::record_home_revocations(
         dir,
-        &catalog.revocations,
+        &withdrawals,
     ))
     .await;
     let local = runtime.stop_revoked_bundles(dir).await;
@@ -334,19 +501,29 @@ async fn learn_withdrawals(
     custody::write_secret_json_atomic(&dir.join(FILE), &store)
         .context(RefreshError::Unavailable)?;
     drop(lock);
+    // This device has the publisher's newest catalog. The next refresh finds it.
+    if let Origin::Home(endpoint, device) = &places[0] {
+        let ticket = carrier::known_peer_ticket(endpoint, device.id).await;
+        if let Err(error) = app_install::remember_publisher(dir, publisher_did, ticket) {
+            tracing::warn!(%error, "The publisher's address was not saved");
+        }
+    }
     Ok((catalog, cursor))
 }
 
-pub async fn refresh_publisher_catalog(
+/// One refresh. Home asks all these places, and their order does not matter: the
+/// newest catalog counts, and a withdrawal counts wherever it is.
+pub(crate) async fn refresh_from(
     runtime: &Runtime,
     data_dir: &Path,
     publisher_did: &str,
-    source: &TrustedSource,
+    mut places: Vec<Origin<'_>>,
 ) -> Result<u64> {
     ensure!(cfg!(unix), "Catalog refresh unsupported");
     let dir = shared_home_bundle_and_trust_dir(data_dir);
-    let learned = Box::pin(learn_withdrawals(runtime, &dir, publisher_did, source));
+    let learned = Box::pin(learn_withdrawals(runtime, &dir, publisher_did, &mut places));
     let (catalog, cursor) = learned.await?;
+
     let revoked = bundle_revocation::load_revocations(&dir).context(RefreshError::Unavailable)?;
     let mut held_back = Ok(());
     for app in app_install::list_installed_apps(&dir)
@@ -385,7 +562,7 @@ pub async fn refresh_publisher_catalog(
             admission::check_bundle_not_revoked(&revoked, &item.bundle_cid, publisher_did)?;
             let file = fetch(
                 &dir,
-                source,
+                &places,
                 &item.archive_path,
                 carrier::FileSize::Exact(item.archive_size),
             )

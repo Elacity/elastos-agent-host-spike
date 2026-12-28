@@ -1,17 +1,21 @@
 # Capsule templates
 
-Copy one template to `capsules/<name>` and rename every `example-*` identifier.
+For a new app, run `elastos capsule init <name>` with the installed program. It
+writes a project that builds without this repository. Replace its
+`local-development` author before you publish it. See
+[A new app with the installed program](../../docs/CAPSULE_AUTHORING.md#a-new-app-with-the-installed-program).
+
+The templates here are for work inside this repository. Copy one template to
+`capsules/<name>` and rename every `example-*` identifier.
 Do not combine templates unless the resulting package still has one role and
 one authority boundary.
 
-`elastos init <name>` generates the minimal no-WASI Component scaffold. Replace
-its `local-development` author before publishing. The checked-in templates also
-cover a web projection, a viewer/content pair, and a provider contract.
-
 - [`component-app`](component-app/) is an executable no-WASI Component that
-  uses the ElastOS Bus.
+  uses the first ElastOS Bus, `elastos:bus@v1`. Runtime removes that one on
+  2027-03-31.
 - [`web-app`](web-app/) is a web projection over capsule-scoped Runtime facts
-  and intents.
+  and intents. Only the apps that come with a release of ElastOS have this form:
+  `elastos capsule install` and `elastos publish --bundle` refuse it.
 - [`viewer-content`](viewer-content/) contains matching viewer and content
   manifests with explicit accepted-content declarations.
 - [`provider-contract`](provider-contract/) defines a provider manifest

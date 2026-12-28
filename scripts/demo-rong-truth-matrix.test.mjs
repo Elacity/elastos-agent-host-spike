@@ -167,6 +167,19 @@ test("truth-in-labeling matrix aligns security-boundary rows with SECURITY.md an
   assert.match(til09.proof, /`ROADMAP\.md`/, "TIL-09 proofs must cite ROADMAP.md");
 });
 
+// Nothing keeps a line number right in this table, so it names functions.
+test("each function that the truth table names is in the file beside it", () => {
+  const source = readFileSync(matrixPath, "utf8");
+  assert.doesNotMatch(source, /\.rs`?:\d/);
+  const cited = [...source.matchAll(/`([^`]+\.rs)` \(([^)]+)\)/g)];
+  assert.deepEqual([...new Set(cited.map(([, file]) => file.split("/").at(-1)))].sort(),
+    ["home_key_custody.rs", "home_lock_gateway.rs", "server_infra.rs", "update.rs", "update_controller.rs"]);
+  for (const [, file, names] of cited) {
+    const code = readFileSync(resolve(repoRoot, file), "utf8").replace(/\/\/.*/g, "");
+    for (const name of names.split(", ")) assert.match(code, new RegExp(`\\b${name}\\(`), `${file}: ${name}`);
+  }
+});
+
 test("the capsule model distinguishes confined and ordinary provider starts", () => {
   const model = readFileSync(resolve(repoRoot, "docs/CAPSULE_MODEL.md"), "utf8");
   assert.match(model, /Wallet and DID use confined starts/);
@@ -202,6 +215,8 @@ test("each wired v3 row names a call on the cited source line", () => {
     assert.equal(cells.length, 5, row);
     const [left, purpose, caller, build, right] = cells;
     assert.ok(!left && purpose && build && !right, row);
+    // Nothing keeps a line number right in this column, so it names files only.
+    assert.doesNotMatch(build, /\.rs:\d/, row);
     if (caller.startsWith("not yet wired — ")) {
       assert.match(caller, /^not yet wired — .+ \(U\d\d\)$/, row);
     } else {

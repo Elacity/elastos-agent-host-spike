@@ -344,7 +344,7 @@ pub fn publish_catalog_app(data: &Path, folder: &Path) -> Result<AppCatalogPaylo
                 old.bundle_cid == signed.cid
                     || crate::update::compare_release_versions(&old.version, &manifest.version)?
                         .is_gt(),
-                "Publish a newer app version"
+                "Publish a newer app version: raise `version` in capsule.json and build again"
             );
         }
         let bytes = archive(&bundle)?;
@@ -395,6 +395,7 @@ pub fn publish_catalog_revocation(
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
+        crate::carrier::remove_published_bundle(data, &offer)?;
     }
     Ok(withdrawn)
 }
@@ -419,6 +420,14 @@ fn offered_apps(data: &Path) -> Result<BTreeMap<String, String>> {
     Ok(apps)
 }
 
+/// The IDs that this publisher has withdrawn.
+pub(crate) fn withdrawn_ids(data: &Path) -> Result<HashSet<String>> {
+    let Some(catalog) = catalog_bytes(data)? else {
+        return Ok(HashSet::new());
+    };
+    Ok(verify_catalog(&catalog)?.withdrawals.into_keys().collect())
+}
+
 fn offer_list(apps: &BTreeMap<String, String>) -> String {
     if apps.is_empty() {
         return "You offer no app now.".into();
@@ -426,6 +435,9 @@ fn offer_list(apps: &BTreeMap<String, String>) -> String {
     let lines = apps.iter().map(|(cid, app)| format!("\n  {app}  {cid}"));
     format!("You offer now:{}", lines.collect::<String>())
 }
+
+const NEXT_VERSION: &str = "Give a repaired version a higher number than the withdrawn one. \
+     A Home that has the withdrawn version updates only to a higher one.";
 
 /// Withdraw an app for the person who published it, and tell them what they
 /// still offer. Home refuses an ID that it does not offer, unless the person
@@ -438,10 +450,7 @@ pub fn withdraw_app(
     unlisted: bool,
 ) -> Result<(AppCatalogPayload, String)> {
     let offered = offered_apps(data)?;
-    let withdrawn = match catalog_bytes(data)? {
-        Some(catalog) => verify_catalog(&catalog)?.withdrawals.contains_key(cid),
-        None => false,
-    };
+    let withdrawn = withdrawn_ids(data)?.contains(cid);
     ensure!(
         unlisted || withdrawn || offered.contains_key(cid),
         "Nothing was withdrawn. You offer no app with this ID now.\n\
@@ -451,7 +460,10 @@ pub fn withdraw_app(
     );
     let catalog = publish_catalog_revocation(data, cid, reason)?;
     let app = offered.get(cid).map_or(cid, String::as_str);
-    let told = format!("Withdrawn: {app}\n{}", offer_list(&offered_apps(data)?));
+    let told = format!(
+        "Withdrawn: {app}\n{}\n{NEXT_VERSION}",
+        offer_list(&offered_apps(data)?)
+    );
     Ok((catalog, told))
 }
 

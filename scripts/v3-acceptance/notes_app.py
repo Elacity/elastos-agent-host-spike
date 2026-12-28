@@ -1,28 +1,33 @@
 """The notes app that paths 4 and 13 publish: one note, saved by one version and shown by the next."""
 import json
 
-from app_interfaces import whole_interface
 from v3home import edit_manifest
 
 APP = "notes-demo"
 NOTE = f"localhost://Users/self/.AppData/{APP}/note.txt"
 SAVE, SHOW = ("write", {"content": "first note"}), ("read", {"max_bytes": 64})
 
-# The first version saves a note. The second one shows the note it finds.
-NOTES_APP = '''wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block, Span};
+# The first version saves a note. The second one shows the note it finds. Both keep the manifest of `elastos capsule
+# init`, which names each interface package.
+NOTES_APP = '''wit_bindgen::generate!({
+    path: ["wit/core-0.1", "wit/ui-0.2"],
+    inline: "package test:notes; world app { include elastos:core/core@0.1.0; import elastos:ui/ui@0.2.0; }",
+    world: "test:notes/app",
+    generate_all,
+});
+use elastos::core::types::{BusError, Event, InvokeRequest};
+use elastos::ui::ui::{Block, Span};
 struct Capsule;
 async fn show(text: String) -> Result<(), BusError> {
-    elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(text)])]).await
+    elastos::ui::ui::present(vec![Block::Paragraph(vec![Span::Plain(text)])]).await
 }
-impl exports::elastos::bus::lifecycle::Guest for Capsule {
+impl exports::elastos::core::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        let asked = elastos::bus::capabilities::request(
+        let asked = elastos::core::capabilities::request(
             "NOTE".to_string(), vec!["ACTION".to_string()], "my note".to_string()).await;
         let text = match asked {
             Err(error) => format!("VERSION request refused: {error:?}"),
-            Ok(grant) => match elastos::bus::providers::invoke(InvokeRequest {
+            Ok(grant) => match elastos::core::providers::invoke(InvokeRequest {
                 resource: "NOTE".to_string(), operation: "ACTION".to_string(),
                 grant: Some(grant.id), params: br#"PARAMS"#.to_vec() }, None).await {
                 Err(error) => format!("VERSION call refused: {error:?}"),
@@ -54,7 +59,6 @@ def build(home, project, version, work):
     for name, value in (("NOTE", NOTE), ("ACTION", action), ("PARAMS", json.dumps(params)), ("VERSION", version)):
         code = code.replace(name, value)
     (project / "src/lib.rs").write_text(code)
-    whole_interface(project)
     edit_manifest(project, version=version, asks=[{"resource": NOTE, "actions": ["read", "write"]}])
     bundle = home.folder / f"{APP}-{version}"  # the build makes a new folder and never replaces one
     home.build_app(project, "--out", bundle)

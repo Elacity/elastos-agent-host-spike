@@ -50,6 +50,10 @@ pixels. Home reads that from the file's framing and unpacks nothing. A file
 that cannot be read so, that names two sizes, or that moves is refused. The
 picture disappears when the right to read the file ends.
 
+`image` shows no picture: Home shows only its text, or the word "Picture" when
+it has none. The app still needs the right to read the file. Use
+`media-surface` for a picture that a person should see.
+
 ## Addressing decision (8 December 2026)
 
 Sash and the CTO decided on 8 December 2026 how a Bus call is addressed.
@@ -85,6 +89,10 @@ refusing stubs for P2-8 and P2-12) are decided in the later slices P3-d and P3-f
 In Assistant and in Library an app acts for the person it runs for. A request
 for `localhost://assistant/…` or `localhost://object/…` is shown to that person,
 guest or administrator, and to nobody else.
+
+An installed app runs in a Runtime of its own, which reaches neither Library nor
+the AI models of this Home. Its request for `localhost://object/…` or
+`localhost://model/…` is refused at once with `denied`, and nobody is asked.
 
 ## An app's own folder
 
@@ -137,18 +145,26 @@ of Home drops them.
 
 An event that an app gets is lent to it, and no other app gets it. Asking for
 the next event says that the app is finished with the last one, so an app does
-its work first and then asks again:
+its work first and then asks again. When no event comes for 25 seconds, the call
+answers with the error `timeout`. That is no fault, and the app asks again:
 
 ```rust
-while let Ok(event) = next_event().await {
-    show_and_keep(event).await; // finished once next_event() is called again
+loop {
+    match next_event().await {
+        Ok(event) => show_and_keep(event).await, // finished once next_event() is called again
+        Err(MessagingError::Timeout(_)) => {}    // it was quiet, so ask again
+        Err(_) => break,                         // something else is wrong
+    }
 }
 ```
 
-An app that ends before it asks again, or loses the right to read, leaves its
-last event as the next one, with the same message ID. So an app that takes one
-message and closes gets that message again when it is opened, and the sender
-does not hear `read`.
+An app that ends before it asks again leaves its last event as the next one,
+with the same message ID. So an app that takes one message and ends gets that
+message again when it is opened, and the sender does not hear `read`. Closing the
+panel of an app does not end it. A person who opens an installed app again gets
+the copy that runs, with what it already has. While an open app may not read, its
+last event is free for the person's other apps. If none took it, the app goes on
+after it when it may read again.
 
 The app that sent a message, and no other app, gets a `delivered` event
 once the recipient's Home holds the message, and a `read` event once one of the
@@ -163,9 +179,20 @@ and no file or right comes with it. In an installed Home, apps run in a process
 that has no contacts. It passes the two calls to Home through a private
 [door](../elastos/crates/elastos-server/src/api/home_door.rs), where Home checks
 the person, the app, the grant and the limits from its own record. Messages are
-available to apps that a person opens by their bundle, on macOS and Linux. No
-Home screen withdraws one of these grants from a running app. They end with the
-app, a sign-out or a Home lock.
+available to apps that a person opens by their bundle, on macOS and Linux.
+
+A person sees in System, under Security, what each running app was allowed, and
+takes back one right there. The app and its other rights stay. From that moment
+the app is refused, in every window and in every copy that the person has open:
+the next call is refused, and an open wait ends. The app has to ask again in
+Inbox, and the card there says that the right was taken back. When another right
+that the app keeps gives all or a part of it, System names that right, and the
+card says nothing while all of it is still allowed. When Home cannot
+finish this, System goes on showing the right as unfinished, and the person can
+try again. Whoever gave a right takes it back; what belongs to the Home can be
+taken back by every administrator. Rights also end with the app, a Home lock or
+the last of the sign-ins that opened the app, and not when its window closes. The
+card in Inbox says so.
 
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
 continues to test source and import admission. A list entry does not prove dispatch
@@ -205,7 +232,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | internal | Local Assistant bridge reads the caller's workspace. The generic provider builder refuses this operation. | assistant | Read | get |
 | mapped | internal | Local Assistant bridge saves the caller's workspace. The generic provider builder refuses this operation. | assistant | Write | put |
 | mapped | internal | Home answers its own People app with the person's contacts and requests. The generic provider builder refuses this operation. | people | Read | summary |
-| mapped | internal | Home changes the person's name, contacts and requests, for its own People app. The generic provider builder refuses this operation. | people | Write | profile public refresh request add remove |
+| mapped | internal | Home changes the person's name, contacts and requests, for its own People app, and says who an ID belongs to before a request goes out. The generic provider builder refuses this operation. | people | Write | profile public refresh request look add remove |
 | mapped | internal | Home answers its own Sharing app with what the person shares. The generic provider builder refuses this operation. | services | Read | list |
 | mapped | internal | Home changes what the person shares, for its own Sharing app. The generic provider builder refuses this operation. | services | Write | change |
 | mapped | file | WebSpace owner; named file access | webspace | Read | read list stat exists resolve |

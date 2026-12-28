@@ -2007,7 +2007,7 @@ async function assertModelsLayout(page, frame, { appPrimaryStyle, appRowStyle, r
   })));
   assert(
     JSON.stringify(rows) === JSON.stringify([
-      { title: modelTitle, sub: "1.32 GB · Fits this device", pill: "", icon: true },
+      { title: modelTitle, sub: "1.32 GB · Fits this Home", pill: "", icon: true },
       { title: "Shared writing model", sub: "Shared by Owner Home", pill: "Open", icon: true },
     ]),
     "Model rows must carry a title, one facts line and at most one row action",
@@ -2062,8 +2062,8 @@ async function assertModelsLayout(page, frame, { appPrimaryStyle, appRowStyle, r
   assert(
     JSON.stringify(detail) === JSON.stringify({
       developer: "Verified publisher",
-      status: ["Not on this device yet", "Download size: 1.32 GB", "Fits this device's memory. It needs some free memory to reply."],
-      actions: ["Get and keep on this device", "Open in Assistant", "Remove in System → Models"],
+      status: ["Not on this Home yet", "Download size: 1.32 GB", "Fits the memory of the computer that runs Home. It needs some free memory to reply."],
+      actions: ["Get and keep on this Home", "Open in Assistant", "Remove in System → Models"],
       footer: ["Close", "Get"],
       chip: "Catalog signature verified",
     }),
@@ -3412,6 +3412,13 @@ async function run() {
       confirmFocus,
     );
     const buyTermsText = await frame.locator("#detail-content").textContent();
+    // The price that the card says, and the exact coin, can be read without a press.
+    const buyTermsShown = await frame.locator("#detail-content").innerText();
+    assert(
+      buyTermsShown.includes("$0.0₃123") && buyTermsShown.includes("0.000123 USDC") && !/base units/.test(buyTermsShown),
+      "Marketplace must say the price of a purchase in the words of its card",
+      { buyTermsShown },
+    );
     assert(
       /base units/.test(buyTermsText || "")
         && /still listed/.test(buyTermsText || "")

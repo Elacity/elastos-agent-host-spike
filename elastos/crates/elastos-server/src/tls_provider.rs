@@ -99,7 +99,8 @@ pub fn reqwest_client_config() -> ClientConfig {
 }
 
 /// Returns a `reqwest::ClientBuilder` preconfigured with the ElastOS aws-lc-rs
-/// provider and webpki root store.
+/// provider and webpki root store. It follows the proxy settings of this
+/// computer and redirects, so it is for the addresses of other computers only.
 pub fn reqwest_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().use_preconfigured_tls(reqwest_client_config())
 }
@@ -110,35 +111,46 @@ thread_local! {
         const { std::cell::Cell::new(crate::named_addresses::system_lookup) };
 }
 
-/// For a request to an address on the owner's web access list: no proxy, no
-/// other address than the one asked for, and a name only where it is public.
-pub(crate) fn listed_address_client_builder() -> reqwest::ClientBuilder {
-    use crate::named_addresses::CheckedNames;
-    let names = CheckedNames {
+/// Looks a name up and admits its public addresses only.
+pub(crate) fn listed_names() -> crate::named_addresses::CheckedNames {
+    crate::named_addresses::CheckedNames {
         is_public: elastos_common::public_ip::is_public_ip,
         #[cfg(not(test))]
         lookup: crate::named_addresses::system_lookup,
         #[cfg(test)]
         lookup: TEST_LOOKUP.get(),
-    };
+    }
+}
+
+/// For a request to an address on the owner's web access list: no proxy, no
+/// other address than the one asked for, and a name only where it is public.
+pub(crate) fn listed_address_client_builder() -> reqwest::ClientBuilder {
     reqwest_client_builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(names))
+        .dns_resolver(Arc::new(listed_names()))
 }
 
-/// Returns a `reqwest::Client` preconfigured with the ElastOS aws-lc-rs
-/// provider and webpki root store.
-pub fn reqwest_client() -> reqwest::Client {
+/// For a request of Home to a program of its own on this computer, which often
+/// carries one of Home's tokens. It goes there directly: through no proxy of
+/// this computer's settings, and to no address that an answer names.
+pub fn reqwest_loopback_client_builder() -> reqwest::ClientBuilder {
     reqwest_client_builder()
-        .build()
-        .expect("preconfigured aws-lc-rs reqwest client")
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 /// Returns a `reqwest::blocking::ClientBuilder` preconfigured with the ElastOS
 /// aws-lc-rs provider and webpki root store.
 pub fn reqwest_blocking_client_builder() -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder().use_preconfigured_tls(reqwest_client_config())
+}
+
+/// `reqwest_loopback_client_builder` for a thread that may wait.
+pub fn reqwest_blocking_loopback_client_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest_blocking_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 /// The process has no default rustls provider or has one other than the
@@ -278,8 +290,10 @@ mod tests {
 
     use super::{
         hybrid_kx_enabled, install_process_provider, kx_names, process_provider, provider_for,
-        reqwest_client_builder_with_ca_pem, reqwest_client_config_for, same_provider,
-        selected_provider, verify_installed_default, webpki_root_store,
+        reqwest_blocking_loopback_client_builder, reqwest_client_builder,
+        reqwest_client_builder_with_ca_pem, reqwest_client_config_for,
+        reqwest_loopback_client_builder, same_provider, selected_provider,
+        verify_installed_default, webpki_root_store,
     };
 
     fn is_ml_kem(group: NamedGroup) -> bool {
@@ -1089,19 +1103,67 @@ fn bad_wrapped_with_later_provider() {
         }
     }
 
+    fn whole_words<'a>(code: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let part = |c: char| c.is_alphanumeric() || c == '_';
+        code.match_indices(word)
+            .map(|(at, _)| at)
+            .filter(move |at| {
+                !code[..*at].ends_with(part) && !code[at + word.len()..].starts_with(part)
+            })
+    }
+
+    /// The places where code makes a reqwest client of its own: by the full
+    /// path, or by a shorter name that `use` or `type` gives it.
+    fn own_reqwest_clients(code: &str) -> Vec<usize> {
+        let name_end = |c: char| !(c.is_alphanumeric() || c == '_');
+        let own = |at: &usize| {
+            let start = code[..*at].rfind([';', '}']).map_or(0, |end| end + 1);
+            let statement = &code[start..*at];
+            let renames = ["use", "type", "extern"].iter().any(|word| {
+                whole_words(statement, word).any(|named| !statement[named..].contains('('))
+            });
+            let mut path = Vec::new();
+            let mut rest = code[at + "reqwest".len()..].trim_start();
+            while let Some(next) = rest.strip_prefix("::") {
+                let next = next.trim_start();
+                let end = next.find(name_end).unwrap_or(next.len());
+                path.push(&next[..end]);
+                rest = next[end..].trim_start();
+            }
+            // `<reqwest::Client as Default>::default()`.
+            let as_type = statement
+                .trim_end()
+                .strip_suffix('<')
+                .is_some_and(|before| {
+                    !before
+                        .trim_end()
+                        .ends_with(|c: char| !name_end(c) || c == ':')
+                });
+            if path.first() == Some(&"blocking") {
+                path.remove(0);
+            }
+            match path[..] {
+                [] | [""] => renames,
+                ["get", ..] => true,
+                ["Client" | "ClientBuilder"] => renames || as_type,
+                ["Client" | "ClientBuilder", ..] => true,
+                _ => false,
+            }
+        };
+        whole_words(code, "reqwest").filter(own).collect()
+    }
+
     fn raw_tls_or_reqwest_sites(file: &str, code: &str) -> Vec<String> {
         let forbidden = [
-            ["reqwest::", "Client::new"].concat(),
-            ["reqwest::", "Client::builder"].concat(),
-            ["reqwest::", "get"].concat(),
-            ["reqwest::blocking::", "Client::new"].concat(),
-            ["reqwest::blocking::", "Client::builder"].concat(),
-            ["reqwest::blocking::", "get"].concat(),
             ["ServerConfig::", "builder()"].concat(),
             ["ClientConfig::", "builder()"].concat(),
             ["RustlsConfig::", "from_pem"].concat(),
         ];
         let mut hits = Vec::new();
+        for at in own_reqwest_clients(code) {
+            let func = crate::start_census_tests::enclosing_fn(code, at);
+            hits.push(format!("{file}:{func} (reqwest)"));
+        }
         for needle in &forbidden {
             for (at, _) in code.match_indices(needle) {
                 let func = crate::start_census_tests::enclosing_fn(code, at);
@@ -1152,6 +1214,131 @@ fn bad_wrapped_with_later_provider() {
         );
     }
 
+    /// The builders that follow the proxy settings of this computer and the
+    /// address that an answer names serve the addresses of other computers. A
+    /// client for Home itself comes from one of the loopback builders, and every
+    /// other client is counted here, whatever is called on it.
+    #[test]
+    fn only_requests_to_other_computers_follow_the_proxy_settings() {
+        const SELF: &str = "elastos-server/src/tls_provider.rs";
+        let mut for_others = std::collections::BTreeMap::new();
+        let mut through_a_proxy = std::collections::BTreeMap::new();
+        let mut made_here = 0;
+        let sources = crate::start_census_tests::production_sources();
+        for (file, text) in &sources {
+            if !file.starts_with("elastos-server/src/") {
+                continue;
+            }
+            let code = crate::start_census_tests::code_only(text);
+            if file == SELF {
+                made_here = own_reqwest_clients(&code).len();
+            }
+            for name in [
+                "reqwest_client_builder",
+                "reqwest_blocking_client_builder",
+                "reqwest_client_builder_with_ca_pem",
+            ] {
+                for at in whole_words(&code, name) {
+                    if code[..at].ends_with("fn ") {
+                        continue;
+                    }
+                    *for_others.entry(file.as_str()).or_insert(0) += 1;
+                    let direct = code[at..]
+                        .split_once(".build()")
+                        .is_some_and(|(settings, _)| settings.contains(".no_proxy()"));
+                    if file != SELF && !direct {
+                        *through_a_proxy.entry(file.as_str()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        // The peer attestation service, and the six services that the operator
+        // of a storage node names by their address.
+        let named_by_an_operator = [
+            ("elastos-server/src/carrier.rs", 1),
+            ("elastos-server/src/content.rs", 6),
+        ];
+        assert_eq!(through_a_proxy, named_by_an_operator.into());
+        // AI services and web gateways: checked addresses, without a proxy. The
+        // two loopback builders and the one for the owner's web access list
+        // stand on the general ones.
+        let mut expected = std::collections::BTreeMap::from([
+            ("elastos-server/src/api/model_provider_egress.rs", 2),
+            ("elastos-server/src/carrier_web_gateway_policy.rs", 2),
+            (SELF, 3),
+        ]);
+        expected.extend(named_by_an_operator);
+        assert_eq!(for_others, expected);
+        assert_eq!(made_here, 3, "the three general builders of {SELF}");
+    }
+
+    /// Both loopback clients, in a process whose settings name a proxy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_to_home_itself_passes_no_proxy_and_follows_no_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const HOME: &str = "ELASTOS_TEST_LOOPBACK_HOME";
+        if let Ok(home) = std::env::var(HOME) {
+            let direct = reqwest_loopback_client_builder().build().unwrap();
+            for (path, status) in [("token", 200), ("moved", 307)] {
+                let answer = direct.get(format!("{home}/{path}")).send().await.unwrap();
+                assert_eq!(answer.status(), status);
+                let url = format!("{home}/{path}");
+                let waited = tokio::task::spawn_blocking(move || {
+                    let client = reqwest_blocking_loopback_client_builder().build().unwrap();
+                    client.get(url).send().unwrap().status()
+                });
+                assert_eq!(waited.await.unwrap(), status);
+            }
+            // The settings of this process do reach a client that follows them.
+            let through = reqwest_client_builder().build().unwrap();
+            let answer = through.get(format!("{home}/token")).send().await.unwrap();
+            assert_eq!(answer.status(), 502);
+            return;
+        }
+        async fn serve(app: axum::Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            url
+        }
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        let proxy = serve(axum::Router::new().fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { axum::http::StatusCode::BAD_GATEWAY }
+        }))
+        .await;
+        let elsewhere = axum::response::Redirect::temporary(&proxy);
+        let home = serve(
+            axum::Router::new()
+                .route("/token", axum::routing::get(|| async { "" }))
+                .route("/moved", axum::routing::get(|| async { elsewhere })),
+        )
+        .await;
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "tls_provider::tests::a_request_to_home_itself_passes_no_proxy_and_follows_no_answer",
+        ]);
+        for name in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
+            child.env(name, &proxy);
+        }
+        for name in ["no_proxy", "NO_PROXY", "REQUEST_METHOD"] {
+            child.env_remove(name);
+        }
+        let output = child.env(HOME, home).output().await.unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "only the client that asks for it"
+        );
+    }
+
     #[test]
     fn reqwest_and_tls_census_catches_raw_builders() {
         let sample = [
@@ -1178,6 +1365,37 @@ fn bad_wrapped_with_later_provider() {
         let code = crate::start_census_tests::code_only(&sample);
         let hits = raw_tls_or_reqwest_sites("sample.rs", &code);
         assert_eq!(hits.len(), 9, "{hits:#?}");
+
+        // Each other way to a client of its own is one place.
+        for own in [
+            "fn a() { reqwest::Client::default(); }",
+            "fn a() { reqwest::ClientBuilder::new(); }",
+            "fn a() { reqwest::blocking::ClientBuilder::default(); }",
+            "fn a() { list.map(reqwest::Client::new); }",
+            "fn a() { reqwest\n    ::Client\n    ::new(); }",
+            "fn a() { <reqwest::Client as Default>::default(); }",
+            "use reqwest::Client;",
+            "pub(crate) use reqwest::Client as Web;",
+            "fn a() { use reqwest::blocking::Client; }",
+            "use reqwest::blocking;",
+            "use reqwest::{Client, Url};",
+            "use reqwest::*;",
+            "use reqwest as web;",
+            "use {reqwest::Client, url::Url};",
+            "extern crate reqwest as web;",
+            "type Web = reqwest::Client;",
+        ] {
+            assert_eq!(own_reqwest_clients(own).len(), 1, "{own}");
+        }
+        for other in [
+            "use reqwest::dns::{Addrs, Name};",
+            "struct A { client: reqwest::Client }",
+            "fn a(b: &reqwest::blocking::Client) -> Option<reqwest::Client> { c }",
+            "fn a() { b.redirect(reqwest::redirect::Policy::none()); }",
+            "fn a() { crate::tls_provider::reqwest_client_builder(); }",
+        ] {
+            assert!(own_reqwest_clients(other).is_empty(), "{other}");
+        }
     }
 
     #[test]

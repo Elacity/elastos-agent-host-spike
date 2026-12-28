@@ -6,8 +6,10 @@ import copy
 import io
 import json
 from pathlib import Path
+import re
 import runpy
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -234,6 +236,7 @@ class TwoHomeReceiptTests(unittest.TestCase):
                 checkout.mkdir()
                 operator.mkdir()
                 (checkout/'carrier-relay-spki-sha256.txt').write_text('original pin\n')
+                shutil.copyfile(ROOT/'components.json', checkout/'components.json')
                 calls, staged = [], []
                 def stage_helper(cleanup, *, parent):
                     self.assertIn('install', calls)
@@ -260,6 +263,9 @@ class TwoHomeReceiptTests(unittest.TestCase):
                 def run(command, **kwargs):
                     if command[0] == 'openssl':
                         Path(command[command.index('-keyout')+1]).write_bytes(b'test key')
+                    elif 'scripts/build-component-capsule.sh' in command:
+                        self.assertNotIn('install', calls)
+                        calls.append(Path(command[-1]).relative_to(checkout).as_posix())
                     elif 'scripts/install-source-home-runtime.py' in command:
                         calls.append('install')
                     elif command[0] == 'unshare':
@@ -267,8 +273,14 @@ class TwoHomeReceiptTests(unittest.TestCase):
                         self.assertTrue(staged[0].is_file())
                         self.assertEqual(command[-2:], ['--bundle-cid-bin', str(staged[0])])
                         if fail:
+                            evidence = Path(command[command.index('--two-home-messages')-1])
+                            evidence.mkdir()
+                            for name in ('installed-journeys.json', 'two-home-ui.json', 'failed-b-0.png'):
+                                (evidence/name).write_text('{}')
                             return subprocess.CompletedProcess(command, 1)
                     return subprocess.CompletedProcess(command, 0)
+                saved = base/'saved'
+                arguments = ['--evidence-dir', str(saved)] if fail else []
                 with mock.patch.dict(function.__globals__, {
                         'runpy':types.SimpleNamespace(run_path=lambda _: helpers), 'importlib':importer,
                         'certificate_spki_sha256':lambda _: 'a'*64, 'prepare_assets':lambda *_: None,
@@ -280,10 +292,16 @@ class TwoHomeReceiptTests(unittest.TestCase):
                      contextlib.redirect_stdout(io.StringIO()):
                     if fail:
                         with self.assertRaisesRegex(RuntimeError, 'installed message journey failed: two-nat'):
-                            function([], platform='linux')
+                            function(arguments, platform='linux')
                     else:
-                        function([], platform='linux')
+                        function(arguments, platform='linux')
+                if fail:
+                    # The fixture is removed, so a failed arrangement leaves its record and pictures here.
+                    self.assertEqual({path.name for path in (saved/'two-nat').iterdir()},
+                                     {'installed-journeys.json', 'two-home-ui.json', 'failed-b-0.png'})
+                    self.assertFalse((saved/'matrix.json').exists())
                 module.bundle_helper.assert_called_once()
+                self.assertEqual(calls[:2], ['capsules/helper', 'install'])
                 self.assertEqual(calls.count('unshare'), 1 if fail else 4)
                 self.assertFalse(staged[0].exists())
                 self.assertEqual((checkout/'carrier-relay-spki-sha256.txt').read_text(), 'original pin\n')
@@ -749,6 +767,29 @@ class TwoHomeReceiptTests(unittest.TestCase):
         self.assertIn('restart_b: Home a did not receive the direct answer from Home b', text)
         self.assertNotIn(secret, text)
         self.assertNotIn(home, text)
+
+    def test_a_failed_journey_records_what_stood_on_each_page_without_private_text(self):
+        secret = 'tok_abcd1234efgh5678ijkl9012mnop3456'
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary).resolve()
+            (control/'error.private.txt').write_text('page.reload: net::ERR_ABORTED at '+str(control/'secret-home/x'))
+            # The cut comes after the redaction, so it leaves no half of a token.
+            limit, before = JOURNEY['PAGE_TEXT_CHARS'], 'Home was restarted, so it asks once.\n'
+            texts = [before+'x'*(limit-len(before)-20)+' home_token='+secret+' end', '', None]
+            (control/'pages.private.json').write_text(json.dumps(texts))
+            pages = [{'home':'b', 'path':'/home/', 'picture':'failed-b-0.png'}, {'home':'b', 'path':'', 'picture':None},
+                     {'home':'a', 'path':'/apps/chat-room/', 'picture':None}]
+            record = {'failed_step':'B asks for the passphrase', 'pages_at_failure':copy.deepcopy(pages)}
+            JOURNEY['record_browser_failure'](record, control, [str(control)])
+        self.assertIn('page.reload: net::ERR_ABORTED', record['browser_failure'])
+        self.assertEqual([{key:page[key] for key in ('home','path','picture')} for page in record['pages_at_failure']], pages)
+        self.assertIn('Home was restarted, so it asks once.', record['pages_at_failure'][0]['text'])
+        self.assertEqual(len(record['pages_at_failure'][0]['text']), limit)
+        self.assertNotIn(secret[:8], record['pages_at_failure'][0]['text'])
+        # A page that shows nothing is not a page that gave no answer.
+        self.assertEqual([page['text'] for page in record['pages_at_failure'][1:]], ['', None])
+        for private in (secret, str(control)):
+            self.assertNotIn(private, json.dumps(record))
 
     def test_browser_log_tail_keeps_the_last_lines_within_its_bound_and_redacts_private_text(self):
         tail = JOURNEY['browser_log_tail']
@@ -1248,6 +1289,107 @@ class FixtureManifestTests(unittest.TestCase):
         self.assertEqual(json.loads(run.call_args.kwargs["input"])["body"], {"secret":"disposable-fixture-input"})
         self.assertEqual(run.call_args.kwargs["timeout"], 65)
 
+    def test_a_port_in_a_private_network_stays_its_homes_own(self):
+        topology = NETWORK["MessageNetwork"].__new__(NETWORK["MessageNetwork"])
+        topology.given, topology.home_ips = set(), {"community": "127.0.0.1"}
+        kinds = (socket.SOCK_STREAM, socket.SOCK_DGRAM)
+        numbers = [topology.free_port("community", kind) for kind in kinds for _home in range(2)]
+        self.assertEqual(len(set(numbers)), 4)
+        for number in numbers:
+            self.assertLess(number, 32768, "the system gives higher numbers to any program, also while Home is stopped")
+        for kind in kinds:
+            with socket.socket(socket.AF_INET, kind) as other:
+                other.bind(("127.0.0.1", 0))
+                taken = other.getsockname()[1]
+                with mock.patch.dict(topology.free_port.__func__.__globals__, {"NUMBERS": (taken, numbers[0])}):
+                    topology.given = set()
+                    self.assertEqual(topology.free_port("community", kind), numbers[0], "a taken number is left out")
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        topology.free_port("community", kind)
+
+    def private_log(self, text):
+        file = tempfile.NamedTemporaryFile(suffix=".private.log")
+        self.addCleanup(file.close)
+        file.write(text.encode())
+        file.flush()
+        return Path(file.name)
+
+    def test_a_refused_start_names_its_reason_class_and_nothing_private(self):
+        reason = JOURNEY["start_reason"]
+        starting = ("[gateway] ElastOS 3.0.0 starting on 127.0.0.1:20001\n"
+                    "\x1b[2m2026-12-27T16:16:55Z\x1b[0m \x1b[32m INFO\x1b[0m elastos: checking local app files\n"
+                    "\x1b[33m WARN\x1b[0m elastos: a helper was refused: Permission denied (os error 13)\n"
+                    "INFO elastos::server_infra: collaboration startup: starting Carrier\n")
+        carrier = ("Error: Configured Carrier listener could not start\n\nCaused by:\n"
+                   "    0: Failed to bind requested Carrier address 10.0.2.2:46307\n"
+                   "    1: Failed to bind sockets\n    2: Address already in use (os error 98)\n")
+        self.assertEqual(reason(self.private_log(starting + carrier)),
+                         "its Carrier port is taken, last seen when it began to start Carrier")
+        web = "Error: Port 20001 is in use, perhaps by another Home on this computer. Stop that one, or start this one with another address.\n"
+        started = starting + "INFO collaboration startup: background workers started\n"
+        self.assertEqual(reason(self.private_log(started + web)), "its web port is taken, after Community had started")
+        held = "Error: another ElastOS host already owns /home/ana/data/host-process.lock (pid 7, role 'gateway')\n"
+        self.assertEqual(reason(self.private_log(held)),
+                         "another process holds the lock of its data folder, before its first line")
+        begun = "[gateway] ElastOS 3.0.0 starting on 127.0.0.1:20001\n"
+        self.assertEqual(reason(self.private_log(begun + held)),
+                         "another process holds the lock of its data folder, before it started its services")
+        entering = 'setting the network namespace "carrier-1" failed: Invalid argument\n'
+        self.assertEqual(reason(self.private_log(entering)), "its private network could not be entered, before its first line")
+        # A cause that nobody expected is said to be unknown. Its text stays private.
+        unknown = reason(self.private_log(starting + "Error: ana@example.org is not welcome\n"))
+        self.assertEqual(unknown, "Home gave a reason that this check does not know, last seen when it began to start Carrier")
+        # Home went on after a warning, so the warning is not why it ended.
+        self.assertEqual(reason(self.private_log(starting)), "Home gave no reason, last seen when it began to start Carrier")
+        panic = "thread 'main' panicked at /home/ana/src/main.rs:7:1:\nPermission denied\n"
+        self.assertEqual(reason(self.private_log(starting + panic)), "the program panicked, last seen when it began to start Carrier")
+        # What an earlier start of the same Home said does not count.
+        earlier = starting + carrier
+        log = self.private_log(earlier + started + web)
+        self.assertEqual(reason(log, len(earlier.encode())), "its web port is taken, after Community had started")
+        self.assertEqual(reason(log, len((earlier + started + web).encode())),
+                         "Home gave no reason, before its first line")
+        self.assertIn("cannot be read", reason(log.with_name("missing.private.log")))
+        with mock.patch.dict(reason.__globals__, {"START_LOG_LIMIT": 8}):
+            self.assertIn("too long", reason(log))
+
+    def test_the_health_wait_says_why_a_home_ended_and_where_a_slow_one_stands(self):
+        wait = JOURNEY["wait_healthy"]
+        log = self.private_log("Error: another ElastOS host already owns /home/ana/data\n")
+        child = mock.Mock(spec=["poll"])
+        child.poll.return_value = 1
+        with self.assertRaises(AssertionError) as raised:
+            wait(child, "127.0.0.1:1", "two-Home b", log=log)
+        said = "installed two-Home b did not become healthy (exit 1): another process holds the lock of its data folder, before its first line"
+        self.assertEqual(str(raised.exception), said)
+        receipt = JOURNEY["observer_failure"]("two_home_messages", raised.exception)
+        self.assertEqual(receipt["message"], said, "the receipt keeps the words")
+        child.poll.return_value = None
+        with mock.patch.dict(wait.__globals__, {"time": mock.Mock(monotonic=mock.Mock(side_effect=[0, 200]))}), \
+                self.assertRaisesRegex(RuntimeError, r"^installed two-Home b health deadline: another process holds"):
+            wait(child, "127.0.0.1:1", "two-Home b", log=log)
+
+    def test_every_reason_class_stands_in_homes_own_source_and_keeps_its_words_in_the_receipt(self):
+        crates = ROOT / "elastos/crates/elastos-server/src"
+        source = "".join(path.read_text() for path in crates.rglob("*.rs"))
+        systems = {"Address already in use", "Resource temporarily unavailable", "No space left on device",
+                   "Too many open files", "Permission denied", "panicked at", "network namespace", "mount of /sys failed",
+                   "exec of "}  # the last three are said by `ip netns exec`
+        rows = [(name, mark) for name, marks in JOURNEY["START_REFUSALS"] for mark in marks if mark not in systems]
+        for name, mark in [*rows, *JOURNEY["START_STEPS"]]:
+            with self.subTest(name=name):
+                self.assertIn(mark, source, "Home no longer says this, so the check would call it unknown")
+        for name, _marks in JOURNEY["START_REFUSALS"]:
+            self.assertEqual(JOURNEY["redact"](name), name)
+
+    def test_every_launched_home_hands_its_log_to_the_health_wait(self):
+        for name in ("scripts/ci-installed-journeys.py", "scripts/ci-installed-journeys.sh"):
+            text = (ROOT / name).read_text()
+            calls = re.findall(r"""(?<!def )wait_healthy(?:"\])?\((?:[^()]|\([^()]*\))*\)""", text)
+            self.assertEqual(len(calls), 4 if name.endswith("py") else 1)
+            for call in calls:
+                self.assertIn("log=", call)
+
     def test_runtime_input_preserves_bytes_and_passes_the_single_link_artifact_gate(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -1268,11 +1410,38 @@ class FixtureManifestTests(unittest.TestCase):
             root = Path(temporary).resolve()
             data = root / "data"
             (data / "bin").mkdir(parents=True)
-            binary = root / "checksum-input"
-            binary.write_bytes(b"fixture for hashing only; this is never executed")
-            JOURNEY["prepare_assets"](ROOT, data, binary)
+            programs = root / "programs"
+            programs.mkdir()
+            for name in JOURNEY["MESSAGE_PROGRAMS"]:
+                (programs / name).write_bytes(name.encode() + b" fixture for hashing only; this is never executed")
+            source = root / "source"
+            (source / "capsules").mkdir(parents=True)
+            for name in ("scripts", "components.json"):
+                (source / name).symlink_to(ROOT / name)
+            apps = JOURNEY["agent_apps"](ROOT)
+            self.assertEqual(apps, ("helper",))
+            for name in (*JOURNEY["MESSAGE_CAPSULES"], *apps, "wallet-provider"):
+                shutil.copytree(ROOT / "capsules" / name, source / "capsules" / name,
+                                ignore=shutil.ignore_patterns("target", "*.component.wasm"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                JOURNEY["prepare_assets"](source, data, programs)
+            shutil.rmtree(data)
+            (data / "bin").mkdir(parents=True)
+            for name in apps:
+                (source / "capsules" / name / f"{name}.component.wasm").write_bytes(b"stand-in for the built program")
+            JOURNEY["prepare_assets"](source, data, programs)
             manifest = json.loads((data / "components.json").read_text())
-            self.assertEqual(set(manifest["capsules"]), set(JOURNEY["MESSAGE_CAPSULES"]))
+            self.assertEqual(set(manifest["capsules"]), {*JOURNEY["MESSAGE_CAPSULES"], *apps})
+            for name in JOURNEY["MESSAGE_PROGRAMS"]:
+                self.assertEqual((data / "bin" / name).read_bytes(), (programs / name).read_bytes())
+                self.assertEqual(manifest["external"][name]["platforms"]["linux-amd64"]["checksum"],
+                                 "sha256:" + JOURNEY["digest"](programs / name))
+            self.assertEqual((data / "capsules/wallet-provider/capsule.json").read_bytes(),
+                             (ROOT / "capsules/wallet-provider/capsule.json").read_bytes())
+            # The signer takes this list as it is: each marked app has its files here.
+            self.assertEqual({name for name, row in manifest["external"].items() if "agent_app" in row}, set(apps))
+            for name in apps:
+                self.assertTrue((data / "capsules" / name / f"{name}.component.wasm").is_file())
             INSTALL["validate_source_components"](manifest, "linux-amd64")
             # A stray source capsule from the full catalogue reopens the gap.
             manifest["capsules"]["uninstalled"] = {

@@ -911,6 +911,63 @@ mod on {
         }
     }
 
+    /// The page makes an empty form only of the code for a missing file. So a
+    /// task that is there opens beside any number of drafts, and one that Home
+    /// cannot open is not called missing.
+    #[tokio::test]
+    async fn the_task_opens_beside_a_hundred_drafts_and_only_no_file_is_called_missing() {
+        let installed = installed_home();
+        let data = &installed.home.data;
+        let owner = &installed.owner;
+        let caller = crate::agents::Caller {
+            principal_id: &owner.principal_id,
+            proof_binding_id: &owner.proof_binding_id,
+            session_id: "task-test",
+        };
+        crate::agents::set_enabled(data, &caller, true, now_ts()).unwrap();
+        let ask = async |route: &str, body: Value| {
+            let (status, said) = call(&installed.app, route, &owner.system_token, Some(body)).await;
+            let answer = serde_json::from_str::<Value>(&said).unwrap_or(json!(said));
+            (status, answer)
+        };
+        let (status, created) = ask(CREATE, create_body("task-agent")).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["agent_id"].as_str().unwrap();
+        let route = "/api/apps/system/agents/document";
+        let task = json!({"agent_id": id, "path": "Documents/task.txt"});
+
+        let (status, said) = ask(route, task.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(said["code"], "agent_document_missing", "{said}");
+
+        let mut written = task.clone();
+        written["content"] = json!("booking task");
+        assert_eq!(ask(route, written).await.0, StatusCode::OK);
+        let root = crate::agents::agent_record(data, id).unwrap();
+        let root = root.record.localhost_root.trim_end_matches('/').to_string();
+        let path = elastos_common::localhost::rooted_localhost_fs_path(
+            data,
+            &format!("{root}/Documents/task.txt"),
+        )
+        .unwrap();
+        for draft in 0..100 {
+            std::fs::write(path.with_file_name(format!("draft-{draft:03}.md")), b"x").unwrap();
+        }
+        let (_, listed) = ask(route, json!({"agent_id": id, "path": "Documents/"})).await;
+        let names = listed["names"].as_array().unwrap();
+        assert_eq!(names.len(), 100);
+        assert!(!names.contains(&json!("task.txt")));
+        let (status, said) = ask(route, task.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        assert_eq!(said["content"], "booking task");
+
+        std::fs::write(&path, b"no longer what Home wrote").unwrap();
+        let (status, said) = ask(route, task).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let said = said.as_str().expect("a file that is there has no code");
+        assert!(said.contains("could not open this file"), "{said}");
+    }
+
     #[tokio::test]
     async fn owner_document_route_encrypts_task_and_fences_authority() {
         let installed = installed_home();
@@ -1147,7 +1204,7 @@ mod on {
         for (name, said) in [
             (
                 "missing.txt",
-                "Home could not open this file. It is missing, damaged or too large.",
+                r#"{"code":"agent_document_missing","reason":"This file is not there."}"#,
             ),
             (
                 "session-summary.txt",

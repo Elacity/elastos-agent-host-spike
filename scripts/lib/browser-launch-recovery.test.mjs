@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { startupCrashSignal, withBrowserLaunchRecovery } from "./browser-launch-recovery.mjs";
 
@@ -39,4 +43,57 @@ test("the shared wrapper preserves engine options, receivers, identities and exi
     await assert.rejects(wrapped[name].launchPersistentContext(), /AFTER_CONTEXT/);
     assert.equal(persistentAttempts, 1);
   }
+});
+
+test("a Linux Chromium gets a short name for a temporary folder that leaves no room for its socket", async t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "long-tmp-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // 62 bytes and Chromium's own 45 are the 107 that Linux allows; a root that is already longer is taken as it is.
+  const folder = bytes => {
+    const path = join(root, "a".repeat(Math.max(1, bytes - root.length - 1)));
+    mkdirSync(path, { recursive: true });
+    return path;
+  };
+  const started = [];
+  const engine = name => ({ name: () => name,
+    async launch(options) { started.push(options); return {}; },
+    async launchPersistentContext(_profile, options) { started.push(options); return {}; } });
+  const start = async (name, platform, options, method = "launch") => {
+    const type = withBrowserLaunchRecovery({ [name]: engine(name) }, { platform })[name];
+    await (method === "launch" ? type.launch(options) : type.launchPersistentContext("/profile", options));
+    return started.pop();
+  };
+  const long = { headless: true, env: { TMPDIR: folder(root.length + 70), KEPT: "yes" } };
+  for (const method of ["launch", "launchPersistentContext"]) {
+    const { env, ...rest } = await start("chromium", "linux", long, method);
+    assert.deepEqual(rest, { headless: true });
+    assert.equal(env.KEPT, "yes");
+    assert(Buffer.byteLength(env.TMPDIR) <= 62, env.TMPDIR);
+    assert.equal(realpathSync(env.TMPDIR), long.env.TMPDIR, "the files stay in the caller's folder");
+  }
+  assert.equal(await start("chromium", "darwin", long), long);
+  assert.equal(await start("firefox", "linux", long), long);
+  for (const [bytes, same] of [[62, true], [63, false]]) {
+    const options = { env: { TMPDIR: `/${"a".repeat(bytes - 1)}` } };
+    assert.equal(await start("chromium", "linux", options) === options, same, `${bytes} bytes`);
+  }
+});
+
+test("the short name of a temporary folder ends with the process that made it", t => {
+  const root = mkdtempSync(join(tmpdir(), "long-tmp-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const folder = join(root, "a".repeat(70));
+  mkdirSync(folder);
+  const done = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { existsSync } from "node:fs";
+    import { withBrowserLaunchRecovery } from ${JSON.stringify(new URL("./browser-launch-recovery.mjs", import.meta.url).href)};
+    const launch = async options => { console.log(existsSync(options.env.TMPDIR), options.env.TMPDIR); return {}; };
+    const { chromium } = withBrowserLaunchRecovery({ chromium: { name: () => "chromium", launch } }, { platform: "linux" });
+    await chromium.launch({});
+    process.exit(3);`], { env: { ...process.env, TMPDIR: folder }, encoding: "utf8", timeout: 30_000 });
+  assert.equal(done.status, 3, done.stderr);
+  const [there, name] = done.stdout.split("\n")[0].split(" ");
+  assert.equal(there, "true");
+  assert.equal(existsSync(dirname(name)), false, `${name} is left behind`);
+  assert.equal(existsSync(folder), true, "the caller's folder stays");
 });

@@ -10,6 +10,11 @@ pub enum ElastosError {
     #[error("Compute error: {0}")]
     Compute(String),
 
+    /// Home could not do it now: no time, no room or no program for it. It says
+    /// nothing about the app.
+    #[error("Compute error: {0}")]
+    Unavailable(String),
+
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 

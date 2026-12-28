@@ -1,4 +1,5 @@
 use super::*;
+use elastos_common::held_child::HeldChild;
 use std::fs;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -118,6 +119,9 @@ pub(super) fn run_supervisor_launch(
     if let Some(viewport) = context.viewport {
         request["viewport"] = json!(viewport);
     }
+    if let Some(viewer) = &context.viewer {
+        request["viewer"] = json!(viewer.clone().checked());
+    }
     if let Some(transport) = transport {
         request["page_id"] = json!(transport.page_id);
         request["vm_id"] = json!(transport.vm_id);
@@ -147,9 +151,8 @@ pub(super) fn run_supervisor_launch(
     }
     configure_helper_owner(&mut command)
         .map_err(|err| SupervisorLaunchError::process(err.to_string()))?;
-    let mut child = command
-        .spawn()
-        .map_err(|err| SupervisorLaunchError::process(err.to_string()))?;
+    let mut child =
+        HeldChild::spawn(command).map_err(|err| SupervisorLaunchError::process(err.to_string()))?;
     if transport.is_some() {
         write_private_supervisor_request(&mut child, serialized.as_bytes())?;
     }
@@ -207,7 +210,7 @@ fn ensure_bounded_supervisor_request(serialized: &str) -> Result<(), SupervisorL
 }
 
 fn write_private_supervisor_request(
-    child: &mut std::process::Child,
+    child: &mut HeldChild,
     serialized: &[u8],
 ) -> Result<(), SupervisorLaunchError> {
     let Some(mut stdin) = child.stdin.take() else {
@@ -229,7 +232,7 @@ fn write_private_supervisor_request(
     Ok(())
 }
 
-fn kill_and_reap(child: &mut std::process::Child) {
+fn kill_and_reap(child: &mut HeldChild) {
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -247,7 +250,7 @@ pub(super) fn run_supervisor_prewarm(supervisor: &EngineSupervisorConfig) -> Res
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_helper_owner(&mut command).map_err(|err| err.to_string())?;
-    let mut child = command.spawn().map_err(|err| err.to_string())?;
+    let mut child = HeldChild::spawn(command).map_err(|err| err.to_string())?;
     let deadline = Instant::now() + Duration::from_millis(supervisor.timeout_ms.min(30_000));
     let status = loop {
         match child.try_wait() {
@@ -444,7 +447,7 @@ fn cleanup_selkies_session(
         }));
     }
 
-    let term_status = Command::new("pkill")
+    let term_status = Command::new("/usr/bin/pkill")
         .args(["-TERM", "-f", session_dir])
         .status();
     actions.push(json!({
@@ -453,7 +456,7 @@ fn cleanup_selkies_session(
         "ok": term_status.as_ref().map(|status| status.success()).unwrap_or(false),
     }));
     std::thread::sleep(Duration::from_millis(250));
-    let kill_status = Command::new("pkill")
+    let kill_status = Command::new("/usr/bin/pkill")
         .args(["-KILL", "-f", session_dir])
         .status();
     actions.push(json!({
@@ -514,10 +517,9 @@ fn cleanup_processes_are_absent(process: Option<&Value>) -> bool {
         .collect::<Vec<_>>();
     !pids.is_empty()
         && pids.into_iter().all(|pid| {
-            !Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .status()
-                .is_ok_and(|status| status.success())
+            // The box starts no `kill` program, so the system is asked itself.
+            i32::try_from(pid)
+                .is_ok_and(|pid| elastos_common::process_identity::has_ended(pid as u32))
         })
 }
 
@@ -804,6 +806,21 @@ mod private_request_tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
+    fn an_ended_program_that_nobody_asked_about_does_not_hold_the_cleanup() {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let process = json!({"pid": child.id(), "stream_bridge_pid": null});
+        assert!(!cleanup_processes_are_absent(Some(&process)));
+        child.kill().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cleanup_processes_are_absent(Some(&process)) {
+            assert!(Instant::now() < deadline, "it still counts as running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait().unwrap();
+    }
+
+    #[test]
     fn serialized_launch_request_is_bounded() {
         assert!(ensure_bounded_supervisor_request(
             &"x".repeat(MAX_BROWSER_ENGINE_LAUNCH_REQUEST_BYTES)
@@ -826,7 +843,8 @@ mod private_request_tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let mut child = Command::new("python3")
+        let mut command = Command::new("python3");
+        command
             .args([
                 "-c",
                 "import os,sys,time; os.close(0); open(sys.argv[1], 'x').close(); time.sleep(30)",
@@ -834,9 +852,8 @@ mod private_request_tests {
             .arg(&marker)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::inherit());
+        let mut child = HeldChild::spawn(command).unwrap();
         for _ in 0..1000 {
             if marker.exists() {
                 break;

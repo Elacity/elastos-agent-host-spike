@@ -25,7 +25,8 @@
       --radius-lg: 6px;
       --radius-md: 6px;
       --mono: var(--el-font-mono);
-      --explorer-list-columns: 30px minmax(260px, 1fr) 170px 86px 180px;
+      --explorer-list-columns: 34px minmax(260px, 1fr) 150px 86px 110px 44px;
+      --explorer-row: 36px;
       font-family: var(--el-font);
     }
 
@@ -287,6 +288,52 @@
 
     .btn-danger {
       color: var(--danger);
+    }
+
+    .btn-add,
+    .btn-large {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+
+    .btn-add {
+      min-height: 32px;
+      margin: 0 4px;
+      padding: 0 14px 0 12px;
+    }
+
+    .btn-large {
+      min-height: 46px;
+      margin-top: 22px;
+      padding: 0 24px;
+      border-radius: 10px;
+      font-size: 15px;
+    }
+
+    .btn-quiet {
+      display: block;
+      min-height: 36px;
+      margin: 6px auto 0;
+      border-color: transparent;
+      background: transparent;
+      color: var(--el-accent);
+    }
+
+    .btn-add:focus-visible,
+    .btn-large:focus-visible,
+    .btn-quiet:focus-visible {
+      outline: 2px solid var(--el-focus);
+      outline-offset: 2px;
+    }
+
+    .plus {
+      width: 11px;
+      height: 11px;
+      background:
+        linear-gradient(currentColor, currentColor) center / 100% 2px no-repeat,
+        linear-gradient(currentColor, currentColor) center / 2px 100% no-repeat;
     }
 
     .search {
@@ -678,13 +725,22 @@
     .content[data-view="list"] .item {
       display: grid;
       grid-template-columns: var(--explorer-list-columns);
-      grid-template-rows: 24px;
+      grid-template-rows: var(--explorer-row);
       gap: 0;
       align-items: center;
-      min-width: 726px;
-      height: 24px;
+      min-width: 684px;
+      height: var(--explorer-row);
       padding: 0;
       text-align: left;
+    }
+
+    /* The space of the rows that are not in the page (row-window.js). */
+    .row-space {
+      pointer-events: none;
+    }
+
+    .content[data-view="grid"] .row-space {
+      grid-column: 1 / -1;
     }
 
     .content[data-view="list"] .item:nth-child(2n+3):not([data-selected="true"]) {
@@ -724,14 +780,14 @@
       grid-column: 1;
       grid-row: 1;
       justify-self: center;
-      width: 15px;
-      height: 15px;
+      width: 22px;
+      height: 22px;
     }
 
     .content[data-view="list"] .file-icon img,
     .content[data-view="list"] .file-icon svg {
-      max-width: 15px;
-      max-height: 15px;
+      max-width: 22px;
+      max-height: 22px;
       display: block;
     }
 
@@ -759,9 +815,119 @@
       align-self: center;
       max-width: 100%;
       white-space: nowrap;
-      height: 24px;
-      line-height: 24px;
-      padding: 0 86px 0 0;
+      height: var(--explorer-row);
+      line-height: var(--explorer-row);
+      padding: 0 86px 0 4px;
+    }
+
+    /* Open and Share stand on the chosen file; its badge makes room. */
+    :root:not([data-el-form-factor="phone"]) .content[data-view="list"][data-chosen="one"] .item[data-selected="true"]:has([data-item-action="open"]) .item-name {
+      padding-right: 140px;
+    }
+
+    :root:not([data-el-form-factor="phone"]) .content[data-view="list"][data-chosen="one"] .item[data-selected="true"]:has([data-item-action="open"]) .badges {
+      display: none;
+    }
+
+    .item-actions {
+      display: contents;
+    }
+
+    .item-action {
+      display: none;
+      min-height: 26px;
+      padding: 3px 12px;
+      font-size: 12px;
+    }
+
+    :root:not([data-el-form-factor="phone"]) .content[data-view="list"][data-chosen="one"] .item[data-selected="true"] .item-action {
+      display: block;
+      grid-column: 2;
+      grid-row: 1;
+      justify-self: end;
+      margin-right: 72px;
+    }
+
+    :root:not([data-el-form-factor="phone"]) .content[data-view="list"][data-chosen="one"] .item[data-selected="true"] .item-action:nth-last-child(2) {
+      margin-right: 8px;
+    }
+
+    .content .item .item-action[data-item-action="open"] {
+      border-color: transparent;
+      background: var(--el-accent);
+      color: var(--el-accent-ink);
+    }
+
+    /* Three dots: on the file under the pointer, the one the keyboard is on
+       and the chosen one. On a phone they are always there. */
+    .item-more {
+      visibility: hidden;
+      display: grid;
+      place-items: center;
+      width: 30px;
+      height: 28px;
+      padding: 0;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ink);
+      cursor: pointer;
+    }
+
+    .content[data-view="list"] .item-more {
+      grid-column: 6;
+      grid-row: 1;
+      justify-self: center;
+    }
+
+    .content[data-view="grid"] .item-more {
+      position: absolute;
+      top: -8px;
+      right: 0;
+    }
+
+    .item:hover .item-more,
+    .item:focus-within .item-more,
+    .item[data-selected="true"] .item-more {
+      visibility: visible;
+    }
+
+    .item-more:hover {
+      background: var(--el-lift-strong);
+    }
+
+    .item-more:focus-visible,
+    .item-action:focus-visible {
+      outline: 2px solid var(--el-focus);
+      outline-offset: 1px;
+    }
+
+    .dots,
+    .dots::before,
+    .dots::after {
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .dots {
+      position: relative;
+    }
+
+    .dots::before,
+    .dots::after {
+      content: "";
+      position: absolute;
+      left: -6px;
+    }
+
+    .dots::after {
+      left: 6px;
+    }
+
+    .item-facts {
+      display: none;
     }
 
     .content[data-view="list"] .item[data-selected="true"] .item-name {
@@ -772,6 +938,16 @@
     .content[data-view="list"] .item[data-selected="true"] .item-date,
     .content[data-view="list"] .item[data-selected="true"] .item-type {
       color: var(--muted);
+    }
+
+    .content[data-view="list"] .rename-input {
+      grid-column: 2;
+      grid-row: 1;
+    }
+
+    .content .item:has(.rename-input) .item-action,
+    .content .item:has(.rename-input) .item-more {
+      display: none;
     }
 
     .rename-input {
@@ -845,7 +1021,7 @@
       justify-self: end;
       align-self: center;
       max-width: 82px;
-      height: 24px;
+      height: var(--explorer-row);
       margin-right: 8px;
       overflow: hidden;
     }
@@ -888,7 +1064,7 @@
     .explore-table-headers {
       display: grid;
       grid-template-columns: var(--explorer-list-columns);
-      min-width: 726px;
+      min-width: 684px;
       height: 25px;
       align-items: center;
       border-bottom: 1px solid var(--line);
@@ -945,6 +1121,57 @@
     .empty-inner {
       max-width: 380px;
       margin: 0 auto;
+    }
+
+    .empty-inner h2 {
+      color: var(--ink);
+      font-size: 1.35rem;
+    }
+
+    .empty-inner p {
+      margin-top: 10px;
+      line-height: 1.45;
+    }
+
+    .empty-inner p > span {
+      display: block;
+    }
+
+    .empty-inner p > .on-phone {
+      display: none;
+    }
+
+    .empty-pictures {
+      display: flex;
+      justify-content: center;
+      height: 104px;
+      margin-bottom: 18px;
+    }
+
+    .empty-pictures img {
+      width: 84px;
+      height: 84px;
+      margin: 0 -14px;
+      object-fit: contain;
+      filter: drop-shadow(0 8px 14px rgba(0, 0, 0, 0.35));
+    }
+
+    .empty-pictures img:first-child {
+      transform: translateY(14px) rotate(-12deg);
+    }
+
+    .empty-pictures img:nth-child(2) {
+      z-index: 1;
+    }
+
+    .empty-pictures img:last-child {
+      transform: translateY(14px) rotate(12deg);
+    }
+
+    /* Files held over the window: this is where they go. */
+    .shell[data-files-over="true"] .content {
+      outline: 2px dashed var(--el-accent);
+      outline-offset: -10px;
     }
 
     .upload-progress {
@@ -1109,6 +1336,19 @@
     .context-menu[data-submenu-side="left"] .menu-submenu {
       left: auto;
       right: calc(100% - 4px);
+    }
+
+    /* A menu taller than the screen scrolls, so its submenus open inside it. */
+    .context-menu[data-tall="true"] {
+      overflow-y: auto;
+    }
+
+    .context-menu[data-tall="true"] .menu-submenu {
+      position: static;
+      width: auto;
+      border: 0;
+      box-shadow: none;
+      padding: 0 0 0 14px;
     }
 
     .menu-entry:hover > .menu-submenu,
@@ -1497,8 +1737,12 @@
       }
 
       .content[data-view="list"] .item {
-        grid-template-columns: 30px minmax(0, 1fr);
+        grid-template-columns: 34px minmax(0, 1fr) 44px;
         min-width: 0;
+      }
+
+      .content[data-view="list"] .item-more {
+        grid-column: 3;
       }
 
       .content[data-view="list"] .item-size,
@@ -1514,11 +1758,11 @@
        so the list starts high. Back and Up cover touch navigation (iOS has no
        Forward); the full path collapses to its current folder; opening Search
        gives the field the navigation row. Controls meet the 44 px target, rows
-       are 48 px, and the field is 16 px so iOS does not zoom on focus. */
+       are 64 px, and the field is 16 px so iOS does not zoom on focus. */
     :root[data-el-form-factor="phone"] {
       --library-phone-bar: 52px;
       --library-phone-chips: calc(var(--el-touch-target) + 8px);
-      --library-phone-row: 48px;
+      --library-phone-row: 64px;
     }
 
     /* The sidebar precedes main in the DOM, so the chip row is laid under the
@@ -1696,26 +1940,129 @@
       display: none;
     }
 
+    /* A row is the file with its day, kind and size under the name, and the
+       three dots at its end. */
     :root[data-el-form-factor="phone"] .content[data-view="list"] .item {
-      grid-template-rows: var(--library-phone-row);
+      grid-template-columns: 52px minmax(0, 1fr) 52px;
+      grid-template-rows: 1fr 1fr;
       height: var(--library-phone-row);
-      padding-left: max(8px, env(safe-area-inset-left, 0px));
+      padding-left: max(4px, env(safe-area-inset-left, 0px));
+    }
+
+    :root[data-el-form-factor="phone"] .content[data-view="list"] .file-icon {
+      grid-row: 1 / span 2;
+      width: 32px;
+      height: 32px;
+    }
+
+    :root[data-el-form-factor="phone"] .content[data-view="list"] .file-icon img {
+      max-width: 32px;
+      max-height: 32px;
     }
 
     :root[data-el-form-factor="phone"] .content[data-view="list"] .item-name {
-      height: var(--library-phone-row);
-      padding-right: 12px;
+      align-self: end;
+      height: 22px;
+      padding: 0 4px;
       font-size: 16px;
-      line-height: var(--library-phone-row);
+      line-height: 22px;
+    }
+
+    :root[data-el-form-factor="phone"] .content[data-view="list"] .item-facts {
+      display: block;
+      grid-column: 2;
+      grid-row: 2;
+      align-self: start;
+      overflow: hidden;
+      padding: 2px 4px 0;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 18px;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    :root[data-el-form-factor="phone"] .item .item-more {
+      visibility: visible;
+      width: var(--el-touch-target);
+      height: var(--el-touch-target);
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    :root[data-el-form-factor="phone"] .content[data-view="list"] .item-more {
+      grid-column: 3;
+      grid-row: 1 / span 2;
+    }
+
+    :root[data-el-form-factor="phone"] .content[data-view="grid"] .item-more {
+      top: -12px;
+      right: -10px;
+    }
+
+    /* The menu of a file is for the thumb too. */
+    :root[data-el-form-factor="phone"] .context-menu {
+      width: 264px;
+      overflow-y: auto;
+    }
+
+    :root[data-el-form-factor="phone"] .menu-item {
+      min-height: var(--el-touch-target);
+      font-size: 16px;
+      line-height: 22px;
+    }
+
+    :root[data-el-form-factor="phone"] .menu-submenu {
+      position: static;
+      width: auto;
+      padding: 0 0 0 14px;
+      border: 0;
+      box-shadow: none;
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+
+    /* Add lies under the thumb, above the footer. An empty folder has its own
+       large button. */
+    :root[data-el-form-factor="phone"] .btn-add {
+      position: fixed;
+      z-index: 3;
+      right: max(16px, env(safe-area-inset-right, 0px));
+      bottom: calc(52px + env(safe-area-inset-bottom, 0px));
+      min-height: 52px;
+      margin: 0;
+      padding: 0 24px 0 20px;
+      border-radius: 999px;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+      font-size: 16px;
+    }
+
+    :root[data-el-form-factor="phone"] .main:has(.content[data-empty="true"]) .btn-add {
+      display: none;
+    }
+
+    :root[data-el-form-factor="phone"] .content:not([data-empty="true"]) {
+      padding-bottom: 76px;
+    }
+
+    :root[data-el-form-factor="phone"] .empty-inner p > .on-phone {
+      display: block;
+    }
+
+    :root[data-el-form-factor="phone"] .empty-inner p > .not-on-phone {
+      display: none;
+    }
+
+    :root[data-el-form-factor="phone"] .btn-quiet {
+      min-height: var(--el-touch-target);
     }
 
     /* Status (loading, uploads, errors) has no room in the navigation row;
-       it floats above the footer as a pill instead. */
+       it floats above the footer and Add as a pill instead. */
     :root[data-el-form-factor="phone"] #status-text {
       position: fixed;
       z-index: 3;
       left: 50%;
-      bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+      bottom: calc(116px + env(safe-area-inset-bottom, 0px));
       max-width: calc(100% - 32px);
       transform: translateX(-50%);
       padding: 8px 14px;

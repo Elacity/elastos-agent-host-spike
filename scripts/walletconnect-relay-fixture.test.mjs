@@ -17,4 +17,11 @@ test('the test relay preserves empty optional attestation on delivery and queued
  const replay=await open();const messages=[];replay.on('message',raw=>messages.push(JSON.parse(String(raw))));send(replay,'irn_subscribe',{topic:'fixture-topic'});
  for(let i=0;i<100&&!messages.some(m=>m.method==='irn_subscription');i++)await new Promise(r=>setTimeout(r,10));
  const cached=messages.find(m=>m.method==='irn_subscription')?.params.data;assert.ok(cached);assert.equal(Object.hasOwn(cached,'attestation'),true);assert.equal(cached.attestation,'');
+ // Who leaves the topic gets neither the stored messages once more nor new ones.
+ const left=[];receiver.on('message',raw=>left.push(JSON.parse(String(raw))));
+ const answer=async(s,method,params)=>{const asked=id;send(s,method,params);await new Promise(done=>s.on('message',raw=>{const said=JSON.parse(String(raw));if(said.id===asked&&'result' in said)done();}));};
+ await answer(receiver,'irn_unsubscribe',{topic:'fixture-topic',id:'fixture-fixture-topic'});
+ await answer(sender,'irn_publish',{topic:'fixture-topic',message:'later'});
+ await answer(receiver,'irn_subscribe',{topic:'another-topic'});
+ assert.deepEqual(left.filter(m=>m.method==='irn_subscription'),[]);
 });

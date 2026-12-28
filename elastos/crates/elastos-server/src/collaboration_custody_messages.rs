@@ -922,14 +922,13 @@ impl CollaborationCustodyMessageService {
     /// The sync-loop pass: delivers due outbox items, a few at a time.
     pub(crate) async fn deliver_pending(&self, now: u64) -> anyhow::Result<()> {
         self.handler().before_delivery_pass(now);
-        if self
+        let next_wake_at = self
             .inner
             .schedule
             .lock()
             .map_err(|_| anyhow::anyhow!("custody schedule lock is poisoned"))?
-            .next_wake_at
-            > now
-        {
+            .next_wake_at;
+        if crate::collaboration_discovery_runtime::sync_wake_at(next_wake_at, now) > now {
             return Ok(());
         }
         let due = {

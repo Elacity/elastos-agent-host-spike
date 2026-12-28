@@ -121,7 +121,6 @@ show_help() {
     echo "  --maintainer-did DID Override maintainer DID trust anchor"
     echo "  --publisher-gateway URL  Bootstrap publisher URL (stamped for normal installs)"
     echo "  --install-dir PATH    Binary install directory (default: ~/.local/bin)"
-    echo "  --managed             Mark this install for the system service without opening Home"
     echo "  --install-only        Install Runtime without setup or opening Home"
     echo "  --isolated            Keep this Home out of the shared Community room"
     echo "  --uninstall           Remove the Runtime and its components; keep your data"
@@ -341,6 +340,17 @@ detect_platform() {
     esac
 }
 
+# Home's helpers start only on Linux 6.2 or newer (Landlock version 3).
+require_linux_version() {
+    [[ "$OS" == linux ]] || return 0
+    local version
+    version="$(uname -r)"
+    [[ "$version" =~ ^([0-9]+)\.([0-9]+) ]] || die "Cannot read the Linux version of this computer"
+    if (( 10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]} < 6002 )); then
+        die "ElastOS needs Linux 6.2 or newer, and this computer has Linux ${BASH_REMATCH[0]}. Nothing was changed. Update Linux on this computer, then run the installer again."
+    fi
+}
+
 validate_explicit_source_bootstrap_pair() {
     if [[ "$SOURCE_CONNECT_TICKET_EXPLICIT" == true && "$PUBLISHER_NODE_ID_EXPLICIT" != true ]] ||
        [[ "$SOURCE_CONNECT_TICKET_EXPLICIT" != true && "$PUBLISHER_NODE_ID_EXPLICIT" == true ]]; then
@@ -525,7 +535,17 @@ import time
 PREFIXES = ("serve", "gateway", "room open", "home")
 
 
+class HomeGone(ValueError):
+    """The process number in this Home's record belongs to another program."""
+
+    def __init__(self, reason):
+        super().__init__("Another program now has the number of the Home that ran here. "
+                         "Restart the computer, then run this again. (" + reason + ")")
+
+
 def process_snapshot(pid, recorded_at=None):
+    # Only a record that Home wrote says that the number was a Home's.
+    refuse = ValueError if recorded_at is None else HomeGone
     if type(pid) is not int or not 1 < pid < 2**31:
         raise ValueError("Runtime PID must be a positive process ID greater than one")
     try:
@@ -533,7 +553,7 @@ def process_snapshot(pid, recorded_at=None):
     except ProcessLookupError:
         return None
     except PermissionError:
-        raise ValueError("Runtime process belongs to another owner")
+        raise refuse("Runtime process belongs to another owner")
     observed_at = time.time()
     result = subprocess.run(
         ["ps", "-ww", "-p", str(pid), "-o", "uid=", "-o", "lstart=", "-o", "etime=", "-o", "stat=", "-o", "command="],
@@ -550,7 +570,7 @@ def process_snapshot(pid, recorded_at=None):
     if len(parts) != 9 or not parts[0].isdigit():
         raise ValueError("Runtime process identity is ambiguous")
     if int(parts[0]) != os.geteuid():
-        raise ValueError("Runtime process belongs to another owner")
+        raise refuse("Runtime process belongs to another owner")
     if parts[7].startswith("Z"):
         return None
     if recorded_at is not None:
@@ -565,9 +585,19 @@ def process_snapshot(pid, recorded_at=None):
             raise ValueError("Runtime process elapsed time is ambiguous")
         age = ((days * 24 + hours) * 60 + minutes) * 60 + seconds
         if observed_at - age - 1 >= recorded_at:
-            raise ValueError("Runtime process started after its ownership record; preserved its process and state")
+            raise refuse("Runtime process started after its ownership record; preserved its process and state")
     # Keep the raw birth string for identity checks, independent of elapsed age.
-    return (" ".join(parts[1:6]), parts[8])
+    # On Linux ps works it out from the clock, and it moves each time the clock
+    # is put right. The kernel counts it from the start of the computer.
+    birth = " ".join(parts[1:6])
+    if sys.platform == "linux":
+        try:
+            with open("/proc/" + str(pid) + "/stat", encoding="utf-8", errors="replace") as stat:
+                birth = stat.read().rpartition(")")[2].split()[19]
+        except (FileNotFoundError, ProcessLookupError):
+            # It ended after ps had seen it.
+            return None
+    return (birth, parts[8])
 
 
 def matches_command(snapshot, binary, prefixes=PREFIXES):
@@ -778,8 +808,17 @@ if __name__ == "__main__":
         stop_installation(sys.argv[1], sys.argv[2], sys.argv[3] == "true")
     except (ValueError, OSError, TypeError, AttributeError) as error:
         print("Runtime cleanup stopped: " + str(error), file=sys.stderr)
-        sys.exit(1)
+        sys.exit(3 if isinstance(error, HomeGone) else 1)
 PY_RUNTIME_CONTROL
+}
+
+# Status 3 of the function above: the Home of the record is gone, so there is
+# nothing to close, and the line before this one says what helps.
+die_runtime_not_stopped() {
+    if (( $1 == 3 )); then
+        die "$2"
+    fi
+    die "Close this installation's Runtime and retry; $2"
 }
 
 # curl for release data: HTTPS only, redirects included. Plain HTTP is
@@ -1254,9 +1293,16 @@ installer_mark_managed() {
 
 finish_install() {
     local runtime_bin="${INSTALL_DIR}/elastos"
+    local setup_args=(setup) status=0
+    if [[ "${ISOLATED:-false}" == true ]]; then
+        setup_args+=(--isolated)
+    fi
     if installer_is_managed "$DATA_DIR"; then
         info "Managed Runtime installed: ${runtime_bin}"
-        info "Ask your administrator to set up the ElastOS system service before opening Home."
+        info "This version cannot set up the ElastOS system service, so Home stays closed on this installation."
+        info "To open Home without it, run:"
+        printf '  rmdir %q && %q %s && %q home --browser\n' \
+            "$DATA_DIR/managed-install" "$runtime_bin" "${setup_args[*]}" "$runtime_bin"
         return 0
     fi
     if [[ "$INSTALL_ONLY" == true || "$INSTALL_ONLY" == 1 ]]; then
@@ -1265,10 +1311,6 @@ finish_install() {
     fi
     step 5 "Set up Home"
     info "Setting up Home..."
-    local setup_args=(setup) status=0
-    if [[ "${ISOLATED:-false}" == true ]]; then
-        setup_args+=(--isolated)
-    fi
     "$runtime_bin" "${setup_args[@]}" </dev/null || status=$?
     if (( status != 0 )); then
         # The Runtime is installed; only setup needs to run again.
@@ -1308,7 +1350,9 @@ import sys
 # with the retained data root.
 RELEASE_FILES = ("bin", "capsules", "libexec", "tools", "scripts", "browser-vm/image-set",
                  "model-catalog.json", "components.json", "sources.json", "installation",
-                 "update-controller")
+                 "update-controller", "release-archives")
+# Apps of other publishers. The list of installed apps, which stays, names them.
+KEPT_APPS = Path("capsules/by-cid")
 
 
 def lstat(path):
@@ -1381,11 +1425,16 @@ def uninstall(home, mode, install_dir, data_dir, remove_data):
     if has_data and remove_data:
         shutil.rmtree(data_dir)
         entries = []
+    kept = data_dir / KEPT_APPS
     for path, is_dir in entries:
-        if is_dir:
-            shutil.rmtree(path)
-        else:
-            path.unlink()
+        removed = [(path, is_dir)]
+        if is_dir and path == kept.parent and lstat(kept) is not None:
+            removed = [(item, stat.S_ISDIR(os.lstat(item).st_mode)) for item in path.iterdir() if item != kept]
+        for item, item_is_dir in removed:
+            if item_is_dir:
+                shutil.rmtree(item)
+            else:
+                item.unlink()
     lock.unlink(missing_ok=True)
 
 
@@ -1419,7 +1468,7 @@ uninstall_installation() {
         || die "Nothing was stopped or removed"
     info "Stopping this installation's verified Runtime processes..."
     installer_runtime_control "$data_dir" "$binary" true \
-        || die "Close this installation's Runtime and retry; nothing was removed"
+        || die_runtime_not_stopped "$?" "nothing was removed"
     if [[ "$remove_data" == true ]]; then
         warn "Deleting $(display_path "$data_dir"): your identity, wallets, recovery material and files"
         warn "A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one. It does not contain your files, nor the publisher key if you publish apps."
@@ -1461,7 +1510,9 @@ while [[ $# -gt 0 ]]; do
         --publisher-gateway)
             [[ -z "${2:-}" ]] && die "Usage: --publisher-gateway https://<url>"
             PUBLISHER_GATEWAY="${2%/}"; shift 2 ;;
-        --managed) MANAGED_INSTALL=true; INSTALL_ONLY=true; shift ;;
+        # No version has the system service yet, and a marked Home opens only
+        # through it. Stop before the running Home or its folder is touched.
+        --managed) die "--managed is not available: this version has no system service to open such a Home. Nothing was changed. Run the installer again without --managed." ;;
         --install-only) INSTALL_ONLY=true; shift ;;
         --isolated) ISOLATED=true; shift ;;
         --uninstall) UNINSTALL=true; shift ;;
@@ -1488,6 +1539,7 @@ fi
 show_banner
 step 1 "Check this computer"
 detect_platform
+require_linux_version
 ok "Platform: $(platform_label "$PLATFORM") (${PLATFORM})"
 
 validate_explicit_source_bootstrap_pair
@@ -1789,7 +1841,7 @@ step 4 "Install"
 
 info "Stopping verified Runtime processes for this installation so the new version can be installed..."
 installer_runtime_control "$DATA_DIR" "${INSTALL_DIR}/elastos" true \
-    || die "Close this installation's Runtime and retry; its existing files were preserved"
+    || die_runtime_not_stopped "$?" "its existing files were preserved"
 
 # One journaled transaction replaces the Runtime, trusted sources and the
 # verified release pair; an interrupted run restores the previous set.

@@ -6,6 +6,7 @@ import {
   DEFAULT_URL,
   createRuntimeApi,
   browserInternetGranted,
+  browserViewerSettings,
   isBrowserErrorUrl,
   normalizeUrl,
   sameBrowserStreamTarget,
@@ -21,9 +22,10 @@ import {
   createRuntimePageCleanupController,
   runtimePageOwner,
   sameRuntimePageOwner,
-} from "./browser-page-cleanup.js?v=browser-20260727a";
-import { DATACHANNEL_INPUT_SETTLE_MS, selkiesMessagesForInput } from "./browser-input.js?v=browser-20261031a";
-import { bindBrowserInputSurface } from "./browser-input-surface.js?v=browser-20261031d";
+} from "./browser-page-cleanup.js?v=browser-20261224a";
+import { DATACHANNEL_INPUT_SETTLE_MS, selkiesMessagesForInput } from "./browser-input.js?v=browser-20261225a";
+import { bindBrowserInputSurface, focusKeyboardField } from "./browser-input-surface.js?v=browser-20261224b";
+import { createPageQuestion } from "./browser-page-question.js?v=browser-20261224a";
 import {
   browserMetricsText,
   friendlyOpenError,
@@ -31,7 +33,7 @@ import {
   isMissingRuntimePageError,
   requestedDisplayMode,
 } from "./browser-status.js?v=browser-20261222a";
-import { createBrowserRemoteDisplay } from "./browser-remote-display.js?v=browser-20261101d";
+import { createBrowserRemoteDisplay } from "./browser-remote-display.js?v=browser-20261224a";
 import { engineChoiceHidden, renderServiceSelection } from "./browser-service-selection.js?v=browser-20261015a";
 
 const STATUS_TTL_MS = 4200;
@@ -58,8 +60,8 @@ const PRODUCT_DISPLAY_MODE = "webrtc_remote_display";
 const GUARANTEE_MECHANISM_MICROVM = "mechanism_microvm";
 const GUARANTEE_OPERATOR_RBI = "operator_rbi";
 const GUARANTEE_POLICY_WEBVIEW = "policy_webview";
-const LOCAL_EXIT_LABEL = "This device";
-const LOCAL_EXIT_SUMMARY = "Websites can see this computer's internet address.";
+const LOCAL_EXIT_LABEL = "This Home";
+const LOCAL_EXIT_SUMMARY = "Websites can see the address of the computer that runs Home.";
 const DEFAULT_ENGINE_LABEL = "Automatic";
 const DEFAULT_ENGINE_SUMMARY = "Browser chooses where to display pages.";
 const BROWSER_WINDOW_CLOSE_REQUEST_TYPE =
@@ -173,7 +175,7 @@ let currentRemoteExitId = "";
 
 function openInternetControl(target, query = {}) {
   if (!homeParentOrigin || window.top === window) {
-    showStatus("Open Inbox from Home to change Browser internet access.", { sticky:true });
+    showStatus("Open Inbox from Home to change this.", { sticky:true });
     return;
   }
   window.top.postMessage({ type:"home:open-target", homeToken:launchToken, target, query }, homeParentOrigin);
@@ -220,7 +222,10 @@ function renderInternetConsent(consent) {
   statusNode.hidden = !allowed;
   setLoading(allowed && document.body.dataset.loading === "true");
   document.querySelector("#browser-internet-request").hidden = allowed;
-  document.querySelector("#browser-internet-value").textContent = `Internet access: ${allowed ? "Allowed" : "Off"}`;
+  document.querySelector("#browser-internet-value").textContent = `Opening websites: ${allowed ? "Allowed" : "Off"}`;
+  // Inbox has nothing about Browser for a guest, so nothing here sends them there.
+  const askOwner = consent?.ask_owner === true;
+  document.querySelector("#browser-internet-settings").hidden = askOwner;
   if (allowed) {
     internetRequestError = "";
     if (previousConsent && previousConsent.status !== "granted" && !currentPage &&
@@ -235,22 +240,37 @@ function renderInternetConsent(consent) {
   statusNode.dataset.visible = "false";
   const waiting = consent?.status === "requested" && !expired;
   document.querySelector("#browser-internet-heading").textContent = off
-    ? "Internet access is off for Browser." : waiting
-    ? "Waiting for your answer in Inbox." : "Browser can't open websites yet";
+    ? "Browser is not allowed to open websites." : waiting && !askOwner
+    ? "Waiting for your answer." : "Browser can't open websites yet";
   const hint = document.querySelector("#browser-internet-hint");
-  hint.hidden = (off || waiting) && !internetWaitingForStop && !internetRequestError;
+  hint.hidden = (off || waiting) && !askOwner && !internetWaitingForStop && !internetRequestError;
   hint.textContent = internetWaitingForStop
-    ? "Browser is turning off internet access. Your request will open in Inbox when this finishes."
-    : internetRequestError || "Type a website address to open it.";
+    ? "Browser is still closing its websites. It asks you when that is done."
+    : internetRequestError || (askOwner
+      ? friendlyOpenError({ payload: { code: "browser_internet_owner_required" } })
+      : "Type a website address to open it.");
   const button = document.querySelector("#browser-internet-review");
-  button.hidden = !off && !waiting;
-  button.textContent = off ? "Open Inbox" : "Show Request";
+  button.hidden = askOwner || !off && !waiting;
+  button.textContent = off ? "Open Inbox" : "Show the question";
   button.dataset.off = String(off);
 }
 
-function showInternetRequest(requestId = "") {
-  openInternetControl("inbox", { notification_id: "browser-internet:permission",
-    ...(requestId ? {browser_request_id:requestId} : {}) });
+// Inbox keeps the decision, and an owner changes it there.
+function showInternetDecision() {
+  openInternetControl("inbox", { notification_id: "browser-internet:permission" });
+}
+
+// The open question stands in this window. Home puts it there, with Inbox's
+// own page, and names the website that the yes would open.
+function askForWebsites(requestId) {
+  if (!requestId || !homeParentOrigin || window.top === window) {
+    showInternetDecision();
+    return;
+  }
+  let site = "";
+  try { site = new URL(internetRequestedUrl).hostname; } catch { /* nothing was typed yet */ }
+  window.top.postMessage({ type:"home:ask-in-window", homeToken:launchToken, question:"browser",
+    browser_request_id:requestId, site }, homeParentOrigin);
 }
 
 async function requestInternetNavigation(value) {
@@ -281,7 +301,7 @@ async function requestInternetNavigation(value) {
           try {
             consent = await fetchJson("/api/apps/browser/internet", {signal:stopWaitSignal});
           } catch (error) {
-            if (stopWaitSignal.aborted) throw new Error("Browser is still turning off internet access. Try again in a moment.");
+            if (stopWaitSignal.aborted) throw new Error("Browser is still closing its websites. Try again in a moment.");
             throw error;
           }
         } while (consent.stop_pending === true);
@@ -294,7 +314,7 @@ async function requestInternetNavigation(value) {
       url: internetRequestedUrl, requestId: consent.request_id || consent.request?.request_id,
       expiresAt: consent.request?.expires_at || 0,
     };
-    if (consent.status !== "granted") showInternetRequest(pendingInternetNavigation.requestId);
+    if (consent.status !== "granted") askForWebsites(pendingInternetNavigation.requestId);
   })();
   try { await internetRequestPromise; }
   catch (error) {
@@ -353,13 +373,13 @@ async function checkBrowserInternet(initialUrl, { initialCheck = true } = {}) {
 
 document.querySelector("#browser-internet-review")?.addEventListener("click", event => {
   if (event.currentTarget.dataset.off === "true") {
-    showInternetRequest();
+    showInternetDecision();
   } else {
-    showInternetRequest();
+    askForWebsites(currentInternetConsent?.request?.request_id);
   }
 });
 document.querySelector("#browser-internet-settings")?.addEventListener("click", () => {
-  showInternetRequest();
+  showInternetDecision();
 });
 
 function setSettingsOpen(open) {
@@ -371,13 +391,18 @@ function setSettingsOpen(open) {
   settingsButton.setAttribute("aria-expanded", open ? "true" : "false");
 }
 
+const pageQuestion = createPageQuestion({
+  panel: document.querySelector("#browser-page-question"),
+  sendAnswer: async (answer) => {
+    await sendBrowserInput(answer, { history: "push" });
+    schedulePageStatusRefresh({ history: "push", forceAddress: true });
+  },
+  onError: (error) => showStatus(friendlyOpenError(error), { sticky: true }),
+});
+
 function focusRemoteInput() {
-  const target = keyboardCapture || renderPanel;
-  target.focus({ preventScroll: true });
-  if (keyboardCapture) {
-    keyboardCapture.value = "";
-    keyboardCapture.setSelectionRange?.(0, 0);
-  }
+  if (pageQuestion.isOpen()) return;
+  focusKeyboardField(keyboardCapture || renderPanel);
 }
 
 const browserLocation = createBrowserLocationController({
@@ -956,7 +981,10 @@ async function closeRuntimePage(
   });
 }
 
-function runtimeOwnedFailureSummary(_kind) {
+function runtimeOwnedFailureSummary(kind) {
+  if (kind === "viewer_elsewhere") {
+    return "Browser shows websites only on the computer that runs Home. On that computer, close this Browser window, then open Browser again.";
+  }
   return "This page stopped working. Close this Browser window, then open Browser again.";
 }
 
@@ -1378,19 +1406,19 @@ async function resolveRuntimeOwnershipForWindowClose() {
 // waits for it within the open's own deadline and keeps Home's request alive with a
 // repeated "pending"; the page it yields is then closed and never displayed.
 async function awaitRuntimeOwnershipForWindowClose(message) {
-  let noticeAt = Date.now();
+  let noticeAt = performance.now();
   for (;;) {
     const ownership = await resolveRuntimeOwnershipForWindowClose();
     const settlement = unsettledRuntimeOpen;
     if (
       ownership.state !== "pending" ||
       !["runtime_open_status_pending", "runtime_open_status_unavailable"].includes(ownership.reason) ||
-      !(Date.now() - settlement?.startedAt < BROWSER_OPEN_POLL_TIMEOUT_MS)
+      !(performance.now() - settlement?.startedAt < BROWSER_OPEN_POLL_TIMEOUT_MS)
     ) {
       return ownership;
     }
-    if (Date.now() - noticeAt >= HOME_CLOSE_PENDING_NOTICE_MS) {
-      noticeAt = Date.now();
+    if (performance.now() - noticeAt >= HOME_CLOSE_PENDING_NOTICE_MS) {
+      noticeAt = performance.now();
       for (const request of new Set([message, deferredHomeWindowClose].filter(Boolean))) {
         await postHomeBrowserWindowCloseResult(request, null, ownership);
       }
@@ -1431,7 +1459,9 @@ function settleRemoteDisplayFailure(
   }
   if (sameRuntimePageOwner(currentRuntimePageOwner(), restoredViewerOwner)) {
     closeRemoteDisplay();
-    showStatus("The Browser display could not reconnect. Reload Browser to retry.", { sticky: true });
+    showStatus(failureKind === "viewer_elsewhere"
+      ? runtimeOwnedFailureSummary(failureKind)
+      : "The Browser display could not reconnect. Reload Browser to retry.", { sticky: true });
     return Promise.resolve();
   }
   return failRuntimeOwnedPage(failureKind, message);
@@ -1783,6 +1813,12 @@ function updateNavState() {
 }
 
 function syncViewFromResponse(response, { dimensions = true } = {}) {
+  if (response && Object.hasOwn(response, "page_question")) {
+    pageQuestion.show(response.page_question);
+    if (response.page_question && response.accepted === false) {
+      showStatus("Answer the question on this page first.");
+    }
+  }
   if (typeof response?.can_go_back === "boolean") {
     canGoBack = response.can_go_back;
   }
@@ -1901,7 +1937,7 @@ async function sendBrowserInput(
 }
 
 function noteDatachannelSend() {
-  const now = Date.now();
+  const now = performance.now();
   lastDatachannelInputAt = now;
   datachannelSendDisplay = remoteDisplay;
   datachannelSendGeneration = remoteDisplay?.currentInputChannelGeneration?.() ?? 0;
@@ -1941,9 +1977,9 @@ async function awaitDatachannelInputSettled() {
   if (!lastDatachannelInputAt) {
     return;
   }
-  const deadline = Date.now() + DATACHANNEL_INPUT_BARRIER_TIMEOUT_MS;
+  const deadline = performance.now() + DATACHANNEL_INPUT_BARRIER_TIMEOUT_MS;
   for (;;) {
-    const now = Date.now();
+    const now = performance.now();
     // A closed or rebound channel says nothing about the earlier bytes: refuse
     // rather than treat its empty buffer as delivery.
     if (
@@ -1988,6 +2024,7 @@ async function dispatchBrowserInput(
     // rather than only a successful send on a different transport.
     event?.type === "click" ||
     event?.type === "paste_text" ||
+    event?.type === "page_answer" ||
     event?.type === "file_upload" ||
     event?.type === "clipboard_write";
   if (
@@ -2008,7 +2045,7 @@ async function dispatchBrowserInput(
           ? PAGE_STATUS_AFTER_SCROLL_DELAY_MS
           : PAGE_STATUS_AFTER_INPUT_DELAY_MS,
     });
-    if (focus) {
+    if (typeof focus === "function" ? focus() : focus) {
       focusRemoteInput();
     }
   } else {
@@ -2051,7 +2088,7 @@ async function dispatchBrowserInput(
       };
       syncBrowserLocation(response.actual_url, response.title, history);
     }
-    if (focus) {
+    if (typeof focus === "function" ? focus() : focus) {
       focusRemoteInput();
     }
     if (response?.accepted !== true && !response?.actual_url && !response?.file_chooser) {
@@ -2249,6 +2286,7 @@ async function readRemoteDisplayMetrics() {
 window.__elastosBrowserReadRemoteDisplayMetrics = readRemoteDisplayMetrics;
 
 function closeRemoteDisplay() {
+  pageQuestion.show(null);
   remoteDisplay?.close();
 }
 
@@ -2522,9 +2560,10 @@ async function waitForRuntimeOpen(response, signal = null) {
   ) {
     return response;
   }
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < BROWSER_OPEN_POLL_TIMEOUT_MS) {
-    const elapsedSeconds = Math.round((Date.now() - startedAt) / 1000);
+  // Not the clock: it can be put back, and the seconds on the screen with it.
+  const startedAt = performance.now();
+  while (performance.now() - startedAt < BROWSER_OPEN_POLL_TIMEOUT_MS) {
+    const elapsedSeconds = Math.round((performance.now() - startedAt) / 1000);
     showStatus(
       elapsedSeconds >= BROWSER_OPEN_ELAPSED_VISIBLE_SECONDS
         ? `Starting Browser… ${elapsedSeconds}s`
@@ -2643,6 +2682,7 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
     const body = {
       url: nextUrl,
       reason: "open browser page",
+      viewer: browserViewerSettings(),
       display_mode: displayMode,
       guarantee_level: guaranteeLevel,
       async_open: true,
@@ -2660,7 +2700,7 @@ async function requestRuntimeOpen(value, { history = "push" } = {}) {
       body: { ...body },
       page: null,
       statusUrl: "",
-      startedAt: Date.now(),
+      startedAt: performance.now(),
     };
     if (networkAbort.signal.aborted) {
       throw new Error("Browser window is closing.");
@@ -2856,7 +2896,7 @@ settingsButton?.addEventListener("click", (event) => {
     void Promise.all([
       fetchBrowserSummary(),
       browserInternetGranted(fetchJson, granted => {
-        document.querySelector("#browser-internet-value").textContent = `Internet access: ${granted ? "Allowed" : "Off"}`;
+        document.querySelector("#browser-internet-value").textContent = `Opening websites: ${granted ? "Allowed" : "Off"}`;
       }),
     ]).catch((error) => {
       showStatus(friendlyOpenError(error), { sticky: true });
@@ -3018,12 +3058,18 @@ bindBrowserInputSurface({
   getCurrentView: () => currentView,
   inputBlocked: () => resizeFrameFence.blocked(),
   keyboardCapture,
+  leavePage: () => {
+    (addressInput.disabled ? settingsButton : addressInput).focus();
+    addressInput.select();
+  },
   pasteHostClipboardIntoRemote,
   readHostClipboardText: homeClipboard.readText,
   remoteVideo,
   renderPanel,
   releaseDragButton,
-  sendBrowserInput,
+  // A late answer to a key or a click does not bring back a keyboard that has left the page.
+  sendBrowserInput: (event, options) =>
+    sendBrowserInput(event, { ...options, focus: () => renderPanel.contains(document.activeElement) }),
   showStatus,
   // Held-button drags exist only as Selkies datachannel mouse messages.
   streamsPointerDrag: () =>
@@ -3238,4 +3284,11 @@ startBrowser({
   get internetContinuationUrl() { return internetContinuationUrl; },
   get unloadCleanupStarted() { return unloadCleanupStarted; },
   set internetContinuationUrl(value) { internetContinuationUrl = value; },
+});
+
+// While Home's question lies over this page, the words below it step aside.
+window.addEventListener("message", (event) => {
+  if (event.origin !== "null" || event.source !== window.parent
+    || event.data?.type !== "elastos:window-question" || event.data.question !== "browser") return;
+  document.body.dataset.askedHere = String(event.data.shown === true);
 });

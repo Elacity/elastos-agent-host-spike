@@ -4,6 +4,7 @@ use elastos_capsule_os::{Block, Choice, Item, Span};
 
 const ME: &str = "did:key:z6MkMe";
 const ANNA: &str = "contact:aaaaaaaaaaaaaaaaaaaaaaaa";
+const BO: &str = "This is Bo. Their ID ends in z6MkBo. If that is right, send the request.";
 
 fn contact(id: &str, name: &str, relationship: &str) -> Value {
     json!({ "id": id, "name": name, "relationship": relationship,
@@ -23,10 +24,12 @@ fn numbered(count: usize) -> Vec<Value> {
 
 /// Home's answer with these contacts, as Home counts them.
 fn picture(seen: &str, contacts: Vec<Value>) -> Value {
+    let connected =
+        |it: &&Value| it["relationship"] == "connected" || it["relationship"] == "conversation";
     json!({
         "seen": seen, "find": "", "id": ME, "requests": 0,
         "profile": { "state": "ready", "name": "Owner" },
-        "contacts": { "all": contacts.len(), "found": contacts.len(), "rows": contacts },
+        "contacts": { "all": contacts.len(), "connected": contacts.iter().filter(connected).count(), "found": contacts.len(), "rows": contacts },
         "public": { "configured": true, "enabled": false, "status": "off", "message": "Public is off." },
     })
 }
@@ -200,7 +203,7 @@ fn it_shows_a_screen_before_home_answers_and_asks_for_exactly_two_rights() {
     for wanted in [
         "Contacts (1)",
         "[Anna · Online now]",
-        "[Add somebody]",
+        "[Invite someone]",
         "[Your Profile]",
         "[Public]",
     ] {
@@ -272,6 +275,7 @@ fn a_profile_that_cannot_be_read_offers_no_change() {
 #[test]
 fn a_refused_name_is_told_in_homes_words_and_the_old_one_stays() {
     let mut it = Shown::new(picture("1", vec![]));
+    it.press("view.contacts");
     it.press("view.profile");
     it.will("profile", refused("Choose a shorter name."));
     let typed = it.types("name", "  far too long  ");
@@ -291,7 +295,7 @@ fn each_relationship_has_one_status_and_only_a_contact_can_be_removed() {
     unsaid["reachable"] = Value::Null;
     let rows = [
         (contact(ANNA, "Anna", "connected"), "Online now", true),
-        (offline, "Offline", true),
+        (offline, "", true),
         (unsaid, "", true),
         (late, "Not delivered", false),
         (
@@ -345,6 +349,8 @@ fn a_request_without_a_name_shows_its_status_once() {
     let it = Shown::new(picture("1", vec![contact(ANNA, " ", "requested")]));
     assert!(it.text().contains("[Request sent]"), "{}", it.text());
     assert_eq!(it.text().matches("Request sent").count(), 1);
+    // A request is not a contact yet.
+    assert!(it.text().contains("Contacts (0)"), "{}", it.text());
 }
 
 /// A name that holds a mark for the direction of writing turns no words around:
@@ -403,28 +409,145 @@ fn removing_asks_first_and_removes_that_contact_only() {
 #[test]
 fn adding_by_id_shows_homes_answer_and_sends_one_request() {
     let mut it = Shown::new(picture("1", vec![]));
-    it.press("view.add");
     for (answer, told) in [
         (ok(json!({ "message": "Request sent." })), "Request sent."),
         (refused("That's your own ID."), "That's your own ID."),
         (Err(HostError::Timeout("deadline".into())), SILENT),
     ] {
-        it.will("add", answer);
+        // Who it is comes first, and nothing is sent before the person says so.
+        it.will("look", ok(json!({ "message": BO, "new": true })));
         let typed = it.types("add", " did:key:z6MkBo ");
-        it.does_and_sees(typed, picture("1", vec![]));
+        let sent = it.asked("add").len();
+        it.does(typed);
+        assert!(it.text().contains(BO), "{}", it.text());
+        assert_eq!(it.asked("add").len(), sent);
+        it.will("add", answer);
+        it.will("summary", ok(picture("1", vec![])));
+        it.press("add.wanted");
         assert!(it.text().contains(told), "{told}: {}", it.text());
         assert!(!it.text().contains("deadline"));
     }
     assert_eq!(it.asked("add"), vec![json!({ "id": "did:key:z6MkBo" }); 3]);
+    assert_eq!(it.asked("look"), vec![json!({ "id": "did:key:z6MkBo" }); 3]);
+}
+
+/// Home knows of some IDs at once that there is nobody to ask.
+#[test]
+fn an_id_that_needs_no_request_offers_none() {
+    let mut it = Shown::new(picture("1", vec![]));
+    for (answer, told, offered) in [
+        (refused("That isn't a person's ID."), "a person's ID", false),
+        (
+            ok(json!({ "message": "That's your own ID.", "new": false })),
+            "That's your own ID.",
+            false,
+        ),
+        // Home may still know who it is, so the person can go on.
+        (Err(HostError::Timeout("deadline".into())), SILENT, true),
+        (ok(json!({ "message": BO, "new": true })), BO, true),
+    ] {
+        it.will("look", answer);
+        let typed = it.types("add", "did:key:z6MkBo");
+        it.does(typed);
+        assert!(it.text().contains(told), "{told}: {}", it.text());
+        let actions = it.actions();
+        assert_eq!(actions.contains(&"add.wanted".to_string()), offered);
+        assert_eq!(actions.contains(&"add".to_string()), !offered);
+        // What was said about one ID is never beside another.
+        if offered {
+            it.press("add.other");
+            assert!(!it.text().contains(BO), "{}", it.text());
+        }
+    }
+    assert!(it.asked("add").is_empty());
 }
 
 #[test]
 fn nobody_can_be_added_before_there_is_a_profile() {
     let mut first = picture("1", vec![]);
     first["id"] = json!("");
-    let mut it = Shown::new(first);
-    it.press("view.add");
+    let it = Shown::new(first);
     assert_eq!(it.actions(), ["view.profile", "view.contacts"]);
+}
+
+/// The first thing a person without contacts sees is what brings the first one.
+#[test]
+fn the_invite_is_there_at_once_and_holds_the_id_in_a_message() {
+    let it = Shown::new(picture("1", vec![]));
+    let text = it.text();
+    for wanted in [
+        "Invite someone you know",
+        "Let them scan this, or send it to them. Then you can write to each other.",
+        "Owner invites you to write to each other on Home.",
+        "Open People on your Home and paste this message:\ndid:key:z6MkMe",
+        "Did you get an invite?",
+        "Only people with your invite can find you.",
+    ] {
+        assert!(text.contains(wanted), "{wanted}: {text}");
+    }
+    // Whoever has contacts sees them first, and a request is not hidden.
+    let some = Shown::new(picture("1", vec![contact(ANNA, "Anna", "connected")]));
+    assert!(some.text().contains("Contacts (1)"), "{}", some.text());
+    let mut asked = picture("1", vec![]);
+    asked["requests"] = json!(1);
+    let asked = Shown::new(asked);
+    assert!(asked.text().contains("1 contact request waiting in Inbox."));
+    // Nobody is told that they are hidden when others can see them.
+    for (part, on) in [
+        ("public", json!({ "configured": true, "enabled": true })),
+        ("in_community", json!(true)),
+    ] {
+        let mut seen = picture("1", vec![]);
+        seen[part] = on;
+        let text = Shown::new(seen).text();
+        assert!(text.contains("Invite someone you know"), "{part}: {text}");
+        assert!(
+            !text.contains("Only people with your invite"),
+            "{part}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_pasted_invite_is_read_as_the_id_in_it() {
+    let bo = "did:key:z6MkBo";
+    let mut it = Shown::new(picture("1", vec![]));
+    let message = view::invite("Bo \u{202e}Berg", bo);
+    assert!(!message.contains('\u{202e}'), "{message}");
+    // As it was sent, quoted in another mail, and twice in one text.
+    let pasted = [
+        message.clone(),
+        format!("> {}\n> Bo", message.replace('\n', "\n> ")),
+        format!("{message}\n\n{message}"),
+        format!("({bo})."),
+    ];
+    for text in &pasted {
+        // Home says who it is, and the request goes out on a press.
+        it.will("look", ok(json!({ "message": BO, "new": true })));
+        let typed = it.types("add", text);
+        it.does(typed);
+        assert!(it.text().contains(&format!("{bo}\n{BO}")), "{}", it.text());
+        it.will("add", ok(json!({ "message": "Request sent." })));
+        it.will("summary", ok(picture("1", vec![])));
+        it.press("add.wanted");
+    }
+    for asked in ["look", "add"] {
+        assert_eq!(it.asked(asked), vec![json!({ "id": bo }); pasted.len()]);
+    }
+    // Two people in one text, or nobody: Home gets the words and refuses them.
+    for text in [
+        format!("{bo} did:key:z6MkCy"),
+        "Bo".to_string(),
+        "did:key:z".into(),
+    ] {
+        assert_eq!(view::invited(&text), None, "{text}");
+        it.will("look", refused("This is not an ID."));
+        let typed = it.types("add", &text);
+        it.does(typed);
+        assert_eq!(it.asked("look").last(), Some(&json!({ "id": text })));
+        assert_eq!(it.asked("add").len(), pasted.len());
+        assert!(it.text().contains("This is not an ID."));
+    }
 }
 
 /// Chat hands over an ID. It is shown, and added only when the person says so.
@@ -436,10 +559,12 @@ fn an_id_from_another_app_waits_for_the_persons_press() {
     drive(app.on_event(start("did:key:z6MkBo"), &mut home)).unwrap();
     home.answers
         .insert("summary".into(), [ok(picture("1", vec![]))].into());
+    let who = || ok(json!({ "message": BO, "new": true }));
+    home.answers.insert("look".into(), [who(), who()].into());
     drive(app.on_event(Event::Opened, &mut home)).unwrap();
     let mut it = Shown { app, home };
     assert!(
-        it.text().contains("did:key:z6MkBo") && it.asked("add").is_empty(),
+        it.text().contains(&format!("did:key:z6MkBo\n{BO}")) && it.asked("add").is_empty(),
         "{}",
         it.text()
     );
@@ -476,6 +601,7 @@ fn public_is_switched_and_people_are_added_from_it() {
         picture
     };
     let mut it = Shown::new(picture("1", vec![]));
+    it.press("view.contacts");
     it.press("view.public");
     assert!(
         it.text().contains("Public is off.") && it.text().contains("Toggle(false)"),
@@ -519,12 +645,14 @@ fn a_home_without_public_offers_no_switch() {
     first["public"] =
         json!({ "configured": false, "message": "Public isn’t available on this Home." });
     let mut it = Shown::new(first);
+    it.press("view.contacts");
     it.press("view.public");
     assert!(it.text().contains("isn’t available"));
     assert_eq!(it.actions(), ["view.contacts"]);
     let mut left = picture("1", vec![]);
     left["public"] = json!({ "configured": true, "status": "community_left", "message": "This Home left Community." });
     let mut it = Shown::new(left);
+    it.press("view.contacts");
     it.press("view.public");
     assert!(it.actions() == ["view.contacts"] && it.text().contains("left Community"));
 }
@@ -635,10 +763,14 @@ fn an_app_that_home_does_not_answer_asks_less_often_and_recovers_by_itself() {
 #[test]
 fn an_app_whose_session_is_over_says_what_to_do() {
     let mut it = Shown::new(picture("1", vec![]));
-    it.press("view.add");
+    it.will("look", ok(json!({ "message": BO, "new": true })));
+    let typed = it.types("add", "did:key:z6MkAnna");
+    it.does(typed.clone());
     it.will("add", over());
     it.will("summary", over());
-    let typed = it.types("add", "did:key:z6MkAnna");
+    it.press("add.wanted");
+    assert!(it.text().contains("Close People and open it again."));
+    it.will("look", over());
     it.does(typed);
     assert!(
         it.text().contains("Close People and open it again."),
@@ -733,7 +865,7 @@ fn a_refused_right_is_told_and_can_be_asked_for_again() {
     it.home.deny_grants = false;
     it.will("summary", ok(picture("1", vec![])));
     it.press("again");
-    assert!(it.text().contains("Contacts (0)"));
+    assert!(it.text().contains("Invite someone you know"));
 }
 
 #[test]
@@ -823,6 +955,8 @@ fn the_screens_of_the_layout_test_are_this_apps_own() {
     it.press("view.contacts");
     it.press("view.add");
     keep("add", &it);
+    let who = "This is Bartholomew-Maximilian Featherst. Their ID ends in ta2doK. If that is right, send the request.";
+    it.will("look", ok(json!({ "message": who, "new": true })));
     it.does(Event::Message(
         json!({ "did": some["id"] }).to_string().into_bytes(),
     ));
@@ -837,6 +971,10 @@ fn the_screens_of_the_layout_test_are_this_apps_own() {
     new["id"] = json!("");
     new["profile"] = json!({ "state": "setup", "suggested": long });
     keep("first-run", &Shown::new(new));
+    let mut nobody = picture("1", vec![]);
+    nobody["id"] = some["id"].clone();
+    nobody["profile"]["name"] = json!(long);
+    keep("invite", &Shown::new(nobody));
     keep("many", &Shown::new(picture("1", numbered(40))));
     let screens = Value::Object(screens);
     if std::env::var_os("UPDATE_PEOPLE_SCREENS").is_some() {

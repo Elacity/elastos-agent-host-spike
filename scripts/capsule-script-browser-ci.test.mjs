@@ -253,7 +253,8 @@ function assertMuslMemoryCap(source, capped, daemon) {
   assertSwapRemoval(source);
   const names = source.split(STEP).slice(1).map(step => step.match(/^name: ([^\n]+)\n/)?.[1]).filter(Boolean);
   assert.deepEqual(names.slice(names.indexOf('install the musl toolchain')),
-    ['install the musl toolchain', CAP, ...Object.keys(capped), MUSL_REPORT, REMOVE,
+    ['install the musl toolchain', CAP, ...Object.keys(capped),
+      'exercise plain provider confinement with musl binaries', MUSL_REPORT, REMOVE,
       ...(daemon ? ['Rust compile cache statistics', 'Rust compile cache holds no Actions credential'] : [])],
     'the cap precedes both compiles and swap removal precedes any cache checks');
 }

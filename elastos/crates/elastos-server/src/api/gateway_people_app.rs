@@ -50,6 +50,10 @@ pub(crate) enum PeopleCall {
     Request {
         visible: String,
     },
+    /// Who has this ID, as far as Home knows. It sends and writes nothing.
+    Look {
+        id: String,
+    },
     /// Ask somebody by their ID.
     Add {
         id: String,
@@ -68,7 +72,10 @@ impl PeopleCall {
     }
 
     pub(in crate::api) fn changes(&self) -> bool {
-        !matches!(self, Self::Opened {} | Self::Summary { .. })
+        !matches!(
+            self,
+            Self::Opened {} | Self::Summary { .. } | Self::Look { .. }
+        )
     }
 
     /// What the app says when Home had this call and gave no answer in time.
@@ -129,6 +136,10 @@ pub(in crate::api) async fn answer(
             let asked = home::people_discovery_request_for(state, context, visible).await;
             (asked, "Request sent.")
         }
+        PeopleCall::Look { id } => {
+            let found = home::people_contact_look_for(state, context, id).await;
+            (found, "")
+        }
         PeopleCall::Add { id } => {
             let asked = home::people_contact_request_for(state, context.clone(), id).await;
             (asked, "")
@@ -154,10 +165,19 @@ async fn told(call: &PeopleCall, response: Response, done: &str) -> Value {
     let said = |field: &str| json[field].as_str().unwrap_or_default().trim().to_string();
     if status.is_success() {
         let message = match done {
-            "" if matches!(call, PeopleCall::Add { .. }) => plain(&said("message")),
+            "" if matches!(call, PeopleCall::Add { .. } | PeopleCall::Look { .. }) => {
+                plain(&said("message"))
+            }
             done => done.to_string(),
         };
-        return json!({ "status": "ok", "data": { "message": message } });
+        // `new` says that a request to this person may go out.
+        let data = match call {
+            PeopleCall::Look { .. } => {
+                json!({ "message": message, "new": said("status") == "new" })
+            }
+            _ => json!({ "message": message }),
+        };
+        return json!({ "status": "ok", "data": data });
     }
     let words = [
         said("error"),
@@ -225,7 +245,7 @@ async fn news(
         }
         if seen.is_none() || looks() {
             let picture = match home::people_for(state, context.clone()).await {
-                Ok(found) => picture(found, find),
+                Ok(found) => picture(found, find, shown_in_community(state, context)),
                 Err(error) => {
                     tracing::warn!("People could not be read: {error:#}");
                     return refused("unavailable", "People could not load. Try again.");
@@ -242,9 +262,34 @@ async fn news(
     }
 }
 
+/// Contacts, then requests that wait for an answer, then everybody a contact
+/// ended with or never began with. Only the first are counted as contacts.
+fn standing(contact: &super::HomePeopleContactSummary) -> u8 {
+    match contact.relationship.as_str() {
+        "connected" | "conversation" => 0,
+        "requested" => 1,
+        _ => 2,
+    }
+}
+
+/// Where a row stands: by its standing, and there by name. One without a name
+/// comes last.
+fn place(contact: &super::HomePeopleContactSummary) -> (u8, bool, String) {
+    let name = contact.display_name.trim();
+    let order = crate::letter_forms::for_order(name);
+    (standing(contact), name.is_empty(), order)
+}
+
+fn shown_in_community(state: &GatewayState, context: &HomeLaunchTokenContext) -> bool {
+    let presence = super::gateway_collaboration_presence::community_presence_state(state, context);
+    matches!(presence, Some("always" | "while_open"))
+}
+
 /// What the app shows, under a name that changes with it.
-fn picture(found: home::PeopleFound, find: &str) -> Value {
-    let wanted = find.trim().to_lowercase();
+fn picture(found: home::PeopleFound, find: &str, in_community: bool) -> Value {
+    // A name is found however its letters are written.
+    let found_by = |text: &str| crate::letter_forms::composed(&text.to_lowercase()).into_owned();
+    let wanted = found_by(find.trim());
     let ready = found.identity.profile_readiness.as_ref();
     let name = found
         .identity
@@ -261,10 +306,12 @@ fn picture(found: home::PeopleFound, find: &str) -> Value {
     let shown = |contact: &&super::HomePeopleContactSummary| {
         !contact.display_name.trim().is_empty() || contact.relationship == "requested"
     };
-    let all: Vec<_> = found.people.contacts.iter().filter(shown).collect();
+    let mut all: Vec<_> = found.people.contacts.iter().filter(shown).collect();
+    all.sort_by_cached_key(|contact| place(contact));
+    let connected = all.iter().filter(|contact| standing(contact) == 0);
     let matches: Vec<_> = all
         .iter()
-        .filter(|contact| contact.display_name.to_lowercase().contains(&wanted))
+        .filter(|contact| found_by(&contact.display_name).contains(&wanted))
         .collect();
     let rows = matches.iter().take(ROWS).map(|contact| {
         json!({
@@ -289,6 +336,7 @@ fn picture(found: home::PeopleFound, find: &str) -> Value {
         "find": find.trim(),
         "id": found.profile_id.unwrap_or_default(),
         "requests": public.request_count,
+        "in_community": in_community,
         "profile": {
             "state": state,
             "name": name.unwrap_or_default(),
@@ -296,6 +344,7 @@ fn picture(found: home::PeopleFound, find: &str) -> Value {
         },
         "contacts": {
             "all": all.len(),
+            "connected": connected.count(),
             "found": matches.len(),
             "undelivered": all.iter().any(waiting),
             "rows": rows,
@@ -315,4 +364,58 @@ fn picture(found: home::PeopleFound, find: &str) -> Value {
     };
     picture["seen"] = Value::String(seen);
     picture
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contacts_stand_by_name_and_the_ended_ones_last() {
+        let contact = |name: &str, relationship: &str| super::super::HomePeopleContactSummary {
+            contact_id: format!("contact:{name}"),
+            remote_profile_did: None,
+            added_at: 0,
+            conversation_id: None,
+            display_name: name.into(),
+            handle: None,
+            relationship: relationship.into(),
+            can_message: false,
+            device_label: None,
+            profile_card: None,
+            last_seen_at: None,
+            reachable: None,
+            delivery_detail: None,
+        };
+        let mut rows = [
+            contact("", "requested"),
+            contact("Ada", "removed"),
+            contact("zoe", "connected"),
+            contact("Ben", "declined"),
+            contact("Eve", "conversation"),
+            contact("Carl", "requested"),
+            contact("E\u{301}mile", "connected"),
+            contact("Anna", "connected"),
+            contact("Dora", "removed_you"),
+            contact("Bob", "connected"),
+        ];
+        rows.sort_by_cached_key(place);
+        let names = rows.each_ref().map(|row| row.display_name.as_str());
+        assert_eq!(
+            names,
+            [
+                "Anna",
+                "Bob",
+                "E\u{301}mile",
+                "Eve",
+                "zoe",
+                "Carl",
+                "",
+                "Ada",
+                "Ben",
+                "Dora"
+            ]
+        );
+        assert_eq!(rows.iter().filter(|row| standing(row) == 0).count(), 5);
+    }
 }

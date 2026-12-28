@@ -201,7 +201,6 @@ elastos/crates/elastos-runtime/src/provider/bridge_protocol.rs elastos_runtime::
 elastos/crates/elastos-runtime/src/provider/registry.rs elastos_runtime::provider::registry::ProviderCarrierRoute::connect_ticket
 elastos/crates/elastos-runtime/src/provider/registry.rs elastos_runtime::provider::registry::ProviderRegistry::get_with_owner
 elastos/crates/elastos-runtime/src/provider/registry.rs elastos_runtime::provider::registry::ProviderRegistry::local_engine_network_isolation
-elastos/crates/elastos-runtime/src/provider/registry.rs elastos_runtime::provider::registry::ProviderRegistry::refresh_chain_configuration
 elastos/crates/elastos-runtime/src/provider/registry.rs elastos_runtime::provider::registry::ProviderStreamSession::total_bytes
 elastos/crates/elastos-runtime/src/session/mod.rs elastos_runtime::session::Session::new_capsule
 elastos/crates/elastos-runtime/src/session/mod.rs elastos_runtime::session::Session::new_shell

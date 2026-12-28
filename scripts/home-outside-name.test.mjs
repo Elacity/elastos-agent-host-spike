@@ -71,7 +71,9 @@ test("Library delete confirmation isolates an outside filename", () => {
   const decision = {
     classList: { remove() {}, add() {} },
     innerHTML: "",
-    querySelector() { return null; },
+    ownerDocument: { activeElement: null },
+    contains: () => false,
+    querySelector: (selector) => selector === "[data-dialog-close]" ? { focus() {} } : null,
     dataset: {},
   };
   const view = createLibraryDialog({
@@ -155,6 +157,7 @@ async function loadInbox(entries) {
       "entry-rows",
       "entry-detail",
       "entry-split",
+      "question",
       "empty-state",
       "empty-title",
       "list-title",
@@ -460,6 +463,62 @@ test("Inbox isolates every capability sentence and the asked place", async () =>
   );
 });
 
+test("Inbox isolates the asked place after every word that Home has for an action", async () => {
+  const source = read("elastos/crates/elastos-server/src/capability_summary.rs");
+  const words = /fn action_word\([^]*?\n}\n/.exec(source)?.[0] || "";
+  const known = [...words.matchAll(/=> "([^"]+)"\.into\(\)/g)].map((match) => match[1]);
+  const same = [.../^ *("\w+"(?: \| "\w+")*) => action\.into\(\)/m.exec(words)[1].matchAll(/\w+/g)].map((match) => match[0]);
+  const all = [...same, ...known, "use (paint)"];
+  for (const word of ["read", "write", "delete", "message", "run", "administer", "buy through"]) assert.ok(all.includes(word), word);
+  for (const word of all) {
+    const body = `"Notes" asks to ${word} ${SPOOF}.`;
+    const nodes = await loadInbox([
+      {
+        id: "cap-word",
+        kind: "capability_request",
+        title: "Capability request",
+        body,
+        severity: "attention",
+        read: true,
+        created_at: 1,
+        source_app: "system",
+        action_ref: { action_id: "capability-approve-request:cap-word" },
+      },
+    ]);
+    const shown = inboxDescendants(nodes.get("entry-detail")).find((node) => node.tagName === "P");
+    assert.equal(inboxText(shown), body.replace(SPOOF, SHOWN), word);
+    const isolated = inboxDescendants(shown).filter((node) => node.tagName === "BDI");
+    assert.deepEqual(isolated.map((node) => node.textContent), ['"Notes"', SHOWN], word);
+  }
+});
+
+test("Inbox keeps Home's sentences about a yes and a right taken back outside the asked place", async () => {
+  const source = read("elastos/crates/elastos-server/src/api/gateway_inbox.rs");
+  const lasts = /const YES_LASTS: &str = "([^"\\]+)";/.exec(source)?.[1];
+  assert.ok(lasts, "Home says how long a yes holds");
+  // Its only use is on Unix, so it stands there only.
+  const taken = /#\[cfg\(unix\)\]\nconst TAKEN_BACK: &str = "([^"\\]+)";/.exec(source)?.[1];
+  assert.ok(taken, "Home says that a right was taken back");
+  const body = `"Notes" asks to read ${SPOOF}. ${taken} ${lasts}`;
+  const nodes = await loadInbox([
+    {
+      id: "cap-lasts",
+      kind: "capability_request",
+      title: "Read access request",
+      body,
+      severity: "attention",
+      read: true,
+      created_at: 1,
+      source_app: "system",
+      action_ref: { action_id: "capability-approve-request:cap-lasts" },
+    },
+  ]);
+  const shown = inboxDescendants(nodes.get("entry-detail")).find((node) => node.tagName === "P");
+  assert.equal(inboxText(shown), body.replace(SPOOF, SHOWN));
+  const isolated = inboxDescendants(shown).filter((node) => node.tagName === "BDI");
+  assert.deepEqual(isolated.map((node) => node.textContent), ['"Notes"', SHOWN]);
+});
+
 test("Inbox fact lists and custody facts isolate outside names", async () => {
   const hosted = await loadInbox([
     {
@@ -548,14 +607,14 @@ test("Marketplace Buy, Install and Remove sheets isolate the outside name", () =
   const app = { id: "app", name: SPOOF, asks: [], removable: true, launchable: false };
   const context = vm.createContext({
     elastosSheet, document: { activeElement: null }, detailPreviousFocus: null, detailModels: null, shownInstallation: null,
-    pendingMediaBuys: new Map(), icons: {}, FOUND_ICON: "",
-    state: { mediaListings: [listing], foundApps: [app], apps: [app] },
+    pendingMediaBuys: new Map(), icons: {}, FOUND_ICON: "", isOver: () => false,
+    state: { mediaListings: [listing], foundApps: [app], apps: [app], passPresses: new Map() },
     els: { detailContent: content, detailModal: { classList: { add() {} } } },
     ...Object.fromEntries(["bindAppActions", "activateDetail"].map((name) => [name, () => {}])),
     ...Object.fromEntries(["uint256Decimal", "abbreviateAddress", "availabilitySummary", "appIconHtml", "aboutSection",
-      "requestSection", "foundButton", "badgesHtml", "packageLabel", "detailPublisher", "listSection", "statusItems",
+      "requestSection", "foundButton", "badgesHtml", "mediaKindWord", "packageLabel", "detailPublisher", "listSection", "statusItems",
       "relationshipSection", "availableActionItems", "technicalDetails"].map((name) => [name, () => ""])),
-    foundAction: () => "Install",
+    foundAction: () => "Install", formatMoney: () => ({ value: "1", unit: "units", title: "1 base units of token" }),
   });
   for (const name of ["escapeHtml", "escapeAttr", "outsideNameHtml", "mediaSubtitle", "renderDetail",
     "showBuyConfirmation", "showFoundDetail", "showAppDetail"]) {
@@ -645,7 +704,9 @@ test("Library Share and Download isolate an outside filename", () => {
   const decision = {
     classList: { remove() {}, add() {} },
     innerHTML: "",
-    querySelector() { return null; },
+    ownerDocument: { activeElement: null },
+    contains: () => false,
+    querySelector: (selector) => selector === "[data-dialog-close]" ? { focus() {} } : null,
     dataset: {},
   };
   const view = createLibraryDialog({

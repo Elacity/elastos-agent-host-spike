@@ -29,6 +29,12 @@ pub use wiping_json::{wipe_recovery_keys, WipingJson};
 pub const WALLETCONNECT_DISMISSAL_REASON: &str =
     "Wallet approval dismissed through Runtime authority";
 
+/// Why a payment that was signed is over: Runtime found on the chain that its
+/// address used the payment's number for another one. Wallet keeps the signed
+/// record and waits for no outcome of it any more.
+pub const TRANSACTION_NUMBER_USED_REASON: &str =
+    "This payment was not made. The address already used its number for another payment. Start a new one.";
+
 /// Time to retain an approved WalletConnect send receipt after its request expires.
 /// The phone can finish a send after expiry; an abandoned prompt releases its quota afterward.
 pub const WALLETCONNECT_TRANSACTION_COMPLETION_GRACE_SECS: u64 = 24 * 60 * 60;

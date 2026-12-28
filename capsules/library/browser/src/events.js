@@ -1,10 +1,14 @@
 import {
   inTrash,
   isDirectory,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-sixth-1";
+
+// A second tap by habit, this soon after the first, opens nothing more.
+const SECOND_TAP_MS = 500;
 
 export function bindLibraryEvents({
   bindDialogEvents,
+  choosing = () => false,
   clearSelection,
   copySelectedObjectsTo,
   createFolder,
@@ -20,6 +24,7 @@ export function bindLibraryEvents({
   objectByUri,
   openObject,
   prepareDragSelection,
+  publishObject,
   refreshCurrentFolder,
   reorderPlace,
   scheduleContentRender,
@@ -42,6 +47,35 @@ export function bindLibraryEvents({
   uploadFiles,
 }) {
   let draggingPlaceId = "";
+  // A drop acts on what is selected in this window, so only a drag that began
+  // here may act. Items of another Library window, or text, name nothing here.
+  const ownDragType = `application/x-elastos-library-drag-${Math.random().toString(36).slice(2)}`;
+  const isOwnDrag = (event) => dataTransferHasType(event.dataTransfer, ownDragType);
+
+  function selectItem(uri, event) {
+    if (event.shiftKey) {
+      selectRangeTo(uri, event.metaKey || event.ctrlKey);
+    } else if (event.metaKey || event.ctrlKey) {
+      toggleSelected(uri);
+    } else {
+      selectOnly(uri);
+    }
+  }
+  let lastOpenedAt = -SECOND_TAP_MS;
+  let menuOpener = null;
+  // The first press of a double press can bring a button under the pointer.
+  // The second one is then still meant for the file.
+  let pressBeganOnButton = false;
+
+  const onPhone = () => document.documentElement?.dataset.elFormFactor === "phone";
+  // Pressed with a key, the menu takes the keyboard; Escape gives it back.
+  const openMenuOf = (button, object, byKey) => {
+    const rect = button.getBoundingClientRect();
+    showMenuForObject(object, rect.right, rect.bottom + 4);
+    elements.contextMenu.style.left = `${Math.max(8, rect.right - elements.contextMenu.offsetWidth)}px`;
+    menuOpener = byKey ? button : null;
+    if (byKey) elements.contextMenu.querySelector("button:not([disabled])")?.focus();
+  };
 
   elements.sidebar?.addEventListener("contextmenu", (event) => {
     event.preventDefault();
@@ -82,6 +116,7 @@ export function bindLibraryEvents({
       markPlaceDropTarget(elements, button, event);
       return;
     }
+    if (!isOwnDrag(event)) return;
     if (button?.dataset.rootId === "trash" && selectedObjects().some((object) => !inTrash(object))) {
       event.preventDefault();
       event.dataTransfer.dropEffect = "move";
@@ -108,6 +143,7 @@ export function bindLibraryEvents({
       draggingPlaceId = "";
       return;
     }
+    if (!isOwnDrag(event)) return;
     if (button?.dataset.rootId === "trash" && selectedObjects().some((object) => !inTrash(object))) {
       event.preventDefault();
       trashSelectedObjects().catch(showError);
@@ -149,22 +185,44 @@ export function bindLibraryEvents({
   });
   elements.content.addEventListener("click", (event) => {
     if (isNameEditorTarget(event.target)) return;
+    const start = event.target.closest("[data-empty-action]")?.dataset.emptyAction;
+    if (start === "add") {
+      elements.fileInput.click();
+      return;
+    }
+    if (start === "folder") {
+      createFolder().catch(showError);
+      return;
+    }
     const item = event.target.closest(".item");
     if (!item?.dataset.uri) {
       clearSelection();
       return;
     }
-    item.focus({ preventScroll: true });
-    if (event.shiftKey) {
-      selectRangeTo(item.dataset.uri, event.metaKey || event.ctrlKey);
-    } else if (event.metaKey || event.ctrlKey) {
-      toggleSelected(item.dataset.uri);
-    } else {
-      selectOnly(item.dataset.uri);
+    const object = objectByUri(item.dataset.uri);
+    const action = event.target.closest("[data-item-action]");
+    if (event.detail < 2) pressBeganOnButton = !!action;
+    if (action && object) {
+      event.stopPropagation();
+      if (event.detail > 1) return;
+      if (action.dataset.itemAction === "menu") openMenuOf(action, object, event.detail === 0);
+      else (action.dataset.itemAction === "share" ? publishObject : openObject)(object).catch(showError);
+      return;
     }
+    // On a phone one tap opens. Who chooses a file for another app marks it
+    // first and says so with the button above.
+    if (onPhone() && object && (!choosing() || isDirectory(object))) {
+      if (event.timeStamp - lastOpenedAt < SECOND_TAP_MS) return;
+      lastOpenedAt = event.timeStamp;
+      openObject(object).catch(showError);
+      return;
+    }
+    item.focus({ preventScroll: true });
+    selectItem(item.dataset.uri, event);
   });
   elements.content.addEventListener("dblclick", (event) => {
-    if (isNameEditorTarget(event.target)) return;
+    if (isNameEditorTarget(event.target) || pressBeganOnButton) return;
+    if (onPhone() && !choosing()) return;
     const item = event.target.closest(".item");
     const object = item ? objectByUri(item.dataset.uri) : null;
     if (object) openObject(object).catch(showError);
@@ -172,6 +230,7 @@ export function bindLibraryEvents({
   elements.content.addEventListener("contextmenu", (event) => {
     if (isNameEditorTarget(event.target)) return;
     event.preventDefault();
+    menuOpener = null;
     const item = event.target.closest(".item");
     const object = item ? objectByUri(item.dataset.uri) : null;
     if (object) {
@@ -186,6 +245,7 @@ export function bindLibraryEvents({
     if (!item?.dataset.uri) return;
     prepareDragSelection(item.dataset.uri, item);
     event.dataTransfer.effectAllowed = "copyMove";
+    event.dataTransfer.setData(ownDragType, "1");
     event.dataTransfer.setData("application/x-elastos-library-uris", JSON.stringify(selectedObjects().map((object) => object.uri)));
     event.dataTransfer.setData("text/plain", item.dataset.uri);
   });
@@ -193,7 +253,7 @@ export function bindLibraryEvents({
     const item = event.target.closest(".item");
     const object = item ? objectByUri(item.dataset.uri) : null;
     const hasFiles = dataTransferHasType(event.dataTransfer, "Files");
-    if (hasFiles || (object && isDirectory(object) && selectedObjects().length)) {
+    if (hasFiles || (isOwnDrag(event) && object && isDirectory(object) && selectedObjects().length)) {
       event.preventDefault();
       event.dataTransfer.dropEffect = hasFiles || event.altKey ? "copy" : "move";
     }
@@ -204,13 +264,38 @@ export function bindLibraryEvents({
     const item = event.target.closest(".item");
     const object = item ? objectByUri(item.dataset.uri) : null;
     if (files?.length) {
-      uploadFiles(files, isDirectory(object) ? object.uri : "").catch(showError);
+      uploadFiles(files, isDirectory(object) ? object.uri : "", droppedFolders(event.dataTransfer)).catch(showError);
       return;
     }
-    if (object && isDirectory(object) && selectedObjects().length) {
+    if (isOwnDrag(event) && object && isDirectory(object) && selectedObjects().length) {
       const action = event.altKey ? copySelectedObjectsTo : moveSelectedObjectsTo;
       action(object.uri).catch(showError);
     }
+  });
+  // The whole window takes files. Over a place they go to that place, over a
+  // folder into it, and anywhere else into the folder that is open.
+  const placeForFiles = (event) => {
+    const place = event.target?.closest?.(".place");
+    return place && place.dataset.rootId !== "trash" ? place.dataset.uri || "" : "";
+  };
+  const showFilesOver = (over) => {
+    if (elements.libraryShell) elements.libraryShell.dataset.filesOver = over ? "true" : "false";
+  };
+  window.addEventListener("dragover", (event) => {
+    if (!dataTransferHasType(event.dataTransfer, "Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    showFilesOver(true);
+  });
+  window.addEventListener("dragleave", (event) => {
+    if (!event.relatedTarget) showFilesOver(false);
+  });
+  window.addEventListener("drop", (event) => {
+    showFilesOver(false);
+    const files = event.dataTransfer?.files;
+    if (!files?.length || event.defaultPrevented) return;
+    event.preventDefault();
+    uploadFiles(files, placeForFiles(event), droppedFolders(event.dataTransfer)).catch(showError);
   });
   document.addEventListener("click", (event) => {
     if (!event.target.closest(".context-menu")) {
@@ -220,7 +305,9 @@ export function bindLibraryEvents({
   bindDialogEvents();
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
+      const opener = isMenuOpen(elements) && menuOpener?.isConnected ? menuOpener : null;
       hideMenu();
+      opener?.focus();
       hideDialog();
       clearSelection();
       return;
@@ -240,7 +327,20 @@ export function bindLibraryEvents({
         startRename(objects[0]);
       }
     }
-    if (event.key === "Enter" && shortcutSurfaceReady) {
+    // A button on a file takes its own keys.
+    const onButton = Boolean(event.target.closest?.("button"));
+    const focusedUri = shortcutSurfaceReady && !onButton ? event.target.closest(".item")?.dataset.uri : "";
+    if (event.key === " " && focusedUri) {
+      event.preventDefault();
+      selectItem(focusedUri, event);
+    }
+    if (event.key === "Enter" && shortcutSurfaceReady && !onButton) {
+      const selected = selectedObjects();
+      // An item that the person has just taken out of a selection stays out of it.
+      const takenOut = selected.length && state.selectionAnchorUri === focusedUri;
+      if (focusedUri && !takenOut && !selected.some((object) => object.uri === focusedUri)) {
+        selectOnly(focusedUri);
+      }
       const objects = selectedObjects();
       if (objects.length) {
         event.preventDefault();
@@ -276,6 +376,12 @@ export function bindLibraryEvents({
 
 function dataTransferHasType(dataTransfer, type) {
   return Array.from(dataTransfer?.types || []).includes(type);
+}
+
+// Which of the dropped files are folders. Only the drop itself can tell.
+function droppedFolders(dataTransfer) {
+  const items = Array.from(dataTransfer.items || []).filter((item) => item.kind === "file");
+  return new Set(Array.from(dataTransfer.files).filter((_, index) => items[index]?.webkitGetAsEntry?.()?.isDirectory));
 }
 
 function markPlaceDropTarget(elements, button, event) {

@@ -1820,6 +1820,72 @@ async fn concurrent_browser_assets_survive_restart_publication() {
     assert_eq!(asset.read_asset(path).await.unwrap(), b"root");
 }
 
+/// A start that ends before every archive arrived keeps what it has, outside
+/// `capsules`. The next start fetches only the rest and what is damaged, and
+/// nothing is left once the archives are in their place.
+#[tokio::test]
+async fn a_later_start_fetches_only_the_archives_that_did_not_arrive() {
+    use crate::release_closure::{archive_path, RestartArchives};
+    for damaged in [false, true] {
+        let (home, admission, served) = installed_without_archives().await;
+        let pins = admission.pins.as_ref().unwrap();
+        let row = |name| pins.resolve(name, false).unwrap();
+        let without = |name| {
+            let mut files = served.clone();
+            files
+                .remove(row(name).info().cid.as_ref().unwrap())
+                .unwrap();
+            files
+        };
+        let ended = transport::FILES
+            .scope(without("root"), RestartArchives::prepare(&home.data))
+            .await;
+        assert!(ended.is_err());
+        let archives = home.data.join("capsules/.archives");
+        assert!(!archives.exists());
+
+        let arrived = home.data.join("release-archives");
+        let next = if damaged {
+            let dep = archive_path(&home.data, &row("dep")).unwrap();
+            fs::write(arrived.join(dep.file_name().unwrap()), b"cut off").unwrap();
+            served.clone()
+        } else {
+            without("dep")
+        };
+        let _archives = transport::FILES
+            .scope(next, RestartArchives::prepare(&home.data))
+            .await
+            .unwrap();
+        assert!(!archives.exists());
+        verify_installed_launch_closure(&home.data, "root")
+            .await
+            .unwrap();
+        RestartArchives::publish_for_runtime(&home.data)
+            .await
+            .unwrap();
+        for name in ["root", "dep"] {
+            let bytes = fs::read(archive_path(&home.data, &row(name)).unwrap()).unwrap();
+            verify_release_bytes(name, &bytes, row(name).info()).unwrap();
+        }
+        assert!(!arrived.exists());
+    }
+}
+
+/// A far release source costs one wait for several archives, not one for each.
+#[tokio::test]
+async fn a_start_fetches_several_archives_at_a_time() {
+    use crate::release_closure::RestartArchives;
+    let (home, _, served) = installed_without_archives().await;
+    let most = transport::AT_ONCE
+        .scope(Default::default(), async {
+            let fetched = transport::FILES.scope(served, RestartArchives::prepare(&home.data));
+            let _archives = fetched.await.unwrap();
+            transport::AT_ONCE.with(|at_once| at_once.get().1)
+        })
+        .await;
+    assert_eq!(most, 2);
+}
+
 #[tokio::test]
 async fn gateway_saves_restart_archives_after_the_journal_clears() {
     use crate::install_transaction::{InstallTransaction, InstallationGuard};
@@ -3223,6 +3289,60 @@ async fn a_repair_replaces_a_root_whose_installed_bytes_changed() {
         fs::read(home.data.join("capsules/root/payload.bin")).unwrap(),
         b"root"
     );
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+}
+
+/// A file viewer can leave its own file in an app's folder. Home puts such a folder
+/// right from the archive that it keeps, so a start needs no connection for it. A
+/// kept archive that is not the signed one is not used.
+#[tokio::test]
+async fn a_changed_app_folder_is_put_right_without_a_connection() {
+    let (home, admission, served) = installed_root_and_dep().await;
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    let repair = |files: HashMap<String, Vec<u8>>| {
+        transport::FILES.scope(
+            files,
+            repair_installed_support(
+                &home.data,
+                Path::new(&source.install_path),
+                &source,
+                false,
+                CatalogueRepair::Optional,
+                FirstPartyCarrierContext::Runtime,
+            ),
+        )
+    };
+    let folder = home.data.join("capsules/dep");
+    for changed in [".DS_Store", "payload.bin"] {
+        fs::write(folder.join(changed), b"changed").unwrap();
+        assert!(
+            installed_bytes_differ(&admission, &home.data, "dep"),
+            "{changed}"
+        );
+        repair(HashMap::new())
+            .await
+            .unwrap_or_else(|error| panic!("{changed}: {error:#}"));
+        assert!(!installed_bytes_differ(&admission, &home.data, "dep"));
+        assert!(!folder.join(".DS_Store").exists());
+        assert_eq!(fs::read(folder.join("payload.bin")).unwrap(), b"dep");
+        verify_installed_launch_closure(&home.data, "root")
+            .await
+            .unwrap();
+    }
+
+    let pins = admission.pins.as_deref().unwrap();
+    let row = pins.resolve("dep", false).unwrap();
+    let archive = crate::release_closure::archive_path(&home.data, &row).unwrap();
+    let signed = fs::read(&archive).unwrap();
+    let mut other = signed.clone();
+    other[0] ^= 1;
+    fs::write(&archive, &other).unwrap();
+    repair(HashMap::new()).await.unwrap_err();
+    assert_eq!(fs::read(&archive).unwrap(), other);
+    repair(served).await.unwrap();
+    assert_eq!(fs::read(&archive).unwrap(), signed);
     verify_installed_launch_closure(&home.data, "root")
         .await
         .unwrap();
@@ -4694,8 +4814,8 @@ async fn a_page_checked_again_is_refused_when_its_app_was_revoked_meanwhile() {
 }
 
 /// Home checks a page again only for changed inputs or an ending update, with a
-/// pause before each new check, and not for ever. Without an update it makes three
-/// checks at most.
+/// pause before each new check, and not for ever. Without an update it makes
+/// three checks at most.
 #[tokio::test(start_paused = true)]
 async fn home_checks_a_page_again_only_while_an_update_ends() {
     use std::cell::Cell;
@@ -5413,13 +5533,12 @@ async fn chain_restart_from_cli_checks_the_current_release() {
 async fn check_chain_replacement(
     make_pin: fn(&Path, &Path) -> elastos_runtime::provider::CheckedExecutable,
 ) {
+    use elastos_runtime::provider::RestartFailure::{Final, Retry};
     let name = "chain-provider";
     let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../capsules/chain-provider/capsule.json"
     ))
     .unwrap();
-    let authority: elastos_common::ProviderAuthority =
-        serde_json::from_value(manifest["authority"].clone()).unwrap();
     manifest["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
     let chain = pack_manifest(&manifest, &[("rootfs.ext4", b"root")]);
     let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
@@ -5436,6 +5555,13 @@ async fn check_chain_replacement(
     fs::create_dir_all(data.join("bin")).unwrap();
     fs::write(&binary, b"fixture native provider chain-provider").unwrap();
     let pin = make_pin(data, &binary);
+    // The authority that the first start of the helper takes, with its rights.
+    let authority = crate::binaries::AdmittedProvider::admit_path(data, name, &binary)
+        .unwrap()
+        .unwrap()
+        .authority()
+        .clone();
+    assert!(!authority.rights.is_empty());
     let recheck = || pin.recheck_chain_restart(data, &authority);
     recheck().unwrap();
     let alias = data.join("bin/..");
@@ -5444,20 +5570,56 @@ async fn check_chain_replacement(
         .unwrap();
     let mut different = authority.clone();
     different.audit_events.clear();
-    let error = pin.recheck_chain_restart(data, &different).unwrap_err();
-    assert!(error.contains("authority differs"), "{error}");
+    let mut fewer = authority.clone();
+    fewer.rights.pop();
+    for other in [different, fewer] {
+        let refused = pin.recheck_chain_restart(data, &other).unwrap_err();
+        assert!(
+            matches!(&refused, Final(error) if error.contains("authority differs")),
+            "{refused:?}"
+        );
+    }
 
     let asset = data.join("capsules/chain-provider/rootfs.ext4");
     fs::write(&asset, b"edit").unwrap();
-    let error = recheck().unwrap_err();
+    let refused = recheck().unwrap_err();
     assert!(
-        error.contains("bundle_cid_mismatch") && error.contains(name),
-        "{error}"
+        matches!(&refused, Final(error) if error.contains("bundle_cid_mismatch") && error.contains(name)),
+        "{refused:?}"
     );
-    fs::write(asset, b"root").unwrap();
+    fs::write(&asset, b"root").unwrap();
     recheck().unwrap();
+    fs::write(&binary, b"another program").unwrap();
+    let refused = recheck().unwrap_err();
+    assert!(
+        matches!(&refused, Final(error) if error.contains("differs from signed release digest")),
+        "{refused:?}"
+    );
+    fs::write(&binary, b"fixture native provider chain-provider").unwrap();
+    recheck().unwrap();
+
+    // A file of this check that cannot be read now can be read later.
+    for unread in [
+        &binary,
+        &asset,
+        &data.join("sources.json"),
+        &data.join("components.json"),
+        &elastos_common::localhost::installation_release_manifest_path(data),
+    ] {
+        let mode = fs::metadata(unread).unwrap().permissions();
+        fs::set_permissions(unread, fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = recheck();
+        fs::set_permissions(unread, mode).unwrap();
+        assert!(
+            matches!(&failed, Err(Retry(error)) if error.contains("denied")),
+            "{}: {failed:?}",
+            unread.display()
+        );
+        recheck().unwrap();
+    }
+
     fs::write(data.join("capsules/dep/payload.bin"), b"bad").unwrap();
-    let error = recheck().unwrap_err();
+    let (Final(error) | Retry(error)) = recheck().unwrap_err();
     assert!(
         error.contains("dep") && error.contains("installed bytes differ"),
         "{error}"
@@ -5947,6 +6109,8 @@ pub(crate) mod transport {
     use std::{collections::HashMap, net::SocketAddr};
     tokio::task_local! {
         pub(crate) static FILES: HashMap<String, Vec<u8>>;
+        /// Fetches under way, and the most of them at one time.
+        pub(crate) static AT_ONCE: std::cell::Cell<(usize, usize)>;
     }
     /// Files for a repair task spawned off the test task. Task-locals do not
     /// cross `tokio::spawn`. The map stays inside this process.
@@ -6035,6 +6199,15 @@ pub(crate) mod transport {
         maximum: usize,
     ) -> anyhow::Result<Vec<u8>> {
         if fixture_transport_active() {
+            let _ = AT_ONCE.try_with(|at_once| {
+                let (now, most) = at_once.get();
+                at_once.set((now + 1, most.max(now + 1)));
+            });
+            tokio::task::yield_now().await;
+            let _ = AT_ONCE.try_with(|at_once| {
+                let (now, most) = at_once.get();
+                at_once.set((now - 1, most));
+            });
             return bytes(cid.unwrap_or(path), maximum);
         }
         crate::carrier::fetch_file_from_trusted_source_bound(

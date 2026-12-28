@@ -152,7 +152,8 @@ fn a_stalled_rights_source_drops_out_and_the_next_source_answers() {
     let (third, third_counter) = spawn_scripted_rpc_server(rights_script(&operation));
     let mut provider = rights_provider(vec![stalled, second, third]);
     provider.now_unix_seconds = rights_evidence_now;
-    provider.rights_read_request_timeout = Duration::from_millis(300);
+    // Every source gets this long, also the two that answer.
+    provider.rights_read_request_timeout = Duration::from_secs(1);
 
     let started = Instant::now();
     let evidence = evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation)));
@@ -189,14 +190,14 @@ fn rights_read_ends_at_its_deadline_when_no_source_answers() {
 #[test]
 fn a_rate_limit_retry_that_would_outlast_the_read_is_not_made() {
     let (limited, counter) = spawn_scripted_rpc_server(vec![
-        ScriptedReply::RateLimited(None),
+        ScriptedReply::RateLimited(Some("2")),
         ScriptedReply::rpc("eth_chainId", json!([]), json!("0x14")),
     ]);
     let mut provider = provider_with_rpc(limited.clone());
     provider.sleep = record_sleep;
     let network = provider.evm_network("esc-local").unwrap().clone();
-    // The first backoff is 250 ms; the read has less than that left.
-    let deadline = RpcReadDeadline::after(Duration::from_millis(100), Duration::from_secs(5));
+    // The source asks for two seconds; the read has less than that left.
+    let deadline = RpcReadDeadline::after(Duration::from_millis(1_900), Duration::from_secs(5));
 
     assert!(provider
         .evm_rpc_within(&network, "eth_chainId", json!([]), Some(deadline))

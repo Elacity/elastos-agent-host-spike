@@ -29,17 +29,19 @@ Native providers run as host processes. Runtime limits their rights according
 to the launch path. The following launch sites are in
 `elastos/crates/elastos-server/src/`.
 
-- Wallet and DID use confined starts (`server_infra.rs:525,1542`). macOS uses
+- Wallet and DID use confined starts (`server_infra.rs:540,1588`). macOS uses
   Seatbelt. Linux x86-64 and ARM64 apply the admitted rights before execution
-  (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1523`).
+  (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1998`).
 - The localhost, object and chain providers use path allow-lists
-  (`server_infra.rs:584,916,1409,1848,2180`), enforced by the same kind of box.
-- Runtime confines the model provider (`server_infra.rs:2017,2031`) and starts
-  `llama-server` separately (`elastos/crates/elastos-runtime/src/provider/engine_owner.rs:585`).
+  (`server_infra.rs:601,1437`), enforced by the same kind of box.
+- Runtime confines the model provider (`server_infra.rs:2078,2092`) and starts
+  `llama-server` separately (`elastos/crates/elastos-runtime/src/provider/engine_owner.rs:611`).
   Both use Seatbelt on macOS and Landlock and seccomp on Linux.
-- Other paths, including the block graph, IPFS and WebSpace providers
-  (`server_infra.rs:1806,1897`), still use ordinary host processes with the
-  Runtime user's rights. So does the trusted shell helper. See the
+- The block graph, IPFS, WebSpace and other providers start through a
+  `FencePlan` (`elastos/crates/elastos-provider-fence`). The Browser's virtual
+  machine has a box that hides Home's private folders.
+- The commands of a developer still use ordinary host processes with the
+  Runtime user's rights. See the
   [isolation boundary](../SECURITY.md#current-isolation-and-target-boundary).
 
 Each box holds only the rights compiled into the signed Runtime. Boxes exist on
@@ -50,8 +52,12 @@ asks for no right (`capsules/home-cli/src/view/lib.rs`). No page starts a progra
 on this computer.
 
 The seed operator can read hosted data, wallet keys and recovery material.
-Passkeys control sign-in; stored data and keys remain accessible to the Runtime
-account and root while Home is locked. Protection against hosted operators and
+Passkeys control sign-in. The Runtime account and root can read the files on the
+disk also while Home is locked. Once the owner has set a Home passphrase, the keys
+to private files and to the Wallet accounts that Home made are encrypted with it;
+until then, an updated Home keeps them readable beside the data.
+[Stored keys and recovery](../SECURITY.md#stored-keys-and-recovery) says which
+data stays plain. Protection against hosted operators and
 root, and against other software or OS users while a self-hosted Home is locked,
 is the target of [hosted protection](https://github.com/elastos/elastos-runtime/issues/209)
 and [locked Home protection](https://github.com/elastos/elastos-runtime/issues/210).
@@ -145,7 +151,7 @@ A Component names in its manifest the interfaces it uses to request effects, eac
 by its own version and digest (`wit_interfaces`). Runtime also supports an app
 that names one whole contract: `elastos:bus@v1` during migration, and
 `elastos:bus@2.0.0`. The common manifest parser checks modular interface pins, and admission checks
-the imports against them (`elastos/crates/elastos-common/src/manifest.rs:1312`
+the imports against them (`elastos/crates/elastos-common/src/manifest.rs:1327`
 and `elastos/crates/elastos-server/src/component.rs:190`). The app's worker links
 the named interfaces and no other
 (`elastos/crates/elastos-compute/src/providers/component/worker.rs:327`).
@@ -153,10 +159,10 @@ the named interfaces and no other
 Bus v1 removal date: **2027-03-31** (`BUS_V1_REMOVAL_DATE` in
 `elastos/crates/elastos-common/src/manifest.rs:555`). Until that UTC day, Runtime
 admits existing Bus v1 capsules and prints a deprecation notice, and
-`elastos init` can still scaffold Bus v1. On or after that day, `elastos init`
-refuses a Bus v1 scaffold and writes no project. Runtime refuses
+`elastos init --type wasm` can still scaffold Bus v1. On or after that day,
+`elastos init` refuses a Bus v1 scaffold and writes no project. Runtime refuses
 `elastos:bus@v1` and requires `elastos:bus@2.0.0`. See
-`elastos/crates/elastos-server/src/init.rs:164,175` and
+`elastos/crates/elastos-server/src/init.rs:167,178` and
 `elastos/crates/elastos-common/src/manifest.rs:581-589,1316`.
 
 Bus v1 imports the following interfaces and data

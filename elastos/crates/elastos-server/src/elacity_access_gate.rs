@@ -39,7 +39,7 @@ async fn local_gate(registry: Arc<ProviderRegistry>, data_dir: PathBuf) -> Arc<d
     }
 }
 
-fn decimal_uint256_to_hex_quantity(id: &str) -> Option<String> {
+pub(crate) fn decimal_uint256_to_hex_quantity(id: &str) -> Option<String> {
     if !(1..=78).contains(&id.len()) || (id.len() > 1 && id.starts_with('0')) {
         return None;
     }
@@ -451,9 +451,7 @@ pub(crate) mod managed {
     ) -> Option<reqwest::RequestBuilder> {
         static CLIENT: std::sync::LazyLock<Option<reqwest::Client>> =
             std::sync::LazyLock::new(|| {
-                crate::tls_provider::reqwest_client_builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
+                crate::tls_provider::reqwest_loopback_client_builder()
                     .build()
                     .ok()
             });

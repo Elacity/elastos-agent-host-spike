@@ -16,8 +16,11 @@ use std::thread;
 
 // Vsock address family (from linux/socket.h)
 const AF_VSOCK: i32 = 40;
-// Vsock socket type
-const SOCK_STREAM: i32 = 1;
+// Vsock socket type. The provider that starts below finds none of these sockets.
+#[cfg(target_os = "linux")]
+const SOCK_STREAM: i32 = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+#[cfg(not(target_os = "linux"))]
+const SOCK_STREAM: i32 = libc::SOCK_STREAM;
 // Wildcard CID for bind/listen in guest.
 const VMADDR_CID_ANY: u32 = 0xFFFFFFFF;
 
@@ -508,6 +511,27 @@ fn main() {
 mod tests {
     use super::handle_provider_stream;
     use std::io::{self, Cursor, Write};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_provider_finds_no_socket_of_its_bridge() {
+        use std::os::{fd::FromRawFd as _, unix::fs::MetadataExt as _};
+        let listener = match super::create_vsock_listener(u32::MAX) {
+            Ok(listener) => unsafe { std::fs::File::from_raw_fd(listener) },
+            Err(error) => {
+                let refused = [Some(libc::EAFNOSUPPORT), Some(libc::EPERM)];
+                assert!(refused.contains(&error.raw_os_error()), "{error}");
+                eprintln!("this computer opens no sockets to machines");
+                return;
+            }
+        };
+        let mut list = std::process::Command::new("/bin/ls");
+        let list = list.args(["-l", "/proc/self/fd"]).output().unwrap().stdout;
+        let list = String::from_utf8(list).unwrap();
+        assert!(list.contains("pipe:["), "the list names its own output");
+        let inode = listener.metadata().unwrap().ino();
+        assert!(!list.contains(&format!("socket:[{inode}]")));
+    }
 
     #[test]
     fn provider_stream_forwards_each_request_and_its_reply_in_order() {

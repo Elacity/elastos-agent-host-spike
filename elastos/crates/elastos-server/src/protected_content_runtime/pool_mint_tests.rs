@@ -896,6 +896,25 @@ async fn an_exact_retry_at_a_full_host_maximum_gets_its_stored_receipt_back() {
     assert_eq!(new["code"], crate::host_trust::HOST_STORAGE_FULL);
 }
 
+/// What a mint into a used pool leaves in the Home that made it: the pool of the
+/// attempt, and the signed share.
+#[cfg(all(unix, feature = "product-bundle"))]
+pub(crate) fn record_mint_into_a_used_pool(
+    data_dir: &Path,
+    draft: &RuntimeMintDraft,
+    descriptor: &SignedPoolDescriptorAnyV1,
+) {
+    let input = tests::library_publish_test_input(data_dir, "person:local:pool-mint");
+    let source = (
+        input.principal_id.as_str(),
+        input.object_uri.as_str(),
+        input.source_storage.as_str(),
+    );
+    record_runtime_mint_attempt_pool(data_dir, source, Some(descriptor)).unwrap();
+    let (device_key, _) = elastos_identity::load_existing_did(data_dir).unwrap();
+    record_runtime_pool_mint(data_dir, draft, descriptor, &device_key).unwrap();
+}
+
 /// PM-F5: a recorded mint settles on its original pool and epoch after the
 /// descriptor and the term expired: no freshness check, no reselection. A
 /// new mint into the expired pool is refused.

@@ -1,11 +1,14 @@
 #!/usr/bin/env node
-// Maya lets an agent work for her, in a real browser and with clicks only: she turns agents on, makes one, reads what it
-// wants to do, says yes, and stops it. Path 24 of scripts/v3-acceptance runs this and looks at the processes and the files.
+// Maya lets two agents work for her, in a real browser and with clicks only: she turns agents on, makes one from the app
+// that ships with Home, gives it a task, reads what it wants to do, says yes to all of it or to one step, and stops it. The
+// other one asks for more than she allows. Path 24 of scripts/v3-acceptance runs this and looks at the processes and files.
 import { WAIT, ask, assert, journey, until } from "./lib/journey.mjs";
 
-const [screens, base, host, draft] = process.argv.slice(2);
-assert(screens && base && host && draft, "usage: journey-agent.mjs <folder for pictures> <Home URL> <agent app> <file it writes>");
-const NAME = "Research helper";
+const [screens, base, host, draft, shipped] = process.argv.slice(2);
+assert(screens && base && host && draft && shipped,
+  "usage: journey-agent.mjs <folder for pictures> <Home URL> <agent app> <file it writes> <the release's agent app>");
+const NAME = "Research helper", WRITER = "Letter writer";
+const TASK = "Write two sentences to my landlord: the heating is broken since Monday.";
 
 await journey(screens, async ({ person, step }) => {
   const maya = await person("Maya", base, "desk");
@@ -21,15 +24,25 @@ await journey(screens, async ({ person, step }) => {
     });
     return system;
   };
-  const press = async (label) => {
+  const press = async (label, name = NAME) => {
     const system = await agents();
-    const row = system.locator(".pc2-card-row", { hasText: NAME });
+    const row = system.locator(".pc2-card-row", { hasText: name });
     await row.getByRole("button", { name: label, exact: true }).click(WAIT);
     return { system, row };
   };
+  const make = async (name, app) => {
+    const system = await agents();
+    await system.locator("#agent-name").fill(name);
+    await system.locator("#agent-host").fill(app);
+    await system.locator("#agent-create").click(WAIT);
+    const row = system.locator(".pc2-card-row", { hasText: name });
+    await row.getByRole("button", { name: "Turn on", exact: true }).click(WAIT);
+    await row.getByRole("button", { name: "Start", exact: true }).waitFor(WAIT);
+    return row.locator("[data-agent-id]").getAttribute("data-agent-id");
+  };
   // Starts the agent, answers its first question, and waits for its plan.
-  const plan = async () => {
-    await press("Start");
+  const plan = async (name = NAME) => {
+    await press("Start", name);
     const inbox = await maya.inbox();
     const card = inbox.locator('[data-action-id^="agent-plan-approve-request:"]');
     await until("the agent's plan", async () => {
@@ -49,25 +62,84 @@ await journey(screens, async ({ person, step }) => {
     let system = await agents();
     await system.locator("#agent-allow").click(WAIT);
     await system.locator("#agent-name").waitFor({ state: "visible", ...WAIT });
-    await system.locator("#agent-name").fill(NAME);
-    await system.locator("#agent-host").fill(host);
-    await system.locator("#agent-create").click(WAIT);
-    const row = system.locator(".pc2-card-row", { hasText: NAME });
-    await row.getByRole("button", { name: "Turn on", exact: true }).click(WAIT);
-    await row.getByRole("button", { name: "Start", exact: true }).waitFor(WAIT);
-    await maya.look("1-agents", system);
+    // The field for the app names one that this Home has, so nobody has to know a name.
+    await until("the app's name", async () => [host, shipped].includes(await system.locator("#agent-host").inputValue()));
+    await make(NAME, host);
+    await maya.look("1-agents", await agents());
   });
 
   let inbox, id;
+  const all = (view) => view.locator('[data-action-id^="agent-plan-approve-all:"]').first();
+  const row = (system) => system.locator(".pc2-card-row", { hasText: WRITER });
+
+  await step("the owner gives an agent of the release a task", async () => {
+    const id = await make(WRITER, shipped);
+    const { system } = await press("Task", WRITER);
+    await system.locator("#agent-task-text").fill(TASK);
+    await maya.look("2-task", system);
+    await system.getByRole("button", { name: "Save task", exact: true }).click(WAIT);
+    await system.locator("#agent-task-text").waitFor({ state: "detached", ...WAIT });
+    assert.equal(await system.locator("#agents-status").innerText(), "", "System says that something went wrong");
+    await ask("before", { id });
+  });
+
+  await step("one card shows each step: the task, the model and one draft", async () => {
+    inbox = await plan(WRITER);
+    await all(inbox).waitFor({ state: "visible", ...WAIT });
+    const said = await inbox.locator("body").innerText();
+    for (const words of [`${WRITER} asks you to approve 3 steps`, "Step 1 of 3", '"Documents/task.txt" in the agent\'s own folder',
+      "Step 2 of 3", 'the model "Engine box" on your device', "what step 1 finds", "tokens, the most that it can use",
+      "Step 3 of 3", '"Documents/draft-', "what step 2 finds", "Approve all 3 steps", "Approve only the next step", "Deny"]) {
+      assert(said.includes(words), `the card does not say ${words}: ${said.slice(0, 1200)}`);
+    }
+    await maya.look("3-three-steps", inbox);
+    await ask("nothing written", {});
+  });
+
+  await step("one yes does the whole plan with an answer of the owner's model", async () => {
+    await all(inbox).click(WAIT);
+    await until("the card to go", async () => !(await all(inbox).count()));
+    // System says how far it is by itself. It is open all the time.
+    const system = await agents();
+    await until("the end of the plan", async () => {
+      const said = await row(system).locator("[data-agent-plan]").innerText();
+      assert(!said.includes("ended at"), said);
+      return said === "Its plan is done, all 3 steps.";
+    }, 300);
+    const { draft: written } = await ask("helper wrote", {});
+    const { system: files } = await press("Files", WRITER);
+    await files.getByRole("button", { name: written, exact: true }).click(WAIT);
+    const text = await files.locator(".agent-file-text").innerText(WAIT);
+    await maya.look("4-the-models-draft", files);
+    await ask("helper read", { text });
+  });
+
+  await step("the owner allows one step after another and stops in the middle", async () => {
+    await ask("before", { id: await row(await agents()).locator("[data-agent-id]").getAttribute("data-agent-id") });
+    inbox = await plan(WRITER);
+    await approve(inbox).click(WAIT);
+    // The next card says that this text would go to the model. A label and its text can stand on two lines.
+    await until("the card that sends the model the task", async () =>
+      (await inbox.locator("body").innerText()).replace(/\s+/g, " ").includes(`Sends the model: ${JSON.stringify(TASK)}`));
+    await maya.look("5-the-next-step", inbox);
+    await ask("nothing written", {});
+    const { system, row: writer } = await press("Stop", WRITER);
+    await until("the agent to stop", async () => (await writer.innerText()).includes("the agent was stopped"));
+    assert.equal(await system.locator("#agents-status").innerText(), "", "System says that something went wrong");
+    await until("the card to go", async () => !(await (await maya.inbox()).locator("body").innerText()).includes(WRITER));
+    await ask("stopped", {});
+  });
+
   await step("a card says what the agent wants to do", async () => {
-    id = await (await agents()).locator("[data-agent-id]").getAttribute("data-agent-id");
+    const mine = (await agents()).locator(".pc2-card-row", { hasText: NAME });
+    id = await mine.locator("[data-agent-id]").getAttribute("data-agent-id");
     await ask("before", { id });
     inbox = await plan();
     await approve(inbox).waitFor({ state: "visible", ...WAIT });
     const said = await inbox.locator("body").innerText();
     assert(said.includes(`${NAME} asks to write a file`) && said.includes(`"Documents/${draft}" in the agent's own folder`)
       && said.includes("The two reports in short."), `the card does not say who writes what: ${said.slice(0, 800)}`);
-    await maya.look("2-plan", inbox);
+    await maya.look("6-plan", inbox);
     await ask("nothing written", {});
   });
 
@@ -77,7 +149,7 @@ await journey(screens, async ({ person, step }) => {
     const { system } = await press("Files");
     await system.getByRole("button", { name: draft, exact: true }).click(WAIT);
     const text = await system.locator(".agent-file-text").innerText(WAIT);
-    await maya.look("3-draft", system);
+    await maya.look("7-draft", system);
     await ask("draft read", { text });
   });
 
@@ -96,7 +168,7 @@ await journey(screens, async ({ person, step }) => {
     const { system, row } = await press("Stop");
     await until("the agent to stop", async () => !/Stopping|Running/.test(await row.innerText()));
     assert.equal(await system.locator("#agents-status").innerText(), "", "System says that something went wrong");
-    await maya.look("4-stopped", system);
+    await maya.look("8-stopped", system);
     await ask("stopped", {});
   });
 });

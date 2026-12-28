@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Inert build-input fixtures: no downloads, installs, signers or executables."""
 
+import contextlib
 import copy
 import hashlib
+import http.server
 import importlib.util
 import io
 import json
 from pathlib import Path
 import tarfile
+import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 import urllib.error
+import urllib.request
 import zipfile
 
 
@@ -20,7 +25,7 @@ upstream = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(upstream)
 
 
-class UpstreamTest(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -43,6 +48,28 @@ class UpstreamTest(unittest.TestCase):
     def package(self, recipe):
         return upstream.package(recipe, self.cache, self.output)
 
+    def tar(self, members):
+        target = io.BytesIO()
+        with tarfile.open(fileobj=target, mode="w:gz") as archive:
+            for name, kind, *values in members:
+                entry = tarfile.TarInfo(name)
+                if kind == "symlink":
+                    entry.type, entry.linkname = tarfile.SYMTYPE, values[0] if values else "binary"
+                    archive.addfile(entry)
+                elif kind == "hardlink":
+                    entry.type, entry.linkname = tarfile.LNKTYPE, values[0] if values else "fixture/binary"
+                    archive.addfile(entry)
+                elif kind in ("directory", "fifo"):
+                    entry.type = tarfile.DIRTYPE if kind == "directory" else tarfile.FIFOTYPE
+                    archive.addfile(entry)
+                else:
+                    data = values[0] if values else b"payload"
+                    entry.size, entry.mode = len(data), values[1] if len(values) > 1 else 0o755
+                    archive.addfile(entry, io.BytesIO(data))
+        return target.getvalue()
+
+
+class UpstreamTest(Fixture):
     def test_reproducible_capsule_preserves_payload_install_and_license(self):
         recipe = self.recipe()
         result = self.package(recipe)
@@ -150,26 +177,6 @@ class UpstreamTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "needs more free disk space"):
             upstream.cached_input(source, self.cache)
         self.assertEqual(list(self.cache.iterdir()), [])
-
-    def tar(self, members):
-        target = io.BytesIO()
-        with tarfile.open(fileobj=target, mode="w:gz") as archive:
-            for name, kind, *values in members:
-                entry = tarfile.TarInfo(name)
-                if kind == "symlink":
-                    entry.type, entry.linkname = tarfile.SYMTYPE, values[0] if values else "binary"
-                    archive.addfile(entry)
-                elif kind == "hardlink":
-                    entry.type, entry.linkname = tarfile.LNKTYPE, values[0] if values else "fixture/binary"
-                    archive.addfile(entry)
-                elif kind in ("directory", "fifo"):
-                    entry.type = tarfile.DIRTYPE if kind == "directory" else tarfile.FIFOTYPE
-                    archive.addfile(entry)
-                else:
-                    data = values[0] if values else b"payload"
-                    entry.size, entry.mode = len(data), values[1] if len(values) > 1 else 0o755
-                    archive.addfile(entry, io.BytesIO(data))
-        return target.getvalue()
 
     def test_unsafe_archives_refused(self):
         for entries in ([('../escape', 'file')], [('fixture/binary', 'file'), ('fixture/binary', 'file')],
@@ -658,6 +665,36 @@ class UpstreamTest(unittest.TestCase):
         second = upstream.package(recipe, self.cache, self.root / "second")
         self.assertEqual(first, second)
 
+    def test_a_published_package_ships_again_byte_for_byte(self):
+        recipe = self.recipe(self.tar([("fixture/binary", "file"), ("fixture/lib/runtime.so", "file")]))
+        recipe.update(format="tar.gz", extract_path="fixture", binary_path="binary")
+        built = self.package(recipe)
+        before = (self.output / built["release_path"]).read_bytes()
+        # Today's source and recipe differ from those of the earlier release.
+        recipe["max_unpacked_entries"] = upstream.MAX_FILES
+        recipe["source"] = self.source("rebuilt", self.tar([("fixture/binary", "file"), ("fixture/other.so", "file")]))
+        recipe["published"] = self.source("published", before)
+        spec = importlib.util.spec_from_file_location("assets", Path(__file__).with_name("release-upstream-assets.py"))
+        assets = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(assets)
+        with patch.object(assets, "selected_recipes", return_value=[recipe]), \
+             patch.object(assets, "resolved_recipe", side_effect=lambda original, *_: original):
+            shipped = assets.prepare("linux-amd64", self.cache, self.root / "shipped")["external"]["fixture"]["platforms"]["linux-amd64"]
+        self.assertEqual((self.root / "shipped" / shipped["release_path"]).read_bytes(), before)
+        self.assertEqual(shipped, {key: built[key] for key in shipped})
+        self.assertIn("executable_checksum", shipped)
+        self.assertEqual(upstream.published_package(recipe, self.cache, self.root / "receipt"), built)
+        self.assertNotEqual(upstream.package(recipe, self.cache, self.root / "rebuilt-package")["checksum"], built["checksum"])
+
+        Path(recipe["published"]["path"]).write_bytes(before[:-1] + bytes([before[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            upstream.published_package(recipe, self.root / "other-cache", self.root / "changed")
+        self.assertEqual(list((self.root / "changed").glob("*")), [])
+        for refused in ({"build": {}}, {"model_content": {}},
+                        {"published": {**recipe["published"], "checksum": "sha512:" + "0" * 128}}):
+            with self.subTest(refused=refused), self.assertRaisesRegex(ValueError, "published bytes"):
+                upstream.validate_recipe({**recipe, **refused})
+
     def test_archive_unpacked_bound_and_missing_entrypoint_refused(self):
         recipe = self.recipe(self.tar([('fixture/binary', 'file'), ('fixture/lib/runtime.so', 'file')]))
         recipe["format"] = "tar.gz"
@@ -674,6 +711,173 @@ class UpstreamTest(unittest.TestCase):
         with patch.object(upstream, "response", return_value=io.BytesIO(b"payload")), self.assertRaisesRegex(ValueError, "size bound"):
             upstream.cached_input(source, self.cache)
         self.assertEqual(list(self.cache.iterdir()), [])
+
+
+class Server(http.server.BaseHTTPRequestHandler):
+    """server.files maps host/path to bytes, to a redirect's address, or to 503 for a busy server."""
+    def log_message(self, *arguments):
+        pass
+
+    def do_GET(self):
+        path = self.path.lstrip("/")
+        self.server.asked.append(path)
+        answer = self.server.files.get(path.split("?")[0], 503)
+        if answer == 503:
+            self.send_response(503, "Backend.max_conn reached")
+        elif isinstance(answer, str):
+            self.send_response(302)
+            self.send_header("Location", answer)
+        else:
+            self.send_response(200)
+        body = answer if isinstance(answer, bytes) else b""
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class BusyServerTest(Fixture):
+    """27 Dec 2026, run 52044356759: raw.githubusercontent.com answered 503 six times for one licence text."""
+    SOURCE, LICENCE = "https://code.example.test/software.tar.gz", "https://raw.example.test/software/LICENSE"
+    TEXT = b"the software's own licence\n"
+
+    def setUp(self):
+        super().setUp()
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        self.server.files, self.server.asked = {}, []
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        build, port = urllib.request.build_opener, self.server.server_port
+
+        class Opener:
+            """Real requests to the stand-in; the program sees only its public HTTPS addresses."""
+            def __init__(self, *handlers):
+                self.real = build(urllib.request.ProxyHandler({}), *handlers)
+
+            def open(self, request, timeout):
+                there = request.full_url.replace("https://", f"http://127.0.0.1:{port}/", 1)
+                return self.real.open(urllib.request.Request(there, headers=dict(request.header_items())), timeout=timeout)
+
+        self.log = io.StringIO()
+        for change in (patch.object(upstream.urllib.request, "build_opener", Opener),
+                       patch.object(upstream.time, "sleep"), contextlib.redirect_stderr(self.log)):
+            change.__enter__()
+            self.addCleanup(change.__exit__, None, None, None)
+
+    def serve(self, url, answer):
+        self.server.files[url.removeprefix("https://")] = answer
+
+    def pin(self, url, data):
+        return {"url": url, "checksum": "sha256:" + hashlib.sha256(data).hexdigest(), "max_bytes": 4096}
+
+    def network_recipe(self, held=TEXT):
+        """A package whose archive holds `held` as its licence and whose recipe pins TEXT elsewhere."""
+        data = self.tar([("fixture/binary", "file"), ("fixture/COPYING", "file", held, 0o644)])
+        self.serve(self.SOURCE, data)
+        recipe = {**self.recipe(), "format": "tar.gz", "extract_path": "fixture", "source": self.pin(self.SOURCE, data)}
+        recipe["license"]["files"][0]["source"] = self.pin(self.LICENCE, self.TEXT)
+        return recipe
+
+    def asked(self, url):
+        return self.server.asked.count(url.removeprefix("https://"))
+
+    def assets(self, *recipes):
+        spec = importlib.util.spec_from_file_location("assets", Path(__file__).with_name("release-upstream-assets.py"))
+        assets = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(assets)
+        for name, value in (("upstream", upstream), ("selected_recipes", lambda platform: list(recipes))):
+            change = patch.object(assets, name, value)
+            change.start()
+            self.addCleanup(change.stop)
+        return assets
+
+    def fetch_only(self, assets):
+        arguments = ["assets", "--platform", "linux-arm64", "--cache", str(self.cache), "--fetch-only"]
+        with patch.object(sys, "argv", arguments), contextlib.redirect_stdout(io.StringIO()):
+            assets.main()
+
+    def test_a_licence_in_the_archive_needs_no_second_server(self):
+        receipt = self.package(self.network_recipe())
+        with tarfile.open(self.output / receipt["release_path"]) as package:
+            self.assertEqual(package.extractfile("fixture/LICENSE").read(), self.TEXT)
+        self.assertEqual((self.asked(self.SOURCE), self.asked(self.LICENCE)), (1, 0))
+        self.assertEqual(len(list(self.cache.iterdir())), 2)
+
+    def test_a_licence_in_a_dependency_needs_no_second_server(self):
+        recipe = self.network_recipe(b"another text")
+        data = self.tar([("part/LICENSE", "file", self.TEXT, 0o644)])
+        self.serve("https://code.example.test/part.tar.gz", data)
+        recipe["build"] = {"dependencies": [{"source": self.pin("https://code.example.test/part.tar.gz", data)}]}
+        upstream.fetch_inputs(recipe, self.cache)
+        self.assertEqual(self.asked(self.LICENCE), 0)
+        self.assertEqual(len(list(self.cache.iterdir())), 3)
+
+    def test_a_text_that_no_archive_holds_is_asked_for_and_a_wrong_one_is_refused(self):
+        recipe = self.network_recipe(self.TEXT + b"changed")
+        with self.assertRaises(urllib.error.HTTPError):
+            self.package(recipe)
+        self.assertEqual(self.asked(self.LICENCE), 6)
+        self.serve(self.LICENCE, self.TEXT + b"changed")
+        with self.assertRaisesRegex(ValueError, "checksum mismatch: " + self.LICENCE):
+            self.package(recipe)
+        self.assertEqual(self.asked(self.LICENCE), 7)
+        self.assertEqual(len(list(self.cache.iterdir())), 1)  # the archive alone
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.serve(self.LICENCE, self.TEXT)
+        self.package(recipe)
+
+    def test_a_text_above_its_recorded_size_is_not_taken_from_the_archive(self):
+        recipe = self.network_recipe()
+        recipe["license"]["files"][0]["source"]["max_bytes"] = len(self.TEXT) - 1
+        with self.assertRaisesRegex(ValueError, "size bound"):
+            self.package(recipe)
+
+    def test_a_stored_copy_needs_no_server_and_a_wrong_copy_is_refused(self):
+        recipe = self.network_recipe(b"another text")
+        self.serve(self.LICENCE, self.TEXT)
+        assets = self.assets(recipe)
+        self.fetch_only(assets)
+        self.assertEqual(len(self.server.asked), 2)
+        self.server.files.clear()  # from now on every server is busy
+        self.fetch_only(assets)
+        self.package(recipe)
+        self.assertEqual(len(self.server.asked), 2)
+        for stored in sorted(self.cache.iterdir()):
+            before = stored.read_bytes()
+            stored.write_bytes(before[:-1] + bytes([before[-1] ^ 1]))
+            with self.assertRaisesRegex(ValueError, "cached upstream input failed .*" + stored.name):
+                self.fetch_only(assets)
+            stored.write_bytes(before)
+        self.assertEqual(len(self.server.asked), 2)
+
+    def test_every_input_is_here_before_the_first_package_is_built(self):
+        late = {**self.network_recipe(b"another text"), "component": "late"}
+        assets = self.assets(self.recipe(), late)
+        with patch.object(assets, "resolved_recipe", side_effect=lambda original, *_: original), \
+                patch.object(upstream, "package") as package, self.assertRaises(urllib.error.HTTPError):
+            assets.prepare("linux-arm64", self.cache, self.output)
+        package.assert_not_called()
+
+    def test_a_failure_names_the_address(self):
+        with self.assertRaises(urllib.error.HTTPError):
+            upstream.cached_input(self.pin(self.LICENCE, self.TEXT), self.cache)
+        lines = self.log.getvalue().splitlines()
+        self.assertEqual(len(lines), 6)
+        for line in lines:
+            self.assertIn(self.LICENCE, line)
+            self.assertIn("503: Backend.max_conn reached", line)
+        # After a redirect the busy server is another one. The ticket in its address is not shown.
+        self.log.truncate(0)
+        self.serve(self.SOURCE, "https://store.example.test/file?ticket=hidden")
+        source = {**self.pin(self.SOURCE, self.TEXT), "redirect_hosts": ["store.example.test"]}
+        with self.assertRaises(urllib.error.HTTPError):
+            upstream.cached_input(source, self.cache)
+        self.assertIn(f"{self.SOURCE} (redirected to https://store.example.test/file)", self.log.getvalue())
+        self.assertNotIn("hidden", self.log.getvalue())
+        with self.assertRaisesRegex(ValueError, "outside the recorded allowlist: " + self.SOURCE):
+            upstream.cached_input(self.pin(self.SOURCE, self.TEXT), self.cache)
 
 
 if __name__ == "__main__":

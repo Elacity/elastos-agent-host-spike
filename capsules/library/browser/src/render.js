@@ -1,16 +1,23 @@
 import {
+  canPublishObject,
+  dayWord,
   escapeHtml,
   formatBytes,
   formatTime,
   iconFor,
   inTrash,
+  isTrashRootUri,
+  isTrashUri,
   isWebSpaceUri,
   isBlockedObject,
   isDirectory,
   isLink,
   isProtectedContent,
+  kindWord,
   visibilityContract,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-sixth-1";
+import { markItemSelected } from "./selection.js";
+import { ROW_WINDOW_THRESHOLD, createRowWindow } from "./row-window.js";
 
 const LARGE_RENDER_THRESHOLD = 240;
 const INITIAL_RENDER_LIMIT = 120;
@@ -23,6 +30,8 @@ export function iconPlaceholder(src, className) {
 }
 
 export function createLibraryRenderer({
+  choosing,
+  currentFolderReadOnly,
   elements,
   isSelected,
   perf,
@@ -31,20 +40,40 @@ export function createLibraryRenderer({
   state,
   visibleObjects,
 }) {
+  const rowWindow = createRowWindow({ content: elements.content, renderHeader: renderListHeader, renderObject });
+  let place = "";
+
   function renderContent() {
     const startedAt = performance.now();
     const job = ++state.contentRenderJob;
+    const before = place;
+    place = [state.currentUri, state.query, state.sort, state.sortOrder, state.showHidden].join("\u0000");
     elements.content.dataset.view = state.view === "list" ? "list" : "grid";
     elements.sortSelect.value = state.sort;
     const objects = visibleObjects();
     releaseHiddenTargets();
+    if (objects.length > ROW_WINDOW_THRESHOLD) {
+      elements.content.dataset.empty = "false";
+      elements.content.setAttribute("role", "listbox");
+      // A change in the folder that is open leaves the person where they are.
+      const built = rowWindow.show(objects, before === place ? elements.content.scrollTop : 0);
+      pruneObjectNodeCache(rowWindow.built());
+      perf.contentRenderCount += 1;
+      perf.lastContentRender = {
+        durationMs: performance.now() - startedAt,
+        objectCount: objects.length,
+        renderedCount: built,
+        complete: true,
+        windowed: true,
+        view: state.view,
+      };
+      return;
+    }
+    rowWindow.stop();
     if (!objects.length) {
       elements.content.dataset.empty = "true";
-      const copy = emptyStateCopy(state);
-      const empty = document.createElement("div");
-      empty.className = "empty";
-      empty.innerHTML = `<div class="empty-inner"><h2>${escapeHtml(copy.title)}</h2><p>${escapeHtml(copy.body)}</p></div>`;
-      elements.content.replaceChildren(empty);
+      elements.content.removeAttribute("role");
+      elements.content.replaceChildren(renderEmpty(emptyStateCopy(state)));
       perf.contentRenderCount += 1;
       perf.lastContentRender = {
         durationMs: performance.now() - startedAt,
@@ -54,6 +83,7 @@ export function createLibraryRenderer({
       return;
     }
     elements.content.dataset.empty = "false";
+    elements.content.setAttribute("role", "listbox");
     const chunked = objects.length > LARGE_RENDER_THRESHOLD;
     const firstLimit = chunked ? Math.min(INITIAL_RENDER_LIMIT, objects.length) : objects.length;
     const fragment = document.createDocumentFragment();
@@ -81,16 +111,49 @@ export function createLibraryRenderer({
   }
 
   function emptyStateCopy(state) {
+    if (state.listedUri !== state.currentUri) {
+      return state.loading
+        ? { title: "Opening this folder...", body: "" }
+        : { title: "This folder could not be opened", body: "Press Refresh to try again." };
+    }
     if (state.query) {
       return { title: "No matching items", body: "Try another search." };
     }
     if (isWebSpaceUri(state.currentUri)) {
       return {
         title: "This space is empty",
+        body: "Everybody on this Home sees what is in a Space. It is not encrypted.",
         body: "Add files or folders to this space.",
+        canAdd: !currentFolderReadOnly(),
       };
     }
-    return { title: "This folder is empty", body: "Upload a file or create a folder." };
+    if (isTrashRootUri(state.currentUri)) return { title: "Trash is empty", body: "" };
+    if (isTrashUri(state.currentUri)) return { title: "This folder is empty", body: "" };
+    return {
+      title: "Bring in your photos and files",
+      body: "Drag them into this window, or choose them.",
+      phoneBody: "Pick them on this phone.",
+      kept: "They stay in your Home.",
+      canAdd: !currentFolderReadOnly(),
+    };
+  }
+
+  // A folder that can take files starts with the button for it.
+  function renderEmpty(copy) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    const line = (text, className = "") => text
+      ? `<span${className ? ` class="${className}"` : ""}>${escapeHtml(text)}</span>` : "";
+    empty.innerHTML = `
+      <div class="empty-inner">
+        ${copy.kept ? `<div class="empty-pictures" aria-hidden="true">${["file-image", "file-pdf", "file-video"]
+          .map((name) => `<img src="icons/${name}.svg" alt="">`).join("")}</div>` : ""}
+        <h2>${escapeHtml(copy.title)}</h2>
+        ${copy.body ? `<p>${line(copy.body, copy.phoneBody ? "not-on-phone" : "")}${line(copy.phoneBody, "on-phone")}${line(copy.kept)}</p>` : ""}
+        ${copy.canAdd ? `<button class="btn btn-primary btn-large" type="button" data-empty-action="add"><span class="plus" aria-hidden="true"></span>Add photos and files</button>
+        <button class="btn btn-quiet" type="button" data-empty-action="folder">New folder</button>` : ""}
+      </div>`;
+    return empty;
   }
 
   function renderContentChunks(objects, startIndex, job, startedAt) {
@@ -119,11 +182,13 @@ export function createLibraryRenderer({
   function renderListHeader() {
     const header = document.createElement("div");
     header.className = "explore-table-headers";
+    header.setAttribute("aria-hidden", "true");
     header.innerHTML = `
       <span class="explore-table-headers-th explore-table-headers-th--name">Name</span>
       <span class="explore-table-headers-th explore-table-headers-th--modified">Modified</span>
       <span class="explore-table-headers-th explore-table-headers-th--size">Size</span>
       <span class="explore-table-headers-th explore-table-headers-th--type">Type</span>
+      <span class="explore-table-headers-th" aria-hidden="true"></span>
     `;
     return header;
   }
@@ -133,7 +198,7 @@ export function createLibraryRenderer({
     const cached = state.objectNodeCache.get(object.uri);
     if (cached && cached.signature === signature && !cached.node.querySelector(".rename-input")) {
       perf.objectNodeCacheHits += 1;
-      cached.node.dataset.selected = isSelected(object.uri) ? "true" : "false";
+      markItemSelected(cached.node, isSelected(object.uri));
       state.objectNodeCache.delete(object.uri);
       state.objectNodeCache.set(object.uri, cached);
       return cached.node;
@@ -144,7 +209,8 @@ export function createLibraryRenderer({
     item.dataset.uri = object.uri;
     item.dataset.kind = object.kind;
     item.dataset.blocked = isBlockedObject(object) ? "true" : "false";
-    item.dataset.selected = isSelected(object.uri) ? "true" : "false";
+    item.setAttribute("role", "option");
+    markItemSelected(item, isSelected(object.uri));
     item.draggable = !isBlockedObject(object);
     item.tabIndex = 0;
     const visibility = visibilityContract(object);
@@ -153,19 +219,39 @@ export function createLibraryRenderer({
       isBlockedObject(object) ? '<span class="badge badge-blocked">Blocked</span>' : "",
       inPublicFolder && !object.published ? '<span class="badge badge-public-folder">Public folder</span>' : "",
       object.published ? `<span class="badge badge-published">${isProtectedContent(object) ? "Published" : "Shared"}</span>` : "",
+      object.published_document ? '<span class="badge badge-published">Published</span>' : "",
       inTrash(object) ? '<span class="badge badge-trash">Trash</span>' : "",
     ].join("");
     const badgesMarkup = badges ? `<span class="badges">${badges}</span>` : "";
+    const kind = kindWord(object);
+    const day = dayWord(object.modified_at);
+    const size = isDirectory(object) || isLink(object) ? "" : formatBytes(object.size);
     item.innerHTML = `
       ${iconPlaceholder(iconFor(object), "file-icon")}
       <span class="item-name" data-name-uri="${escapeHtml(object.uri)}" title="${escapeHtml(object.name)}">${escapeHtml(object.name)}</span>
-      <span class="item-date">${escapeHtml(formatTime(object.modified_at))}</span>
-      <span class="item-size">${escapeHtml(isDirectory(object) || isLink(object) ? "-" : formatBytes(object.size))}</span>
-      <span class="item-type">${escapeHtml(isDirectory(object) ? "Folder" : isLink(object) ? "Link" : object.mime || "File")}</span>
+      <span class="item-date" title="${escapeHtml(formatTime(object.modified_at))}">${escapeHtml(day)}</span>
+      <span class="item-size">${escapeHtml(size || "-")}</span>
+      <span class="item-type">${escapeHtml(kind)}</span>
+      <span class="item-facts">${escapeHtml([day, kind, size].filter((fact) => fact && fact !== "-").join(" · "))}</span>
       ${badgesMarkup}
+      ${itemActionsMarkup(object)}
     `;
     state.objectNodeCache.set(object.uri, { signature, node: item });
     return item;
+  }
+
+  // What can be done with a file stands on the file. Open and Share show on
+  // the chosen one, the three dots hold everything else.
+  function itemActionsMarkup(object) {
+    const name = escapeHtml(object.name);
+    const button = (action, label) =>
+      `<button class="btn item-action" type="button" data-item-action="${action}" aria-label="${label} ${name}">${label}</button>`;
+    const usable = !choosing() && !isBlockedObject(object) && !isLink(object) && !inTrash(object);
+    return `<span class="item-actions">
+      ${usable ? button("open", "Open") : ""}
+      ${usable && canPublishObject(object) ? button("share", "Share") : ""}
+      <button class="item-more" type="button" data-item-action="menu" title="More" aria-label="More for ${name}" aria-haspopup="true"><span class="dots" aria-hidden="true"></span></button>
+    </span>`;
   }
 
   function objectRenderSignature(object) {
@@ -176,9 +262,11 @@ export function createLibraryRenderer({
       object.mime || "",
       object.size || 0,
       object.modified_at || 0,
+      dayWord(object.modified_at),
       object.revision || "",
       object.content_cid || "",
       object.published_cid || "",
+      object.published_document || "",
       object.availability || "",
       object.metadata?.visibility?.placement || "",
       object.metadata?.visibility?.effective_access || "",
@@ -187,6 +275,7 @@ export function createLibraryRenderer({
       object.blocked_reason || "",
       inTrash(object) ? 1 : 0,
       isBlockedObject(object) ? 1 : 0,
+      Array.isArray(object.capabilities) ? object.capabilities.join() : "",
     ].join("\u0000");
   }
 
@@ -204,6 +293,7 @@ export function createLibraryRenderer({
     const selected = selectedObjects().length;
     const prefix = selected ? `${selected} selected · ` : "";
     const currentCrumb = elements.breadcrumbs.querySelector(".crumb-current");
+    elements.content.dataset.chosen = selected === 1 ? "one" : selected ? "many" : "none";
     elements.footerLeft.textContent = `${prefix}${visible} item${visible === 1 ? "" : "s"}`;
     elements.footerRight.textContent = currentCrumb?.textContent || "Library";
   }
@@ -224,8 +314,29 @@ export function createLibraryRenderer({
     elements.listButton.setAttribute("aria-pressed", state.view === "list" ? "true" : "false");
   }
 
+  /** Makes sure that an item has a row, and brings the row to the screen in a very large folder. */
+  function revealObject(uri) {
+    const objects = visibleObjects();
+    const index = objects.findIndex((object) => object.uri === uri);
+    if (rowWindow.active()) {
+      rowWindow.reveal(index);
+      return;
+    }
+    // The rows of a large folder are built bit by bit. This one is needed now.
+    const built = elements.content.querySelectorAll(".item").length;
+    if (index < built) return;
+    state.contentRenderJob += 1;
+    elements.content.append(...objects.slice(built).map(renderObject));
+  }
+
   function syncContentViewMode() {
+    const first = rowWindow.active() ? visibleObjects()[rowWindow.firstOnScreen()] : null;
     elements.content.dataset.view = state.view === "list" ? "list" : "grid";
+    if (first) {
+      rowWindow.show(visibleObjects());
+      rowWindow.reveal(visibleObjects().indexOf(first));
+      return;
+    }
     elements.content.querySelector(".explore-table-headers")?.remove();
     if (state.view === "list" && visibleObjects().length) {
       elements.content.prepend(renderListHeader());
@@ -235,6 +346,7 @@ export function createLibraryRenderer({
   return {
     renderContent,
     renderFooter,
+    revealObject,
     scheduleContentRender,
     syncContentViewMode,
     syncViewButtons,

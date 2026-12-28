@@ -49,7 +49,9 @@ import { catalogCardControl, formatBadge } from "./src/market-card.js";
 // Covers and metadata come from this Home's own content store, with its token.
 import { createContentReader, hydrateContentImages } from "./src/content-reads.js";
 import { sharedModelOffers, REMOTE_MODEL_ID, detailPublisher, rowSubtitle } from "./model-services.js?v=download-progress-20261112";
-import { foundAction, installFoundApp, readFoundApps, removeInstalledApp } from "./src/found-apps.js";
+import { askForPublisher, foundAction, installFoundApp, readFoundApps, removeInstalledApp } from "./src/found-apps.js";
+// The price of a paid app, and buying its pass.
+import { buyPass, isOver, passView, readPass, whatYouGet } from "./src/app-pass.js";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
 import { createWebAccess, notAllowedText } from "./web-access.js";
 
@@ -75,7 +77,12 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     apps: [],
     // Apps other people published. `foundBusy` is the one being installed.
     foundApps: [],
+    foundLooking: false,
     foundBusy: "",
+    // Home's last answer about the pass of each paid app, and what became of
+    // the last press on Buy.
+    passes: new Map(),
+    passPresses: new Map(),
     mediaListings: [],
     destination: "discover",
     // Which of Media's three surfaces is showing. Held here and nowhere else:
@@ -654,43 +661,112 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // Published apps arrive while Home runs, so this list is read again now and
   // then. A Home that cannot look for them shows no section, not an error.
   async function loadFoundApps() {
-    let found = [];
+    let found = { apps: [], looking: false };
     try {
       found = await readFoundApps({ fetch: (...args) => fetch(...args), token: homeToken });
     } catch {
-      found = [];
+      // As if there were none.
     }
-    const changed = JSON.stringify(found) !== JSON.stringify(state.foundApps);
-    state.foundApps = found;
+    const changed = found.looking !== state.foundLooking
+      || JSON.stringify(found.apps) !== JSON.stringify(state.foundApps);
+    state.foundApps = found.apps;
+    state.foundLooking = found.looking;
     if (changed && !state.appLoading) render();
   }
 
-  async function installFound(appId) {
+  // Home's card for a new publisher stays open for five minutes. This is the
+  // owner's answer to it: "approved", "refused", "ended" when the offer is not
+  // there any more, or nothing. Only an approval goes on.
+  const PUBLISHER_WAIT_MS = 300_000;
+  async function publisherAnswer(appId, giveUpAt) {
+    while (Date.now() < giveUpAt) {
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
+      const found = await readFoundApps({ fetch: (...args) => fetch(...args), token: homeToken }).catch(() => null);
+      const row = found?.apps.find((candidate) => candidate.id === appId);
+      if (found && !row) return "ended";
+      if (row && !row.asked) return row.trusted ? "approved" : "refused";
+    }
+    return "";
+  }
+
+  async function installFound(appId, bought = "") {
     if (state.foundBusy) return;
     const app = state.foundApps.find((candidate) => candidate.id === appId);
     if (!app) return;
-    closeDetail();
+    if (!bought || shownFound === app.id) closeDetail();
     state.foundBusy = app.id;
     render();
-    const ask = { fetch: (...args) => fetch(...args), token: homeToken };
-    // Home's card for a new publisher stays open for five minutes.
-    const giveUpAt = Date.now() + 300_000;
-    let answer = await attempt(() => installFoundApp({ ...ask, app }));
+    const install = () => attempt(() => installFoundApp({ fetch: (...args) => fetch(...args), token: homeToken, app }));
+    const giveUpAt = Date.now() + PUBLISHER_WAIT_MS;
+    let answer = await install();
     if (answer.waiting) showToast(answer.message);
-    while (answer.waiting && Date.now() < giveUpAt) {
-      await new Promise((resolve) => window.setTimeout(resolve, 2000));
-      const rows = await readFoundApps(ask).catch(() => []);
-      const row = rows.find((candidate) => candidate.id === app.id);
-      if (!row || row.asked) continue;
-      // The owner has answered. Only an approval goes on.
-      if (!row.trusted) break;
-      answer = await attempt(() => installFoundApp({ ...ask, app }));
+    let owner = "";
+    while (answer.waiting) {
+      owner = await publisherAnswer(app.id, giveUpAt);
+      if (owner !== "approved") break;
+      answer = await install();
     }
-    if (answer.waiting) answer = { failed: true, message: "The publisher was not approved. The app was not installed." };
+    if (answer.waiting) {
+      answer = { failed: true, message: owner === "ended"
+        ? "This offer changed or ended. The app was not installed. If you still see it, press Install again."
+        : "The publisher was not approved. The app was not installed." };
+    }
     state.foundBusy = "";
     await Promise.all([loadCatalogData(), loadFoundApps()]);
     render();
-    showToast(answer.message, Boolean(answer.failed));
+    showToast(`${bought}${answer.message}`, Boolean(answer.failed));
+  }
+
+  // Which paid app the details show now, if any, and what its price says.
+  let shownFound = "";
+  let shownPrice = "";
+
+  async function lookAtPass(app) {
+    const pass = await readPass({ fetch: (...args) => fetch(...args), token: homeToken, app })
+      .catch(() => ({ state: "refused", code: "pass_unchecked" }));
+    state.passes.set(app.id, pass);
+    paintPass(app.id);
+  }
+
+  // Home keeps the purchase, so this only asks again until it ends. When the
+  // page closes in between, Continue goes on with the same one.
+  async function buyFoundPass(appId, offer) {
+    const running = state.passPresses.get(appId);
+    if (running && !isOver(running.answer)) return;
+    const say = (answer) => {
+      state.passPresses.set(appId, { offer, answer });
+      paintPass(appId);
+    };
+    say(null);
+    const deadline = Date.now() + BUY_POLL_BUDGET_MS;
+    let app = null;
+    let answer = null;
+    while (Date.now() < deadline) {
+      // The publisher signs the offer again from time to time.
+      app = state.foundApps.find((candidate) => candidate.id === appId) || app;
+      if (!app) break;
+      const last = answer;
+      answer = await buyPass({ fetch: (...args) => fetch(...args), token: homeToken, app, offer }).catch(() => last || { state: "unknown" });
+      if (answer?.state === "trust") {
+        showToast("Home asks if you trust this publisher. You can pay when you agree.");
+        const owner = await publisherAnswer(appId, Date.now() + PUBLISHER_WAIT_MS);
+        answer = owner === "approved" ? null : { state: "refused", code: owner === "ended" ? "terms_changed" : "no_publisher" };
+      }
+      if (isOver(answer)) break;
+      say(answer);
+      await new Promise((resolve) => { window.setTimeout(resolve, BUY_POLL_MS); });
+    }
+    if (answer?.state === "held") {
+      state.passPresses.delete(appId);
+      state.passes.set(appId, answer);
+      paintPass(appId);
+      await installFound(appId, "You have the pass. ");
+      return;
+    }
+    // The time to wait is over. Home has the purchase, and Continue asks again.
+    if (answer?.state === "refused") say(answer);
+    else state.passPresses.delete(appId);
+    if (app) await lookAtPass(app);
   }
 
   // The installation the open details show. A refresh behind them can bring a
@@ -706,6 +782,22 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     await Promise.all([loadCatalogData(), loadFoundApps()]);
     render();
     showToast(answer.message, Boolean(answer.failed));
+  }
+
+  async function askPublisher() {
+    const asked = shownInstallation;
+    if (!asked) return;
+    closeDetail();
+    const answer = await attempt(() => askForPublisher({ fetch: (...args) => fetch(...args), token: homeToken, app: asked }));
+    showToast(answer.message, Boolean(answer.failed));
+    const closed = () => state.apps.some((app) => !app.publisherApproved && app.removable?.publisher_did === asked.publisher_did);
+    // Home's card stays open for five minutes.
+    const giveUpAt = Date.now() + 300_000;
+    while (answer.done && closed() && Date.now() < giveUpAt) {
+      await new Promise((resolve) => window.setTimeout(resolve, 5000));
+      await loadCatalogData();
+    }
+    if (answer.done) render();
   }
 
   async function attempt(work) {
@@ -1179,7 +1271,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       badges: model ? ["model"] : appBadges(role, capsule, installed),
       acceptedContent: acceptedContentLabels(capsule, capsulesByName, interfaceEntries),
       dependencies,
-      availableActions: model ? ["Get and keep on this device", "Open in Assistant", "Remove in System → Models"] : executableActions(interfaceEntries),
+      availableActions: model ? ["Get and keep on this Home", "Open in Assistant", "Remove in System → Models"] : executableActions(interfaceEntries),
       viewerTitle: String(capsule.viewer_title || ""),
       sourceSummary: capsule.cid ? "SmartWeb" : "Local",
     };
@@ -1666,6 +1758,12 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       <section class="store-section" id="found-apps">
         <div class="store-section-head"><h2 class="store-section-title">Published by other people</h2></div>
         <div class="store-row-grid">${found.map(renderFoundRow).join("")}</div>
+      </section>`);
+    } else if (state.foundLooking) {
+      parts.push(`
+      <section class="store-section" id="found-apps-looking">
+        <div class="store-section-head"><h2 class="store-section-title">Published by other people</h2></div>
+        <p class="store-inline-note" role="status">Looking for apps. This can take 15 minutes.</p>
       </section>`);
     }
     for (const category of categories) {
@@ -2709,6 +2807,12 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     return note ? `<span class="store-row-fact store-row-buy-note">${escapeHtml(note)}</span>` : "";
   }
 
+  function mediaKindWord(mimeType) {
+    const type = String(mimeType || "").toLowerCase();
+    return type.startsWith("video/") ? "Video" : type.startsWith("audio/") ? "Music"
+      : type.startsWith("image/") ? "Picture" : "Document";
+  }
+
   function mediaSubtitle(listing) {
     return listing.codecs
       ? `${listing.mimeType} • ${listing.codecs}`
@@ -2937,7 +3041,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         : "Approve this purchase in your wallet.";
     }
     if (buyState.stage === "chain_settlement") {
-      return "The network is confirming your purchase.";
+      return "Your purchase is being confirmed.";
     }
     if (buyState.stage === "access_evidence") {
       return "Confirming the copy is yours.";
@@ -2971,6 +3075,10 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
 
   function foundButton(app, className) {
     const busy = state.foundBusy === app.id;
+    // A paid app shows its price first. Whoever updates it has the pass.
+    if (className === "store-pill" && app.paid && foundAction(app) === "Install" && !busy) {
+      return `<button class="${className}" type="button" data-action="found-detail" data-app="${escapeAttr(app.id)}">View</button>`;
+    }
     return `<button class="${className}" type="button" data-action="install-found" data-app="${escapeAttr(app.id)}"${state.foundBusy ? " disabled" : ""}>${busy ? "Installing…" : foundAction(app)}</button>`;
   }
 
@@ -2992,17 +3100,66 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   function showFoundDetail(appId) {
     const app = state.foundApps.find((candidate) => candidate.id === appId);
     if (!app) return;
+    // An old refusal is not what a person opens this for.
+    if (isOver(state.passPresses.get(app.id)?.answer)) state.passPresses.delete(app.id);
+    const price = app.paid ? passSection(app) : "";
     renderDetail({
       icon: appIconHtml(FOUND_ICON, "modal-icon-size"), title: app.name, version: app.version, badges: "",
       isolateTitle: true,
       developer: `Publisher key ${app.fingerprint}`, developerTitle: app.publisher,
       footerNote: app.trusted ? "You approved this publisher" : "New publisher",
       body: `${aboutSection(app.description)}
+        ${app.paid ? `<div id="found-pass" aria-live="polite">${price}</div>
+        ${requestSection("What you get", whatYouGet(app))}` : ""}
         ${requestSection("What it asks for", app.asks)}
         ${app.trusted ? "" : requestSection("Before it installs", ["Home asks you to approve this publisher. Check that the key matches the one the publisher gave you."])}`,
-      actions: foundAction(app) ? foundButton(app, "modal-btn primary") : "",
+      actions: foundAction(app) ? foundButton(app, `modal-btn ${app.paid ? "secondary" : "primary"}`) : "",
     });
     activateDetail();
+    if (app.paid) {
+      shownFound = app.id;
+      shownPrice = price;
+      lookAtPass(app);
+    }
+  }
+
+  function passSection(app) {
+    const view = passView({ pass: state.passes.get(app.id), press: state.passPresses.get(app.id) });
+    const button = (action, label, more = "") => `<button class="modal-btn primary" type="button" data-action="${action}" data-app="${escapeAttr(app.id)}"${more}>${label}</button>`;
+    const rows = view.offers.map(({ price, seller }, index) => `
+      <li class="offer-row">
+        <div class="offer-row-text"><div class="offer-row-price">${escapeHtml(price)}</div><div class="offer-row-meta">${escapeHtml(seller)}</div></div>
+        <div class="offer-row-action">${button("buy-pass", "Buy", ` data-offer="${index}" aria-label="${escapeAttr(`Buy for ${price}`)}"`)}</div>
+      </li>`).join("");
+    const next = { wallet: () => button("open-wallet", "Open Wallet"), continue: () => button("buy-pass", "Continue"),
+      wait: () => '<button class="modal-btn secondary" type="button" aria-disabled="true" aria-busy="true">Buying…</button>' }[view.button];
+    return `<section class="modal-section">
+      <div class="modal-section-title">Price</div>
+      ${rows ? `<ul class="offer-list">${rows}</ul>` : ""}
+      ${view.text ? `<div class="modal-description">${escapeHtml(view.text)}</div>` : ""}
+      ${next ? `<div class="offer-row-action found-pass-action">${next()}</div>` : ""}
+    </section>`;
+  }
+
+  // Only the price changes under an open sheet, and only when it says something
+  // else. The control that had the focus keeps it.
+  function paintPass(appId) {
+    const box = els.detailContent.querySelector("#found-pass");
+    const app = state.foundApps.find((candidate) => candidate.id === appId);
+    if (shownFound !== appId || !box || !app) return;
+    const price = passSection(app);
+    if (price === shownPrice) return;
+    shownPrice = price;
+    const focused = box.contains(document.activeElement);
+    box.innerHTML = price;
+    bindAppActions(box);
+    if (focused) (box.querySelector("button") || els.detailContent.querySelector("[data-action='close-detail']")).focus();
+  }
+
+  function pressBuyPass(appId, index) {
+    const pass = state.passes.get(appId);
+    const offer = pass?.state === "buying" ? pass.offer : pass?.offers?.[Number(index)];
+    if (offer) buyFoundPass(appId, offer);
   }
 
   function actionButton(app) {
@@ -3039,6 +3196,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   function renderDetail({ icon, title, isolateTitle = false, developer, developerTitle = "", version = "", badges, body, footerNote = "", actions = "" }) {
     detailModels?.destroy();
     detailModels = null;
+    shownFound = "";
     detailPreviousFocus = document.activeElement;
     els.detailContent.innerHTML = `
       <header class="modal-header">
@@ -3094,6 +3252,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       actions: app.modelCid ? '<span class="model-actions" data-model-actions></span>'
         : `${app.removable
           ? `<button class="modal-btn secondary" type="button" data-action="remove-installed" data-app="${escapeAttr(app.id)}">Remove</button>` : ""}
+          ${app.removable && !app.publisherApproved && app.trustState !== "revoked"
+          ? '<button class="modal-btn primary" type="button" data-action="ask-publisher">Approve publisher</button>' : ""}
           ${app.launchable
           ? `<button class="modal-btn primary" type="button" data-action="open" data-app="${escapeAttr(app.id)}">Open</button>`
           : ""}`,
@@ -3172,34 +3332,49 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
     detailPreviousFocus = document.activeElement;
     const { displayName } = listing;
+    // The price as the card says it, with the exact coin below. A coin this
+    // Home does not know has no price in words, so its full amount stands there.
+    const money = formatMoney(listing);
+    const known = money.unit !== "units";
+    const price = known ? `${money.value}${money.unit ? ` ${money.unit}` : ""}` : money.title;
+    const row = (label, value, { className = "", title = "" } = {}) => `
+            <div class="item-property${className}"><dt>${escapeHtml(label)}</dt><dd${title ? ` title="${escapeAttr(title)}"` : ""}>${escapeHtml(value)}</dd></div>`;
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <div class="modal-title-section">
           <div class="modal-title">${outsideNameHtml(displayName)}</div>
-          <div class="modal-developer">${outsideNameHtml(mediaSubtitle(listing))}</div>
+          <div class="modal-developer">${escapeHtml(mediaKindWord(listing.mimeType))}</div>
         </div>
         <button class="modal-close" type="button" data-action="close-detail" aria-label="Close">${icons.close}</button>
       </header>
       <div class="modal-body">
         <section class="modal-section">
-          <div class="modal-section-title">What you pay</div>
-          <ul class="permissions-list">
-            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(uint256Decimal(listing.price))} base units of ${escapeHtml(abbreviateAddress(listing.payToken))}</li>
-            <li><span class="permission-icon">${icons.check}</span>One copy, of ${escapeHtml(uint256Decimal(listing.quantity))} still listed</li>
-            <li><span class="permission-icon">${icons.check}</span>Sold by ${escapeHtml(abbreviateAddress(listing.sellerAddress))}</li>
-            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(availabilitySummary(listing.availability))}</li>
-          </ul>
+          <dl class="item-properties-list buy-terms">
+            ${row("Price, once", price, { className: " buy-price" })}
+            ${known ? row("Exactly", money.title) : ""}
+            ${row("Sold by", abbreviateAddress(listing.sellerAddress), { title: listing.sellerAddress })}
+            ${row("Copies", `One, of ${uint256Decimal(listing.quantity)} still listed`)}
+          </dl>
+          <details class="buy-details">
+            <summary>All details</summary>
+            <dl class="item-properties-list">
+              ${row("Seller", listing.sellerAddress)}
+              ${row("Coin", listing.payToken)}
+              ${row("Amount", `${uint256Decimal(listing.price)} base units`)}
+              ${row("Type", mediaSubtitle(listing))}
+              ${row("Copies kept", availabilitySummary(listing.availability))}
+            </dl>
+          </details>
         </section>
         <section class="modal-section">
-          <div class="modal-section-title">What happens next</div>
-          <p class="store-inline-note">Your wallet asks you to approve the payment. The item arrives in your Library once the network confirms it.</p>
+          <p class="store-inline-note">Your wallet asks you to approve the payment. The item arrives in your Library once the payment is confirmed.</p>
         </section>
       </div>
       <footer class="modal-footer">
         <div class="modal-footer-price"></div>
         <div class="modal-footer-actions">
           <button class="modal-btn secondary" type="button" data-action="close-detail">Cancel</button>
-          <button class="modal-btn primary" type="button" data-action="confirm-buy" data-mint="${escapeAttr(listing.mintId)}">Buy</button>
+          <button class="modal-btn primary" type="button" data-action="confirm-buy" data-mint="${escapeAttr(listing.mintId)}">${escapeHtml(known ? `Buy for ${price}` : "Buy")}</button>
         </div>
       </footer>
     `;
@@ -3556,7 +3731,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       ["Title", listing.asset.title || (row && row.displayName) || "Protected item"],
       ["Description", listing.asset.description],
       ["Listed by", row && row.sellerAddress, true],
-      ["Network", listing.item.network],
+      ["Chain", listing.item.network],
       ["Ledger", listing.item.ledger, true],
       ["Token ID", listing.item.tokenId, true],
       ["Operative", listing.item.operative, true],
@@ -3974,6 +4149,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     detailModels?.destroy();
     detailModels = null;
     els.detailModal.classList.remove("active");
+    shownFound = "";
     currentOfferListing = null;
     currentOfferSheetProperties = false;
     const restore = detailPreviousFocus;
@@ -4020,6 +4196,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   function availableActionItems(app) {
     if (app.walletConnector) {
       return [`Open the ${app.name} connection window through Wallet.`];
+    }
+    if (app.removable && app.trustState === "revoked") {
+      return ["If its publisher offers another version, remove this one and install that one. Saved data stays on this computer."];
     }
     if (app.availableActions.length) {
       return app.availableActions.map((action) => action);
@@ -4342,13 +4521,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       showToast("Open Apps from Home to reach your wallet.", true);
       return;
     }
-    window.top.postMessage({
-      type: "home:open-target",
-      target: "wallet",
-      query: {},
-      homeToken,
-    }, homeParentOrigin);
+    // With a query, Home takes this for the choice of a wallet connection.
+    window.top.postMessage({ type: "home:open-target", target: "wallet", homeToken }, homeParentOrigin);
   }
+
+  const REMOVE_QUESTION_GUARD_MS = 500;
 
   function bindAppActions(root) {
     bindRasterIconFallbacks(root);
@@ -4387,13 +4564,20 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         if (action === "install-found") {
           installFound(appId);
         }
+        if (action === "ask-publisher") {
+          askPublisher();
+        }
+        if (action === "buy-pass") {
+          pressBuyPass(appId, target.dataset.offer);
+        }
         if (action === "remove-installed") {
-          // The first press asks. The second one, on the same button, removes.
-          if (target.dataset.sure === "true") {
-            removeInstalled();
-          } else {
-            target.dataset.sure = "true";
+          // The first press asks. A later one, on the same button, removes.
+          // The second half of a double-click is no answer to the question.
+          if (!target.dataset.askedAt) {
+            target.dataset.askedAt = String(event.timeStamp);
             target.textContent = "Remove this app?";
+          } else if (event.timeStamp - Number(target.dataset.askedAt) >= REMOVE_QUESTION_GUARD_MS) {
+            removeInstalled();
           }
         }
         if (action === "retry") {

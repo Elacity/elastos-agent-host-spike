@@ -86,7 +86,7 @@ pub(super) fn runtime_market_buy_refused(
 /// the listing-package path. Complete, or a copy the chain granted, is
 /// `already_owned`; anything else is `attempt_in_progress` with no offer to
 /// show -- that purchase is not a market offer.
-fn runtime_market_listing_purchase_refusal(
+pub(super) fn runtime_market_listing_purchase_refusal(
     listing_purchase: &crate::protected_content_runtime::RuntimeCustodyPurchaseRecord,
     line: u32,
 ) -> anyhow::Error {
@@ -155,6 +155,10 @@ async fn runtime_market_completed_answer(
     registry: &Arc<ProviderRegistry>,
     purchase: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
 ) -> serde_json::Value {
+    // An app's pass has no content to adopt: the app itself is installed.
+    if purchase.app_pass().is_some() {
+        return serde_json::json!({ "state": "held" });
+    }
     let adoption = market_purchase_adoption_state(state, registry, purchase).await;
     let current = crate::protected_content_market::load_runtime_market_purchase(
         &state.data_dir,
@@ -526,7 +530,7 @@ fn runtime_market_current_offer(
 
 /// A recorded attempt's offer, for `attempt_in_progress` (R28): the terms
 /// it records, for the one copy it buys.
-fn runtime_market_recorded_offer(
+pub(super) fn runtime_market_recorded_offer(
     offer: &crate::protected_content_market::RuntimeMarketOffer,
 ) -> Option<serde_json::Value> {
     runtime_market_offer_shape(
@@ -559,7 +563,7 @@ fn runtime_market_offer_from_listing(
 /// `terms_changed` answer, carrying the offer as it stands now -- or `null`
 /// when it has no copy left or is gone, exactly as a `ListingObject` drops a
 /// sold-out offer.
-fn runtime_market_terms_changed(
+pub(super) fn runtime_market_terms_changed(
     agreed: &crate::protected_content_market::RuntimeMarketOffer,
     plan: Option<&ResolvedProtectedContentPurchase>,
 ) -> Option<RuntimeMarketBuyRefusal> {
@@ -853,6 +857,25 @@ fn retire_runtime_market_attempt(
     .map_err(purchase_unavailable!())
 }
 
+/// The chain mined this buy and reverted it: the fee is spent, the price is not.
+/// It stands around the answer of such a buy and has that answer's sentence, for
+/// a caller that tells the buyer about their money.
+#[derive(Debug)]
+pub(super) struct RuntimeMarketBuyReverted(String);
+
+impl RuntimeMarketBuyReverted {
+    fn around(answer: anyhow::Error) -> anyhow::Error {
+        let sentence = answer.to_string();
+        answer.context(Self(sentence))
+    }
+}
+
+impl std::fmt::Display for RuntimeMarketBuyReverted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 /// Step 8: a buy the chain mined and reverted. Its effect is spent, so the
 /// attempt is retired first (R21, only if still this attempt -- R26) and the
 /// buyer's next press starts afresh. Then the offer is read again: terms that
@@ -880,7 +903,9 @@ async fn runtime_market_buy_reverted(
         // rather than answer as if the next press could start afresh.
         Err(error) => return error,
     }
-    match read_runtime_custody_purchase_plan(state, &purchase.item, &purchase.offer.seller).await {
+    let plan =
+        read_runtime_custody_purchase_plan(state, &purchase.item, &purchase.offer.seller).await;
+    RuntimeMarketBuyReverted::around(match plan {
         Ok(plan) => match runtime_market_terms_changed(&purchase.offer, plan.as_ref()) {
             Some(refusal) => runtime_market_buy_refused(refusal, line!()),
             None => failure,
@@ -892,6 +917,26 @@ async fn runtime_market_buy_reverted(
             );
             failure
         }
+    })
+}
+
+/// What the Wallet requests of the purchase recorded as `asset_uri` are bound
+/// to: the pass of the app `app`, or the asset itself.
+fn runtime_market_binding<'a>(
+    asset_uri: &'a str,
+    app: Option<&'a str>,
+    attempt_id: &'a str,
+) -> RuntimePurchaseBinding<'a> {
+    match app {
+        Some(name) => RuntimePurchaseBinding::AppPass {
+            app_uri: asset_uri,
+            name,
+            attempt_id,
+        },
+        None => RuntimePurchaseBinding::Market {
+            asset_uri,
+            attempt_id,
+        },
     }
 }
 
@@ -905,7 +950,7 @@ async fn runtime_market_buy_reverted(
 /// then shows which purchase is under way instead of showing another seller
 /// busy while the Wallet re-raises the first. Once a buy is confirmed, the
 /// money has moved and the attempt is finished whatever the press names.
-async fn resume_runtime_market_attempt(
+pub(super) async fn resume_runtime_market_attempt(
     state: &GatewayState,
     registry: &Arc<ProviderRegistry>,
     existing: crate::protected_content_market::RuntimeMarketPurchaseRecord,
@@ -977,6 +1022,74 @@ async fn resume_runtime_market_attempt(
         }
     };
     Ok(std::ops::ControlFlow::Continue((existing, buyer_account)))
+}
+
+/// A new attempt to buy one copy of `item` on the terms of `plan`, which its
+/// caller has compared with what the buyer agreed to. Nothing is recorded and
+/// nobody is asked yet.
+pub(super) fn new_runtime_market_purchase(
+    principal_id: &str,
+    buyer_account: &RuntimeCustodyCreatorAccount,
+    item: &crate::protected_content_market::RuntimeMarketItem,
+    asset_uri: &str,
+    app: Option<&str>,
+    plan: &ResolvedProtectedContentPurchase,
+) -> anyhow::Result<crate::protected_content_market::RuntimeMarketPurchaseRecord> {
+    // The agreed terms, as the chain spells them: canonical, and carrying the
+    // processor an ERC-20 offer pays through.
+    let offer = runtime_market_offer_from_listing(&plan.verified_listing);
+    // A new attempt draws its own identity (R23); resuming reuses the
+    // recorded one, so only a genuinely new attempt is a new effect.
+    let attempt_id = crate::protected_content_market::new_runtime_market_attempt_id()
+        .map_err(purchase_unavailable!())?;
+    let binding = runtime_market_binding(asset_uri, app, &attempt_id);
+    let request = |step| {
+        runtime_custody_purchase_transaction_request(
+            principal_id,
+            buyer_account,
+            item,
+            &offer,
+            &binding,
+            step,
+        )
+    };
+    let approval_request = match plan.steps.as_slice() {
+        [approval, buy] if approval.stage == "approval" && buy.stage == "buy" => {
+            Some(request(approval)?)
+        }
+        [buy] if buy.stage == "buy" => None,
+        _ => return Err(purchase_unavailable_missing!()()),
+    };
+    let buy_step = plan
+        .steps
+        .last()
+        .ok_or_else(purchase_unavailable_missing!())?;
+    let buy_request = request(buy_step)?;
+    let now = crate::auth::now_ts();
+    Ok(
+        crate::protected_content_market::RuntimeMarketPurchaseRecord {
+            schema: crate::protected_content_market::RUNTIME_MARKET_PURCHASE_SCHEMA_V1.to_string(),
+            principal_id: principal_id.to_string(),
+            account_id: buyer_account.account_id.clone(),
+            address: buyer_account.address.clone(),
+            item: item.clone(),
+            asset_uri: asset_uri.to_string(),
+            approval_stage: approval_request
+                .as_ref()
+                .map(|request| runtime_custody_purchase_stage_record("approval", request))
+                .transpose()?,
+            acquisition_stage: runtime_custody_purchase_stage_record("buy", &buy_request)?,
+            offer,
+            attempt_id,
+            progress: crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
+                confirmed_approval: None,
+                confirmed_buy: None,
+            },
+            adopted_mint_id: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
 }
 
 /// `buy_offer`: buy one copy of any live offer, on the terms the buyer saw.
@@ -1069,69 +1182,14 @@ pub(crate) async fn runtime_custody_buy_offer_via_gateway(
                     line!(),
                 ));
             }
-            // The agreed terms, as the chain spells them: equal to what the
-            // buyer agreed to (checked just above), canonical, and carrying
-            // the processor an ERC-20 offer pays through.
-            let offer = runtime_market_offer_from_listing(&plan.verified_listing);
-            // A new attempt draws its own identity (R23); resuming reuses the
-            // recorded one, so only a genuinely new attempt is a new effect.
-            let attempt_id = crate::protected_content_market::new_runtime_market_attempt_id()
-                .map_err(purchase_unavailable!())?;
-            let binding = RuntimePurchaseBinding::Market {
-                asset_uri: &asset_uri,
-                attempt_id: &attempt_id,
-            };
-            let approval_request = match plan.steps.as_slice() {
-                [approval, buy] if approval.stage == "approval" && buy.stage == "buy" => {
-                    Some(runtime_custody_purchase_transaction_request(
-                        &input.principal_id,
-                        &buyer_account,
-                        &item,
-                        &offer,
-                        &binding,
-                        approval,
-                    )?)
-                }
-                [buy] if buy.stage == "buy" => None,
-                _ => return Err(purchase_unavailable_missing!()()),
-            };
-            let buy_step = plan
-                .steps
-                .last()
-                .ok_or_else(purchase_unavailable_missing!())?;
-            let buy_request = runtime_custody_purchase_transaction_request(
+            let purchase = new_runtime_market_purchase(
                 &input.principal_id,
                 &buyer_account,
                 &item,
-                &offer,
-                &binding,
-                buy_step,
+                &asset_uri,
+                None,
+                &plan,
             )?;
-            let now = crate::auth::now_ts();
-            let purchase = crate::protected_content_market::RuntimeMarketPurchaseRecord {
-                schema: crate::protected_content_market::RUNTIME_MARKET_PURCHASE_SCHEMA_V1
-                    .to_string(),
-                principal_id: input.principal_id.clone(),
-                account_id: buyer_account.account_id.clone(),
-                address: buyer_account.address.clone(),
-                item: item.clone(),
-                asset_uri: asset_uri.clone(),
-                offer,
-                attempt_id: attempt_id.clone(),
-                approval_stage: approval_request
-                    .as_ref()
-                    .map(|request| runtime_custody_purchase_stage_record("approval", request))
-                    .transpose()?,
-                acquisition_stage: runtime_custody_purchase_stage_record("buy", &buy_request)?,
-                progress:
-                    crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Pending {
-                        confirmed_approval: None,
-                        confirmed_buy: None,
-                    },
-                adopted_mint_id: None,
-                created_at: now,
-                updated_at: now,
-            };
             // Recorded before the first Wallet effect is raised, so a reload
             // or a second press finds this attempt and resumes it -- and
             // create-only (R26): a press that loses the race to record an
@@ -1215,7 +1273,7 @@ pub(crate) fn runtime_market_buy_custody_verdict(custody: MarketItemCustody) -> 
 
 /// Whether `attempt` has asked the Wallet for nothing yet: no stage
 /// confirmed, and the first stage's approval never raised.
-fn runtime_market_attempt_unraised(
+pub(super) fn runtime_market_attempt_unraised(
     state: &GatewayState,
     attempt: &crate::protected_content_market::RuntimeMarketPurchaseRecord,
 ) -> bool {
@@ -1317,7 +1375,7 @@ async fn runtime_market_await_buy_evidence(
 /// Steps 6-9 for a recorded market purchase: the same stages, in the same
 /// order and with the same stage helpers, as `runtime_custody_buy_via_gateway`
 /// drives for a listing-package purchase -- persisted to the market record.
-async fn drive_runtime_market_purchase(
+pub(super) async fn drive_runtime_market_purchase(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
     registry: Arc<ProviderRegistry>,
@@ -1333,10 +1391,8 @@ async fn drive_runtime_market_purchase(
     };
     let asset_uri = purchase.asset_uri.clone();
     let attempt_id = purchase.attempt_id.clone();
-    let binding = RuntimePurchaseBinding::Market {
-        asset_uri: &asset_uri,
-        attempt_id: &attempt_id,
-    };
+    let app = purchase.app_pass().map(str::to_string);
+    let binding = runtime_market_binding(&asset_uri, app.as_deref(), &attempt_id);
     let approval_request = purchase
         .approval_stage
         .as_ref()
@@ -1412,6 +1468,15 @@ async fn drive_runtime_market_purchase(
         ..
     } = &purchase.progress
     {
+        // The fee can have gone up since the allowance, and the chain can say
+        // only now what it is.
+        let buy_id = &purchase.acquisition_stage.approval_request_id;
+        if app.is_some()
+            && approval_request.is_some()
+            && !runtime_transaction_approval_raised(state, &purchase.principal_id, buy_id)
+        {
+            gateway_marketplace_pass::has_money(state, &purchase).await?;
+        }
         let buy_completion =
             match complete_runtime_custody_purchase_stage(state, authority, &buy_request).await {
                 Ok(outcome) => outcome,

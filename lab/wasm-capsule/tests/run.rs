@@ -4743,13 +4743,15 @@ fn run_stops_wasmtime_at_its_budget_and_never_starts_wasmer() {
     };
     // The runner starts its clock after spawn. The child may write its
     // marker later, so use it only for the upper bound. Verification and
-    // both version queries still count toward the whole-call watchdog.
-    let started = fs::metadata(wasmtime.with_extension("started"))
-        .and_then(|marker| marker.modified())
-        .expect("read wasmtime module start");
-    let module_elapsed = answered
-        .duration_since(started)
-        .expect("module started before refusal");
+    // both version queries still count toward the whole-call watchdog. A
+    // child stopped before it wrote its marker leaves the longer whole call.
+    let module_elapsed = match fs::metadata(wasmtime.with_extension("started")) {
+        Ok(marker) => answered
+            .duration_since(marker.modified().expect("read wasmtime module start"))
+            .expect("module started before refusal"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => elapsed,
+        Err(error) => panic!("read wasmtime module start: {error}"),
+    };
     assert_stopped_at_budget(
         &refusal,
         Engine::Wasmtime,

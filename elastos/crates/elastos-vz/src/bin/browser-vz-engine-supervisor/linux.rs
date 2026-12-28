@@ -625,13 +625,15 @@ impl CrosvmBrowserProvider {
             &self.binary,
         )
         .map_err(|error| format!("Browser crosvm executable refused: {error}"))?;
-        self.start_checked(handle, binary).await
+        let backend = check_backend(&super::browser_data_dir(), &self.transport)?;
+        self.start_checked(handle, binary, backend).await
     }
 
     async fn start_checked(
         &self,
         handle: &CapsuleHandle,
         binary: elastos_runtime::provider::CheckedExecutable,
+        backend: Option<elastos_runtime::provider::PreparedExecutable>,
     ) -> Result<(), String> {
         let vm = self.vm(handle)?;
         let socket = self.socket_dir.join("v.sock");
@@ -647,7 +649,7 @@ impl CrosvmBrowserProvider {
             let result = thread::Builder::new()
                 .name("browser-crosvm-owner".into())
                 .spawn(move || {
-                    run_owned_vm(owned, binary, socket, state_dir, ready);
+                    run_owned_vm(owned, binary, backend, socket, state_dir, ready);
                 });
             match result {
                 Ok(thread) => *worker = Some(thread),
@@ -865,14 +867,37 @@ fn command(
 }
 
 fn own_command(command: &mut Command, vm: &Vm) -> Result<(), String> {
-    let locks = vm
-        .writer_locks
-        .lock()
-        .map_err(|e| e.to_string())?
-        .iter()
-        .map(AsRawFd::as_raw_fd)
-        .collect::<Vec<_>>();
-    own_process_group(command, locks);
+    own_process_group(command, lock_fds(vm)?);
+    Ok(())
+}
+
+fn lock_fds(vm: &Vm) -> Result<Vec<i32>, String> {
+    let locks = vm.writer_locks.lock().map_err(|e| e.to_string())?;
+    Ok(locks.iter().map(AsRawFd::as_raw_fd).collect())
+}
+
+/// Where Bubblewrap finds the connection helper's bytes: after the locks.
+fn program_fd(vm: &Vm) -> Result<usize, String> {
+    Ok(3 + lock_fds(vm)?.len())
+}
+
+fn own_backend_command(command: &mut Command, vm: &Vm, program: File) -> Result<(), String> {
+    // As the locks: outside the range that dup2 fills in the child.
+    let fd = unsafe { libc::fcntl(program.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let program = unsafe { File::from_raw_fd(fd) };
+    let mut fds = lock_fds(vm)?;
+    fds.push(program.as_raw_fd());
+    own_process_group(command, fds);
+    // The command owns the file until it has started.
+    unsafe {
+        command.pre_exec(move || {
+            let _ = &program;
+            Ok(())
+        });
+    }
     Ok(())
 }
 
@@ -898,11 +923,38 @@ fn own_process_group(command: &mut Command, locks: Vec<i32>) {
     }
 }
 
-fn backend_command(vm: &Vm, state_dir: &Path) -> Result<Option<Command>, String> {
+/// The connection helper starts only when it is the signed release's own. The
+/// checked file stays open, and the helper starts from its bytes.
+fn check_backend(
+    data: &Path,
+    transport: &Transport,
+) -> Result<Option<elastos_runtime::provider::PreparedExecutable>, String> {
+    let Transport::Userspace { binary, .. } = transport else {
+        return Ok(None);
+    };
+    elastos_runtime::provider::host_executable::checked_host_executable(
+        data,
+        "vhost-device-vsock",
+        binary,
+    )
+    .map_err(|error| format!("Browser connection helper refused: {error}"))?
+    .verify_at_spawn()
+    .map(Some)
+    .map_err(|error| format!("Browser connection helper refused: {error}"))
+}
+
+fn backend_command(
+    vm: &Vm,
+    state_dir: &Path,
+    checked: Option<&elastos_runtime::provider::PreparedExecutable>,
+) -> Result<Option<Command>, String> {
     let Transport::Userspace { binary, sandbox } = &vm.transport else {
         return Ok(None);
     };
     require_absolute_vsock_binary(binary)?;
+    let checked = checked.ok_or("Browser connection helper was not checked")?;
+    // The checked bytes, from their start, and not the path they came from.
+    let program = File::open(checked.exec_path()).map_err(|e| e.to_string())?;
     let sockets = vm.socket_dir.join("u");
     fs::create_dir(&sockets).map_err(|e| e.to_string())?;
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
@@ -931,8 +983,8 @@ fn backend_command(vm: &Vm, state_dir: &Path) -> Result<Option<Command>, String>
             "--cap-drop",
             "ALL",
         ])
-        .args(["--ro-bind"])
-        .arg(binary)
+        .args(["--perms", "0500", "--ro-bind-data"])
+        .arg(program_fd(vm)?.to_string())
         .arg("/backend")
         .args(["--bind"])
         .arg(sockets)
@@ -956,18 +1008,19 @@ fn backend_command(vm: &Vm, state_dir: &Path) -> Result<Option<Command>, String>
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(log));
-    own_command(&mut command, vm)?;
+    own_backend_command(&mut command, vm, program)?;
     Ok(Some(command))
 }
 
 fn run_owned_vm(
     vm: Arc<Vm>,
     binary: elastos_runtime::provider::CheckedExecutable,
+    checked_backend: Option<elastos_runtime::provider::PreparedExecutable>,
     socket: PathBuf,
     state_dir: PathBuf,
     ready: tokio::sync::oneshot::Sender<Result<(), String>>,
 ) {
-    let backend = backend_command(&vm, &state_dir).and_then(|command| {
+    let backend = backend_command(&vm, &state_dir, checked_backend.as_ref()).and_then(|command| {
         command
             .map(|mut command| command.spawn_gated().map_err(|e| e.to_string()))
             .transpose()
@@ -1620,9 +1673,29 @@ pub(super) mod tests {
             binary: "relative-backend".into(),
             sandbox: "/usr/bin/bwrap".into(),
         };
-        let error = backend_command(vm, &root.path().join("state/test-vm")).unwrap_err();
+        let error = backend_command(vm, &root.path().join("state/test-vm"), None).unwrap_err();
         assert!(error.contains("requires an absolute executable path"));
         assert!(!vm.socket_dir.join("u").exists());
+    }
+
+    #[test]
+    fn a_changed_connection_helper_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("bin")).unwrap();
+        let binary = root.path().join("bin/vhost-device-vsock");
+        fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let transport = Transport::Userspace {
+            binary: binary.clone(),
+            sandbox: "/usr/bin/bwrap".into(),
+        };
+        assert!(check_backend(root.path(), &transport).is_err(), "unsigned");
+        super::super::signed_helper_fixture::sign_helper(root.path(), "vhost-device-vsock");
+        check_backend(root.path(), &transport).unwrap();
+        fs::write(&binary, "#!/bin/sh\nexit 1\n").unwrap();
+        let error = check_backend(root.path(), &transport).unwrap_err();
+        assert!(error.contains("connection helper refused"), "{error}");
+        check_backend(root.path(), &Transport::Kernel).unwrap();
     }
 
     fn load_fixture(provider: &CrosvmBrowserProvider, config: VmConfig) -> CapsuleHandle {
@@ -1763,7 +1836,7 @@ pub(super) mod tests {
         assert!(super::super::try_lock_exclusive(&lock).unwrap());
         provider.retain_writer_locks(&handle, vec![lock]).unwrap();
         provider
-            .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
+            .start_checked(&handle, fixture_executable(&provider.binary, root.path()), None)
             .await
             .unwrap();
         let leader = wait_pid(&provider.socket_dir.join("v.sock.pid")).await;
@@ -2129,6 +2202,11 @@ pub(super) mod tests {
         };
         let handle = load_fixture(&provider, config);
         let vm = provider.vm(&handle).unwrap();
+        let backend = root.path().join("backend");
+        fs::write(&backend, "backend").unwrap();
+        let checked = fixture_executable(&backend, root.path())
+            .verify_at_spawn()
+            .unwrap();
         let command = command(
             &vm,
             fixture_executable(&provider.binary, root.path()),
@@ -2152,7 +2230,9 @@ pub(super) mod tests {
             && s != "--vsock"
             && !s.contains("tap")
             && !s.contains("--net")));
-        let backend = backend_command(&vm, &root.path().join("state/test-vm"))
+        let unchecked = backend_command(&vm, &root.path().join("state/test-vm"), None);
+        assert!(unchecked.unwrap_err().contains("was not checked"));
+        let backend = backend_command(&vm, &root.path().join("state/test-vm"), Some(&checked))
             .unwrap()
             .unwrap();
         let args = backend
@@ -2215,6 +2295,7 @@ pub(super) mod tests {
         let binary = root.path().join("backend");
         fs::write(&binary, "#!/bin/sh\n[ ! -e /proc/self/fd/3 ] || exit 10\n[ -e /proc/self/fd/4 ] || exit 11\nsleep 30 &\nprintf ready > /s/ready\nwait\n").unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = binary.clone();
         provider.transport = Transport::Userspace { binary, sandbox };
         provider.init().await.unwrap();
         let handle = load_fixture(&provider, config);
@@ -2223,7 +2304,13 @@ pub(super) mod tests {
         assert!(super::super::try_lock_exclusive(&disk).unwrap());
         provider.retain_writer_locks(&handle, vec![disk]).unwrap();
         let vm = provider.vm(&handle).unwrap();
-        let production = backend_command(&vm, &root.path().join("state/test-vm"))
+        let checked = fixture_executable(&backend, root.path())
+            .verify_at_spawn()
+            .unwrap();
+        // The helper starts from the checked bytes, whatever the path holds now.
+        fs::write(backend.with_extension("new"), "#!/bin/sh\nexit 9\n").unwrap();
+        fs::rename(backend.with_extension("new"), &backend).unwrap();
+        let production = backend_command(&vm, &root.path().join("state/test-vm"), Some(&checked))
             .unwrap()
             .unwrap();
         let args = production.get_args().collect::<Vec<_>>();
@@ -2238,7 +2325,8 @@ pub(super) mod tests {
             }
         }
         command.args(&args[split..]).stdin(Stdio::null());
-        own_command(&mut command, &vm).unwrap();
+        let program = File::open(checked.exec_path()).unwrap();
+        own_backend_command(&mut command, &vm, program).unwrap();
         let mut child = ChildCleanup(Some(command.spawn_gated().unwrap()));
         let pgid = child.0.as_ref().unwrap().id() as i32;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2392,8 +2480,17 @@ pub(super) mod tests {
             };
             provider.init().await.unwrap();
             let handle = load_fixture(&provider, config);
+            let backend = root.path().join("unused-backend");
+            fs::write(&backend, "backend").unwrap();
+            let checked = fixture_executable(&backend, root.path())
+                .verify_at_spawn()
+                .unwrap();
             provider
-                .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
+                .start_checked(
+                    &handle,
+                    fixture_executable(&provider.binary, root.path()),
+                    Some(checked),
+                )
                 .await
                 .unwrap();
             let vm = wait_pid(&provider.socket_dir.join("v.sock.pid")).await;
@@ -2450,8 +2547,17 @@ pub(super) mod tests {
             format!("#!{}\n", root.path().join("absent-interpreter").display()),
         )
         .unwrap();
+        let backend = root.path().join("backend");
+        fs::write(&backend, "backend").unwrap();
+        let checked = fixture_executable(&backend, root.path())
+            .verify_at_spawn()
+            .unwrap();
         let error = provider
-            .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
+            .start_checked(
+                &handle,
+                fixture_executable(&provider.binary, root.path()),
+                Some(checked),
+            )
             .await
             .unwrap_err();
         assert!(error.contains("No such file"), "{error}");
@@ -2481,7 +2587,7 @@ pub(super) mod tests {
         let handle = load_fixture(&provider, config);
         let provider = Arc::new(provider);
         provider
-            .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
+            .start_checked(&handle, fixture_executable(&provider.binary, root.path()), None)
             .await
             .unwrap();
         let started = Instant::now();
@@ -2525,7 +2631,7 @@ pub(super) mod tests {
         provider.init().await.unwrap();
         let handle = load_fixture(&provider, config);
         provider
-            .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
+            .start_checked(&handle, fixture_executable(&provider.binary, root.path()), None)
             .await
             .unwrap();
         provider.stop(&handle).await.unwrap();

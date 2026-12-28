@@ -68,8 +68,10 @@ pub(crate) fn start_refusal(data_dir: &Path) -> Option<String> {
         "Home did not start. {}\n\
          Home changed nothing in the record. It does not go on from a record like this, because the record would then prove nothing.\n\
          To check it again, run: elastos security verify-audit\n\
-         To use this Home again, put back a complete backup of its folder. A single file from a backup is not enough.",
-        not_intact(&why)
+         The record is in this Home's sign-in file, ElastOS/System/Auth/auth-state.json.\n\
+         To use this Home again, put back a complete backup of its folder. A single file from a backup is not enough. {}",
+        not_intact(&why),
+        crate::gateway_cmd::A_NEW_HOME
     ))
 }
 

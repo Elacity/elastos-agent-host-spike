@@ -16,7 +16,7 @@ const source = (path) => readFileSync(new URL("../elastos/crates/elastos-server/
 
 /** A Home: `lose` is what is gone from the first step after `before` on, or wrong from the start. */
 function home(lose = "", hasBrowser = true) {
-  const at = { version: 2, contact: null, prices: null, internet: null, connector: null, hosts: [], notice: false, messages: [], step: 0, waits: lose === "never finishes" ? 1e9 : 1 };
+  const at = { version: 2, contact: null, prices: null, internet: null, connector: null, hosts: [], notice: false, messages: [], step: 0, waits: { "never finishes": 1e9, "another document": 0 }[lose] ?? 1 };
   const gone = (name) => lose === name && at.step > 0;
   const contacts = () => !at.contact || gone("contact") ? [] : [{ contact_id: gone("contact changed") || at.version === 3 && lose === "contact changed later" ? "two" : "one",
     display_name: gone("contact name") ? "Unknown" : "Friend", conversation_id: "direct:1", relationship: "connected", can_message: true },
@@ -58,8 +58,10 @@ function home(lose = "", hasBrowser = true) {
       ...(at.connector === "requested" || gone("asked again") ? ["walletconnect_internet_request"] : []),
       ...(at.notice && lose !== "no notice" ? ["web_access_notice"] : []), "contact_accepted"].map((kind) => ({ id: kind, kind })) } }),
     "chat-room/direct/messages/send": ({ text }) => {
-      at.messages.push({ direction: "outgoing", text, delivery_state: "receipt_settled" },
-        { direction: "incoming", text: text.replace("Question", "Answer"), delivery_state: "received" });
+      const [what, id, link] = text.split(" ");
+      if (what === "Document") assert.equal(link, "elastos://made");
+      at.messages.push({ direction: "outgoing", text, delivery_state: "receipt_settled" }, { direction: "incoming", delivery_state: "received",
+        text: what === "Document" ? `Received ${id} ${lose === "another document" ? "e" : "d"}` : text.replace("Question", "Answer") });
       return { status: "pending" };
     },
     "chat-room/direct/conversations/direct%3A1/messages": () => ({ messages: at.messages }),
@@ -97,7 +99,7 @@ async function journey(lose = "", machine = "linux-arm64") {
   try {
     writeFileSync(join(folder, "person.json"), JSON.stringify({ name: "Friend", profile_id: "did:key:zfriend" }));
     const { at, launch, request, page } = home(lose, BROWSER_MACHINES.includes(machine));
-    const kept = keptByUpdates({ page, folder, request, machine, patience: lose === "never finishes" || /^contact|screen$/.test(lose) ? 0 : 1 });
+    const kept = keptByUpdates({ page, folder, request, machine, patience: ["never finishes", "another document"].includes(lose) || /^contact|screen$/.test(lose) ? 0 : 1 });
     const rows = [await kept.check("before", launch)];
     at.step += 1;
     rows.push(await kept.check("rollback", launch));
@@ -105,17 +107,18 @@ async function journey(lose = "", machine = "linux-arm64") {
     rows.push(await kept.check("cutover", launch));
     at.step += 1;
     rows.push(await kept.check("undo", launch));
-    return { at, rows, message: await kept.message(launch) };
+    return { at, rows, message: await kept.message(launch, { link: "elastos://made", sha256: "d" }), contact: kept.contact };
   } finally {
     rmSync(folder, { recursive: true });
   }
 }
 
 test("the contact and every answer to an app are the same after each step", async () => {
-  const { at, rows, message } = await journey();
+  const { at, rows, message, contact } = await journey();
+  assert.equal(contact, "Friend");
   for (const row of rows) assert.deepEqual(row, rows[0]);
   assert.match(rows[0].contact_sha256, /^[0-9a-f]{64}$/);
-  assert.deepEqual([at.contact, at.hosts, message], ["did:key:zfriend", [HOST], { delivered: true, answered: true }]);
+  assert.deepEqual([at.contact, at.hosts, message], ["did:key:zfriend", [HOST], { delivered: true, answered: true, document_received: true }]);
 });
 
 for (const [lose, said] of Object.entries({
@@ -138,6 +141,7 @@ for (const [lose, said] of Object.entries({
   no: /^Error: Home lost the person's no to Wallet's connection at rollback/,
   "asked again": /^Error: Home asks the person again at rollback, seen \["walletconnect_internet_request"\]$/,
   "no notice": /^Error: Inbox does not say once that apps wait/,
+  "another document": /^Error: The contact did not get the document that was published before the update within 0s$/,
   "wider question": /^Error: Wallet does not ask for exactly the address of its prices/,
 })) {
   test(`a Home with this fault is named: ${lose}`, async () => {

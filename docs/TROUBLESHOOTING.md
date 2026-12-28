@@ -4,6 +4,35 @@ Known symptoms, their causes and the fix. Each section starts with the log line
 or screen state a person sees first. Add a section when a problem took real
 effort to diagnose.
 
+## The clock of the computer that runs Home
+
+### `The clock of the computer that runs Home seems to be wrong. Set its date and time to automatic.`
+
+Chat shows this instead of **Live**, and System shows it under Community, when
+the online signs of at least three other Homes are all more than 30 seconds
+ahead of this Home's clock, or all more than 30 seconds behind it. No other Home
+then agrees with this one, so its clock is the likely one. A sign 31 to 44
+seconds behind is still valid and may only have come late. It counts once all
+signs of that Home have been behind for more than 45 seconds, so the words then
+come after about a minute.
+
+1. On the computer that runs Home, set the date and time to automatic. Check
+   the time zone too. A virtual machine takes its time from its host, and a
+   second system on the same computer can store local time.
+2. The words go within about 15 seconds, with the next online sign. Home needs
+   no restart.
+
+A wrong clock also explains these states, which name other reasons:
+
+| Clock of this Home | What the person sees |
+| --- | --- |
+| More than 30 seconds off | Community shows no other members, posts of others are missing, or own posts stay unconfirmed |
+| More than 1 minute behind, with Home open on another device | `This request is no longer valid. Check the clock of this device and of the computer that runs Home, then try again.` |
+| More than 5 minutes behind | Marketplace offers no apps of other publishers |
+
+After the clock was ahead and is right again, the person signs in once more. A
+Home with a passphrase can also ask for it.
+
 ## Collaboration network and Carrier
 
 Background: [collaboration network profile](COLLABORATION_NETWORK_PROFILE.md)

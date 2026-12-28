@@ -51,50 +51,135 @@ fn gateway_router(state: GatewayState) -> Router {
     )
 }
 
-/// Home's clock stands still while this lives, however slow the machine is. What
-/// happens then happens by its own event, not by one of Home's later looks, and
-/// a limit of the test counts Home's time and not the machine's. When the event
-/// does not come in 20 s, the clock goes on and the limit runs out as usual.
-struct StillClock(std::sync::mpsc::Sender<()>);
+/// Home's clock stands still while this lives, so what happens then happens by
+/// its own event and not at one of Home's later looks. `over` is the moment at
+/// which the limit ends. `spent` only ends a wait for what never comes, and the
+/// clock may go on from then.
+struct StillClock {
+    over: std::time::Instant,
+    spent: tokio::task::JoinHandle<()>,
+    _until: std::sync::mpsc::Sender<()>,
+}
 
 impl StillClock {
-    fn new() -> Self {
+    /// The limit is real time from here on, also while the thread that waits for
+    /// its end has no turn.
+    fn new(limit: std::time::Duration) -> Self {
+        use std::{sync::mpsc, time::Instant};
         tokio::time::pause();
-        let (until, held) = std::sync::mpsc::channel();
+        let over = Instant::now() + limit;
+        let (_until, held) = mpsc::channel();
         // Tokio does not move a paused clock while blocking work runs.
-        tokio::task::spawn_blocking(move || held.recv_timeout(std::time::Duration::from_secs(20)));
-        Self(until)
+        let spent = tokio::task::spawn_blocking(move || {
+            let _ = held.recv_timeout(over.saturating_duration_since(Instant::now()));
+        });
+        Self {
+            over,
+            spent,
+            _until,
+        }
     }
 }
 
 impl Drop for StillClock {
     fn drop(&mut self) {
         tokio::time::resume();
-        let _ = self.0.send(());
     }
 }
 
-/// `timeout`, with the limit in Home's time. See [`StillClock`].
-async fn timeout_in_home_time<F: std::future::Future>(
+/// `timeout` while Home's clock stands still. What comes after the limit is
+/// late, whoever notices it first. See [`StillClock`].
+pub(crate) async fn timeout_on_a_still_clock<F: std::future::Future>(
     limit: std::time::Duration,
     event: F,
-) -> Result<F::Output, tokio::time::error::Elapsed> {
-    let _still = StillClock::new();
-    tokio::time::timeout(limit, event).await
+) -> std::io::Result<F::Output> {
+    let mut still = StillClock::new(limit);
+    tokio::select! {
+        biased;
+        done = event => if std::time::Instant::now() < still.over {
+            return Ok(done);
+        },
+        _ = &mut still.spent => {}
+    }
+    Err(std::io::ErrorKind::TimedOut.into())
 }
 
-/// Whether `there` comes true while Home's clock stands still.
-async fn comes_without_a_later_look(there: impl AsyncFn() -> bool) -> bool {
-    let _still = StillClock::new();
-    let start = std::time::Instant::now();
-    while !there().await {
-        if start.elapsed() > std::time::Duration::from_secs(20) {
-            return false;
+/// Whether `there` comes true within the limit, while Home's clock stands still.
+pub(crate) async fn comes_without_a_later_look(
+    limit: std::time::Duration,
+    there: impl AsyncFn() -> bool,
+) -> bool {
+    let look = async {
+        while !there().await {
+            let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+            tokio::task::spawn_blocking(pause).await.unwrap();
         }
-        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
-        tokio::task::spawn_blocking(pause).await.unwrap();
-    }
-    true
+    };
+    timeout_on_a_still_clock(limit, look).await.is_ok()
+}
+
+/// The limit runs out for work that is late by itself, for a state that comes
+/// late, and for what waits for Home's clock.
+#[tokio::test]
+async fn a_limit_on_a_still_clock_is_not_longer_than_it_says() {
+    let limit = std::time::Duration::from_millis(100);
+    let (_until, held) = std::sync::mpsc::channel::<()>();
+    let late = move || held.recv_timeout(std::time::Duration::from_secs(10));
+    let mut late = tokio::task::spawn_blocking(late);
+    let work = timeout_on_a_still_clock(limit, &mut late).await.is_ok();
+    let state = comes_without_a_later_look(limit, async || late.is_finished()).await;
+    let look = tokio::time::sleep(std::time::Duration::from_millis(1));
+    let look = timeout_on_a_still_clock(limit, look).await.is_ok();
+    assert_eq!((work, state, look), (false, false, false));
+    let now = timeout_on_a_still_clock(limit, async { "now" }).await;
+    assert_eq!(now.unwrap(), "now");
+}
+
+fn runtime_with_one_blocking_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+}
+
+/// What comes after the limit is late, also when the end of the limit has not
+/// been reported yet.
+#[test]
+fn what_comes_after_the_limit_on_a_still_clock_is_late() {
+    let limit = std::time::Duration::from_millis(100);
+    runtime_with_one_blocking_thread().block_on(async {
+        // Other work has the one thread, so nothing reports the end.
+        let (_until, held) = std::sync::mpsc::channel::<()>();
+        let other = move || held.recv_timeout(std::time::Duration::from_secs(10));
+        let other = tokio::task::spawn_blocking(other);
+        let late = async {
+            let (end, ended) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(limit);
+                end.send(())
+            });
+            ended.await.unwrap();
+        };
+        let late = timeout_on_a_still_clock(limit, late).await.is_ok();
+        assert_eq!((late, other.is_finished()), (false, false));
+    });
+}
+
+/// The limit also counts the time in which its thread waits for a turn.
+#[test]
+fn a_limit_on_a_still_clock_counts_while_its_thread_waits() {
+    let one_thread = runtime_with_one_blocking_thread();
+    let limit = std::time::Duration::from_secs(1);
+    let began = std::time::Instant::now();
+    one_thread.block_on(async {
+        // Other work has the one thread until the limit is over.
+        tokio::task::spawn_blocking(move || std::thread::sleep(limit));
+        let never = std::future::pending::<()>();
+        assert!(timeout_on_a_still_clock(limit, never).await.is_err());
+    });
+    // A limit that begins only with its thread takes two seconds.
+    assert!(began.elapsed() < 2 * limit, "{:?}", began.elapsed());
 }
 
 #[cfg(unix)]
@@ -253,7 +338,8 @@ async fn launch_from_home(app: &Router, token: &str, target: &str) -> (StatusCod
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_launch_makes_the_app_list_once_and_sees_every_change_to_it() {
+async fn a_launch_looks_at_its_own_app_only_and_sees_every_change_to_it() {
+    use crate::api::capsule_inventory::readings;
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
     for name in ["first-note", "second-note"] {
@@ -262,12 +348,14 @@ async fn a_launch_makes_the_app_list_once_and_sees_every_change_to_it() {
     let app = gateway_router(state);
     let token = granted_home_app_token(dir.path());
     let made = || launch_lists_made(dir.path());
+    let first = readings(dir.path());
 
     let before = made();
     let (status, launched) = launch_from_home(&app, &token, "first-note").await;
     assert_eq!(status, StatusCode::OK, "{launched}");
     assert_eq!(launched["role"], "app");
-    assert_eq!(made() - before, 1, "one list for an installed app");
+    assert_eq!(made() - before, 0, "no list for an installed app");
+    let of_two_apps = readings(dir.path()) - first;
 
     // Changed between two launches.
     let path = dir.path().join("capsules/first-note/capsule.json");
@@ -278,7 +366,7 @@ async fn a_launch_makes_the_app_list_once_and_sees_every_change_to_it() {
     let (status, launched) = launch_from_home(&app, &token, "first-note").await;
     assert_eq!(status, StatusCode::OK, "{launched}");
     assert_eq!(launched["role"], "viewer");
-    assert_eq!(made() - before, 1);
+    assert_eq!(made() - before, 0);
 
     // No longer an app that can be opened, then gone altogether.
     manifest["role"] = json!("provider");
@@ -289,9 +377,24 @@ async fn a_launch_makes_the_app_list_once_and_sees_every_change_to_it() {
     let (status, refused) = launch_from_home(&app, &token, "first-note").await;
     assert_ne!(status, StatusCode::OK, "{refused}");
 
-    // The other one was not touched.
+    // The other one was not touched. Its launch costs no more with thirty
+    // other apps in this Home than the first one did with one.
+    for number in 0..30 {
+        let name = format!("other-note-{number}");
+        write_test_browser_capsule(dir.path(), &name, "app", "A note", None);
+    }
+    let first = readings(dir.path());
     let (status, _) = launch_from_home(&app, &token, "second-note").await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(readings(dir.path()) - first, of_two_apps);
+    assert!(
+        of_two_apps <= 4,
+        "components.json was read {of_two_apps} times"
+    );
+    // The whole list is for the desktop. It does not read more for each app.
+    let first = readings(dir.path());
+    assert!(home_launch_targets(dir.path()).len() >= 31);
+    assert_eq!(readings(dir.path()) - first, 2);
     // A page in a window needs no app Runtime, so nothing was checked for it.
     assert!(crate::binaries::early_admission_test_steps::of(dir.path()).is_empty());
 }
@@ -327,11 +430,113 @@ async fn only_a_local_component_frame_passes_a_refused_package_check() {
     assert_eq!(passed["attach_kind"], "component");
     assert_eq!(passed["launch_status"], "launched", "{passed}");
     assert_eq!(passed["opening"], "wasm-documents-instance");
+    // The other apps are prepared when this one is on the screen. The page asks
+    // for its picture by the name of this opening.
+    let opening = passed["opening"].as_str().unwrap();
+    assert!(super::gateway_home_runtime::waits_for_a_picture(
+        &data, opening
+    ));
     // Its check of the running program began early, and its result was used.
     // The refused launch began one as well and never came to use it.
     let steps = crate::binaries::early_admission_test_steps::of(&data);
     assert_eq!(steps, ["begun", "begun", "used"]);
-    assert_eq!(launch_lists_made(&data) - before, 1);
+    assert_eq!(launch_lists_made(&data) - before, 0);
+}
+
+/// Home answers while its updater still finishes. What a person opens then opens
+/// as soon as the updater's record is gone, whatever that record says until then.
+/// The desktop's own start of the app Runtime waits in the same way.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_opened_while_the_updater_finishes_opens_once_it_has() {
+    use crate::binaries::early_admission_test_steps::of as checks_begun;
+    use crate::install_transaction::{InstallTransaction, RestartPhase::*};
+    use std::{os::unix::fs::PermissionsExt as _, time::Duration};
+    const GENERATION: &str = "dddddddddddddddddddddddddddddddd";
+    if !crate::binaries::run_isolated(
+        "api::gateway::gateway_tests::an_app_opened_while_the_updater_finishes_opens_once_it_has",
+    ) {
+        return;
+    }
+    // This program, installed in a folder of its own: the record lies beside it.
+    let folder = tempfile::tempdir().unwrap();
+    let program = folder.path().canonicalize().unwrap().join("elastos");
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut home = crate::installed_release::tests::Fixture::bound_to(&program);
+    let state = test_state_without_source_mode(&home.data);
+    home.bind_components_with_records(true);
+    let data = home.data.clone();
+    let path = data.join("capsules/documents/capsule.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["role"] = json!("app");
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let _runtime = start_fake_runtime(&data, bus, "after-update").await;
+    let app = gateway_router(state);
+    let token = granted_home_app_token(&data);
+    let pid = std::process::id();
+    std::env::set_var("ELASTOS_UPDATE_GENERATION", GENERATION);
+    let record = |phase, pid| {
+        InstallTransaction::record_started_home(&data, &program, phase, GENERATION, pid)
+    };
+
+    for phase in [
+        CandidateRunning,
+        CandidateUndecided,
+        CandidateReady,
+        PreviousRunning,
+        PreviousReady,
+    ] {
+        let journal = record(phase, pid);
+        let begun = checks_begun(&data).len();
+        let ensured = async {
+            let request = test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/runtime/ensure")
+                .header("x-elastos-home-token", &token)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+            serde_json::from_slice::<Value>(&body.await.unwrap()).unwrap()
+        };
+        let both = async { tokio::join!(launch_from_home(&app, &token, "documents"), ensured) };
+        tokio::pin!(both);
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut both).await;
+        assert!(early.is_err(), "{phase:?}: {early:?}");
+        assert_eq!(checks_begun(&data).len(), begun, "{phase:?}: not waited");
+        std::fs::remove_file(journal).unwrap();
+        let ((status, opened), ensured) = both.await;
+        assert_eq!(status, StatusCode::OK, "{phase:?}: {opened}");
+        assert_eq!(opened["launch_status"], "launched", "{phase:?}: {opened}");
+        assert_eq!(ensured["running"], true, "{phase:?}: {ensured}");
+    }
+
+    // Nobody waits for the record of another start: it is refused as before.
+    tokio::time::pause();
+    let journal = record(CandidateReady, pid + 1);
+    let asked = tokio::time::Instant::now();
+    let (status, refused) = launch_from_home(&app, &token, "documents").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let said = refused["error"].as_str().unwrap();
+    assert!(said.contains("controller's claimed generation"), "{said}");
+    assert_eq!(asked.elapsed().as_secs(), 0);
+    std::fs::remove_file(journal).unwrap();
+
+    // An updater that takes longer: no app opens, and Home says why.
+    record(CandidateReady, pid);
+    let asked = tokio::time::Instant::now();
+    let (status, refused) = launch_from_home(&app, &token, "documents").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(
+        refused,
+        json!({
+            "code": "home_update_finishing",
+            "error": "Home is finishing the update. Try again in a moment.",
+        })
+    );
+    assert_eq!(asked.elapsed().as_secs(), 20);
 }
 
 /// A press right after an update opens the app: the launch waits until the repair
@@ -1867,6 +2072,7 @@ mod agent_plane;
 mod agent_routes;
 #[cfg(all(unix, feature = "prototype-agents"))]
 mod agent_same_id;
+mod app_pass;
 mod assistant_workspace_v2;
 mod browser_profile;
 mod browser_reconciliation;
@@ -1880,10 +2086,14 @@ pub(in crate::api) mod cs_child_saves;
 mod custody;
 mod documents;
 mod esp;
+#[cfg(unix)]
+mod found_app_installs;
 mod frontdoor;
 #[path = "../gateway_browser_route_tests.rs"]
 mod gateway_browser_route_tests;
 mod gba;
+#[cfg(unix)]
+mod guest_leaves;
 mod home_agent;
 mod home_authority_inventory;
 mod home_held_authority;
@@ -1924,6 +2134,8 @@ mod s5_fences;
 #[cfg(test)]
 pub(crate) mod seams;
 mod site_publication;
+#[cfg(unix)]
+mod sm_auth_ends;
 // AUDIT-REPRO J2 (red tests, no fix).
 mod audit_j2_catalog;
 mod stab_s2_member_share_link_import;
@@ -1936,6 +2148,8 @@ mod wallet;
 pub(super) mod wallet_key_custody;
 #[cfg(all(unix, feature = "passphrase-unlock"))]
 mod wallet_migration;
+#[cfg(unix)]
+mod wallet_signed_owner;
 mod wallet_signin;
 
 #[path = "../gateway_home_update/tests.rs"]

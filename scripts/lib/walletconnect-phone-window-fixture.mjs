@@ -60,6 +60,9 @@ export async function windowFixture({port = 0} = {}) {
    json({},404);
   }catch(error){json({error:error.name},500);}
  });
+ // Client and server share one process. When the machine stands still just after a request was sent, the server would
+ // first let the quiet connection go and never read the request (read ECONNRESET).
+ server.keepAliveTimeout=0;
  let relayAvailable=true;const {relay,methods}=walletConnectRelayFixture(server);
  // A relay outage interrupts the old socket and holds a new Runtime handshake,
  // as a network black hole does. It does not turn a valid admission into an error.

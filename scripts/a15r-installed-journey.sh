@@ -171,7 +171,7 @@ for label in home identity chat; do
   printf '%s\n' 'carrier_bind_addr = "127.0.0.1:0"' > "$child/config.toml"
 done
 
-GW_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+GW_PORT="$(python3 "$ROOT/scripts/fixture_port.py")"
 BIN="$DATA/bin/elastos"
 
 set -m

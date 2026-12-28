@@ -9,13 +9,14 @@ started Home as a person does (V3_START=home). Any other pass reads "quick only"
 of run.TWO_HOMES a second Home may use the gateway; the last lines name these checks and what stays unproven.
 A journey (run.JOURNEYS) is never better than its worst step; the last lines name every step that does not pass.
 A check of run.HALVES passes only when both halves of the same run passed. The first half must have started Home as a
-person does; the last lines say which half proves what.
+person does; the last lines say which half proves what. The last lines also have the limit (run.LIMITS) of each check that
+passed somewhere: what its test does not show.
 
 A system may have more than one result, for Linux ARM64 one of the lab and one of GitHub's machine. The worst one
 counts, so nobody can repeat a run until it passes. One exception: NO RESULT for a reason outside Home (run.OUTSIDE: its
-port was taken before the start, a public service was down, a test tool was missing) is set aside when a run of the
-same commit passed as above. The check's row names every such run. A hang, a time-out, a crash or a program that was
-left running is never set aside.
+port was taken before the start, a public service was down, or the machine lacks a test tool, KVM or the pinned builder) is
+set aside when a run of the same commit passed as above. The check's row names every such run. A hang, a time-out, a
+crash or a program that was left running is never set aside.
 
 A run may be divided into parts that several machines make at the same time (run.PARTS). Give all of them. The last lines
 name a part that has no result, with its paths that no other result of that system tried either (a quick one does not
@@ -300,7 +301,7 @@ def main(argv=None):
         aside = [{"system": system, "result": place, "reason": why} for name, system, place, why in unknown
                  if name == check and states[system] == "PASS"]
         rows.append({"check": check, "state": state, "systems": states, "missing": missing, "set_aside": aside,
-                     "closed": state == "PASS" and on_main and runner and ours[check]})
+                     "limit": run.LIMITS.get(check), "closed": state == "PASS" and on_main and runner and ours[check]})
     closed = sorted(row["check"] for row in rows if row["closed"])
     every = sum(row["state"] == "PASS" for row in rows)
     combined = {"schema": "elastos.v3-acceptance-combined/v5", "commit": commit, "newest_on_main": on_main,
@@ -337,7 +338,8 @@ def main(argv=None):
             ended = sorted({f"{ended[step]} on {system}" for system, ended in told if ended[step] != "PASS"})
             if ended:
                 lines.append(f"{check}, {step}: {', '.join(ended)}{f' ({why})' if why else ''}.")
-    lines.append(run.WITHOUT_ROW)
+    lines += [f"{check}, limit: {what}." for check, what in run.LIMITS.items() if {"PASS", QUICK} & set(seen[check].values())]
+    lines += [run.NO_PACKAGE, run.WITHOUT_ROW]
     print("\n".join(lines))
     if options.out:
         options.out.write_text(json.dumps(combined, indent=2) + "\n")

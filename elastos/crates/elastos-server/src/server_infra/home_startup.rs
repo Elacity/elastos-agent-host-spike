@@ -25,12 +25,14 @@ pub(crate) async fn setup_home_services(
             "published CID reconcile stays stopped while a refused prepare left ElastOS unmade"
         );
     } else {
-        let data_dir = data_dir.to_path_buf();
+        let index_dir = data_dir.to_path_buf();
         if let Err(e) =
-            tokio::task::spawn_blocking(move || library::reconcile_published_cids(&data_dir)).await
+            tokio::task::spawn_blocking(move || library::reconcile_published_cids(&index_dir)).await
         {
             tracing::warn!("Published CID index reconcile failed: {}", e);
         }
+        #[cfg(unix)]
+        library::release_leftover_copies(data_dir, &provider_registry);
     }
 
     let (signing_key, carrier) = start_carrier.await?;

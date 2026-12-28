@@ -89,6 +89,8 @@ Rules:
 
 Stored at `~/.local/share/elastos/shares/catalog.json`.
 
+A command that changes the catalog holds `catalog.lock` beside it from its read to its write. A second one waits for it.
+
 ```json
 {
   "schema": "elastos.share.catalog/v1",
@@ -234,6 +236,13 @@ elastos share <path>                       # auto-channel from path name
 elastos share <path> --channel <name>      # explicit channel name
 ```
 
+A share is one page. It holds at most 512 blocks (headings, paragraphs, lists,
+code, quotes and rules), at most 256 entries in one list, and at most 256 pieces
+of differently styled text in one heading, paragraph, quote or list entry. In a
+folder, all Markdown files share the 512 blocks, and each file name counts as
+one. When something does not fit, `elastos share` publishes nothing and names
+the file and the limit. Share the files one by one, or in smaller folders.
+
 Opening shared content:
 
 ```bash
@@ -271,17 +280,18 @@ elastos shares list                        # list channels with status, DID, [at
 elastos shares history <channel>           # show version history with provenance CIDs
 elastos shares head <channel>              # fetch and verify signed channel head through content provider
 elastos shares delete-local <channel>      # remove channel from local catalog
-elastos shares archive <channel>           # mark as archived + publish signed head
+elastos shares archive <channel>           # mark as archived + publish signed head; it stays in the list
 elastos shares unarchive <channel>         # restore to active + publish signed head
-elastos shares revoke <channel> --reason "..." # mark as revoked + publish signed head
+elastos shares revoke <channel> --reason "..." # mark as revoked in this Home + publish signed head; fails when the head is not published
+elastos share <path> --reactivate          # share again on a channel that you revoked
 elastos shares set-did <did>               # set default author DID (must start with did:key:)
 ```
 
 Behavior notes:
 
 - `share` updates head/history in local catalog (best-effort; no file locking). Publishes the bundle, provenance, and signed channel head through `elastos://content/*` (opt-out: `--no-head`). Provenance and head are independent (`--no-attest` disables provenance only, `--no-head` disables head only).
-- `delete-local` removes the local catalog entry only; published content may remain available while retained by availability providers.
-- `archive` sets status to `archived`; guards against double-archive; publishes signed head through `elastos://content/*`.
+- `delete-local` removes the local catalog entry only, with its status; published content may remain available while retained by availability providers.
+- `archive` sets status to `archived`; guards against double-archive; refuses a revoked channel; publishes signed head through `elastos://content/*`.
 - `unarchive` restores to `active`; guards against unarchiving non-archived; publishes signed head through `elastos://content/*`.
 - `revoke` sets status to `revoked` with reason; publishes signed head with `revoke_reason`; published content may remain available while retained by availability providers.
 - `set-did` validates `did:key:` prefix, stores as catalog-level default

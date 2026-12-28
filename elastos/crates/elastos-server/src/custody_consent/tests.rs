@@ -292,7 +292,7 @@ impl Owner {
 /// A Home that may become a custody node: its admin's Profile, its DID and
 /// the Carrier ticket that reaches it.
 struct Node {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     data_dir: PathBuf,
     admin: DurableProfileIdentity,
     network: VerifiedCollaborationNetworkProfile,
@@ -321,7 +321,7 @@ fn node(now: u64) -> Node {
     )
     .resuming_decisions(data_dir.clone());
     Node {
-        dir,
+        _dir: dir,
         data_dir,
         admin,
         network,
@@ -484,7 +484,7 @@ impl Node {
 
     /// The custody provider binary provisions a root trusting `issuer`.
     fn installs_provider_for(&self, issuer: &str, seed: u8) {
-        install_successful_provision_script(self.dir.path(), &self.data_dir, issuer, seed);
+        install_successful_provision_script(&self.data_dir, issuer, seed);
     }
 
     fn records(&self) -> Vec<NodeRequestRecordV1> {
@@ -2044,7 +2044,7 @@ async fn an_approved_request_brings_the_node_card_to_its_owner_over_carrier() {
         "0x{}",
         hex::encode(pair.identity_a.device_key.verifying_key().to_bytes())
     );
-    install_successful_provision_script(dir.path(), &node_root, &owner_issuer, 0x47);
+    install_successful_provision_script(&node_root, &owner_issuer, 0x47);
     let host = NodeHost {
         data_dir: &node_root,
         registry: None,
@@ -4656,27 +4656,8 @@ impl CopyFixture {
         std::path::PathBuf,
         elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
     ) {
-        use elastos_protected_content_contracts::test_fixtures::{
-            node_public_key, CUSTODY_KEY_SEED_BASE,
-        };
         let root = self.pool_node_root();
-        let (record, provisioning, issuer) = minted_provisioning(seed, item);
-        let secret = elastos_protected_content_custody::NodeCustodySecretKeyV1::from_guarded_bytes(
-            zeroize::Zeroizing::new([CUSTODY_KEY_SEED_BASE + 1; 32]),
-        )
-        .unwrap();
-        elastos_protected_content_custody::NodeLocalShareStoreV1::new(
-            node_public_key(1),
-            custody_provider::node_share_store_dir(&root),
-        )
-        .provision_pool_node_share_classified(
-            &record,
-            &provisioning,
-            &statement_of.mint_share(),
-            &secret,
-            crate::auth::now_ts(),
-        )
-        .unwrap();
+        let issuer = store_minted_share_in(&root, seed, item, statement_of);
         (root, issuer)
     }
 
@@ -6257,6 +6238,37 @@ async fn the_wrapper_settles_a_minters_admission_inside_its_share_write() {
     assert_eq!(wrapper.provision(request).await.unwrap(), blocked_answer);
 }
 
+/// The real share-store write into one custody root.
+#[cfg(feature = "product-bundle")]
+fn store_minted_share_in(
+    root: &Path,
+    seed: u8,
+    item: &ListedItem,
+    statement_of: &ListedItem,
+) -> elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1 {
+    use elastos_protected_content_contracts::test_fixtures::{
+        node_public_key, CUSTODY_KEY_SEED_BASE,
+    };
+    let (record, provisioning, issuer) = minted_provisioning(seed, item);
+    let secret = elastos_protected_content_custody::NodeCustodySecretKeyV1::from_guarded_bytes(
+        zeroize::Zeroizing::new([CUSTODY_KEY_SEED_BASE + 1; 32]),
+    )
+    .unwrap();
+    elastos_protected_content_custody::NodeLocalShareStoreV1::new(
+        node_public_key(1),
+        custody_provider::node_share_store_dir(root),
+    )
+    .provision_pool_node_share_classified(
+        &record,
+        &provisioning,
+        &statement_of.mint_share(),
+        &secret,
+        crate::auth::now_ts(),
+    )
+    .unwrap();
+    issuer
+}
+
 /// A committee node a minting Home's coordinator selects, standing in for
 /// another member: it answers a pool share write with its provisioned
 /// answer.
@@ -6372,32 +6384,15 @@ impl elastos_protected_content_runtime::RuntimeCustodyProvider for MemberPoolNod
     }
 }
 
-/// M0R2-F1 through the real mint caller: a whole pool mint by a
-/// `RuntimeMintCoordinator`, with this member as committee node 1 behind
-/// its real custody wrapper, completes while the member cannot record the
-/// minter's copy admission: no abort and no reseal. Restored, the
-/// admission settles from the stored share, and the same mint replays its
-/// outcome without writing to any node again.
-#[tokio::test]
+/// A minting Home's draft: a real envelope of the served pool's committee over
+/// the item's media.
 #[cfg(feature = "product-bundle")]
-async fn a_pool_mint_completes_while_a_member_cannot_record_the_minters_admission() {
-    use ed25519_dalek::Signer as _;
-    use elastos_protected_content_contracts::test_fixtures::{
-        node_public_key, CUSTODY_KEY_SEED_BASE,
-    };
-    use elastos_protected_content_runtime::{
-        RuntimeCustodyProvider, RuntimeMintCoordinator, RuntimeMintCoordinatorOutcome,
-        RuntimeMintDraft, RuntimeMintJournal, RuntimeMintNodeBinding, RuntimeMintPoolProvisioning,
-        RuntimeMintSelectedNode,
-    };
-    use std::os::unix::fs::DirBuilderExt as _;
-    let fixture = CopyFixture::new(0xe6, &[], AMPLE).await;
-    let root = fixture.pool_node_root();
-    let descriptor = fixture.served_descriptor();
-    fixture.key_served_pool_as_a_join_does();
-
-    // The minting Home's draft: a real envelope of the served pool's
-    // committee over the item's media.
+fn served_pool_mint_draft() -> (
+    elastos_protected_content_runtime::RuntimeMintDraft,
+    elastos_protected_content_contracts::CustodyEnvelopeV1,
+    Vec<elastos_protected_content_runtime::RuntimeMintNodeBinding>,
+) {
+    use elastos_protected_content_runtime::{RuntimeMintDraft, RuntimeMintNodeBinding};
     let bundle = served_custody_pool();
     let committee = bundle.signed_epoch().statement().nodes().to_vec();
     let (init_segment, encrypted_segments) =
@@ -6459,6 +6454,63 @@ async fn a_pool_mint_completes_while_a_member_cannot_record_the_minters_admissio
         bindings.clone(),
     )
     .unwrap();
+    (draft, envelope, bindings)
+}
+
+/// A Home that used all of its Custody: it keeps shares for the pools of two
+/// contacts and copies for one, asked another Home, and put an item of its own
+/// into a pool.
+#[cfg(feature = "product-bundle")]
+pub(crate) async fn home_that_used_custody() -> (impl Sized, std::path::PathBuf) {
+    let item = ListedItem::new("film");
+    let fixture = CopyFixture::new(0xe8, &[&item], AMPLE).await;
+    let home = fixture.member.data_dir.clone();
+    let kept = fixture.keep(&item.listing.cid).await;
+    assert_eq!(kept, Ok(crate::carrier::MemberCopyOutcome::Kept));
+    let theirs = ListedItem::minted("their film", 0xe9, fixture.served_pool_did(), None);
+    fixture.store_minted_share(0xe9, &theirs, &theirs);
+    let now = crate::auth::now_ts();
+    let second = Owner::new("Oscar", now);
+    let node = &fixture.member;
+    node.installs_provider_for(&second.issuer(), 0xea);
+    assert_eq!(node.receive(&second, 3, now), Ok(()));
+    node.approve(3, now).await.unwrap();
+    let root = crate::protected_content_runtime::custody_root_dir(&home, &pool_root_of(&second));
+    store_minted_share_in(&root, 0xe9, &theirs, &theirs);
+    crate::custody_owner_requests::tests::plant_approved(&home, "card", 365);
+    crate::protected_content_runtime::pool_mint_tests::record_mint_into_a_used_pool(
+        &home,
+        &served_pool_mint_draft().0,
+        &fixture.served_descriptor(),
+    );
+    (fixture, home)
+}
+
+/// M0R2-F1 through the real mint caller: a whole pool mint by a
+/// `RuntimeMintCoordinator`, with this member as committee node 1 behind
+/// its real custody wrapper, completes while the member cannot record the
+/// minter's copy admission: no abort and no reseal. Restored, the
+/// admission settles from the stored share, and the same mint replays its
+/// outcome without writing to any node again.
+#[tokio::test]
+#[cfg(feature = "product-bundle")]
+async fn a_pool_mint_completes_while_a_member_cannot_record_the_minters_admission() {
+    use ed25519_dalek::Signer as _;
+    use elastos_protected_content_contracts::test_fixtures::{
+        node_public_key, CUSTODY_KEY_SEED_BASE,
+    };
+    use elastos_protected_content_runtime::{
+        RuntimeCustodyProvider, RuntimeMintCoordinator, RuntimeMintCoordinatorOutcome,
+        RuntimeMintJournal, RuntimeMintPoolProvisioning, RuntimeMintSelectedNode,
+    };
+    use std::os::unix::fs::DirBuilderExt as _;
+    let fixture = CopyFixture::new(0xe6, &[], AMPLE).await;
+    let root = fixture.pool_node_root();
+    let descriptor = fixture.served_descriptor();
+    fixture.key_served_pool_as_a_join_does();
+
+    let (draft, envelope, bindings) = served_pool_mint_draft();
+    let kid = draft.content_access_id();
 
     let wrapper = crate::protected_content_runtime::tests::PoolShareWrapperForTest::start(
         &fixture.member.data_dir,

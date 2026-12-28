@@ -519,7 +519,12 @@ owns DNS, with public fallback disabled.
 A release without that pair uses direct routes from mDNS, local operator tickets
 and gossip. Its tickets preserve LAN, VPN and routed addresses alongside public
 addresses, as direct-only Homes require. Relay-mode tickets share public IP
-hints only; Runtime supplies the approved meeting point. Source Homes select
+hints only; Runtime supplies the approved meeting point. Gossip follows the same
+rule: what it tells the members of a topic about a Home are its public addresses.
+Contacts who share models or connections meet on one more topic. A Home is in it
+only while it shares something, has a request to answer or waits for an answer.
+A message there is for one Home and counts as sent only while that Home is there.
+Source Homes select
 `ELASTOS_CARRIER_NETWORK=relay`, `ELASTOS_RELAY_URL` and
 `ELASTOS_RELAY_SPKI_SHA256` explicitly. Released Homes use their built-in pair;
 an explicit direct-only setting uses IP routes and accepts an empty relay override. Conflicting relay settings stop startup with an explanation.
@@ -618,7 +623,7 @@ openssl x509 -in meeting-point.crt -pubkey -noout |
 Commit the hex digest in `carrier-relay-spki-sha256.txt`: the primary pin on
 the first data line and an optional backup pin on the second. Pass only the
 approved HTTPS origin as `carrier_relay_url` to the release-package workflow.
-Enable `seed_package` so publication can verify the attested seed receipt.
+Leave `seed_package` on, so publication can verify the attested seed receipt.
 Native builders read the pins from this repository file. A build with a meeting
 point address and an empty pin file fails. Source release builds use
 `ELASTOS_RELEASE_RELAY_URL` and the same file. For publication, set

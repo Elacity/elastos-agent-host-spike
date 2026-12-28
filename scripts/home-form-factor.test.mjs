@@ -167,6 +167,11 @@ test("touch and narrow shell changes key on the phone class, never pointer or wi
   const phoneList = css.indexOf("@media (max-width: 640px), (pointer: coarse)");
   const outside = css.slice(0, phoneList);
   assert.doesNotMatch(outside, /data-pointer|\(pointer: coarse\)|\(hover: none\)/, "no pointer-keyed shell CSS outside the phone list");
+  // Below the list only the window buttons, and the title bar that holds them, follow the pointer.
+  assert.deepEqual(css.slice(phoneList).split("\n").filter((line) => line.includes("data-pointer")), [
+    ".window-head .window-traffic-lights", ".window-action-btn", ".window-action-btn::after", ".window-action-btn img",
+    ".window:not(.window-chrome-unified-sidebar) .window-head", ".window-body", ".window-head-balance",
+  ].map((selector) => `body[data-pointer="coarse"]:not([data-form-factor="phone"]) ${selector} {`));
   for (const declaration of ["overscroll-behavior: none", "touch-action: manipulation", "-webkit-touch-callout: none", "translateX(-50%) scale(calc(1 / var(--expose-card-scale"]) {
     for (let at = outside.indexOf(declaration); at !== -1; at = outside.indexOf(declaration, at + 1)) {
       const rule = outside.slice(outside.lastIndexOf("}", at) + 1, at);
@@ -269,4 +274,39 @@ test("Notification Centre and Control Centre keep their base roles off a phone",
   }
   const search = template.slice(template.indexOf('id="toolbar-spotlight"'), template.indexOf("</button>", template.indexOf('id="toolbar-spotlight"')));
   assert.doesNotMatch(search, /aria-(haspopup|expanded|controls)/, "Search ships its base markup; only the phone adds popup semantics (shell-spotlight.js)");
+});
+
+test("the bar's clock writes the time as the sign-in picture does, in the person's language", () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const chrome = read("../capsules/home-gui/browser/shell-chrome.js");
+  const signIn = read("../capsules/home/browser/shell-auth.js");
+  const between = (source, from, to) => {
+    const start = source.indexOf(from);
+    const end = source.indexOf(to, start);
+    assert.ok(start >= 0 && end > start, `${from} is in the page`);
+    return source.slice(start, end).replaceAll("export ", "");
+  };
+  const formats = (locale) => {
+    const OwnIntl = {
+      DateTimeFormat: function (_locale, options) {
+        return new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" });
+      },
+    };
+    const make = (code, name) => new Function("Intl", `${code}; return ${name};`)(OwnIntl);
+    return {
+      bar: make(between(chrome, "export function formatMenubarClock", "export function updateClock"), "formatMenubarClock"),
+      signIn: make(between(signIn, "function formatUnlockTime", "function toCreationOptions"), "formatUnlockTime"),
+    };
+  };
+  const at = (hour) => new Date(Date.UTC(2026, 6, 20, hour, 5));
+  for (const locale of ["de", "fr", "vi", "en-GB", "en-US"]) {
+    const clock = formats(locale);
+    for (const hour of [0, 9, 12, 15]) {
+      const shown = clock.bar(at(hour));
+      assert.ok(shown.endsWith(` ${clock.signIn(at(hour))}`), `${locale} ${hour}:05 reads ${shown}`);
+    }
+    assert.notEqual(clock.bar(at(0)), clock.bar(at(12)), `${locale}: midnight does not read like noon`);
+  }
+  assert.match(formats("de").bar(at(15)), /^Mo 20 Juli? 15:05$/);
+  assert.match(formats("en-US").bar(at(15)), /^Mon 20 Jul 3:05\sPM$/);
 });

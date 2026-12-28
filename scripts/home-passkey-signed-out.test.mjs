@@ -44,6 +44,8 @@ test("passkey smoke accepts empty signed-out documents and rejects a mounted she
       if (url.pathname === "/api/auth/sessions/refresh") return route.fulfill({ status: 401, json: { error: "sign in required" } });
       if (url.pathname === "/api/apps/home/summary") return route.fulfill({ json: { authority: { signed_in: false }, targets: [] } });
       if (url.pathname === "/api/auth/passkey/status") return route.fulfill({ json: { registered: true } });
+      // The sign-in picture asks whether Home needs its passphrase. Anybody may ask that.
+      if (url.pathname === "/api/auth/home/lock-status") return route.fulfill({ json: { locked: false, kek_backend: "none" } });
       if (url.pathname.startsWith("/api/")) {
         launches.push(url.pathname);
         return route.fulfill({ status: 500, json: { error: "unexpected request" } });
@@ -57,7 +59,7 @@ test("passkey smoke accepts empty signed-out documents and rejects a mounted she
       return route.fulfill({ contentType, body: readFileSync(new URL(`../capsules/home/browser/${path}`, import.meta.url)) });
     });
     await page.goto("https://signed-out.test/apps/home/index.html");
-    await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeGui === "dormant");
+    await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.body.dataset.homeGui === "dormant");
     const iframe = page.locator("#active-shell-frame");
     assert.equal(await iframe.getAttribute("src"), null, "cold signed-out host keeps src absent");
     for (const source of [null, "", "about:blank"]) {

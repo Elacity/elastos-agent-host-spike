@@ -7,8 +7,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
-use std::process::Command;
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -613,8 +612,7 @@ async fn spawn_allow_listed_provider(
     Ok(Arc::clone(confined.bridge()))
 }
 
-/// Windows fences are P2-11, parked. This arm keeps `ProviderBridge::spawn`,
-/// the call Home used before the Unix fence. On Windows that spawn refuses
+/// Windows fences are P2-11, parked. The bridge there refuses this start
 /// before a process (`bridge_windows`). Localhost calls this arm from the
 /// file-key bringup. A missing localhost binary still stops Home.
 /// A spawn refusal becomes the bringup sentence, and local apps stay off.
@@ -626,7 +624,7 @@ async fn spawn_allow_listed_provider(
     config: provider::BridgeProviderConfig,
 ) -> Result<Arc<provider::ProviderBridge>, provider::bridge::BridgeError> {
     Ok(Arc::new(
-        provider::ProviderBridge::spawn(binary, config).await?,
+        provider::ProviderBridge::spawn_stdio(binary, config).await?,
     ))
 }
 
@@ -1087,6 +1085,7 @@ pub(crate) async fn register_content_plane(
     provider_registry: &Arc<provider::ProviderRegistry>,
     data_dir: &Path,
 ) -> anyhow::Result<Arc<ContentProvider>> {
+    elastos_server::content::mend_content_lists(data_dir);
     let content_provider = Arc::new(ContentProvider::new(
         data_dir.to_path_buf(),
         Arc::downgrade(provider_registry),
@@ -1232,6 +1231,14 @@ async fn register_ipfs_provider_plane_with_role(
     role: elastos_server::ipfs::IpfsHostRole,
     data_dir: &Path,
 ) -> anyhow::Result<()> {
+    elastos_server::ipfs::clear_exchange(data_dir)?;
+    #[cfg(unix)]
+    if let Err(error) = elastos_server::api::ensure_model_preparation_inventory(data_dir) {
+        tracing::warn!(
+            ?error,
+            "model downloads cannot be checked until Home starts again"
+        );
+    }
     let peering = ipfs_peering_list(data_dir)?;
     let peering_is_empty = peering.is_empty();
     let mut config = elastos_server::ipfs::ipfs_provider_config(role);
@@ -1243,9 +1250,10 @@ async fn register_ipfs_provider_plane_with_role(
         );
         config.extra["peering"] = serde_json::json!(peering);
     }
-    let bridge = provider::ProviderBridge::spawn(
+    let bridge = provider::ProviderBridge::spawn_ipfs(
         &checked_native_provider_with_data_dir(data_dir, binary_path),
         config,
+        data_dir,
     )
     .await
     .map_err(|err| anyhow::anyhow!("failed to spawn ipfs-provider: {err}"))?;
@@ -1355,7 +1363,7 @@ pub(crate) async fn register_availability_provider_plane(
     config: serde_json::Value,
     data_dir: &Path,
 ) -> anyhow::Result<()> {
-    let bridge = provider::ProviderBridge::spawn(
+    let bridge = provider::ProviderBridge::spawn_availability(
         &checked_native_provider_with_data_dir(data_dir, binary_path),
         provider::BridgeProviderConfig {
             extra: config,
@@ -1842,13 +1850,18 @@ async fn setup_server_infrastructure_impl(
                 }),
                 ..Default::default()
             };
-            match provider::ProviderBridge::spawn(&path, block_graph_config).await {
+            match provider::ProviderBridge::spawn_content_block_graph(&path, block_graph_config)
+                .await
+            {
                 Ok(bridge) => {
-                    let block_graph_provider: Arc<dyn provider::Provider> = Arc::new(
-                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "block-graph"),
+                    let block_graph_provider =
+                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "block-graph");
+                    let block_graph_provider = elastos_server::graph_storage::GraphWithStorage::new(
+                        Arc::new(block_graph_provider),
+                        &provider_registry,
                     );
                     if let Err(e) = provider_registry
-                        .register_sub_provider("block-graph", block_graph_provider)
+                        .register_sub_provider("block-graph", Arc::new(block_graph_provider))
                         .await
                     {
                         tracing::warn!(
@@ -1879,10 +1892,12 @@ async fn setup_server_infrastructure_impl(
     if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
         tracing::info!("object-provider stays stopped while a refused prepare left ElastOS unmade");
     } else {
+        elastos_server::library::clear_cut_saves_at_start(&data_dir);
         match binaries::resolve_verified_native_provider_binary("object-provider") {
             Ok(Some(path)) => match object_provider_bridge_config(&data_dir, &device_key) {
                 Err(err) => tracing::error!("object helper spawn refused: {err}"),
                 Ok(object_config) => {
+                    let start_again = object_helper_start(&data_dir, &object_config);
                     // The loader census names this call.
                     let object_bridge = spawn_allow_listed_provider(
                         "object-provider",
@@ -1890,27 +1905,42 @@ async fn setup_server_infrastructure_impl(
                         &data_dir,
                         object_config,
                     );
-                    match object_bridge.await {
+                    let first = match object_bridge.await {
                         Ok(bridge) => {
-                            let object_provider =
-                                elastos_server::library::installed_object_provider(
-                                    bridge, &data_dir,
-                                );
-                            if let Err(e) = provider_registry
-                                .register_sub_provider("object", object_provider)
-                                .await
-                            {
-                                tracing::warn!(
-                                    "Failed to register elastos://object sub-provider: {}",
-                                    e
-                                );
-                            }
                             tracing::info!("object-provider capsule from {}", path.display());
+                            Some(Some(bridge))
                         }
                         Err(provider::bridge::BridgeError::NoPublicRuntimeDid) => {
                             tracing::error!("object helper spawn refused: no public runtime DID");
+                            None
                         }
-                        Err(e) => tracing::warn!("Failed to spawn object-provider: {e}"),
+                        Err(e) => {
+                            tracing::warn!("Failed to spawn object-provider: {e}");
+                            // It did not come up in time. Only a refusal is final.
+                            matches!(e, provider::bridge::BridgeError::InitFailed(_))
+                                .then_some(None)
+                        }
+                    };
+                    if let Some(first) = first {
+                        let helper = elastos_server::own_helper::OwnHelper::new(
+                            "object",
+                            first,
+                            start_again,
+                        );
+                        let object_provider =
+                            elastos_server::library::installed_object_provider_through(
+                                Arc::new(helper.await),
+                                &data_dir,
+                            );
+                        if let Err(e) = provider_registry
+                            .register_sub_provider("object", object_provider)
+                            .await
+                        {
+                            tracing::warn!(
+                                "Failed to register elastos://object sub-provider: {}",
+                                e
+                            );
+                        }
                     }
                 }
             },
@@ -1928,44 +1958,50 @@ async fn setup_server_infrastructure_impl(
         }
     }
 
-    match binaries::resolve_verified_native_provider_binary("webspace-provider") {
-        Ok(Some(path)) => {
-            let webspace_config = provider::BridgeProviderConfig {
-                base_path: data_dir.to_string_lossy().to_string(),
-                read_only: false,
-                ..Default::default()
-            };
-            match provider::ProviderBridge::spawn(&path, webspace_config).await {
-                Ok(bridge) => {
-                    let provider: Arc<dyn provider::Provider> = Arc::new(
-                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "webspace"),
-                    );
-                    claims::register_builtin(&provider_registry, "webspace", provider)
-                        .await
-                        .expect("built-in provider claim");
-                    tracing::info!("webspace-provider capsule from {}", path.display());
+    if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
+        tracing::info!(
+            "webspace-provider stays stopped while a refused prepare left ElastOS unmade"
+        );
+    } else {
+        match binaries::resolve_verified_native_provider_binary("webspace-provider") {
+            Ok(Some(path)) => {
+                let webspace_config = provider::BridgeProviderConfig {
+                    base_path: data_dir.to_string_lossy().to_string(),
+                    read_only: false,
+                    ..Default::default()
+                };
+                match provider::ProviderBridge::spawn_webspace(&path, webspace_config).await {
+                    Ok(bridge) => {
+                        let provider: Arc<dyn provider::Provider> = Arc::new(
+                            provider::CapsuleProvider::with_scheme(Arc::new(bridge), "webspace"),
+                        );
+                        claims::register_builtin(&provider_registry, "webspace", provider)
+                            .await
+                            .expect("built-in provider claim");
+                        tracing::info!("webspace-provider capsule from {}", path.display());
+                    }
+                    Err(e) => tracing::warn!("Failed to spawn webspace-provider: {}", e),
                 }
-                Err(e) => tracing::warn!("Failed to spawn webspace-provider: {}", e),
             }
+            Ok(None) => {
+                report_missing_home_provider(
+                    &data_dir,
+                    "webspace-provider",
+                    "WebSpace roots will fail closed",
+                );
+            }
+            Err(e) => tracing::warn!(
+                "Skipping webspace-provider due to verification failure: {}",
+                e
+            ),
         }
-        Ok(None) => {
-            report_missing_home_provider(
-                &data_dir,
-                "webspace-provider",
-                "WebSpace roots will fail closed",
-            );
-        }
-        Err(e) => tracing::warn!(
-            "Skipping webspace-provider due to verification failure: {}",
-            e
-        ),
     }
 
     if elastos_server::protected_content_runtime::protected_content_enabled(&data_dir) {
         match binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID) {
         Ok(Some(path)) => match media_provider_bridge_config(&data_dir) {
             Ok(Some(media_config)) => {
-                match provider::ProviderBridge::spawn(&path, media_config).await {
+                match provider::ProviderBridge::spawn_media(&path, media_config).await {
                     Ok(bridge) => {
                         let bridge = Arc::new(bridge);
                         match start_media_provider(
@@ -1978,8 +2014,8 @@ async fn setup_server_infrastructure_impl(
                             Ok(()) => {
                                 tracing::info!("media-provider capsule from verified install")
                             }
-                            Err(_) => {
-                                tracing::warn!("Skipping media-provider because startup failed")
+                            Err(error) => {
+                                tracing::warn!("Skipping media-provider: {error}")
                             }
                         }
                     }
@@ -2055,30 +2091,25 @@ async fn setup_server_infrastructure_impl(
                         ),
                         Err(refusal) => Err(refusal),
                     };
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     let bridge_result = match confinement {
-                        Ok(()) => provider::ProviderBridge::spawn_confined_model(
-                            &path,
-                            model_config.clone(),
-                        )
-                        .await
-                        .map(
-                            |(bridge, sockets, vacant, config, listener)| {
-                                (bridge, Some((sockets, vacant)), config, Some(listener))
-                            },
-                        ),
-                        Err(refusal) => Err(refusal),
-                    };
-                    #[cfg(target_os = "linux")]
-                    let bridge_result = match confinement {
-                        Ok(()) => provider::ProviderBridge::spawn_confined_model_linux(
-                            &path,
-                            model_config.clone(),
-                        )
-                        .await
-                        .map(|(bridge, sockets, vacant, config)| {
-                            (bridge, Some((sockets, vacant)), config, None::<()>)
-                        }),
+                        Ok(()) => {
+                            #[cfg(target_os = "macos")]
+                            let started = provider::ProviderBridge::spawn_confined_model(
+                                &path,
+                                model_config.clone(),
+                            );
+                            #[cfg(target_os = "linux")]
+                            let started = provider::ProviderBridge::spawn_confined_model_linux(
+                                &path,
+                                model_config.clone(),
+                            );
+                            started
+                                .await
+                                .map(|(bridge, sockets, vacant, config, listener)| {
+                                    (bridge, Some((sockets, vacant)), config, Some(listener))
+                                })
+                        }
                         Err(refusal) => Err(refusal),
                     };
                     match bridge_result {
@@ -2098,7 +2129,6 @@ async fn setup_server_infrastructure_impl(
                                 bridge
                                     .register_local_model_ownership(&provider_registry)
                                     .await;
-                                #[cfg(target_os = "macos")]
                                 if let Some(socket) =
                                     model_config.extra["runtime_hosted_socket"].as_str()
                                 {
@@ -2108,13 +2138,9 @@ async fn setup_server_infrastructure_impl(
                                 }
                             }
                             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                            let _ = local_sockets;
-                            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                            let _ = model_config;
-                            #[cfg(not(target_os = "macos"))]
-                            let _ = hosted_listener;
+                            let _ = (local_sockets, model_config, hosted_listener);
                             let bridge = Arc::new(bridge);
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", target_os = "linux"))]
                             if let Some(listener) = hosted_listener {
                                 if let Err(error) = api::model_provider_egress::start(
                                     listener,
@@ -2173,6 +2199,9 @@ async fn setup_server_infrastructure_impl(
                             }
                         }
                         Err(provider::bridge::BridgeError::InitFailed(reason)) => {
+                            tracing::warn!("Skipping model-provider: {}", reason)
+                        }
+                        Err(provider::bridge::BridgeError::Refused(reason)) => {
                             tracing::warn!("Skipping model-provider: {}", reason)
                         }
                         Err(_) => tracing::warn!("Skipping model-provider because startup failed"),
@@ -2281,21 +2310,23 @@ async fn setup_server_infrastructure_impl(
     }
 
     match binaries::resolve_verified_native_provider_binary("net-provider") {
-        Ok(Some(path)) => match provider::ProviderBridge::spawn(&path, Default::default()).await {
-            Ok(bridge) => {
-                let net_provider: Arc<dyn provider::Provider> = Arc::new(
-                    provider::CapsuleProvider::with_scheme(Arc::new(bridge), "net"),
-                );
-                if let Err(e) = provider_registry
-                    .register_sub_provider("net", net_provider)
-                    .await
-                {
-                    tracing::warn!("Failed to register elastos://net sub-provider: {}", e);
+        Ok(Some(path)) => {
+            match provider::ProviderBridge::spawn_stdio(&path, Default::default()).await {
+                Ok(bridge) => {
+                    let net_provider: Arc<dyn provider::Provider> = Arc::new(
+                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "net"),
+                    );
+                    if let Err(e) = provider_registry
+                        .register_sub_provider("net", net_provider)
+                        .await
+                    {
+                        tracing::warn!("Failed to register elastos://net sub-provider: {}", e);
+                    }
+                    tracing::info!("net-provider capsule from {}", path.display());
                 }
-                tracing::info!("net-provider capsule from {}", path.display());
+                Err(e) => tracing::warn!("Failed to spawn net-provider: {}", e),
             }
-            Err(e) => tracing::warn!("Failed to spawn net-provider: {}", e),
-        },
+        }
         Ok(None) => {}
         Err(e) => tracing::warn!("Skipping net-provider due to verification failure: {}", e),
     }
@@ -2333,17 +2364,13 @@ async fn setup_server_infrastructure_impl(
                 );
             } else {
                 let executable = checked_native_provider_with_data_dir(&data_dir, &path);
-                match spawn_browser_local_exit(&executable, &local_exit_config) {
-                    Ok((child, held)) => {
+                match spawn_browser_local_exit(&executable, &local_exit_config, &data_dir) {
+                    Ok(child) => {
                         if name == "browser-local-exit" {
                             browser_exit_running = true;
                         }
                         tracing::info!("{name} helper from {}", path.display());
-                        managed_host_processes.push(api::server::HostHelperProcess {
-                            name,
-                            child,
-                            executable: Some(held),
-                        });
+                        managed_host_processes.push(api::server::HostHelperProcess { name, child });
                     }
                     Err(e) => tracing::warn!("Failed to spawn {name}: {}", e),
                 }
@@ -2370,7 +2397,7 @@ async fn setup_server_infrastructure_impl(
                         extra,
                         ..Default::default()
                     };
-                    match provider::ProviderBridge::spawn(&path, exit_config).await {
+                    match provider::ProviderBridge::spawn_exit(&path, exit_config).await {
                         Ok(bridge) => {
                             let exit_provider: Arc<dyn provider::Provider> = Arc::new(
                                 provider::CapsuleProvider::with_scheme(Arc::new(bridge), "exit"),
@@ -2417,12 +2444,13 @@ async fn setup_server_infrastructure_impl(
     };
     match browser_engine_adapter {
         Ok(Some((path, selection))) => {
+            let mut selection = selection.unwrap_or(serde_json::Value::Null);
+            elastos_server::setup::upgrade_vm_control_paths(&data_dir, &mut selection);
             let browser_engine_config = provider::BridgeProviderConfig {
-                extra: selection.unwrap_or(serde_json::Value::Null),
+                extra: selection,
                 ..Default::default()
             };
-            match provider::ProviderBridge::spawn_with_owned_helpers(&path, browser_engine_config)
-                .await
+            match provider::ProviderBridge::spawn_browser_engine(&path, browser_engine_config).await
             {
                 Ok(bridge) => {
                     let bridge = Arc::new(bridge);
@@ -2769,26 +2797,72 @@ async fn setup_server_infrastructure_impl(
     })
 }
 
-/// Starts a local Exit helper (`browser-local-exit`, and WalletConnect's
-/// `walletconnect-local-exit`, which runs the same binary) from its checked
-/// executable. The signed digest is checked again here, immediately before
-/// the start, and the child runs the bytes that check read; nothing opens
-/// the installed path again after a separate verify. The returned prepared
-/// executable is held beside the child until the child is reaped.
+/// Library's helper once more, with the checks and the fence of the first
+/// start. Its configuration holds no key: each request brings its own.
+fn object_helper_start(
+    data_dir: &Path,
+    config: &provider::BridgeProviderConfig,
+) -> elastos_server::own_helper::Start {
+    let (data_dir, config) = (data_dir.to_owned(), config.clone());
+    Box::new(move || {
+        let (data_dir, config) = (data_dir.clone(), config.clone());
+        Box::pin(async move {
+            let name = "object-provider";
+            let path = binaries::resolve_verified_native_provider_binary(name)?
+                .context("the helper is not installed")?;
+            let bridge = spawn_allow_listed_provider(name, &path, &data_dir, config).await?;
+            tracing::info!("{name} runs again");
+            Ok(bridge)
+        })
+    })
+}
+
+#[cfg(unix)]
+fn prepare_local_exit_directory(data: &Path, relay: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let platform = elastos_server::setup::detect_platform();
+    let generated = ["exit-relay", "wc-relay"]
+        .iter()
+        .any(|role| elastos_server::setup::runtime_socket_path(data, &platform, role) == relay);
+    let dir = relay
+        .parent()
+        .context("browser-local-exit relay_ipc_path has no directory")?;
+    if generated {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).context("cannot create the local Exit relay directory")
+            }
+        }
+    }
+    let meta =
+        fs::symlink_metadata(dir).context("cannot inspect the local Exit relay directory")?;
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700,
+        "local Exit needs a private relay directory owned by the current user with mode 0700"
+    );
+    Ok(())
+}
+
+/// Runtime verifies the executable at launch and holds the checked bytes until reap.
 fn spawn_browser_local_exit(
     executable: &provider::CheckedExecutable,
     config: &serde_json::Value,
-) -> anyhow::Result<(Child, provider::PreparedExecutable)> {
+    data_dir: &Path,
+) -> anyhow::Result<api::server::HostHelperChild> {
     let relay_path = browser_local_exit_relay_path(config)?;
-    let prepared = executable
-        .verify_at_spawn()
-        .map_err(|reason| anyhow::anyhow!("browser-local-exit start refused: {reason}"))?;
+    #[cfg(unix)]
+    prepare_local_exit_directory(data_dir, &relay_path)?;
+    #[cfg(not(unix))]
+    let _ = data_dir;
+    #[cfg(unix)]
     if config
         .get("replace_existing_socket")
         .and_then(|value| value.as_bool())
         == Some(true)
     {
-        remove_existing_browser_local_exit_socket(&relay_path)?;
+        check_existing_browser_local_exit_socket(&relay_path)?;
     }
     // `stdin` is the helper's parent-liveness channel, not a data channel: we
     // hold the write end open for as long as this process lives, so the helper
@@ -2796,26 +2870,24 @@ fn spawn_browser_local_exit(
     // covers graceful shutdown — SIGKILL, an abort on panic, and the installed
     // binary supersession watch's `process::exit` all skip it, and each of those
     // used to strand a helper holding the relay socket.
-    let mut command = tokio::process::Command::new(prepared.exec_path());
-    command
-        .env(
-            "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG",
-            serde_json::to_string(config)?,
-        )
-        .env("ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "linux")]
-    prepared.configure_command(&mut command);
-    let mut child = command.as_std_mut().spawn()?;
+    let mut child = confined_browser_local_exit(executable, config, &relay_path)?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             anyhow::bail!("browser-local-exit exited during startup with {status}");
         }
-        match browser_local_exit_socket_ready(&relay_path) {
-            Ok(true) => return Ok((child, prepared)),
+        let ready = browser_local_exit_socket_ready(&relay_path);
+        // The helper's box on Linux lets it change no mode.
+        #[cfg(unix)]
+        let ready = ready.and_then(|ready| {
+            if ready {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&relay_path, fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(ready)
+        });
+        match ready {
+            Ok(true) => return Ok(child),
             Ok(false) => {}
             Err(err) => {
                 let _ = child.kill();
@@ -2828,6 +2900,48 @@ fn spawn_browser_local_exit(
     let _ = child.kill();
     let _ = child.wait();
     anyhow::bail!("browser-local-exit did not create relay socket");
+}
+
+fn confined_browser_local_exit(
+    executable: &provider::CheckedExecutable,
+    config: &serde_json::Value,
+    relay_path: &Path,
+) -> anyhow::Result<api::server::HostHelperChild> {
+    #[cfg(not(unix))]
+    {
+        let _ = (executable, config, relay_path);
+        anyhow::bail!("{}", provider::helper_plan::WINDOWS_HELPER_REFUSAL);
+    }
+    #[cfg(unix)]
+    {
+        let relay_dir = relay_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("browser-local-exit relay_ipc_path has no directory"))?;
+        let plan = provider::helper_plan::HelperPlan {
+            read_only: Vec::new(),
+            read_write: vec![relay_dir.to_path_buf()],
+            sockets: vec![relay_path.to_path_buf()],
+            network: provider::helper_plan::NetworkPolicy::Outbound,
+            env: vec![
+                (
+                    "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG".to_string(),
+                    serde_json::to_string(config)?,
+                ),
+                (
+                    "ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF".to_string(),
+                    "1".to_string(),
+                ),
+                (
+                    "ELASTOS_BROWSER_LOCAL_EXIT_HOME".to_string(),
+                    std::process::id().to_string(),
+                ),
+            ],
+            tty: false,
+        };
+        let started = provider::helper_plan::start(&plan, executable)
+            .map_err(|reason| anyhow::anyhow!("browser-local-exit start refused: {reason}"))?;
+        Ok(api::server::HostHelperChild::Confined(started))
+    }
 }
 
 fn browser_local_exit_socket_ready(path: &Path) -> anyhow::Result<bool> {
@@ -2863,8 +2977,9 @@ fn browser_local_exit_socket_ready(path: &Path) -> anyhow::Result<bool> {
         .into());
     }
 
+    // A stale socket can remain until the verified helper replaces it.
     #[cfg(unix)]
-    Ok(true)
+    Ok(browser_local_exit_socket_has_listener(path))
 }
 
 fn browser_local_exit_relay_path(config: &serde_json::Value) -> anyhow::Result<PathBuf> {
@@ -2890,7 +3005,8 @@ fn browser_local_exit_relay_path(config: &serde_json::Value) -> anyhow::Result<P
     Ok(path)
 }
 
-fn remove_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> {
+#[cfg(unix)]
+fn check_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2903,7 +3019,6 @@ fn remove_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> 
         }
     };
 
-    #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
         if !metadata.file_type().is_socket() {
@@ -2913,14 +3028,6 @@ fn remove_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> 
             );
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        anyhow::bail!(
-            "browser-local-exit replace_existing_socket is only supported for Unix socket paths"
-        );
-    }
-
     // Unlinking a socket a live helper is still listening on does not stop that
     // helper — it keeps serving an unreachable, unlinked socket forever. Doing it
     // blindly on every launch is how helpers piled up one per launch, all bound to
@@ -2941,17 +3048,8 @@ fn remove_existing_browser_local_exit_socket(path: &Path) -> anyhow::Result<()> 
         }
     }
 
-    #[cfg(unix)]
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        // The incumbent reaped itself and removed its own socket.
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(anyhow::anyhow!(
-            "failed to remove existing browser-local-exit relay socket {}: {}",
-            path.display(),
-            err
-        )),
-    }
+    // Only the verified helper can replace the stale socket, after confinement.
+    Ok(())
 }
 
 /// Whether anything is still accepting on `path`, distinguishing a live helper
@@ -3172,19 +3270,23 @@ async fn invoke_content_repair_worker(
 }
 
 fn exit_provider_config_from_env(data_dir: &std::path::Path) -> Option<serde_json::Value> {
-    provider_config_from_env_or_file(
+    let mut config = provider_config_from_env_or_file(
         data_dir,
         "ELASTOS_EXIT_PROVIDER_CONFIG",
         "exit-provider.json",
-    )
+    )?;
+    elastos_server::setup::upgrade_local_exit_paths(data_dir, &mut config);
+    Some(config)
 }
 
 fn browser_local_exit_config_from_env(data_dir: &std::path::Path) -> Option<serde_json::Value> {
-    provider_config_from_env_or_file(
+    let mut config = provider_config_from_env_or_file(
         data_dir,
         "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG",
         "browser-local-exit.json",
-    )
+    )?;
+    elastos_server::setup::upgrade_local_exit_paths(data_dir, &mut config);
+    Some(config)
 }
 
 fn provider_config_from_env_or_file(
@@ -3470,7 +3572,7 @@ pub(crate) mod tests {
             production[..second].contains("#[cfg(not(unix))]"),
             "the second arm is the Windows call"
         );
-        assert!(body.contains("ProviderBridge::spawn("), "{body}");
+        assert!(body.contains("ProviderBridge::spawn_stdio("), "{body}");
         assert!(!body.contains("spawn_path_allow"), "{body}");
         let windows = include_str!("../../elastos-runtime/src/provider/bridge_windows.rs");
         let checked =
@@ -3713,6 +3815,120 @@ pub(crate) mod tests {
         println!("{}", serde_json::json!({"started": true, "exit": exit}));
     }
 
+    /// A started Home asks the storage helper for a ready engine before each
+    /// graph operation. The start runs in its own process with a stand-in graph
+    /// helper; the storage helper is a recorder under its registered name.
+    #[test]
+    fn a_started_home_readies_the_storage_engine_for_each_graph_operation() {
+        const PROBE: &str = "ELASTOS_GRAPH_STORAGE_PROBE";
+        const NAME: &str = "server_infra::tests::a_started_home_readies_the_storage_engine_for_each_graph_operation";
+        if std::env::var_os(PROBE).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            println!(
+                "{}",
+                runtime.block_on(ask_the_graph_helper_of_a_started_home())
+            );
+            return;
+        }
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
+        let (scratch, home, xdg, data, localhost) = fence_home_with_localhost_probe();
+        let graph_bin = data.join("bin/content-block-graph-provider");
+        fs::copy(data.join("bin/localhost-provider"), &graph_bin).unwrap();
+        let mut graph = localhost.clone();
+        graph["install_path"] = "bin/content-block-graph-provider".into();
+        graph["provider_runtime"]["provides"] = "elastos://block-graph/*".into();
+        graph["platforms"][elastos_server::setup::detect_platform()]["source"] =
+            graph_bin.to_string_lossy().into();
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "external": {
+                    "localhost-provider": localhost,
+                    "content-block-graph-provider": graph,
+                },
+                "capsules": {},
+                "profiles": {"home": {"components": ["localhost-provider"]}},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        sign_test_home(&data);
+        let output = {
+            let _guard = ENV_LOCK.lock().unwrap();
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", NAME])
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", &xdg)
+                .env("TMPDIR", scratch.path())
+                .env("ELASTOS_FENCE_HOME_ROOT", &data)
+                .env(PROBE, "1")
+                .env_remove("ELASTOS_CAPSULE_BIN_DIR")
+                .output()
+                .unwrap()
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let log = format!("{}\n{stdout}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "Home did not start: {log}");
+        let ready = "ensure_started";
+        assert_eq!(
+            probe_facts(&stdout, &log),
+            serde_json::json!({
+                "status": ["ok", []],
+                "export_graph": ["ok", [ready]],
+                "import_graph": ["ok", [ready]],
+            }),
+            "{log}"
+        );
+    }
+
+    /// Each operation, the graph helper's answer, and what Home asked of the
+    /// storage helper for it.
+    async fn ask_the_graph_helper_of_a_started_home() -> serde_json::Value {
+        elastos_server::tls_provider::install_process_provider().unwrap();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .try_init()
+            .expect("tracing subscriber");
+        let data_dir = crate::sources::default_data_dir();
+        let expected = std::env::var_os("ELASTOS_FENCE_HOME_ROOT").unwrap();
+        assert_eq!(data_dir, PathBuf::from(expected));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let registry = &infrastructure.provider_registry;
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let storage = EnsureStartedProvider {
+            response: serde_json::json!({"status": "ok"}),
+            ops: Arc::clone(&ops),
+        };
+        registry
+            .register_sub_provider("ipfs", Arc::new(storage))
+            .await
+            .unwrap();
+        let mut facts = serde_json::Map::new();
+        for op in ["status", "export_graph", "import_graph"] {
+            ops.lock().unwrap().clear();
+            let answer = registry
+                .send_raw("block-graph", &serde_json::json!({"op": op}))
+                .await
+                .unwrap_or_else(|error| panic!("{op}: {error}"));
+            // Other work of a started Home may ask the storage helper too.
+            let mut asked = ops.lock().unwrap().clone();
+            asked.retain(|op| op == "ensure_started");
+            facts.insert(op.into(), serde_json::json!([answer["status"], asked]));
+        }
+        if let Some(carrier) = infrastructure.carrier_service.as_mut() {
+            carrier.shutdown().await.unwrap();
+        }
+        drop(infrastructure);
+        facts.into()
+    }
+
     /// A Home with no provider grant file still returns a provider runtime.
     /// The first approval starts only when that runtime exists. `create_runtime`
     /// reads this process's data directory, so the check runs in a fenced process.
@@ -3886,10 +4102,10 @@ pub(crate) mod tests {
             "the object helper did not start: {log}"
         );
         let facts = probe_facts(&stdout, &log);
-        for key in ["device_list", "device_roots", "roots"] {
+        for key in ["device_list", "device_roots", "roots", "roots_again"] {
             assert_eq!(facts[key]["status"], "ok", "{key}: {facts}");
         }
-        for key in ["device_roots", "roots"] {
+        for key in ["device_roots", "roots", "roots_again"] {
             assert!(
                 facts[key]["data"]["roots"]
                     .as_array()
@@ -3956,8 +4172,18 @@ pub(crate) mod tests {
             1,
         )
         .unwrap_or_else(|error| panic!("sign-up: {error:#}"));
-        let roots =
-            ask(serde_json::json!({"op": "roots", "principal_id": person.principal_id})).await;
+        let roots_request = serde_json::json!({"op": "roots", "principal_id": person.principal_id});
+        let roots = ask(roots_request.clone()).await;
+        // Home's helpers end while it runs. The click that meets the end may
+        // fail; the next one is answered by a new helper.
+        for helper in own_helpers() {
+            // SAFETY: a signal to one unreaped child of this process.
+            assert_eq!(unsafe { libc::kill(helper, libc::SIGKILL) }, 0);
+        }
+        let mut roots_again = ask(roots_request.clone()).await;
+        if roots_again["status"] != "ok" {
+            roots_again = ask(roots_request).await;
+        }
         if let Some(carrier) = infrastructure.carrier_service.as_mut() {
             carrier.shutdown().await.unwrap();
         }
@@ -3969,8 +4195,37 @@ pub(crate) mod tests {
                 "device_roots": device_roots,
                 "unknown": unknown,
                 "roots": roots,
+                "roots_again": roots_again,
             })
         );
+    }
+
+    /// The process numbers of the helpers that this process started. A checked
+    /// helper runs from a private copy, so its program does not tell its name.
+    #[cfg(any(
+        all(target_os = "macos", not(elastos_unsupported_os_check)),
+        all(
+            not(elastos_unsupported_os_check),
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn own_helpers() -> Vec<libc::pid_t> {
+        let listed = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        let parent = std::process::id().to_string();
+        let own = listed.lines().filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (pid, ppid, program) = (fields.next()?, fields.next()?, fields.next()?);
+            let ps = program.rsplit('/').next() == Some("ps");
+            (ppid == parent && !ps).then(|| pid.parse().unwrap())
+        });
+        let own: Vec<_> = own.collect();
+        assert!(!own.is_empty(), "no helper runs: {listed}");
+        own
     }
 
     /// All five encrypted roots are absent and an update can roll back.
@@ -4982,6 +5237,23 @@ fn main() {
         assert!(block.contains("let _ = start_did_provider_for_server("));
         assert_eq!(block.matches("bridge.shutdown().await").count(), 1);
         assert!(block.contains("CapsuleProvider::from_confined(confined, \"did\")"));
+    }
+
+    /// Home's start takes a half written entry out of the content lists before
+    /// anything reads them.
+    #[tokio::test]
+    async fn the_content_plane_starts_with_whole_lists() {
+        let temp = TempDir::new().unwrap();
+        let folder = temp.path().join("ElastOS/SystemServices/Content");
+        fs::create_dir_all(&folder).unwrap();
+        let list = folder.join("availability-receipts.jsonl");
+        fs::write(&list, "{\"payload\":{},\"signature\":\"\"}\n{\"payl").unwrap();
+        let registry = Arc::new(provider::ProviderRegistry::new());
+        let _plane = super::register_content_plane(&registry, temp.path())
+            .await
+            .unwrap();
+        let entries = fs::read_to_string(&list).unwrap();
+        assert_eq!(entries, "{\"payload\":{},\"signature\":\"\"}\n");
     }
 
     #[tokio::test]
@@ -6115,26 +6387,91 @@ fn main() {
     #[cfg(unix)]
     async fn browser_helper_pipe_closes_with_runtime_provider_shutdown() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let temp = Arc::new(tempfile::tempdir().unwrap());
-        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../scripts/browser-helper-parent-lifetime.test.py");
+        // Give Python, Node and the fence the same path through macOS's /var link.
+        let temp_root = std::env::temp_dir().canonicalize().unwrap();
+        let temp = Arc::new(tempfile::tempdir_in(temp_root).unwrap());
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
+        let driver = "browser-helper-parent-lifetime.test.py";
+        // A Git archive under HOME has no .git marker for the source-tree
+        // check. Keep the driver's relative imports inside the existing grant.
+        #[cfg(target_os = "macos")]
+        let scripts = {
+            let staged = temp.path().join("scripts");
+            fs::create_dir(&staged).unwrap();
+            for name in [
+                driver,
+                "browser-vm-engine-supervisor.mjs",
+                "browser-vm-control-service.mjs",
+            ] {
+                fs::copy(scripts.join(name), staged.join(name)).unwrap();
+            }
+            staged
+        };
         let binary = temp.path().join("browser-provider.sh");
-        crate::test_support::write_from_child(
-            &binary,
-            format!(
-                "#!/bin/sh\nexec python3 '{}' --provider '{}'\n",
-                script.display(),
-                temp.path().display()
-            ),
-            0o700,
+        let node = String::from_utf8(
+            std::process::Command::new("/usr/bin/which")
+                .arg("node")
+                .output()
+                .expect("which node")
+                .stdout,
+        )
+        .expect("node path is utf-8");
+        let node = node.trim();
+        assert!(Path::new(node).is_file(), "node is not a file: {node}");
+        // PATH can name a symlink. Give the fixture the real executable
+        // so the interpreter and the fence both resolve the same file.
+        let node = fs::canonicalize(node).expect("resolve node executable");
+        #[cfg(not(target_os = "linux"))]
+        let node_dir = node.parent().expect("node parent");
+        #[cfg(target_os = "linux")]
+        let config = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            provider::BridgeProviderConfig {
+                extra: serde_json::json!({
+                    "adapters": [{"supervisor": {"control_socket_path": temp.path().join("control.sock")}}]
+                }),
+                ..Default::default()
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let config = Default::default();
+        // Pass the exact executable named in the Linux plan. A second PATH
+        // lookup can select a different system Node. This stdlib-only driver
+        // also needs its own traceback, without distro site exception hooks.
+        #[cfg(target_os = "linux")]
+        let launcher = format!(
+            "#!/bin/sh\nexec /usr/bin/python3 -S '{scripts}/{driver}' --provider '{temp}' '{node}'\n# {scripts}\n",
+            scripts = scripts.display(),
+            temp = temp.path().display(),
+            node = node.display(),
         );
+        #[cfg(not(target_os = "linux"))]
+        let launcher = format!(
+            "\
+#!/bin/sh
+PATH=\"/bin:/usr/bin:{dir}\"
+export PATH
+workdir='{temp}'
+exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
+# {node}
+# {scripts}
+",
+            dir = node_dir.display(),
+            temp = temp.path().display(),
+            node = node.display(),
+            scripts = scripts.display(),
+        );
+        crate::test_support::write_from_child(&binary, launcher, 0o700);
+        #[cfg(target_os = "linux")]
+        let spawn = provider::ProviderBridge::spawn_browser_engine_for_test;
+        #[cfg(not(target_os = "linux"))]
+        let spawn = provider::ProviderBridge::spawn_browser_engine;
         let bridge = Arc::new(
-            crate::test_support::on_provider_runtime(
-                provider::ProviderBridge::spawn_with_owned_helpers(
-                    &crate::test_support::fixture_executable(&binary),
-                    Default::default(),
-                ),
-            )
+            crate::test_support::on_provider_runtime(spawn(
+                &crate::test_support::fixture_executable(&binary),
+                config,
+            ))
             .await
             .unwrap(),
         );
@@ -6160,6 +6497,8 @@ fn main() {
         }
         assert!(gone, "Browser helper outlived Runtime provider shutdown");
         assert!(temp.path().join("clean-stop").exists());
+        #[cfg(target_os = "linux")]
+        assert!(!temp.path().join("control.sock").exists());
     }
 
     #[tokio::test]
@@ -6735,7 +7074,7 @@ fn main() {
             &status,
         );
         let bridge = Arc::new(
-            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_stdio(
                 &crate::test_support::fixture_executable(&script_path),
                 Default::default(),
             ))
@@ -6787,7 +7126,7 @@ fn main() {
             &media_provider_status(),
         );
         let first_bridge = Arc::new(
-            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_stdio(
                 &crate::test_support::fixture_executable(&first_binary),
                 Default::default(),
             ))
@@ -6806,7 +7145,7 @@ fn main() {
         let first_pid = read_pid(&first_pid_path);
 
         let second_bridge = Arc::new(
-            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_stdio(
                 &crate::test_support::fixture_executable(&second_binary),
                 Default::default(),
             ))
@@ -6844,7 +7183,7 @@ fn main() {
         let (binary, pid_path, request_log, status_signal, status_release) =
             write_blocking_media_status_script(tempdir.path());
         let bridge = Arc::new(
-            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_stdio(
                 &crate::test_support::fixture_executable(&binary),
                 Default::default(),
             ))
@@ -14839,15 +15178,16 @@ fn main() {
             0o700,
         );
 
-        let error = match crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
-            &crate::test_support::fixture_executable(&script_path),
-            model_provider_bridge_config(tempdir.path()).unwrap(),
-        ))
-        .await
-        {
-            Ok(_) => panic!("nested invalid config should not initialize a provider bridge"),
-            Err(error) => error,
-        };
+        let error =
+            match crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_stdio(
+                &crate::test_support::fixture_executable(&script_path),
+                model_provider_bridge_config(tempdir.path()).unwrap(),
+            ))
+            .await
+            {
+                Ok(_) => panic!("nested invalid config should not initialize a provider bridge"),
+                Err(error) => error,
+            };
 
         assert!(error.to_string().contains("invalid configuration"));
         let pid = fs::read_to_string(&pid_path)
@@ -15078,20 +15418,23 @@ fn main() {
         assert!(browser_local_exit_relay_path(&whitespace).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn browser_local_exit_replace_existing_socket_refuses_regular_file() {
         let dir = tempfile::tempdir().unwrap();
         let relay_path = dir.path().join("relay.sock");
         std::fs::write(&relay_path, b"not a socket").unwrap();
 
-        let err = remove_existing_browser_local_exit_socket(&relay_path).unwrap_err();
-        assert!(
-            err.to_string().contains("not a Unix socket")
-                || err
-                    .to_string()
-                    .contains("replace_existing_socket is only supported")
+        let err = check_existing_browser_local_exit_socket(&relay_path).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "refusing to remove browser-local-exit relay_ipc_path because it is not a Unix socket: {}",
+                relay_path.display()
+            )
         );
         assert!(relay_path.exists());
+        assert_eq!(std::fs::read(&relay_path).unwrap(), b"not a socket");
     }
 
     /// Bindable socket paths must stay under `SUN_LEN`, which `tempfile::tempdir`
@@ -15103,7 +15446,7 @@ fn main() {
 
     #[cfg(unix)]
     #[test]
-    fn browser_local_exit_replace_existing_socket_removes_a_socket_with_no_listener() {
+    fn browser_local_exit_leaves_stale_socket_for_the_verified_helper() {
         let relay_path = bindable_relay_path("stale");
         let _ = std::fs::remove_file(&relay_path);
         let listener = std::os::unix::net::UnixListener::bind(&relay_path).unwrap();
@@ -15112,8 +15455,10 @@ fn main() {
         drop(listener);
         assert!(relay_path.exists());
 
-        remove_existing_browser_local_exit_socket(&relay_path).unwrap();
-        assert!(!relay_path.exists(), "stale relay socket must be reclaimed");
+        check_existing_browser_local_exit_socket(&relay_path).unwrap();
+        assert!(relay_path.exists());
+        assert!(!browser_local_exit_socket_ready(&relay_path).unwrap());
+        std::fs::remove_file(relay_path).unwrap();
     }
 
     #[cfg(unix)]
@@ -15125,7 +15470,7 @@ fn main() {
 
         // Silently unlinking here is what stranded helpers one per launch: the
         // incumbent keeps serving an unlinked socket that nothing can reach again.
-        let err = remove_existing_browser_local_exit_socket(&relay_path).unwrap_err();
+        let err = check_existing_browser_local_exit_socket(&relay_path).unwrap_err();
         assert!(
             err.to_string().contains("still served by a live helper"),
             "unexpected error: {err}"
@@ -15430,6 +15775,7 @@ fn main() {
             "wallet-provider",
             "ipfs-provider",
             "kubo",
+            "content-block-graph-provider",
             "availability-provider",
             "custody-provider",
             "model-provider",
@@ -16234,10 +16580,12 @@ fn main() {
                 }
                 crate::test_support::write_from_child(&binary, script, 0o700);
                 let bridge = Arc::new(
-                    crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
-                        &crate::test_support::fixture_executable(&binary),
-                        Default::default(),
-                    ))
+                    crate::test_support::on_provider_runtime(
+                        provider::ProviderBridge::spawn_stdio(
+                            &crate::test_support::fixture_executable(&binary),
+                            Default::default(),
+                        ),
+                    )
                     .await
                     .unwrap(),
                 );
@@ -17139,10 +17487,20 @@ fn main() {
         let checked = provider::CheckedExecutable::pinned(&binary, &checksum)
             .unwrap()
             .with_home_data_dir(root.path());
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../capsules/localhost-provider/capsule.json"
+        ))
+        .expect("localhost capsule manifest");
+        let authority = manifest.authority.expect("localhost authority");
+        elastos_common::localhost::ensure_file_backed_roots(root.path())
+            .expect("localhost file roots");
         let key = (0u8..32).collect::<Vec<_>>();
-        let bridge = Arc::new(
-            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+        let confined =
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_path_allow(
+                "localhost-provider",
+                &authority,
                 &checked,
+                root.path(),
                 provider::BridgeProviderConfig {
                     base_path: root.path().to_string_lossy().to_string(),
                     allowed_paths: vec!["*".to_string()],
@@ -17152,8 +17510,8 @@ fn main() {
                 },
             ))
             .await
-            .unwrap_or_else(|error| panic!("localhost-provider did not start: {error}")),
-        );
+            .unwrap_or_else(|error| panic!("localhost-provider did not start: {error}"));
+        let bridge = confined.bridge().clone();
         let settling = bridge.clone();
         let temp_hold = root.clone();
         _heavy.keep_until_released(temp_hold);
@@ -17327,6 +17685,7 @@ fn main() {
         for (name, provides) in [
             ("localhost-provider", "localhost://*"),
             ("object-provider", "elastos://object/*"),
+            ("webspace-provider", "localhost://WebSpaces/*"),
         ] {
             let source = scratch.path().join(format!("{name}.rs"));
             fs::write(
@@ -17386,7 +17745,7 @@ fn main() {
             serde_json::to_vec(&serde_json::json!({
                 "external": external,
                 "capsules": {},
-                "profiles": {"home": {"components": ["localhost-provider", "object-provider"]}},
+                "profiles": {"home": {"components": ["localhost-provider", "object-provider", "webspace-provider"]}},
             }))
             .unwrap(),
         )
@@ -17488,6 +17847,12 @@ fn main() {
         );
         assert!(
             log.contains(
+                "webspace-provider stays stopped while a refused prepare left ElastOS unmade"
+            ),
+            "webspace-provider was not skipped: {log}"
+        );
+        assert!(
+            log.contains(
                 "published CID reconcile stays stopped while a refused prepare left ElastOS unmade"
             ),
             "published CID reconcile was not skipped: {log}"
@@ -17519,6 +17884,12 @@ fn main() {
                 .expect("object admission")
                 .is_some(),
             "object-provider was not admitted, so a missing skip would not create ElastOS"
+        );
+        assert!(
+            elastos_server::binaries::resolve_verified_native_provider_binary("webspace-provider")
+                .expect("WebSpace binary verification")
+                .is_some(),
+            "The startup guard test requires a verified WebSpace binary"
         );
         let mut infrastructure =
             setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
@@ -17732,8 +18103,8 @@ mod tests {
 mod checked_bytes_swap_tests {
     use super::*;
 
-    #[test]
-    fn swapped_program_refuses_before_spawn() {
+    #[tokio::test]
+    async fn swapped_program_refuses_before_spawn() {
         crate::test_support::assert_prepared_spawn(
             include_str!("server_infra.rs"),
             "spawn_browser_local_exit",
@@ -17752,14 +18123,330 @@ mod checked_bytes_swap_tests {
             0o700,
         );
         std::fs::rename(replacement, &path).unwrap();
-        let config = serde_json::json!({"relay_ipc_path": temp.path().join("relay.sock")});
-        let error = spawn_browser_local_exit(&checked, &config).unwrap_err();
+        let run = temp.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let relay = run.join("relay.sock");
+        drop(std::os::unix::net::UnixListener::bind(&relay).unwrap());
+        let config = serde_json::json!({"relay_ipc_path":relay,"replace_existing_socket":true});
+        let error = spawn_browser_local_exit(&checked, &config, temp.path()).unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("differs from verified release checksum"),
-            "{error:#}"
+            relay.exists(),
+            "a rejected executable must leave the socket alone"
+        );
+        let expected = if cfg!(all(
+            not(elastos_unsupported_os_check),
+            any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        )) {
+            "provider executable differs from verified release checksum"
+        } else {
+            "helper start refused: this operating system has no confinement, so the helper binary does not start"
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("browser-local-exit start refused: {expected}")
         );
         assert!(!marker.exists(), "replaced executable started");
+    }
+}
+
+#[cfg(all(
+    test,
+    unix,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+mod browser_local_exit_confine_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn generated_local_exit_directories_are_private_and_refuse_substitution() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let platform = elastos_server::setup::detect_platform();
+        for role in ["exit-relay", "wc-relay"] {
+            let relay = elastos_server::setup::runtime_socket_path(data, &platform, role);
+            let dir = relay.parent().unwrap();
+            prepare_local_exit_directory(data, &relay).unwrap();
+            prepare_local_exit_directory(data, &relay).unwrap();
+            let meta = fs::symlink_metadata(dir).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.mode() & 0o777, 0o700);
+            assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+            let refuse = || {
+                assert_eq!(prepare_local_exit_directory(data, &relay).unwrap_err().to_string(),
+                "local Exit needs a private relay directory owned by the current user with mode 0700")
+            };
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            refuse();
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o755);
+            fs::remove_dir(dir).unwrap();
+            symlink(data, dir).unwrap();
+            refuse();
+            fs::remove_file(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn confined_helper_wait_preserves_natural_exit() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().canonicalize().unwrap();
+        let run = data.join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let checked = compile_local_exit_probe(&data);
+        let config = serde_json::json!({"natural_exit": true});
+        let mut child =
+            confined_browser_local_exit(&checked, &config, &run.join("relay.sock")).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(child.wait().unwrap().code(), Some(23));
+    }
+
+    // The base returns a separate executable guard. The confined child owns it.
+    // Keep the same test runnable on both signatures, with both guards held until reap.
+    trait ProbeStart<C, Guard> {
+        fn launch(
+            self,
+            exe: &provider::CheckedExecutable,
+            config: &serde_json::Value,
+            data: &Path,
+        ) -> anyhow::Result<(C, Guard)>;
+    }
+
+    impl<F, C> ProbeStart<C, provider::PreparedExecutable> for F
+    where
+        F: FnOnce(
+            &provider::CheckedExecutable,
+            &serde_json::Value,
+        ) -> anyhow::Result<(C, provider::PreparedExecutable)>,
+    {
+        fn launch(
+            self,
+            exe: &provider::CheckedExecutable,
+            config: &serde_json::Value,
+            _: &Path,
+        ) -> anyhow::Result<(C, provider::PreparedExecutable)> {
+            self(exe, config)
+        }
+    }
+
+    impl<F, C> ProbeStart<C, ()> for F
+    where
+        F: FnOnce(&provider::CheckedExecutable, &serde_json::Value, &Path) -> anyhow::Result<C>,
+    {
+        fn launch(
+            self,
+            exe: &provider::CheckedExecutable,
+            config: &serde_json::Value,
+            data: &Path,
+        ) -> anyhow::Result<(C, ())> {
+            self(exe, config, data).map(|child| (child, ()))
+        }
+    }
+
+    fn compile_local_exit_probe(data: &Path) -> provider::CheckedExecutable {
+        let source = data.join("probe.c");
+        let probe = data.join("probe");
+        std::fs::write(
+            &source,
+            r#"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+int main(void) {
+    const char *cfg = getenv("ELASTOS_BROWSER_LOCAL_EXIT_CONFIG");
+    if (!cfg) return 2;
+    if (strstr(cfg, "\"natural_exit\":true")) {
+        usleep(250000);
+        return 23;
+    }
+    const char *cursor = strstr(cfg, "\"relay_ipc_path\":\"");
+    if (!cursor) return 3;
+    cursor += 18;
+    char relay[400];
+    size_t length = 0;
+    while (cursor[length] && cursor[length] != '"' && length + 1 < sizeof relay) {
+        relay[length] = cursor[length];
+        length++;
+    }
+    relay[length] = 0;
+    char root[400];
+    snprintf(root, sizeof root, "%s", relay);
+    char *slash = strrchr(root, '/');
+    if (!slash) return 4;
+    *slash = 0;
+    slash = strrchr(root, '/');
+    if (!slash) return 5;
+    *slash = 0;
+    char path[500];
+    snprintf(path, sizeof path, "%s/identity/device.key", root);
+    if (open(path, O_RDONLY) >= 0) {
+        snprintf(path, sizeof path, "%s/run/key-readable", root);
+        if (open(path, O_CREAT | O_WRONLY, 0600) < 0) return 12;
+        return 9;
+    }
+    if (errno != EACCES && errno != EPERM) return 10;
+    unlink(relay);
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock < 0) return 6;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, relay, sizeof addr.sun_path - 1);
+    if (bind(sock, (struct sockaddr *)&addr, sizeof addr) != 0) return 7;
+    if (listen(sock, 4) != 0) return 8;
+    char byte;
+    return read(STDIN_FILENO, &byte, 1) == 0 ? 0 : 11;
+}
+"#,
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::fixture_executable(&probe)
+    }
+
+    /// The probe can bind only after the key read fails with a permission error.
+    #[tokio::test]
+    async fn browser_local_exit_denies_device_key_while_relay_ready() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let identity = data.join("identity");
+        let run = data.join("run");
+        std::fs::create_dir_all(&identity).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(identity.join("device.key"), b"canary-secret").unwrap();
+        fs::set_permissions(
+            identity.join("device.key"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let checked = compile_local_exit_probe(&data);
+        let exercise = |relay: &Path| {
+            assert!(
+                relay.as_os_str().len() < 104,
+                "relay path is too long for a Unix socket: {}",
+                relay.display()
+            );
+            let config = serde_json::json!({
+                "relay_ipc_path": relay,
+                "replace_existing_socket": true,
+                "allowed_hosts": ["*"],
+            });
+            let started = spawn_browser_local_exit.launch(&checked, &config, &data);
+            assert!(
+                !run.join("key-readable").exists(),
+                "helper read the device key"
+            );
+            let (mut child, _guard) =
+                started.expect("helper must deny the key before it can replace the stale relay");
+            assert!(
+                browser_local_exit_socket_ready(relay).unwrap(),
+                "relay socket must become ready"
+            );
+            child.kill().unwrap();
+            child.wait().unwrap();
+        };
+        exercise(&run.join("fresh.sock"));
+        let relay = run.join("relay.sock");
+        drop(std::os::unix::net::UnixListener::bind(&relay).unwrap());
+        exercise(&relay);
+    }
+
+    /// The helper `just prepare-providers` built, in its box: it opens a
+    /// connection for this Home, and its socket is private to the account.
+    #[tokio::test]
+    async fn the_real_local_exit_answers_its_home_from_its_box() {
+        use std::io::{Read as _, Write as _};
+        let built = std::env::var_os("CARGO_BIN_EXE_browser_local_exit").map_or_else(
+            || {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../target/provider-fence-tests/debug/browser-local-exit")
+            },
+            PathBuf::from,
+        );
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let run = data.join("run");
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let program = data.join("browser-local-exit");
+        let copied = fs::copy(&built, &program);
+        copied.unwrap_or_else(|error| {
+            panic!(
+                "{}: {error}. Run `just prepare-providers`.",
+                built.display()
+            )
+        });
+        let checked = crate::test_support::fixture_executable(&program);
+
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for visit in site.incoming() {
+                visit.unwrap().write_all(b"reached").unwrap();
+            }
+        });
+        let relay = run.join("relay.sock");
+        let config = serde_json::json!({
+            "schema": "elastos.browser.local-exit.config/v1",
+            "relay_ipc_path": relay,
+            "allowed_hosts": ["127.0.0.1"],
+            "allowed_schemes": ["tcp"],
+            "allowed_ports": [port],
+            "allow_private_targets": true,
+            "replace_existing_socket": true,
+        });
+        let mut child = spawn_browser_local_exit(&checked, &config, &data).unwrap();
+        let mode = fs::metadata(&relay).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let mut stream = std::os::unix::net::UnixStream::connect(&relay).unwrap();
+        let limit = Some(Duration::from_secs(10));
+        stream.set_read_timeout(limit).unwrap();
+        let open = serde_json::json!({
+            "schema": "elastos.exit.relay-open/v1",
+            "stream_id": "stream:one",
+            "target": format!("tcp://127.0.0.1:{port}"),
+        });
+        writeln!(stream, "{open}").unwrap();
+        let mut answer = [0; 7];
+        let read = stream.read_exact(&mut answer);
+        assert_eq!((read.ok(), &answer), (Some(()), b"reached"));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

@@ -252,7 +252,8 @@ async fn publish_object_file(
     let temp_dir = tempfile::Builder::new()
         .prefix("elastos-content-object-")
         .tempdir()?;
-    std::fs::copy(path, temp_dir.path().join(entry_name))?;
+    let bytes = elastos_server::ipfs::read_named_file(path)?;
+    std::fs::write(temp_dir.path().join(entry_name), bytes)?;
     publish_object_dir(
         registry,
         temp_dir.path(),

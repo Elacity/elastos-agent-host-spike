@@ -10,6 +10,9 @@ import {
   normalizeAgentNotes,
   probeLiveInference,
   selectedLiveOffer,
+  getLiveInferenceState,
+  modelUnknownWord,
+  selectedModelName,
 } from "./agent-live.js";
 
 /** @type {null | object} */
@@ -177,23 +180,19 @@ function renderModelSelectionFacts() {
   factsHost.hidden = false;
 }
 
+/** The harness calls this when the model list or the choice changes. */
+export function syncConfigureModels() {
+  if (harnessPage !== "configure" || configureSection !== "models") return;
+  const label = harnessPageEl()?.querySelector("[data-current-model-label]");
+  if (label) label.textContent = selectedModelName() || modelUnknownWord() || getLiveInferenceState().model || "No model selected";
+  renderModelSelectionFacts();
+}
+
 /* Models = the offers this Home advertises, nothing else. Re-probe on open so
    a service installed a moment ago shows up without a reload. */
 function renderConfigureModels() {
-  const page = harnessPageEl();
-  if (!page) {
-    return;
-  }
-  const label = page.querySelector("[data-current-model-label]");
-  if (label) label.textContent = selectedLiveOffer()?.label || "No model selected";
-  renderModelSelectionFacts();
-  void probeLiveInference({ force: true }).then(() => {
-    if (harnessPage === "configure" && configureSection === "models") {
-      if (label) label.textContent = selectedLiveOffer()?.label || "No model selected";
-      host.syncModelTrigger?.();
-      renderModelSelectionFacts();
-    }
-  });
+  syncConfigureModels();
+  void probeLiveInference({ force: true });
 }
 
 export function renderHarnessPage() {

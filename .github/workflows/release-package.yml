@@ -1,5 +1,5 @@
 # Key-free release inputs: native Mac and Linux pairs (install N, update N+1
-# that reuses N's support) and the optional Linux seed package, all from
+# that reuses N's support) and the Linux seed package, all from
 # one exact source. Signing and seed import are operator steps; see
 # docs/VERSIONING.md.
 name: Release package
@@ -36,9 +36,9 @@ on:
         type: string
         default: ''
       seed_package:
-        description: Also build the Linux seed package (only to upgrade the seed Runtime)
+        description: Build the Linux seed package (release-publish.sh prepare and seed-upgrade need its receipt)
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -113,6 +113,9 @@ jobs:
       # A pull request only warns when the Mac half of CC-2 is older than the build code.
       - name: require a macOS build receipt made with this source's build code
         run: scripts/cc2-cross-os-cid-check.sh require-current-receipt
+      # System shows these words before the update. prepare needs them, hours later.
+      - name: require this version's words for people in the changelog
+        run: python3 scripts/release-platform-input.py changes "$INSTALL_VERSION"
       - name: admit the common immutable image selector
         run: |
           set -euo pipefail
@@ -120,10 +123,53 @@ jobs:
           [[ "$BROWSER_IMAGE_PUBLISHER_DID" == did:key:* && "$BROWSER_IMAGE_PUBLISHER_NODE_ID" =~ ^[0-9a-f]{64}$ ]] \
             || { echo 'Configure the explicit Browser image publisher DID and Carrier node ID' >&2; exit 1; }
 
+  apps:
+    name: Home's compiled apps, once for every system
+    if: github.repository == 'elastos/elastos-runtime'
+    needs: admit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.built.outputs.artifact }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    env:
+      SOURCE_TREE: ${{ needs.admit.outputs.source_tree }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.source_commit }}
+          path: source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+      # A release has one file of each app. The builders of two systems make other bytes
+      # of the same source, so all three take these.
+      - name: compile them
+        id: built
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)/$(git rev-parse 'HEAD^{tree}')" == "$SOURCE_COMMIT/$SOURCE_TREE" ]]
+          scripts/build-release-components.sh "$INSTALL_VERSION" "$RUNNER_TEMP/release-components"
+          # The name is an output: a later attempt that repeats only a failed job still finds this one.
+          echo "artifact=release-components-$SOURCE_COMMIT-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v4
+        with:
+          name: ${{ steps.built.outputs.artifact }}
+          path: ${{ runner.temp }}/release-components
+          if-no-files-found: error
+          retention-days: 14
+
   mac:
     name: Apple silicon N and N+1
     if: github.repository == 'elastos/elastos-runtime'
-    needs: admit
+    needs: [admit, apps]
     runs-on: macos-15
     timeout-minutes: 300
     permissions:
@@ -176,6 +222,11 @@ jobs:
           path: ${{ env.RELEASE_ROOT }}/capacity.json
           if-no-files-found: warn
           retention-days: 7
+      - name: download Home's compiled apps
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: ${{ needs.apps.outputs.artifact }}
+          path: ${{ runner.temp }}/release-components
       - name: build N, then N+1 with N's support, each in fresh Cargo directories
         timeout-minutes: 240
         env:
@@ -198,12 +249,12 @@ jobs:
             read -r name version <<< "$build"
             export CARGO_TARGET_DIR="$RUNNER_TEMP/release-cargo-target" CARGO_BUILD_BUILD_DIR="$RUNNER_TEMP/release-cargo-build"
             [[ ! -e "$CARGO_TARGET_DIR" && ! -L "$CARGO_TARGET_DIR" && ! -e "$CARGO_BUILD_BUILD_DIR" && ! -L "$CARGO_BUILD_BUILD_DIR" ]]
-            reuse=()
+            reuse=(--components "$RUNNER_TEMP/release-components")
             [[ "$name" == N ]] || reuse=(--reuse-support "$inputs/N")
             image=()
             [[ "$name" != N ]] || image=(--browser-vm-image-cid "$BROWSER_IMAGE_CID" --browser-vm-image-sha256 "$BROWSER_IMAGE_SHA256" --browser-vm-image-size "$BROWSER_IMAGE_SIZE")
             HOME="$RELEASE_ROOT/home" scripts/prepare-release-platform.sh \
-              --version "$version" --output "$inputs/$name" ${reuse[@]+"${reuse[@]}"} ${image[@]+"${image[@]}"}
+              --version "$version" --output "$inputs/$name" "${reuse[@]}" ${image[@]+"${image[@]}"}
             python3 -I -S scripts/release-platform-input.py verify "$inputs/$name" > /dev/null
             rm -rf "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
           done
@@ -246,6 +297,8 @@ jobs:
     name: pinned AMD64 CPU engine
     if: github.repository == 'elastos/elastos-runtime'
     needs: admit
+    outputs:
+      artifact: ${{ steps.engine-input.outputs.artifact }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Match ci.yml's Ubuntu 22.04 engine recipe and glibc 2.35 baseline.
@@ -291,6 +344,8 @@ jobs:
           PYTHON
           )
           echo "CI_LLAMA_AMD64_SHA256=$CI_LLAMA_AMD64_SHA256" >> "$GITHUB_ENV"
+          # An output, so that a later attempt that repeats only a failed job still finds this artifact.
+          echo "artifact=release-llama-amd64-$SOURCE_COMMIT-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: bind engine cache to build recipe
         id: engine-recipe
         run: |
@@ -320,7 +375,7 @@ jobs:
           [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v4
         with:
-          name: release-llama-amd64-${{ inputs.source_commit }}-${{ github.run_attempt }}
+          name: ${{ steps.engine-input.outputs.artifact }}
           path: ${{ runner.temp }}/llama-amd64-bundle
           if-no-files-found: error
           retention-days: 14
@@ -329,6 +384,8 @@ jobs:
     name: pinned Jetson CPU engine
     if: github.repository == 'elastos/elastos-runtime'
     needs: admit
+    outputs:
+      artifact: ${{ steps.engine-input.outputs.artifact }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     # Match ci.yml's Ubuntu 22.04 engine recipe and Jetson's glibc 2.35.
@@ -371,6 +428,8 @@ jobs:
           PYTHON
           )
           echo "CI_LLAMA_ARM64_SHA256=$CI_LLAMA_ARM64_SHA256" >> "$GITHUB_ENV"
+          # An output, so that a later attempt that repeats only a failed job still finds this artifact.
+          echo "artifact=release-llama-arm64-$SOURCE_COMMIT-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: bind engine cache to build recipe
         id: engine-recipe
         run: |
@@ -399,7 +458,7 @@ jobs:
           [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v4
         with:
-          name: release-llama-arm64-${{ inputs.source_commit }}-${{ github.run_attempt }}
+          name: ${{ steps.engine-input.outputs.artifact }}
           path: ${{ runner.temp }}/llama-arm64-bundle
           if-no-files-found: error
           retention-days: 14
@@ -407,7 +466,7 @@ jobs:
   linux:
     name: ${{ matrix.platform }} N and N+1
     if: github.repository == 'elastos/elastos-runtime'
-    needs: [admit, engine-llama-arm64, engine-llama-amd64]
+    needs: [admit, apps, engine-llama-arm64, engine-llama-amd64]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     permissions:
@@ -460,14 +519,19 @@ jobs:
         if: matrix.platform == 'x86_64-linux'
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          name: release-llama-amd64-${{ inputs.source_commit }}-${{ github.run_attempt }}
+          name: ${{ needs.engine-llama-amd64.outputs.artifact }}
           path: ${{ runner.temp }}/llama-amd64-bundle
       - name: download pinned ARM64 engine input
         if: matrix.platform == 'aarch64-linux'
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          name: release-llama-arm64-${{ inputs.source_commit }}-${{ github.run_attempt }}
+          name: ${{ needs.engine-llama-arm64.outputs.artifact }}
           path: ${{ runner.temp }}/llama-arm64-bundle
+      - name: download Home's compiled apps
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: ${{ needs.apps.outputs.artifact }}
+          path: ${{ runner.temp }}/release-components
       - name: build N, then N+1 with N's support, each in fresh Cargo directories
         timeout-minutes: 240
         env:
@@ -492,7 +556,7 @@ jobs:
             read -r name version <<< "$build"
             export CARGO_TARGET_DIR="$RUNNER_TEMP/release-cargo-target" CARGO_BUILD_BUILD_DIR="$RUNNER_TEMP/release-cargo-build"
             [[ ! -e "$CARGO_TARGET_DIR" && ! -L "$CARGO_TARGET_DIR" && ! -e "$CARGO_BUILD_BUILD_DIR" && ! -L "$CARGO_BUILD_BUILD_DIR" ]]
-            reuse=()
+            reuse=(--components "$RUNNER_TEMP/release-components")
             [[ "$name" == N ]] || reuse=(--reuse-support "$inputs/N")
             # ARM64 Linux (Jetson) and the Mac ship the same admitted guest
             # archive from this run's inputs; x86-64 Linux takes no image.
@@ -500,7 +564,7 @@ jobs:
             [[ "$name" != N || "$RELEASE_PLATFORM" != aarch64-linux ]] \
               || image=(--browser-vm-image-cid "$BROWSER_IMAGE_CID" --browser-vm-image-sha256 "$BROWSER_IMAGE_SHA256" --browser-vm-image-size "$BROWSER_IMAGE_SIZE")
             HOME="$RELEASE_ROOT/home" scripts/prepare-release-platform.sh \
-              --version "$version" --output "$inputs/$name" ${reuse[@]+"${reuse[@]}"} ${image[@]+"${image[@]}"}
+              --version "$version" --output "$inputs/$name" "${reuse[@]}" ${image[@]+"${image[@]}"}
             python3 -I -S scripts/release-platform-input.py verify "$inputs/$name" > /dev/null
             rm -rf "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
           done

@@ -493,7 +493,7 @@ async fn read_wallet_approvals(
         elastos_wallet_contract::WalletProviderOperationV2::ListApprovals { include_resolved },
     )
     .await?;
-    let approval_requests = data
+    let mut approval_requests = data
         .get("approval_requests")
         .and_then(|value| value.as_array())
         .into_iter()
@@ -518,14 +518,31 @@ async fn read_wallet_approvals(
                     == Some(authority.verified_context().principal_id())
                 && (summary.intent != "transaction_intent"
                     || gateway_transaction_effects::wallet_display_transaction_bound(
-                        state, authority, record,
+                        state,
+                        authority,
+                        record,
+                        gateway_transaction_effects::BROWSER_TRANSACTION_SOURCE,
                     ))
             {
                 summary.requesting_origin = wallet_request_display_origin(record);
             }
+            // Wallet explains a purchase only when Runtime made the request.
+            if let Some(review) = summary.review.as_mut() {
+                if let Some(purchase) = purchase_review(&record["payload"]).filter(|_| {
+                    gateway_transaction_effects::wallet_display_transaction_bound(
+                        state,
+                        authority,
+                        record,
+                        gateway_transaction_effects::NATIVE_TRANSACTION_SOURCE,
+                    )
+                }) {
+                    review["purchase"] = purchase;
+                }
+            }
             Some(summary)
         })
         .collect::<Vec<_>>();
+    name_purchase_currencies(state, &mut approval_requests).await;
     let pending_count = approval_requests
         .iter()
         .filter(|request| request.status == "pending")
@@ -538,6 +555,38 @@ async fn read_wallet_approvals(
         handoff: None,
         note: None,
     })
+}
+
+/// Give the price of a purchase its currency's name. A currency that this Home
+/// does not know on that chain stays without one, and Wallet shows its address.
+async fn name_purchase_currencies(
+    state: &GatewayState,
+    requests: &mut [SystemWalletApprovalSummary],
+) {
+    let mut unnamed: Vec<_> = requests
+        .iter_mut()
+        .filter_map(|request| {
+            let purchase = request.review.as_mut()?.get_mut("purchase")?;
+            let named = purchase["pay_token"] == RUNTIME_CUSTODY_NATIVE_PAY_TOKEN;
+            (!named).then_some((&request.chain_namespace, purchase))
+        })
+        .collect();
+    if unnamed.is_empty() {
+        return;
+    }
+    let Ok(source) = resolve_runtime_custody_creator_mint_source(state).await else {
+        return;
+    };
+    for (chain, purchase) in &mut unnamed {
+        let same = |address: &str| {
+            let priced_in = purchase["pay_token"].as_str().unwrap_or_default();
+            **chain == source.chain_namespace && address.eq_ignore_ascii_case(priced_in)
+        };
+        if let Some(token) = source.pay_tokens.iter().find(|token| same(&token.address)) {
+            purchase["currency"] =
+                serde_json::json!({"symbol": token.symbol, "decimals": token.decimals});
+        }
+    }
 }
 
 pub(in crate::api::gateway) struct WalletApprovalAuditInput<'a> {
@@ -660,6 +709,20 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
         && value["proof_type"]
             .as_str()
             .is_some_and(is_managed_wallet_proof_type);
+    // Activity shows what a finished payment was: of an instruction to a
+    // contract only its first bytes. There is no review hash, so nobody can
+    // approve it.
+    let finished_payment = || {
+        if value["intent"] != "transaction_intent"
+            || matches!(value["status"].as_str(), Some("pending" | "approved"))
+        {
+            return None;
+        }
+        let mut review = managed_signing_review(value)?;
+        let data = &mut review["transaction"]["data"];
+        *data = data.as_str()?.chars().take(10).collect::<String>().into();
+        Some(review)
+    };
     Some(SystemWalletApprovalSummary {
         wallet_outcome: (value["status"] == "rejected" && value["wallet_outcome"] == "declined")
             .then(|| "declined".to_string()),
@@ -696,11 +759,13 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
             .get("connector_id")
             .and_then(|value| value.as_str())
             .map(ToString::to_string),
-        review: wallet_account_access_review(value).or_else(|| {
-            waiting_managed
-                .then(|| managed_signing_review(value))
-                .flatten()
-        }),
+        review: wallet_account_access_review(value)
+            .or_else(|| {
+                waiting_managed
+                    .then(|| managed_signing_review(value))
+                    .flatten()
+            })
+            .or_else(finished_payment),
         review_hash: waiting_managed
             .then(|| stored_payload_hash(value))
             .flatten(),

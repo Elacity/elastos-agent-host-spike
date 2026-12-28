@@ -549,7 +549,7 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
                     };
                     let worker = worker_load_home::pinned_worker(&path).expect("installed worker");
                     let workers = worker_load_home::Workers::new(&path);
-                    let run = workers.run_app(&worker, bytes, request);
+                    let run = workers.run_app(None, &worker, bytes, request);
                     worker_load_home::resident_result(run.await)
                 },
             )
@@ -919,6 +919,38 @@ async fn an_app_too_large_with_its_parts_is_not_installed() {
     }
 }
 
+/// An app from `capsule init`, as one Home published it, installs on another
+/// Home. The worker of that Home opens it once before it is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_published_app_from_capsule_init_installs_on_another_home() {
+    use crate::{marketplace_capsule_publish as market, stage_cmd};
+    let publisher = tempfile::tempdir().unwrap();
+    let publisher = publisher.path().canonicalize().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let app = market::tests::built_from_init(work.path(), "letters").unwrap();
+    let key = crate::publisher_key::open_publisher_key(&publisher).unwrap();
+    let did = key.did().to_string();
+    let offer = market::publish_signed_third_party_bundle(&publisher, did, &app).unwrap();
+    let cid = offer.bundle_cid();
+    let slots = publisher.join("marketplace-published");
+    let (folder, signature) = (slots.join(cid), slots.join(format!("{cid}.sig.json")));
+
+    let (runtime, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    crate::bundle_start_tests::write_approved_publishers_config(&data, &[key.signing_key()]);
+    let (bundle, report) = stage_cmd::staged_walk(&folder).unwrap();
+    let checked = runtime.admit_app_offer(&data, &signature, &bundle, &report, false);
+    checked.await.unwrap();
+    let stored = stage_cmd::stage_bundle(&runtime, &data, &folder, &signature);
+    stored.await.unwrap();
+    let app = crate::app_install::install_or_update_staged_app(&runtime, &data, cid);
+    let app = app.await.unwrap();
+    assert_eq!(
+        (app.app_name.as_str(), app.active_cid.as_str()),
+        ("letters", cid)
+    );
+}
+
 /// A prepared program is used, and only as the program Home noted for the app
 /// it was made from. A changed one and another app's are refused before they
 /// are loaded, and the next press compiles the app again.
@@ -1019,6 +1051,78 @@ async fn prepared_programs_stay_within_their_limits() {
             "{left} bytes left"
         );
     }
+}
+
+/// A press begins the worker of its app while the app is still being checked.
+/// The app then runs in that one: an opening starts one process, not two. One
+/// that no app took ends with the launch that began it, and none is given to an
+/// app when the release names another program by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_begins_the_one_worker_of_its_app() {
+    let name = "worker_load_installed_tests::a_press_begins_the_one_worker_of_its_app";
+    if !crate::binaries::run_isolated(name) {
+        return;
+    }
+    use elastos_runtime::provider::bridge::take_worker_transfers;
+    let (_home, workers, provider) = workers().await;
+    let (app, manifest) = (parked_guest(), app_manifest("opened"));
+    let prepare = provider.compile_ahead(Path::new("a"), &app, &[], manifest);
+    prepare.await.unwrap();
+    let before = children();
+    take_worker_transfers();
+
+    let press = provider.expect_app().unwrap();
+    let begun = async {
+        let mut tries = 0;
+        while children().difference(&before).count() == 0 {
+            tries += 1;
+            assert!(tries < 2000, "no worker was begun");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        new_children(&before, 1)
+    };
+    let begun = begun.await;
+    let manifest = app_manifest("opened");
+    let app = provider.load_admitted(parked_guest(), manifest).await;
+    let app = app.unwrap();
+    // The app has passed its checks and owns the worker from here on.
+    assert!(!workers.has_begun_worker());
+    drop(press);
+    assert!(provider.expect_app().is_none(), "a second one was begun");
+    provider.start(&app).await.unwrap();
+    assert_eq!(
+        new_children(&before, 1),
+        begun,
+        "the app has another worker"
+    );
+    assert_eq!(take_worker_transfers(), begun);
+    provider.stop(&app).await.unwrap();
+    assert_eq!(children(), before);
+
+    let left = provider.expect_app().unwrap();
+    assert!(workers.has_begun_worker());
+    drop(left);
+    assert!(!workers.has_begun_worker());
+    let other = async {
+        loop {
+            match provider.expect_app() {
+                Some(press) => return press,
+                None => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+    };
+    let within = std::time::Duration::from_secs(20);
+    // The place is free again once the one that was left has ended.
+    let other = tokio::time::timeout(within, other).await.unwrap();
+    assert!(workers.begun_of("sha256:another").await.is_none());
+    drop(other);
+    let ended = async {
+        while children() != before {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(within, ended).await.unwrap();
+    assert!(take_worker_transfers().is_empty(), "one got an app");
 }
 
 /// The worker that compiles an app dies in the middle. The app says so, and
@@ -1153,42 +1257,52 @@ async fn a_withdrawn_or_foreign_app_is_not_prepared() {
     assert!(start(&runtime, &folder).await.is_err());
 }
 
+/// A compiler of prepared apps that works until it is told to be ready.
+#[derive(Default)]
+struct Slow {
+    begun: std::sync::atomic::AtomicUsize,
+    given_up: std::sync::atomic::AtomicUsize,
+    go: tokio::sync::Notify,
+}
+
+impl elastos_compute::providers::AppPreparer for Slow {
+    fn prepare(
+        self: Arc<Self>,
+        _: PathBuf,
+        _: [u8; 32],
+        _: Vec<u8>,
+        _: CapsuleManifest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        struct Work(Arc<Slow>, bool);
+        impl Drop for Work {
+            fn drop(&mut self) {
+                self.0.given_up.fetch_add(usize::from(!self.1), SeqCst);
+            }
+        }
+        Box::pin(async move {
+            self.begun.fetch_add(1, SeqCst);
+            let mut work = Work(self.clone(), false);
+            self.go.notified().await;
+            work.1 = true;
+            Ok(())
+        })
+    }
+    fn keep(&self, _: &dyn Fn(Option<&Path>) -> bool) {}
+}
+
+impl Slow {
+    async fn has_begun(&self, count: usize) {
+        while self.begun.load(std::sync::atomic::Ordering::SeqCst) < count {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 /// Preparing gives the compiler up to a person's press, and goes on after it.
 #[tokio::test]
 async fn a_press_goes_before_preparing() {
-    use elastos_compute::providers::AppPreparer;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    #[derive(Default)]
-    struct Slow {
-        begun: AtomicUsize,
-        given_up: AtomicUsize,
-        go: tokio::sync::Notify,
-    }
-    struct Work(Arc<Slow>, bool);
-    impl Drop for Work {
-        fn drop(&mut self) {
-            self.0.given_up.fetch_add(usize::from(!self.1), SeqCst);
-        }
-    }
-    impl AppPreparer for Slow {
-        fn prepare(
-            self: Arc<Self>,
-            _: PathBuf,
-            _: [u8; 32],
-            _: Vec<u8>,
-            _: CapsuleManifest,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
-        {
-            Box::pin(async move {
-                self.begun.fetch_add(1, SeqCst);
-                let mut work = Work(self.clone(), false);
-                self.go.notified().await;
-                work.1 = true;
-                Ok(())
-            })
-        }
-        fn keep(&self, _: &dyn Fn(Option<&Path>) -> bool) {}
-    }
+    use std::sync::atomic::Ordering::SeqCst;
     let slow = Arc::new(Slow::default());
     let told = Arc::new(tokio::sync::Semaphore::new(0));
     let provider = Arc::new(workers_that_wait(told.clone(), true).preparing(slow.clone()));
@@ -1201,12 +1315,7 @@ async fn a_press_goes_before_preparing() {
                 .await
         }
     });
-    let reach = |count: usize, slow: Arc<Slow>| async move {
-        while slow.begun.load(SeqCst) < count {
-            tokio::task::yield_now().await;
-        }
-    };
-    reach(1, slow.clone()).await;
+    slow.has_begun(1).await;
     let opening = tokio::spawn({
         let provider = provider.clone();
         async move { open(&provider, parked_guest()).await }
@@ -1217,10 +1326,46 @@ async fn a_press_goes_before_preparing() {
     assert_eq!(slow.begun.load(SeqCst), 1, "it waits for the press");
     told.add_permits(1);
     opening.await.unwrap().unwrap();
-    reach(2, slow.clone()).await;
+    slow.has_begun(2).await;
     slow.go.notify_one();
     preparing.await.unwrap().unwrap();
     assert_eq!(slow.given_up.load(SeqCst), 1);
+}
+
+/// A press for the very app that is being prepared waits for that program. It
+/// is compiled once, and the press loses nothing of what was done already.
+#[tokio::test]
+async fn a_press_joins_the_preparing_of_its_own_app() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let slow = Arc::new(Slow::default());
+    let told = Arc::new(tokio::sync::Semaphore::new(1));
+    let provider = Arc::new(workers_that_wait(told.clone(), true).preparing(slow.clone()));
+    let preparing = tokio::spawn({
+        let provider = provider.clone();
+        async move {
+            let (app, manifest) = (parked_guest(), app_manifest("prepared"));
+            let made = provider.compile_ahead(Path::new("a"), &app, &[], manifest);
+            made.await
+        }
+    });
+    slow.has_begun(1).await;
+    let opening = tokio::spawn({
+        let provider = provider.clone();
+        async move { open(&provider, parked_guest()).await }
+    });
+    // One thread runs both, so by now the press waits for the compiler.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(slow.given_up.load(SeqCst), 0, "the work was given up");
+    assert_eq!(told.available_permits(), 1, "a worker started meanwhile");
+    slow.go.notify_one();
+    preparing.await.unwrap().unwrap();
+    opening.await.unwrap().unwrap();
+    assert_eq!(
+        (slow.begun.load(SeqCst), slow.given_up.load(SeqCst)),
+        (1, 0)
+    );
 }
 
 /// Workers whose compiler takes no app. Each says so once `told` lets it.

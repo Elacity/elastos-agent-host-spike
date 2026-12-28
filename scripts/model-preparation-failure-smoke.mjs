@@ -53,7 +53,7 @@ for (const invalid of ["/private/provider?credential=secret", "__proto__", "cons
 }
 assert.deepEqual(Object.keys(DISPATCH_UNAVAILABLE_TEXT).sort(), ["cache_budget_unavailable", "catalog_updated", "memory_budget_unavailable", "source_engine_required", "unsupported_host"],
   "every Runtime dispatch_unavailable_reason class has copy");
-assert.equal(DISPATCH_UNAVAILABLE_TEXT.unsupported_host, "Local AI is not supported on this device.");
+assert.equal(DISPATCH_UNAVAILABLE_TEXT.unsupported_host, "Local AI is not supported on the computer that runs Home.");
 const otherCid = `bafybei${"c".repeat(51)}e`;
 const catalogRow = (id, title) => ({
   name: title, title, role: "content", source: "signed-model-catalog", installed: false, launchable: false,
@@ -95,15 +95,15 @@ for (const reservedLike of ["reserved", "admission_pending"]) {
 // Table values cross the vm realm; compare their entries, not their prototype.
 const plain = table => Object.fromEntries(Object.entries(table));
 assert.deepEqual(plain(PHASE_TEXT), {
-  unavailable: "Current status unavailable", ready: "Available on this device",
-  service_unavailable: "Available on this device. Model service unavailable.",
+  unavailable: "Current status unavailable", ready: "Available on this Home",
+  service_unavailable: "Available on this Home. Model service unavailable.",
   finishing: "Finishing setup…",
   cancelling: "Cancelling preparation…", settling: "Waiting for preparation to settle…",
   verifying: "Checking model files…", preparing: "Preparing local files…", absent: "Ready to prepare",
   reclaimed: "Model removed from local cache.", cancelled: "Preparation cancelled.", expired: "Preparation expired.",
 });
-assert.deepEqual(plain(COMPACT_PHASE_TEXT), { ...plain(PHASE_TEXT), absent: "Not on this device yet", preparing: "Getting the model…",
-  reclaimed: "Removed from this device", cancelled: "Stopped before finishing", expired: "Not finished in time" });
+assert.deepEqual(plain(COMPACT_PHASE_TEXT), { ...plain(PHASE_TEXT), absent: "Not on this Home yet", preparing: "Getting the model…",
+  reclaimed: "Removed from this Home", cancelled: "Stopped before finishing", expired: "Not finished in time" });
 assert.deepEqual(Object.keys(PHASE_TEXT).sort(), Object.keys(phases).filter(name => !["failed", "capacity"].includes(name)).sort(), "every phase except failed and capacity reads its copy from the table");
 assert.equal(capacityText({ total_bytes: 3e9, completed_bytes: 1e9 }),
   "Waiting for free space. This model needs 2.00 GB on this Home, plus 2 GB kept free. Free some space and it continues.");
@@ -181,7 +181,7 @@ settled = true;
 await tickPoll();
 assert.equal(pendingPolls().length, 0, "terminal admission stops polling");
 const visibleText = node => [node.textContent || "", ...(node.children || []).map(visibleText)].join(" ");
-assert.match(visibleText(fixtureRoot), /Available on this device/);
+assert.match(visibleText(fixtureRoot), /Available on this Home/);
 settled = false;
 await control.refresh();
 assert.equal(pendingPolls().length, 1);
@@ -246,7 +246,7 @@ assert.equal(controlButton("use")?.textContent, "Retry", "a setup past its deadl
 assert.equal(pendingPolls().length, 1, "status keeps polling so a late finish still becomes ready");
 activating = false;
 await fireTimer();
-assert.match(visibleText(fixtureRoot), /Available on this device/);
+assert.match(visibleText(fixtureRoot), /Available on this Home/);
 assert.doesNotMatch(visibleText(fixtureRoot), /Model service unavailable/);
 // An admission bound to an earlier catalogue head reads as a list update whose
 // next action is the Use button, not as a broken model service.

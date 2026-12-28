@@ -57,7 +57,7 @@ cleanup() {
             wait "${pid}" 2>/dev/null || true
         fi
         # The ipfs provider owns an offline Kubo daemon per Home.
-        local coords="${DATA_DIR[$name]:-}/ipfs-coords.json"
+        local coords="${DATA_DIR[$name]:-}/ipfs-coord/coords.json"
         if [[ -n "${DATA_DIR[$name]:-}" && -f "${coords}" ]]; then
             local kubo_pid
             kubo_pid="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("kubo_pid",0))' "${coords}" 2>/dev/null || echo 0)"
@@ -103,13 +103,7 @@ sha256_text() {
 }
 
 free_port() {
-    python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
+    python3 "${ROOT}/scripts/fixture_port.py"
 }
 
 platform_key() {
@@ -535,8 +529,8 @@ echo "[p26] refusal run: stop holder-b, publish a fresh CID on holder-a only"
 kill "${PID[holder-b]}" 2>/dev/null || true
 wait "${PID[holder-b]}" 2>/dev/null || true
 unset 'PID[holder-b]'
-if [[ -f "${DATA_DIR[holder-b]}/ipfs-coords.json" ]]; then
-    kubo_pid="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("kubo_pid",0))' "${DATA_DIR[holder-b]}/ipfs-coords.json" 2>/dev/null || echo 0)"
+if [[ -f "${DATA_DIR[holder-b]}/ipfs-coord/coords.json" ]]; then
+    kubo_pid="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("kubo_pid",0))' "${DATA_DIR[holder-b]}/ipfs-coord/coords.json" 2>/dev/null || echo 0)"
     if [[ "${kubo_pid}" =~ ^[0-9]+$ ]] && [[ "${kubo_pid}" != "0" ]] && kill -0 "${kubo_pid}" 2>/dev/null; then
         kill "${kubo_pid}" 2>/dev/null || true
     fi

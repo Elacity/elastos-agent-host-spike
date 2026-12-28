@@ -256,7 +256,7 @@ pub(crate) fn unlock_checked(
         );
     }
     let salt = envelope.as_ref().map_or_else(rand::random, |e| e.salt);
-    let kek = backend.derive_passphrase_kek(&salt)?;
+    let keks = backend.passphrase_keks(&salt, envelope.is_none())?;
     if let Some(check) = authorize {
         drop(guard);
         check()?;
@@ -270,13 +270,14 @@ pub(crate) fn unlock_checked(
         envelope = current;
     }
     let mut created = false;
-    let archive = if let Some(envelope) = envelope {
-        let key = envelope.open(&did, &kek)?;
+    let (kek, archive) = if let Some(envelope) = envelope {
+        let (kek, key) = open_with_any(&envelope, &did, keks)?;
         if HomeKeyVault::is_unlocked(dir) {
             HomeKeyVault::cached_archive_matches(dir, &key)?;
         }
-        key
+        (kek, key)
     } else {
+        let kek = keks.into_iter().next().ok_or(HomePassphraseMismatch)?;
         let key = key_for_first_unlock(&path, legacy)?;
         let wrapped = Envelope::wrap((PURPOSE, &did), salt, &kek, &key)?;
         // The Auth directory flock still covers both migration steps.
@@ -301,7 +302,7 @@ pub(crate) fn unlock_checked(
             return Err(error);
         }
         created = true;
-        key
+        (kek, key)
     };
     if legacy {
         // A resumed migration can reach the unlink without writing an envelope.
@@ -328,6 +329,17 @@ pub(crate) fn unlock_checked(
         },
         guard,
     ))
+}
+
+fn open_with_any(envelope: &Envelope, did: &str, keks: Vec<Key>) -> Result<(Key, Key)> {
+    let mut refused = HomePassphraseMismatch.into();
+    for kek in keks {
+        match envelope.open(did, &kek) {
+            Ok(key) => return Ok((kek, key)),
+            Err(error) => refused = error,
+        }
+    }
+    Err(refused)
 }
 
 /// Setting the passphrase failed, so the Home goes on with the keys it has.

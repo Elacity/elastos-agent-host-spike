@@ -14,6 +14,8 @@ struct RecordedDirectCarrierCall {
 struct RecordingDirectCarrierInvoker {
     source_endpoint_did: String,
     remote: CollaborationDirectMessageService,
+    /// How many seconds the other Home's clock is ahead.
+    clock_ahead: u64,
     calls: tokio::sync::Mutex<Vec<RecordedDirectCarrierCall>>,
 }
 
@@ -57,7 +59,11 @@ impl elastos_runtime::provider::ProviderCarrierInvoker for RecordingDirectCarrie
         })?;
         let receipt = self
             .remote
-            .receive(&envelope, &self.source_endpoint_did, now_ts())
+            .receive(
+                &envelope,
+                &self.source_endpoint_did,
+                now_ts() + self.clock_ahead,
+            )
             .map_err(|err| {
                 elastos_runtime::provider::ProviderError::Provider(format!(
                     "direct delivery receive failed: {err}"
@@ -680,6 +686,226 @@ async fn one_contact_cannot_fill_the_store_for_everybody() {
     assert_eq!(store.records().unwrap().len(), HELD / 4 + 3);
 }
 
+#[tokio::test]
+async fn messages_of_the_same_second_stay_in_the_order_they_were_stored() {
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let direct = pair.service_a.direct_message_service();
+    let now = now_ts();
+    let context = direct
+        .context(&pair.profile_a.document().profile_did, now)
+        .unwrap();
+    let message = |request_id: &str| {
+        let bytes = test_message(
+            &pair,
+            request_id,
+            &pair.conversation_id,
+            &pair.profile_b.document().profile_did,
+            request_id,
+            now,
+        );
+        let envelope: SignedCollaborationMessage = serde_json::from_slice(&bytes).unwrap();
+        (envelope.payload.message_id, bytes)
+    };
+    // The one with the higher random number is written first.
+    let mut stored = [message("one"), message("two")];
+    stored.sort_by(|left, right| right.0.cmp(&left.0));
+    for (_, bytes) in &stored {
+        context
+            .message_store
+            .persist_message(bytes, false, now)
+            .unwrap();
+    }
+    let shown = direct
+        .message_summaries(
+            pair.store_a.as_ref(),
+            &pair.profile_a,
+            &pair.conversation_id,
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        shown
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect::<Vec<_>>(),
+        [stored[0].0.as_str(), stored[1].0.as_str()]
+    );
+}
+
+#[tokio::test]
+async fn a_receipt_from_a_clock_that_is_ahead_leaves_the_message_unconfirmed_until_it_counts() {
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let direct = pair.service_a.direct_message_service();
+    let local_did = &pair.profile_a.document().profile_did;
+    let invoker = Arc::new(RecordingDirectCarrierInvoker {
+        source_endpoint_did: crate::crypto::encode_signing_key_did(&pair.key_a),
+        remote: pair.service_b.direct_message_service(),
+        clock_ahead: 120,
+        calls: tokio::sync::Mutex::new(Vec::new()),
+    });
+    pair.registry_a.set_carrier_invoker(invoker.clone()).await;
+    // The other Home answers by its own clock, two minutes ahead of this one.
+    let sent = now_ts();
+    assert_eq!(
+        direct
+            .send_text(
+                local_did,
+                "clock-ahead",
+                &pair.conversation_id,
+                "it arrived",
+                sent,
+            )
+            .await,
+        Ok(DirectDeliveryStatus::Pending)
+    );
+    let state = |now: u64| {
+        let shown = direct
+            .message_summaries(
+                pair.store_a.as_ref(),
+                &pair.profile_a,
+                &pair.conversation_id,
+                now,
+            )
+            .unwrap();
+        assert_eq!(shown.len(), 1);
+        shown[0].delivery_state
+    };
+    assert_eq!(state(sent), "pending", "the early receipt does not count");
+    // Two minutes later the retry gets the same receipt, and it counts.
+    let later = now_ts() + 121;
+    direct.retry_pending(local_did, later).await.unwrap();
+    assert_eq!(state(later), "receipt_settled");
+    let calls = invoker.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].request["message"], calls[1].request["message"]);
+}
+
+/// Chat gets the newest messages of a long conversation, and the earlier ones
+/// when the person asks for them.
+#[tokio::test]
+async fn earlier_messages_of_a_long_conversation_can_be_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let direct = pair.service_a.direct_message_service();
+    let now = now_ts();
+    let context = direct
+        .context(&pair.profile_a.document().profile_did, now)
+        .unwrap();
+    let held = MAX_DIRECT_MESSAGE_READ_RECORDS + 5;
+    let messages = (0..held)
+        .map(|index| StoredMessage {
+            envelope: encode(&test_message(
+                &pair,
+                &format!("message-{index}"),
+                &pair.conversation_id,
+                &pair.profile_b.document().profile_did,
+                &format!("message {index}"),
+                now,
+            )),
+            incoming: false,
+            recorded_at: now,
+        })
+        .collect::<Vec<_>>();
+    context
+        .message_store
+        .mutate(|state| {
+            state.messages = messages;
+            Ok(true)
+        })
+        .unwrap();
+    let read = |count: usize| {
+        direct
+            .newest_message_summaries(
+                pair.store_a.as_ref(),
+                &pair.profile_a,
+                &pair.conversation_id,
+                count,
+                now,
+            )
+            .unwrap()
+    };
+    let first = read(0);
+    let all = read(2 * MAX_DIRECT_MESSAGE_READ_RECORDS);
+    assert_eq!(first.len(), MAX_DIRECT_MESSAGE_READ_RECORDS);
+    assert_eq!(all.len(), held);
+    assert_eq!(first[0].text, "message 5");
+    assert_eq!(all[0].text, "message 0");
+    assert_eq!(all[held - 1].text, format!("message {}", held - 1));
+}
+
+/// Chat reads the same messages about once a second. Home checks each signed
+/// entry once, a new one when it comes, and a changed one again.
+#[tokio::test]
+async fn an_unchanged_message_store_is_not_checked_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let pair = crate::collaboration_discovery_runtime::tests::direct_peer_pair(temp.path()).await;
+    let direct = pair.service_a.direct_message_service();
+    let context = direct
+        .context(&pair.profile_a.document().profile_did, now_ts())
+        .unwrap();
+    let store = context.message_store.as_ref();
+    let now = now_ts();
+    for index in 0..4 {
+        persist_terminal_outgoing(&pair, store, &format!("kept-{index}"), "text", now);
+    }
+    let checks = |act: &dyn Fn()| {
+        let before = STORED_SIGNATURE_CHECKS.with(std::cell::Cell::get);
+        act();
+        STORED_SIGNATURE_CHECKS.with(std::cell::Cell::get) - before
+    };
+    let read = || {
+        let records = store.records().unwrap();
+        assert!(records.iter().any(|record| record.receipt_settled));
+    };
+
+    // As after a restart: every message, and every receipt with its message.
+    DirectMessageStore::checked_entries()
+        .unwrap()
+        .retain(|(path, _), _| *path != store.object_path().unwrap());
+    assert_eq!(checks(&read), 4 + 4 * 2);
+    assert_eq!(checks(&read), 0);
+
+    let next = test_message(
+        &pair,
+        "next",
+        &pair.conversation_id,
+        &pair.profile_b.document().profile_did,
+        "text",
+        now,
+    );
+    assert_eq!(
+        checks(&|| assert!(store.persist_message(&next, false, now).unwrap())),
+        1
+    );
+    assert_eq!(checks(&read), 0);
+
+    // One changed letter is another entry, and this one is refused.
+    let mut state = store.load().unwrap().unwrap();
+    let mut changed: SignedCollaborationMessage =
+        serde_json::from_slice(&decode(&state.messages[0].envelope, "message").unwrap()).unwrap();
+    let first = if changed.signature.starts_with('0') {
+        "1"
+    } else {
+        "0"
+    };
+    changed.signature.replace_range(..1, first);
+    state.receipts.clear();
+    state.messages[0].envelope =
+        encode(&canonical_signed_collaboration_message_bytes(&changed).unwrap());
+    write_protected_principal_root_object(
+        &store.data_root,
+        &store.principal_id,
+        &store.localhost_root,
+        &store.object_uri(),
+        &store.object_path().unwrap(),
+        &serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    assert!(store.records().is_err());
+}
+
 /// Chat says how many direct messages Home keeps, with the limits Home uses.
 #[test]
 fn chat_says_how_much_home_keeps() {
@@ -879,6 +1105,7 @@ async fn runtime_receiving_survives_browser_signout_and_expiry_while_sending_sto
     let invoker = Arc::new(RecordingDirectCarrierInvoker {
         source_endpoint_did: crate::crypto::encode_signing_key_did(&pair.identity_b.device_key),
         remote: direct_a,
+        clock_ahead: 0,
         calls: tokio::sync::Mutex::new(Vec::new()),
     });
     direct_b
@@ -1478,6 +1705,7 @@ async fn explicit_retry_reconciles_lost_receipt_with_original_bytes_and_settleme
         inner: RecordingDirectCarrierInvoker {
             source_endpoint_did: crate::crypto::encode_signing_key_did(&pair.key_a),
             remote: pair.service_b.direct_message_service(),
+            clock_ahead: 0,
             calls: tokio::sync::Mutex::new(Vec::new()),
         },
         lost: std::sync::atomic::AtomicBool::new(false),
@@ -2148,6 +2376,7 @@ async fn four_unreachable_records_cannot_starve_a_later_contact_across_retry_pas
     let invoker = Arc::new(RecordingDirectCarrierInvoker {
         source_endpoint_did: crate::crypto::encode_signing_key_did(&pair.key_a),
         remote: pair.service_b.direct_message_service(),
+        clock_ahead: 0,
         calls: tokio::sync::Mutex::new(Vec::new()),
     });
     pair.registry_a.set_carrier_invoker(invoker.clone()).await;
@@ -2840,6 +3069,7 @@ async fn direct_delivery_leaves_on_the_peer_did_route_without_bootstrap_transpor
     let invoker = std::sync::Arc::new(RecordingDirectCarrierInvoker {
         source_endpoint_did: crate::crypto::encode_signing_key_did(&pair.key_a),
         remote: pair.service_b.direct_message_service(),
+        clock_ahead: 0,
         calls: tokio::sync::Mutex::new(Vec::new()),
     });
     pair.registry_a.set_carrier_invoker(invoker.clone()).await;
@@ -3255,4 +3485,15 @@ fn direct_message_signer_and_carrier_endpoint_are_independent_profile_roles() {
     assert_eq!(verified.envelope().signer_did, message_signer_did);
     assert_ne!(verified.envelope().signer_did, endpoint_did);
     assert_eq!(sender_profile.sole_endpoint_did().unwrap(), endpoint_did);
+}
+
+/// A row of a list has one line, also for a letter of many lines.
+#[test]
+fn the_last_message_of_a_list_is_one_short_line() {
+    assert_eq!(
+        first_line_of("See you\n\n at  three?\t"),
+        "See you at three?"
+    );
+    let long = first_line_of(&"ä".repeat(500));
+    assert_eq!(long, "ä".repeat(LAST_MESSAGE_CHARS));
 }

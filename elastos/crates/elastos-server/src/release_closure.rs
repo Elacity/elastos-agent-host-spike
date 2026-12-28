@@ -14,7 +14,7 @@ pub(crate) const RUNTIME_PUBLICATION_TIMEOUT: std::time::Duration =
 
 // The published updater freezes the entire capsules tree until after its
 // first GET /home/. It installs the folders but does not keep the archives.
-// The gateway serves the first request from private copies. Once the writer
+// The gateway serves the first request from checked copies. Once the writer
 // is free it can publish the archives for Runtime without replacing folders.
 #[cfg(unix)]
 struct RestartCopy {
@@ -30,6 +30,55 @@ type RestartCopies = std::collections::BTreeMap<PathBuf, RestartCopy>;
 fn restart_archives() -> std::sync::MutexGuard<'static, RestartCopies> {
     static ARCHIVES: std::sync::Mutex<RestartCopies> = std::sync::Mutex::new(RestartCopies::new());
     ARCHIVES.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Archives that arrived for a Home start, kept outside `capsules`. A slow line
+/// can need longer than one start has; the next start fetches only the rest.
+#[cfg(unix)]
+const ARRIVED: &str = "release-archives";
+
+#[cfg(unix)]
+const FETCHES_AT_A_TIME: usize = 4;
+
+/// The archive of `row` that an earlier start kept, else from the release source.
+/// Only bytes with the signed size and digest are kept or used.
+#[cfg(unix)]
+async fn kept_or_fetched(
+    data: &Path,
+    archive: &Path,
+    row: &AdmittedRow,
+) -> anyhow::Result<std::fs::File> {
+    use anyhow::Context as _;
+    use std::io::Write as _;
+    let folder = data.join(ARRIVED);
+    let kept = folder.join(archive.file_name().context("archive has no name")?);
+    let size = row.info().size.context("archive has no size")?;
+    if let Ok(bytes) = read_regular_archive(&kept, size) {
+        if crate::setup::verify_release_bytes(row.name(), &bytes, row.info()).is_ok() {
+            return Ok(open_archive_file(&kept)?);
+        }
+    }
+    let bytes = crate::setup::fetch_first_party_component_via_carrier(
+        data,
+        row,
+        crate::setup::FirstPartyCarrierContext::Runtime,
+    )
+    .await?;
+    crate::setup::require_component_space(data, &bytes, false)?;
+    // Kept whole or not at all. What cannot be kept still serves this start.
+    let _ = std::fs::create_dir(&folder);
+    let mut file = tempfile::NamedTempFile::new_in(&folder)
+        .or_else(|_| tempfile::NamedTempFile::new_in(data))?;
+    file.write_all(&bytes)?;
+    Ok(file
+        .persist(kept)
+        .unwrap_or_else(|unkept| unkept.file.into_file()))
+}
+
+/// The archives are in `capsules`, or no start waits for them any more.
+#[cfg(unix)]
+pub(crate) fn drop_arrived_archives(data: &Path) {
+    let _ = std::fs::remove_dir_all(data.join(ARRIVED));
 }
 
 #[cfg(unix)]
@@ -60,8 +109,8 @@ impl RestartArchives {
             std::fs::symlink_metadata(&capsules)?.is_dir(),
             "invalid capsule root"
         );
-        use std::io::Write as _;
-        let mut copies = RestartCopies::new();
+        use futures_util::StreamExt as _;
+        let mut missing = std::collections::BTreeMap::new();
         let cutover =
             crate::update_controller::signed_archive_cutover_gate(&data).unwrap_or_default();
         for entry in std::fs::read_dir(capsules)? {
@@ -77,28 +126,29 @@ impl RestartArchives {
                 continue;
             };
             let path = archive_path(&data, &row)?;
-            if !matches!(archive_node(&path)?, ArchiveNode::Absent) || copies.contains_key(&path) {
-                continue;
+            if matches!(archive_node(&path)?, ArchiveNode::Absent) {
+                missing.entry(path).or_insert(row);
             }
-            let bytes = crate::setup::fetch_first_party_component_via_carrier(
-                &data,
-                &row,
-                crate::setup::FirstPartyCarrierContext::Runtime,
-            )
-            .await?;
-            crate::setup::require_component_space(&data, &bytes, false)?;
-            // An anonymous file is reclaimed even if the controller kills
-            // the candidate before it becomes ready.
-            let mut copy = tempfile::tempfile_in(&data)?;
-            copy.write_all(&bytes)?;
-            copies.insert(
-                path,
-                RestartCopy {
-                    name: row.name().to_owned(),
-                    file: std::sync::Arc::new(copy),
-                    cutover: cutover.clone(),
-                },
-            );
+        }
+        let home = data.clone();
+        let mut arriving = futures_util::stream::iter(missing)
+            .map(move |(path, row)| {
+                let (home, cutover) = (home.clone(), cutover.clone());
+                async move {
+                    let file = kept_or_fetched(&home, &path, &row).await?;
+                    let copy = RestartCopy {
+                        name: row.name().to_owned(),
+                        file: std::sync::Arc::new(file),
+                        cutover,
+                    };
+                    anyhow::Ok((path, copy))
+                }
+            })
+            .buffer_unordered(FETCHES_AT_A_TIME);
+        let mut copies = RestartCopies::new();
+        while let Some(arrived) = arriving.next().await {
+            let (path, copy) = arrived?;
+            copies.insert(path, copy);
         }
         let mut active = restart_archives();
         anyhow::ensure!(
@@ -267,6 +317,7 @@ impl RestartArchives {
             }
             restart_archives().remove(&path);
         }
+        drop_arrived_archives(data);
         Ok(())
     }
 }
@@ -558,6 +609,15 @@ fn read_regular_archive(path: &Path, size: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(size.saturating_add(1)).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// The signed archive of `row` that this Home keeps. Bytes that are not the signed
+/// ones are no copy: the caller fetches the row then.
+pub(crate) fn kept_archive(data: &Path, row: &AdmittedRow) -> Option<Vec<u8>> {
+    let path = archive_path(data, row).ok()?;
+    let bytes = read_regular_archive(&path, row.info().size?).ok()?;
+    crate::setup::verify_release_bytes(row.name(), &bytes, row.info()).ok()?;
+    Some(bytes)
 }
 
 pub(crate) fn archive_path(data: &Path, row: &AdmittedRow) -> anyhow::Result<PathBuf> {

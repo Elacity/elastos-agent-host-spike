@@ -469,9 +469,10 @@ def linux_probe(pid, role, allowed, refused, folder):
             "start another process": ("clone", 0x800, 0, 0, 0, 0),
             "signal another process": ("kill", os.getpid(), 0),
             "trace another process": ("ptrace", 0x4206, 2 ** 30, 0, 0),
+            "connect a socket": ("connect", -1, 0, 0),
         }
-        if role == ENGINE:
-            calls["connect a socket"] = ("connect", -1, 0, 0)
+        if role == PROVIDER:
+            calls["open a Unix socket"] = ("socket", socket.AF_UNIX, socket.SOCK_STREAM, 0)
         for name, call in calls.items():
             result = live.call(*call)
             if call[0] == "socket" and result >= 0:
@@ -680,6 +681,7 @@ def macos_live_rules(watcher):
 TRY_UNDER_RULES = """
 import ctypes, json, os, socket, sys
 rules, port, unix_path, other = sys.stdin.read(), int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+named = [part.encode() for part in sys.argv[4:]]
 def connect(family, address):
     with socket.socket(family) as client:
         client.connect(address)
@@ -702,13 +704,15 @@ def tries():
             results[name] = f"errno {error.errno}"
     return results
 before, error = tries(), ctypes.c_char_p()
-if ctypes.CDLL("/usr/lib/libsandbox.1.dylib").sandbox_init(rules.encode(), ctypes.c_uint64(0), ctypes.byref(error)):
+take_on = ctypes.CDLL("/usr/lib/libsandbox.1.dylib").sandbox_init_with_parameters
+if take_on(rules.encode(), ctypes.c_uint64(0), (ctypes.c_char_p * (len(named) + 1))(*named), ctypes.byref(error)):
     sys.exit("the rules did not apply")
 print(json.dumps([before, tries()]))
 """
 
 
-def macos_try_rules(rules, role):
+def macos_try_rules(rules, role, named=()):
+    """`named` are the names that the rules use for paths, each followed by its path."""
     with tempfile.TemporaryDirectory(dir="/tmp") as folder, socket.socket() as address, \
             socket.socket(socket.AF_UNIX) as unix:
         address.bind(("127.0.0.1", 0))
@@ -716,7 +720,7 @@ def macos_try_rules(rules, role):
         for listener in (address, unix):
             listener.listen(8)
         reply = subprocess.run([sys.executable, "-I", "-c", TRY_UNDER_RULES, str(address.getsockname()[1]), folder + "/s",
-                                str(os.getpid())], input=rules, text=True, stdout=subprocess.PIPE, timeout=20)
+                                str(os.getpid()), *named], input=rules, text=True, stdout=subprocess.PIPE, timeout=20)
     require(reply.returncode == 0, "the live process's rules could not be tried", Unsure)
     before, after = json.loads(reply.stdout)
     require(set(before.values()) == {"allowed"}, "the harness cannot make these calls itself, so it cannot judge", Unsure)
@@ -794,8 +798,10 @@ def needed_facts(role, asked, absent=(), graphics=False):
         needed.add("open its model file" if role == ENGINE else "open its journal")
         if role == PROVIDER:
             needed.add("open the model file")
-        elif LINUX:
+        if LINUX:
             needed.add("connect a socket")
+        if LINUX and role == PROVIDER:
+            needed.add("open a Unix socket")
     return {**dict.fromkeys(needed, RUNNING), **dict.fromkeys(MACOS_TRIES if asked and not LINUX else (), UNDER_RULES)}
 
 
@@ -1665,13 +1671,14 @@ def main():
         if server and server.child and server.child.poll() is None:
             os.killpg(server.child.pid, signal.SIGKILL)
             server.child.wait(20)
+        # Before the folder goes: a folder that cannot be deleted takes no result with it.
+        arguments.out.write_text(json.dumps(record, indent=2) + "\n")
         if arguments.remove_home:
             # mkdir above refuses an existing folder, so this one is ours. The
             # installed engine folders are read-only.
             for folder, _, _ in os.walk(home):
                 os.chmod(folder, 0o700)
             shutil.rmtree(home)
-        arguments.out.write_text(json.dumps(record, indent=2) + "\n")
         print(json.dumps(record, indent=2))
         if home.exists():
             print(f"The throwaway Home stays in {home}", file=sys.stderr)

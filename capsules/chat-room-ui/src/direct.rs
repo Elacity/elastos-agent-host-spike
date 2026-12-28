@@ -6,13 +6,47 @@ pub(super) const DIRECT_API_BASE: &str = "/api/apps/chat-room/direct";
 pub(super) const DELIVERY_DETAILS_ACCEPT: &str =
     "application/json;elastos-direct-delivery-details=1";
 
+/// How many messages of a conversation Home sends by itself, and how many more
+/// each "Show earlier messages" asks for.
+const MESSAGES_PER_READ: usize = 200;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct DirectUiState {
     pub(super) selected_conversation_id: Option<String>,
+    /// Home has said what the selected conversation holds. Until then Chat
+    /// does not say that it is empty.
+    pub(super) messages_known: bool,
     pub(super) conversations: Vec<DirectConversationView>,
     pub(super) messages: Vec<DirectMessageView>,
+    /// How often the person asked for earlier messages of this conversation.
+    pub(super) earlier_reads: usize,
     pub(super) pending_send: Option<PendingDirectSend>,
     pub(super) notice: Option<String>,
+    /// The list shows the newest line of every conversation. Home reads all
+    /// messages for that, so Chat asks only when it lacks one or somebody's
+    /// message waits to be read.
+    pub(super) last_lines_known: bool,
+}
+
+impl DirectUiState {
+    /// The part of the messages request that asks for more than Home sends by
+    /// itself; an earlier Home does not know it.
+    pub(super) fn earlier_query(&self) -> String {
+        match self.earlier_reads {
+            0 => String::new(),
+            reads => format!("&count={}", MESSAGES_PER_READ * (reads + 1)),
+        }
+    }
+
+    /// Home sent as many messages as Chat asked for, so it can hold earlier ones.
+    pub(super) fn may_have_earlier(&self) -> bool {
+        self.messages.len() >= MESSAGES_PER_READ * (self.earlier_reads + 1)
+    }
+
+    pub(super) fn clear_messages(&mut self) {
+        self.messages.clear();
+        self.earlier_reads = 0;
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -34,6 +68,95 @@ pub(super) struct DirectConversationView {
     /// A message arrived that this person has not opened yet.
     #[serde(default)]
     pub(super) unread: bool,
+    #[serde(default)]
+    pub(super) last: Option<DirectLastLine>,
+}
+
+/// The newest message of a conversation, as its row in the list shows it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DirectLastLine {
+    pub(super) text: String,
+    pub(super) created_at: u64,
+    pub(super) outgoing: bool,
+}
+
+impl DirectConversationView {
+    /// What stands under the name in the list.
+    pub(super) fn line(&self) -> String {
+        match &self.last {
+            _ if self.removed => "Removed contact".into(),
+            Some(last) if last.outgoing => format!("You: {}", last.text),
+            Some(last) => last.text.clone(),
+            None if self.unread => "New message".into(),
+            None => "No messages yet".into(),
+        }
+    }
+}
+
+/// Puts a fresh list in place of the old one. A list that came without the
+/// newest lines keeps those that Chat has. Somebody new in it makes Chat ask for
+/// the lines the next time. So does an unread conversation, until it is read:
+/// the list does not say when one more message comes to it.
+pub(super) fn take_conversations(
+    state: &mut DirectUiState,
+    mut fresh: Vec<DirectConversationView>,
+    with_last_lines: bool,
+) -> bool {
+    let mut known = with_last_lines || state.last_lines_known;
+    if !with_last_lines {
+        for conversation in &mut fresh {
+            match selected_conversation(&state.conversations, &conversation.conversation_id) {
+                Some(before) => conversation.last = before.last.clone(),
+                None => known = false,
+            }
+        }
+    }
+    state.last_lines_known = known && !fresh.iter().any(|conversation| conversation.unread);
+    let changed = state.conversations != fresh;
+    state.conversations = fresh;
+    changed
+}
+
+/// The open conversation shows its messages, so its line is the last of them.
+fn take_last_line(state: &mut DirectUiState) {
+    let Some(message) = state.messages.last() else {
+        return;
+    };
+    let last = DirectLastLine {
+        text: message
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        created_at: message.created_at,
+        outgoing: message.direction == DirectMessageDirection::Outgoing,
+    };
+    let selected = state.selected_conversation_id.clone();
+    if let Some(conversation) = state
+        .conversations
+        .iter_mut()
+        .find(|row| Some(&row.conversation_id) == selected.as_ref())
+    {
+        conversation.last = Some(last);
+    }
+}
+
+/// People first, the one somebody wrote to last on top. Whoever has not
+/// written yet follows by name, and a relationship that ended comes last.
+pub(super) fn in_list_order(
+    conversations: &[DirectConversationView],
+) -> Vec<&DirectConversationView> {
+    let mut rows: Vec<_> = conversations.iter().collect();
+    rows.sort_by_key(|row| {
+        let newest = row.last.as_ref().map_or(0, |last| last.created_at);
+        (
+            row.removed,
+            std::cmp::Reverse(newest),
+            row.display_name.to_lowercase(),
+        )
+    });
+    rows
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -68,7 +191,11 @@ pub(super) enum DirectDeliveryIssue {
 impl DirectDeliveryIssue {
     fn detail(self) -> &'static str {
         match self {
-            Self::PeerUnreachable => " Check that both Homes and their networks are on.",
+            // Home says this for a refusal too: after a Recovery Kit was
+            // restored on another computer, contacts answer only that one.
+            Self::PeerUnreachable => {
+                " Check that both Homes are on and connected. If your Profile is now on another computer, send from there."
+            }
             Self::SystemDnsUnavailable => " Check your network settings.",
             Self::ReceiptWaitPassed => " Your Home did not receive a delivery receipt in time.",
         }
@@ -162,10 +289,11 @@ pub(super) fn pending_note_wait_ms(seen_at_ms: f64, now_ms: f64) -> f64 {
 }
 
 /// The note under a pending outgoing direct message: once it is due, or after
-/// a manual Retry (with when it ran). The Runtime retries only messages to a
-/// current contact (`retry_pending`), so a removed conversation gets no retry
-/// claim. Chat cannot know whether the peer stored the message and only the
-/// receipt is missing, or why a peer is unreachable.
+/// a manual Retry (with when it ran). The Runtime retries only while this
+/// person is signed in, and only messages to a current contact
+/// (`retry_pending`), so a removed conversation gets no retry claim. Chat
+/// cannot know whether the peer stored the message and only the receipt is
+/// missing, or why a peer is unreachable.
 pub(super) fn pending_delivery_note(
     due: bool,
     contact_current: bool,
@@ -180,7 +308,7 @@ pub(super) fn pending_delivery_note(
         note.push_str(issue.detail());
     }
     if contact_current {
-        note.push_str(" Your Home keeps trying while it is on, for up to 24 hours.");
+        note.push_str(" Your Home keeps trying while you are signed in, for up to 24 hours.");
     }
     if let Some(time) = retried_at {
         note.push_str(&format!(" Tried again at {time}."));
@@ -291,10 +419,12 @@ pub(super) fn apply_direct_messages(
     if state.selected_conversation_id.as_deref() != Some(response.conversation_id.as_str()) {
         return Err(());
     }
-    if state.messages == response.messages {
+    if state.messages_known && state.messages == response.messages {
         return Ok(false);
     }
+    state.messages_known = true;
     state.messages = response.messages;
+    take_last_line(state);
     Ok(true)
 }
 
@@ -324,7 +454,7 @@ pub(super) fn remove_unavailable_conversation(state: &mut DirectUiState, convers
         .retain(|conversation| conversation.conversation_id != conversation_id);
     if state.selected_conversation_id.as_deref() == Some(conversation_id) {
         state.selected_conversation_id = None;
-        state.messages.clear();
+        state.clear_messages();
         state.pending_send = None;
     }
     state.notice =
@@ -341,6 +471,7 @@ mod tests {
             display_name: name.to_string(),
             removed: false,
             unread: false,
+            last: None,
         }
     }
 
@@ -371,6 +502,33 @@ mod tests {
             requested_conversation_decision(false, &conversations, "direct:one"),
             RequestedConversationDecision::TemporarilyUnavailable
         );
+    }
+
+    #[test]
+    fn earlier_messages_are_offered_and_asked_for_until_home_has_no_more() {
+        let message: DirectMessageView = serde_json::from_value(serde_json::json!({
+            "message_id": "message:one",
+            "direction": "incoming",
+            "text": "hi",
+            "created_at": 1,
+            "delivery_state": "received",
+        }))
+        .unwrap();
+        let mut state = DirectUiState {
+            messages: vec![message.clone(); 199],
+            ..DirectUiState::default()
+        };
+        assert!(!state.may_have_earlier());
+        assert_eq!(state.earlier_query(), "");
+        state.messages.push(message.clone());
+        assert!(state.may_have_earlier());
+        state.earlier_reads = 1;
+        assert_eq!(state.earlier_query(), "&count=400");
+        state.messages = vec![message; 230];
+        assert!(!state.may_have_earlier());
+        // Another conversation starts with its newest messages again.
+        state.clear_messages();
+        assert_eq!(state.earlier_query(), "");
     }
 
     #[test]
@@ -514,7 +672,7 @@ mod tests {
         assert_eq!(pending_delivery_note(false, true, None, None), None);
         assert_eq!(
             pending_delivery_note(true, true, None, None).unwrap(),
-            "Delivery unconfirmed. Your Home keeps trying while it is on, for up to 24 hours."
+            "Delivery unconfirmed. Your Home keeps trying while you are signed in, for up to 24 hours."
         );
         // The Runtime does not retry a removed contact's messages.
         assert_eq!(
@@ -524,7 +682,7 @@ mod tests {
         // A manual Retry shows when it ran, even before the threshold.
         assert_eq!(
             pending_delivery_note(false, true, Some("14:03"), None).unwrap(),
-            "Delivery unconfirmed. Your Home keeps trying while it is on, for up to 24 hours. Tried again at 14:03."
+            "Delivery unconfirmed. Your Home keeps trying while you are signed in, for up to 24 hours. Tried again at 14:03."
         );
     }
 
@@ -550,6 +708,8 @@ mod tests {
                 .unwrap();
         assert!(!uncertain.contains("cannot reach"));
         assert!(!uncertain.contains("is off"));
+        assert!(!uncertain.contains("network"));
+        assert!(uncertain.contains("If your Profile is now on another computer, send from there."));
         for (issue, text) in [
             (
                 DirectDeliveryIssue::PeerUnreachable,
@@ -650,6 +810,110 @@ mod tests {
             Some("old error"),
             false,
         ));
+    }
+
+    fn wrote(id: &str, created_at: u64, outgoing: bool, text: &str) -> DirectConversationView {
+        DirectConversationView {
+            last: Some(DirectLastLine {
+                text: text.into(),
+                created_at,
+                outgoing,
+            }),
+            ..conversation(id, id)
+        }
+    }
+
+    #[test]
+    fn the_list_puts_the_newest_person_first_and_says_what_was_written() {
+        let mut gone = wrote("gone", 900, false, "bye");
+        gone.removed = true;
+        let mut news = conversation("news", "news");
+        news.unread = true;
+        let rows = [
+            conversation("b-silent", "Bea"),
+            wrote("early", 100, false, "Got the file, thank you!"),
+            gone,
+            conversation("a-silent", "ada"),
+            wrote("late", 200, true, "See you at three?"),
+            news,
+        ];
+        let shown: Vec<_> = in_list_order(&rows)
+            .iter()
+            .map(|row| (row.conversation_id.as_str(), row.line()))
+            .collect();
+        let expected = [
+            ("late", "You: See you at three?"),
+            ("early", "Got the file, thank you!"),
+            ("a-silent", "No messages yet"),
+            ("b-silent", "No messages yet"),
+            ("news", "New message"),
+            ("gone", "Removed contact"),
+        ];
+        assert_eq!(shown, expected.map(|(id, line)| (id, line.to_string())));
+    }
+
+    #[test]
+    fn the_newest_lines_are_asked_for_only_when_one_is_missing_or_unread() {
+        let mut state = DirectUiState::default();
+        assert!(!state.last_lines_known, "the first list brings them");
+        let nora = wrote("nora", 100, false, "Hello");
+        assert!(take_conversations(&mut state, vec![nora.clone()], true));
+        assert!(state.last_lines_known);
+
+        // The polls that follow come without lines. Nothing is new.
+        let quiet = conversation("nora", "nora");
+        assert!(!take_conversations(&mut state, vec![quiet.clone()], false));
+        assert_eq!(state.conversations[0], nora, "her line stays");
+        assert!(state.last_lines_known);
+
+        // She writes, and writes again before anybody reads it. Every poll asks.
+        let mut unread = quiet.clone();
+        unread.unread = true;
+        assert!(take_conversations(&mut state, vec![unread], false));
+        assert!(!state.last_lines_known);
+        for (at, text) in [(200, "Still there?"), (300, "Call me")] {
+            let mut newer = wrote("nora", at, false, text);
+            newer.unread = true;
+            assert!(take_conversations(&mut state, vec![newer], true));
+            assert_eq!(state.conversations[0].line(), text);
+            assert!(!state.last_lines_known, "one more message may follow");
+        }
+
+        // Once it is read, one more list brings the lines, and that is all.
+        let read = wrote("nora", 300, false, "Call me");
+        assert!(take_conversations(&mut state, vec![read.clone()], true));
+        assert!(!take_conversations(&mut state, vec![quiet.clone()], false));
+        assert_eq!(state.conversations[0], read);
+        assert!(state.last_lines_known);
+
+        // So does somebody new.
+        let ana = conversation("ana", "ana");
+        assert!(take_conversations(&mut state, vec![quiet, ana], false));
+        assert!(!state.last_lines_known);
+    }
+
+    #[test]
+    fn the_open_conversation_keeps_its_own_line_up_to_date() {
+        let mut state = DirectUiState {
+            selected_conversation_id: Some("nora".into()),
+            conversations: vec![conversation("nora", "nora"), conversation("ana", "ana")],
+            ..DirectUiState::default()
+        };
+        let messages = serde_json::from_value(serde_json::json!({
+            "conversation_id": "nora",
+            "messages": [{
+                "message_id": "message:one",
+                "request_id": "request:one",
+                "direction": "outgoing",
+                "text": "See you\n at three?",
+                "created_at": 42,
+                "delivery_state": "receipt_settled"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(apply_direct_messages(&mut state, messages), Ok(true));
+        assert_eq!(state.conversations[0].line(), "You: See you at three?");
+        assert_eq!(state.conversations[1].last, None);
     }
 
     #[test]

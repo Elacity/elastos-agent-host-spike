@@ -309,6 +309,10 @@ function contendedHome(ends, { takesBoth = false } = {}) {
       ? { status: "failed", error: { code: "model_busy" } } : { status: "completed", output: {}, error: null }) };
   };
   home.runStatus = status;
+  home.contenderAssistant = {
+    waitForFunction: async (says, _, { timeout }) => { home.calls.push("waits"); assert(timeout > 0 && String(says).includes("Yours starts when it ends.")); },
+    locator: control => ({ click: async () => { home.calls.push("stops waiting"); assert.match(control, /data-mode="stop"/); } }),
+  };
   return home;
 }
 
@@ -317,7 +321,7 @@ test("Busy takes a new first turn when the model ended its answer before the sec
   const { owner, final, rounds } = await refuseBusyModelRun(home);
   assert.deepEqual([owner, final.error.code, rounds], [home.turns[2], "model_busy", 3]);
   assert.deepEqual(home.calls, ["turn", "status:completed", "turn", "status:running", "taken", "status:completed",
-    "turn", "status:running", "refused", "status:running"]);
+    "turn", "status:running", "refused", "status:running", "waits", "stops waiting"]);
   assert.deepEqual(home.shown, ["Model is busy."]);
   assert.deepEqual(home.lines, [missed("Busy", 1), missed("Busy", 2)]);
 });

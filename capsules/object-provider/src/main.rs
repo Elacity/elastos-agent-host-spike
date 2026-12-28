@@ -142,6 +142,15 @@ fn response_error(code: &str, message: &str) -> Value {
     })
 }
 
+/// One line for one answer. The list of a large folder is many megabytes, so it
+/// goes out in parts and is never in memory as one text.
+fn answer(stdout: &mut impl Write, response: &Value) -> io::Result<()> {
+    let mut parts = io::BufWriter::with_capacity(64 * 1024, stdout);
+    serde_json::to_writer(&mut parts, response)?;
+    parts.write_all(b"\n")?;
+    parts.flush()
+}
+
 fn main() -> io::Result<()> {
     #[cfg(unix)]
     std::env::set_var("ELASTOS_OBJECT_HELPER", "1");
@@ -161,9 +170,7 @@ fn main() -> io::Result<()> {
         // backtrace as the last thing in the log, which reads as the cause of
         // whatever went wrong when it is only the consequence of a shutdown
         // that already happened.
-        if writeln!(stdout, "{}", serde_json::to_string(&response).unwrap()).is_err()
-            || stdout.flush().is_err()
-        {
+        if answer(&mut stdout, &response).is_err() {
             return false;
         }
         !is_shutdown

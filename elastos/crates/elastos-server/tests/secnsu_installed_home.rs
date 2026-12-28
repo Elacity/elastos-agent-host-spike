@@ -1010,9 +1010,15 @@ impl<'a> People<'a> {
         }
     }
 
-    /// The Profile page. A person without a Profile starts there.
+    /// The Profile page. A person without a Profile starts there, and one
+    /// without a contact starts at the invite.
     async fn profile(&self) -> Result<Value> {
-        let shown = self.sees(&["\"view."]).await?;
+        let mut shown = self.sees(&["\"view."]).await?;
+        if shown.to_string().contains("Invite someone you know") {
+            self.does("press", json!({"action": "view.contacts"}), &shown)
+                .await?;
+            shown = self.sees(&["\"view.profile\""]).await?;
+        }
         if !shown.to_string().contains("\"view.profile\"") {
             return Ok(shown);
         }

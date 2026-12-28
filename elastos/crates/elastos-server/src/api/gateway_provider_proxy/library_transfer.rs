@@ -18,6 +18,10 @@ const LIBRARY_UPLOAD_SESSION_SCHEMA: &str = "elastos.object.upload-session/v1";
 
 const LIBRARY_UPLOAD_SESSION_TTL_SECS: u64 = 24 * 60 * 60;
 
+/// How many uploads of one person wait for their next part. Library and Creator
+/// send one file after the other in each window, so the rest was left behind.
+const LIBRARY_OPEN_UPLOADS: usize = if cfg!(test) { 4 } else { 64 };
+
 static LIBRARY_UPLOAD_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Deserialize)]
@@ -70,6 +74,9 @@ pub(in crate::api::gateway) async fn gateway_library_upload(
         Ok(context) => context,
         Err(err) => return gateway_provider_error_response("object", err),
     };
+    if let Some(refusal) = library_upload_without_space(&state.data_dir, body.len() as u64) {
+        return refusal;
+    }
     let registry = match state.provider_registry.as_ref().cloned() {
         Some(registry) => registry,
         None => {
@@ -214,6 +221,13 @@ pub(in crate::api::gateway) async fn gateway_library_upload_start(
                 ),
             );
         }
+        if let Err(err) = crate::library::refuse_large_space_file(uri, size) {
+            return library_upload_json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "object_too_large",
+                err.to_string(),
+            );
+        }
     }
     let context = match require_home_launch_token_for_any_context(
         &state.data_dir,
@@ -248,6 +262,11 @@ pub(in crate::api::gateway) async fn gateway_library_upload_start(
     let _ = drop_library_uploads(&state.data_dir, |session| {
         now.saturating_sub(session.updated_at) > LIBRARY_UPLOAD_SESSION_TTL_SECS
     });
+    if let Some(refusal) =
+        library_upload_without_space(&state.data_dir, body.size_bytes.unwrap_or(0))
+    {
+        return refusal;
+    }
     let session = LibraryUploadSession {
         upload_id: upload_id.clone(),
         principal_id: context.principal_id().to_string(),
@@ -376,6 +395,9 @@ pub(in crate::api::gateway) async fn gateway_library_upload_chunk(
             );
         }
     }
+    if let Some(refusal) = library_upload_without_space(&state.data_dir, body.len() as u64) {
+        return refusal;
+    }
     if let Err(err) = append_library_upload_chunk(&state.data_dir, &mut session, &body) {
         return library_upload_json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -446,6 +468,10 @@ pub(in crate::api::gateway) async fn gateway_library_upload_finish(
                 ),
             );
         }
+    }
+    // What has arrived stays, so Library can finish once there is space again.
+    if let Some(refusal) = library_upload_without_space(&state.data_dir, session.received_bytes) {
+        return refusal;
     }
     let bytes = match read_library_upload_session_bytes(&state.data_dir, &upload_id) {
         Ok(bytes) => bytes,
@@ -975,6 +1001,13 @@ fn library_upload_session_data_path(data_dir: &FsPath, upload_id: &str) -> anyho
 struct StagedUpload {
     session: LibraryUploadSession,
     key: Aes256Gcm,
+    /// Counts on with each part of any upload: the lowest one waits longest.
+    last_part: u64,
+}
+
+fn next_part_number() -> u64 {
+    static PARTS: AtomicU64 = AtomicU64::new(1);
+    PARTS.fetch_add(1, Ordering::Relaxed)
 }
 
 type StagedUploads = std::collections::HashMap<(PathBuf, String), StagedUpload>;
@@ -1007,10 +1040,31 @@ fn create_library_upload_session(
     let staged = StagedUpload {
         session: session.clone(),
         key: Aes256Gcm::new_from_slice(key.as_slice()).expect("a key of 32 bytes"),
+        last_part: next_part_number(),
     };
     // Kept first: what has no key here is removed as a leftover.
     let place = staged_upload_key(data_dir, &session.upload_id);
-    staged_uploads().insert(place.clone(), staged);
+    let left_behind = {
+        let mut uploads = staged_uploads();
+        let mut own: Vec<_> = uploads
+            .iter()
+            .filter(|((home, _), open)| {
+                *home == place.0 && open.session.principal_id == session.principal_id
+            })
+            .map(|((_, upload_id), open)| (open.last_part, upload_id.clone()))
+            .collect();
+        own.sort_unstable();
+        own.truncate((own.len() + 1).saturating_sub(LIBRARY_OPEN_UPLOADS));
+        for (_, upload_id) in &own {
+            uploads.remove(&(place.0.clone(), upload_id.clone()));
+        }
+        uploads.insert(place.clone(), staged);
+        own
+    };
+    // A folder that stays is a leftover without a key. The next start removes it.
+    for (_, upload_id) in left_behind {
+        let _ = remove_library_upload_session(data_dir, &upload_id);
+    }
     let made = std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::File::create(dir.join("payload.bin")).map(drop));
     if made.is_err() {
@@ -1061,6 +1115,7 @@ fn append_library_upload_chunk(
     session.chunk_count = session.chunk_count.saturating_add(1);
     session.updated_at = now_ts();
     staged.session = session.clone();
+    staged.last_part = next_part_number();
     Ok(())
 }
 
@@ -1191,6 +1246,22 @@ fn library_chunked_upload_transfer_receipt(
     receipt
 }
 
+/// The refusal of a write of `bytes` that would leave this computer without the
+/// space that every write of Home keeps free.
+fn library_upload_without_space(data_dir: &FsPath, bytes: u64) -> Option<Response> {
+    let space = crate::install_transaction::require_controller_update_space(data_dir, bytes);
+    let refused = if cfg!(unix) {
+        space.err()?
+    } else {
+        return None;
+    };
+    Some(library_upload_json_error(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "not_enough_space",
+        refused.to_string(),
+    ))
+}
+
 fn library_upload_json_error(
     status: StatusCode,
     code: &str,
@@ -1257,9 +1328,17 @@ fn library_download_content_disposition(filename: &str) -> String {
         .collect::<String>();
     let clean = clean.trim();
     if clean.is_empty() {
-        "attachment; filename=\"download\"".to_string()
-    } else {
-        format!("attachment; filename=\"{clean}\"")
+        return "attachment; filename=\"download\"".to_string();
+    }
+    let plain = format!("attachment; filename=\"{clean}\"");
+    // `filename*` (RFC 6266) carries the letters that the plain name cannot.
+    let whole = filename.replace(char::is_control, "_");
+    match whole.trim() {
+        whole if whole == clean => plain,
+        whole => {
+            let encoded = crate::api::viewer_gateway::encoded_path(whole);
+            format!("{plain}; filename*=UTF-8''{encoded}")
+        }
     }
 }
 
@@ -1292,8 +1371,17 @@ pub(in crate::api::gateway) async fn gateway_library_events_stream(
         context,
         cursor: String::new(),
         initialized: false,
+        failed: false,
     };
     let stream = futures_lite::stream::unfold(stream_state, |mut stream_state| async move {
+        // Nothing announces the end of a failure (a Recovery Kit being saved, a
+        // stopped helper), so Library is asked again after the usual pause.
+        if std::mem::take(&mut stream_state.failed) {
+            tokio::time::sleep(Duration::from_secs(
+                LIBRARY_EVENTS_STREAM_SESSION_CHECK_SECS,
+            ))
+            .await;
+        }
         loop {
             let fetched = fetch_library_events_if_session_live(
                 || {
@@ -1326,6 +1414,7 @@ pub(in crate::api::gateway) async fn gateway_library_events_stream(
                 }
                 Ok(_) => {}
                 Err(err) => {
+                    stream_state.failed = true;
                     let event = library_events_sse_event(serde_json::json!({
                         "schema": "elastos.library.events/v1",
                         "status": "error",
@@ -1370,6 +1459,8 @@ struct LibraryEventsStreamState {
     context: HomeLaunchTokenContext,
     cursor: String,
     initialized: bool,
+    /// The last answer was an error.
+    failed: bool,
 }
 
 async fn library_events_since_cursor(
@@ -1494,6 +1585,49 @@ mod library_events_session_tests {
         assert!(
             result.is_none(),
             "Library stream kept a read fetched after the session ended"
+        );
+    }
+}
+
+#[cfg(test)]
+mod download_name_tests {
+    use super::library_download_content_disposition as disposition;
+
+    #[test]
+    fn a_download_carries_the_name_that_library_shows() {
+        // A plain English name keeps the header it always had.
+        assert_eq!(
+            disposition("Letter 2.pdf"),
+            "attachment; filename=\"Letter 2.pdf\""
+        );
+        assert_eq!(disposition(" "), "attachment; filename=\"download\"");
+        for name in [
+            "Rechnung März.pdf",
+            "Отчёт 2026.pdf",
+            "写真.jpg",
+            "🌅 sea.jpg",
+            "50% \"off\"; now.txt",
+        ] {
+            let header = disposition(name);
+            axum::http::HeaderValue::from_str(&header).unwrap();
+            let encoded = header.split_once("; filename*=UTF-8''").unwrap().1;
+            assert!(!encoded.contains([' ', ';', '"', '\'']), "{header}");
+            let mut bytes = Vec::new();
+            let mut rest = encoded.bytes();
+            while let Some(byte) = rest.next() {
+                bytes.push(match byte {
+                    b'%' => {
+                        let pair = [rest.next().unwrap(), rest.next().unwrap()];
+                        u8::from_str_radix(std::str::from_utf8(&pair).unwrap(), 16).unwrap()
+                    }
+                    byte => byte,
+                });
+            }
+            assert_eq!(String::from_utf8(bytes).unwrap(), name);
+        }
+        assert_eq!(
+            disposition("one\r\ntwo.txt"),
+            "attachment; filename=\"one__two.txt\""
         );
     }
 }

@@ -246,6 +246,19 @@ def browser_log_tail(path, roots=()):
     return [redact(line, roots)[:BROWSER_LOG_TAIL_LINE_CHARS] for line in lines]
 
 
+PAGE_TEXT_CHARS = 1500
+
+
+def record_browser_failure(record, control, roots=()):
+    """The browser's own error, and the text that stood on each of its pages, redacted."""
+    if (control / "error.private.txt").exists():
+        record["browser_failure"] = redact((control / "error.private.txt").read_text(), roots)[:1200]
+    if (control / "pages.private.json").exists():
+        for page, text in zip(record["pages_at_failure"], json.loads((control / "pages.private.json").read_text())):
+            # No text is a page that did not answer, not an empty one.
+            page["text"] = None if text is None else redact(text, roots)[:PAGE_TEXT_CHARS]
+
+
 # Repair control answers name only these reasons. Paths and process details stay private.
 REPAIR_CONTROL_REASONS = {
     "repair journey engine deadline": "no_engine",
@@ -305,11 +318,9 @@ FINITE_OBSERVER_MESSAGES = frozenset({
     'finite journey live child observation is unavailable',
     'finite journey memory events are invalid',
     'finite journey memory events are unavailable',
-    'finite journey memory exceeded its kernel boundary',
     'finite journey memory metric exceeds its bound',
     'finite journey observation exceeds its bound',
     'finite journey observed a second local engine',
-    'finite journey observed an OOM event',
     'finite journey observed process bound exceeded',
     'finite journey observer deadline',
     'finite journey observer, holder or browser entered the unit',
@@ -328,7 +339,6 @@ FINITE_OBSERVER_MESSAGES = frozenset({
     'finite journey service observation exceeds its bound',
     'finite journey stage binding differs',
     'finite journey stage is unsupported',
-    'finite journey starts with an OOM event',
 })
 
 
@@ -362,7 +372,22 @@ class UnknownProgram(RuntimeError):
 PUBLIC_ERROR_TYPES[UnknownProgram] = "RuntimeError"
 
 
+class MemoryRefusal(RuntimeError):
+    """What the kernel counts for the unit is refused. The text is public: it is made here, from
+    fixed words, names that public_program() lets through and the kernel's numbers."""
+    def __init__(self, reason, numbers):
+        super().__init__(reason + ": " + ", ".join(f"{name} {'unknown' if value is None else value}"
+                                                   for name, value in numbers.items()))
+        self.numbers = numbers
+
+
+PUBLIC_ERROR_TYPES[MemoryRefusal] = "RuntimeError"
+
+
 def finite_observer_failure(phase, error, roots=()):
+    if type(error) is MemoryRefusal:
+        return {"phase": redact(phase, roots), "type": PUBLIC_ERROR_TYPES[MemoryRefusal], "message": error.args[0][:960],
+                "memory": error.numbers}
     if type(error) is UnknownProgram:
         # redact() takes a long path with a digit for a key; its parts are checked already.
         return {"phase": redact(phase, roots), "type": PUBLIC_ERROR_TYPES[UnknownProgram], "message": error.args[0][:480]}
@@ -571,6 +596,15 @@ class ExitStatusUnknown:
 EXIT_STATUS_UNKNOWN = ExitStatusUnknown()
 
 
+# How /proc says that a process has left: its files are gone, or an opened one answers so.
+PROCESS_GONE = (FileNotFoundError, ProcessLookupError)
+# What Home itself needs, in the kernel's words (memory.stat). Without swap the kernel cannot take
+# it back. The rest of memory.current is copies of files, which it drops when the limit is reached.
+OWN_NEED = ("anon", "kernel", "shmem", "sock")
+# The unit's kernel files that the observer keeps open.
+UNIT_METRICS = ("memory.max", "memory.swap.max", "pids.max", "memory.current", "memory.peak", "memory.stat", "memory.events", "cgroup.events")
+
+
 class FiniteRuntime:
     """Outside observer for one identity-bound transient CI service."""
     def __init__(self, home, data, address, environment, gib, platform=sys.platform):
@@ -592,6 +626,8 @@ class FiniteRuntime:
         self.outside = [os.getpid()]
         self.engine = None
         self.engine_members = set()
+        self.last_seen = set()
+        self.own_need_highest_look = 0
         self.last_action = 0
         self.started = time.monotonic()
         self.binding = None
@@ -619,10 +655,13 @@ class FiniteRuntime:
 
     def start(self):
         self.launch_requested = True
+        # When memory ends a program, systemd would stop the whole unit and remove its counters
+        # within a tenth of a second. It must not: the next look reads them and refuses.
         self.command("systemd-run", "--quiet", "--unit=" + self.unit, "--uid=" + str(os.getuid()),
                      "--gid=" + str(os.getgid()), "--property=Type=exec", "--property=MemoryAccounting=yes",
                      "--property=MemoryMax=" + str(self.budget), "--property=MemorySwapMax=0",
                      "--property=TasksMax=512", "--property=KillMode=control-group", "--property=TimeoutStopSec=30",
+                     "--property=OOMPolicy=continue",
                      "--property=RemainAfterExit=yes",
                      "--property=WorkingDirectory=" + str(Path.cwd()),
                      str(Path(sys.executable).resolve()), str(Path(__file__).resolve()),
@@ -632,6 +671,9 @@ class FiniteRuntime:
                 or self.binding.get("ControlGroup") != "/system.slice/" + self.unit):
             raise RuntimeError("finite journey service binding differs")
         self.group = Path("/sys/fs/cgroup") / self.binding["ControlGroup"].lstrip("/")
+        # Open before the wait: a Runtime that is ended for memory while it starts is named too.
+        for name in UNIT_METRICS:
+            self.metric_fds[name] = os.open(self.group / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         deadline = time.monotonic() + 30
         while not (self.control / "runtime.json").exists() and time.monotonic() < deadline:
             time.sleep(.1)
@@ -640,8 +682,6 @@ class FiniteRuntime:
         if not same_process(identity, self.runtime) or identity["parent"] != int(self.binding["MainPID"]):
             raise RuntimeError("finite journey actual Runtime identity differs")
         self.pid = identity["pid"]
-        for name in ("memory.max", "memory.swap.max", "pids.max", "memory.current", "memory.peak", "memory.events", "cgroup.events"):
-            self.metric_fds[name] = os.open(self.group / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         if (self.metric("memory.max") != str(self.budget) or self.metric("memory.swap.max") != "0"
                 or self.metric("pids.max") != "512"):
             raise RuntimeError("finite journey kernel limits differ")
@@ -654,17 +694,18 @@ class FiniteRuntime:
             ancestor = ancestor.parent
         self.baseline_events = self.events()
         if self.baseline_events.get("oom", 0) or self.baseline_events.get("oom_kill", 0):
-            raise RuntimeError("finite journey starts with an OOM event")
+            numbers = self.memory_numbers()
+            raise MemoryRefusal(f"finite journey starts with an OOM event ({self.oom_looks(self.baseline_events, numbers)})", numbers)
         self.observe_once()
         self.thread = threading.Thread(target=self.observe, daemon=True)
         self.thread.start()
         return self
 
     def metric(self, name):
-        fd = self.metric_fds[name]
-        os.lseek(fd, 0, os.SEEK_SET)
-        value = os.read(fd, 4097)
-        if len(value) > 4096:
+        limit = 16384 if name == "memory.stat" else 4096
+        # The observer and its owner can both ask, so neither moves a place in the file.
+        value = os.pread(self.metric_fds[name], limit + 1, 0)
+        if len(value) > limit:
             raise RuntimeError("finite journey memory metric exceeds its bound")
         return value.decode().strip()
 
@@ -677,10 +718,68 @@ class FiniteRuntime:
             raise RuntimeError("finite journey memory events are unavailable")
         return result
 
+    def memory_numbers(self):
+        """What the kernel counts for the unit now, in bytes and events. None: it did not say."""
+        def read(name):
+            try:
+                return self.metric(name)
+            except (OSError, RuntimeError, KeyError):
+                return ""  # the unit is gone, or its files were never opened
+
+        rows = [row.split() for name in ("memory.stat", "memory.events") for row in read(name).splitlines()]
+        found = {"limit": read("memory.max"), "current": read("memory.current"), "peak": read("memory.peak"),
+                 **{row[0]: row[1] for row in rows if len(row) == 2}}
+        return {key: int(found[key]) if found.get(key, "").isdecimal() else None for key in
+                ("limit", "current", "peak", "anon", "kernel", "shmem", "sock", "file", "max", "oom", "oom_kill")}
+
+    def refuse_oom(self):
+        """A program that the kernel ended for memory is named before anything that follows from it."""
+        def gone(pid):
+            try:
+                return pidfd_exited(self.fds[pid])
+            except (OSError, RuntimeError):
+                return False  # only a name is missing then, never the refusal
+
+        events, before = self.events(), self.baseline_events or {}
+        if all(events[key] == before.get(key, 0) for key in ("oom", "oom_kill")):
+            return
+        numbers = self.memory_numbers()
+        looks = self.oom_looks(events, numbers)
+        if any(look["oom_kill"] not in (None, before.get("oom_kill", 0)) for look in (events, numbers)):
+            ended = [public_program(self.known[pid]["executable"], self.data) for pid in sorted(self.last_seen) if gone(pid)]
+            raise MemoryRefusal(f"finite journey lost a program that was ended for memory ({looks}; ended since the last look: "
+                                + (", ".join(ended[:3]) or "none that was seen") + ")", numbers)
+        raise MemoryRefusal(f"finite journey observed an OOM event ({looks})", numbers)
+
+    @staticmethod
+    def oom_looks(first, second):
+        """Both counters of both looks, and no cause. oom_kill counts every OOM killer, also that of the
+        whole computer, and oom counts by itself: no order of the two tells which event ended a program."""
+        return "; ".join(f"{name} look: " + ", ".join(f"{key} {'unknown' if look[key] is None else look[key]}" for key in ("oom", "oom_kill"))
+                         for name, look in (("first", first), ("second", second)))
+
+    def named_first(self, error):
+        """The error to report: what the kernel ended for memory, else the given one."""
+        try:
+            self.refuse_oom()
+        except MemoryRefusal as oom:
+            return oom
+        except (OSError, RuntimeError, KeyError):
+            pass  # the kernel does not answer any more; the first error stands
+        return error
+
+    def ended_for_memory(self):
+        """The failure of a program ended for memory that no look has reported yet."""
+        oom = self.named_first(None)
+        return oom and finite_observer_failure("census", oom, (self.home, self.data))
+
     def poll(self):
         # The helper owns the Runtime's wait, so no exit status reaches this
         # outside observer. Report the stop without inventing a code.
-        return EXIT_STATUS_UNKNOWN if self.error or self.pid in self.fds and pidfd_exited(self.fds[self.pid]) else None
+        if self.error or self.pid in self.fds and pidfd_exited(self.fds[self.pid]):
+            self.failure = self.failure or self.ended_for_memory()
+            return EXIT_STATUS_UNKNOWN
+        return None
 
     def record_census_gap(self, pid, fd):
         """Capture the failed sample before cleanup, without changing its verdict."""
@@ -843,6 +942,28 @@ class FiniteRuntime:
         return is_installed_native(executable, self.data)
 
     def observe_once(self, require_runtime=True):
+        try:
+            current = self.census(require_runtime)
+            self.refuse_oom()
+            self.check_own_need(self.memory_numbers())
+        except Exception as error:
+            raise self.named_first(error)
+        self.last_seen = set(current)
+        return current
+
+    def check_own_need(self, numbers):
+        """Home must fit its budget. The kernel's sum (current, peak) may not be the measure: at the
+        limit Linux counts requests that cannot wait above it, for a moment and by its own rules
+        (memory.max in cgroup-v2.rst), also for a program that only reads files. When Home does not
+        fit, the kernel ends a program, and refuse_oom() has named that before this is asked."""
+        if any(numbers[key] is None for key in ("current", "peak", *OWN_NEED)):
+            raise MemoryRefusal("finite journey memory counters are unavailable", numbers)
+        own = sum(numbers[key] for key in OWN_NEED)
+        self.own_need_highest_look = max(self.own_need_highest_look, own)
+        if own > self.budget:
+            raise MemoryRefusal(f"finite journey Home's own memory exceeded its budget (own {own})", numbers)
+
+    def census(self, require_runtime):
         if (self.metric("memory.max") != str(self.budget) or self.metric("memory.swap.max") != "0"
                 or self.metric("pids.max") != "512"):
             raise RuntimeError("finite journey kernel limits changed")
@@ -852,7 +973,7 @@ class FiniteRuntime:
         for pid in list(self.outside):
             try:
                 membership = cgroup_membership(pid)
-            except FileNotFoundError:
+            except PROCESS_GONE:
                 # The direct owner can reap its browser between census ticks.
                 # A missing leader alone is insufficient while siblings live.
                 try:
@@ -872,7 +993,7 @@ class FiniteRuntime:
             retained = self.known.get(pid)
             try:
                 identity = linux_process_identity(pid, retained=retained, protected=self.protected_worker)
-            except FileNotFoundError:
+            except PROCESS_GONE:
                 if pid in self.fds and pidfd_exited(self.fds[pid]):
                     continue
                 try:
@@ -909,11 +1030,12 @@ class FiniteRuntime:
                         continue
                     try:
                         rebound = linux_process_identity(pid, retained=identity, protected=self.protected_worker)
-                    except FileNotFoundError:
-                        if pidfd_exited(fd):
+                    except PROCESS_GONE:
+                        # The same short window as above, between the two looks.
+                        if pidfd_exited(fd, timeout=250):
                             os.close(fd)
                             continue
-                        raise
+                        raise RuntimeError("finite journey live child identity is unavailable")
                     # The same process can have started its program meanwhile.
                     # Both programs count.
                     if not same_birth(identity, rebound):
@@ -937,7 +1059,7 @@ class FiniteRuntime:
             try:
                 membership = cgroup_membership(pid)
                 command = bounded_text(Path("/proc") / str(pid) / "cmdline", 8192).split("\0")
-            except FileNotFoundError:
+            except PROCESS_GONE:
                 if pidfd_exited(self.fds[pid]):
                     continue
                 raise RuntimeError("finite journey live child observation is unavailable")
@@ -968,11 +1090,6 @@ class FiniteRuntime:
         if require_runtime and self.pid not in current:
             raise RuntimeError("finite journey Runtime left its unit")
         self.engines(current, require_runtime=require_runtime)
-        memory = [self.metric(name) for name in ("memory.current", "memory.peak")]
-        if any(not value.isdecimal() or int(value) > self.budget for value in memory):
-            raise RuntimeError("finite journey memory exceeded its kernel boundary")
-        if any(self.events().get(key, 0) != self.baseline_events.get(key, 0) for key in ("oom", "oom_kill")):
-            raise RuntimeError("finite journey observed an OOM event")
         return current
 
     def exiting_outside_census(self, pid, fd):
@@ -1099,7 +1216,7 @@ class FiniteRuntime:
         except BaseException as error:
             # "census" with "Runtime left its unit" and runtime_exited true means
             # Runtime itself ended; other census messages name the failed check.
-            self.failure = {**finite_observer_failure(phase, error, (self.home, self.data)),
+            self.failure = {**finite_observer_failure(phase, self.named_first(error), (self.home, self.data)),
                             "runtime_exited": self.runtime_exited()}
             self.error = "finite_resource_observation_failed"
             private_json(self.control / "response.json", {"id": self.last_action + 1, "status": "failed"})
@@ -1121,6 +1238,12 @@ class FiniteRuntime:
         if runtime_exited:
             record["runtime_exited_before_cleanup"] = True
         phase = "unit_binding"
+
+        def note_oom():
+            oom = self.ended_for_memory()
+            if oom:
+                record.setdefault("memory_refusal", oom)
+
         try:
             if not self.launch_requested:
                 return record
@@ -1132,6 +1255,7 @@ class FiniteRuntime:
                 self.binding = current
             if current.get("InvocationID") != self.binding["InvocationID"] or current.get("ControlGroup") != self.binding["ControlGroup"]:
                 raise RuntimeError("finite journey unit identity changed before cleanup")
+            note_oom()
             try:
                 phase = "observer_stop"
                 if not record["observer_complete"]:
@@ -1142,7 +1266,7 @@ class FiniteRuntime:
                 while not (self.control / "runtime-stopped.json").exists() and time.monotonic() < deadline:
                     time.sleep(.1)
                 reaped = private_json(self.control / "runtime-stopped.json") == {"reaped": True}
-                if len(self.metric_fds) != 7 or self.baseline_events is None:
+                if len(self.metric_fds) != len(UNIT_METRICS) or self.baseline_events is None:
                     return record
                 if not reaped:
                     raise RuntimeError("finite journey Runtime reap is unconfirmed")
@@ -1177,13 +1301,16 @@ class FiniteRuntime:
                         or pidfd_exited(self.fds[helper])):
                     raise RuntimeError("finite journey native process exit is unconfirmed")
                 phase = "kernel_snapshot"
+                note_oom()
+                numbers = self.memory_numbers()
+                self.check_own_need(numbers)
                 events = self.events()
                 no_oom = all(events.get(key, 0) == self.baseline_events.get(key, 0) for key in ("oom", "oom_kill"))
                 peak = int(self.metric("memory.peak"))
                 if (self.metric("memory.max") != str(self.budget) or self.metric("memory.swap.max") != "0"
                         or self.metric("pids.max") != "512"):
                     raise RuntimeError("finite journey final kernel limits differ")
-                record.update(memory_peak_bytes=peak, memory_events_before=self.baseline_events, memory_events_after=events,
+                record.update(memory_peak_bytes=peak, own_need_highest_look_bytes=self.own_need_highest_look, memory=numbers, memory_events_before=self.baseline_events, memory_events_after=events,
                               runtime_reaped=reaped,
                               control_group=self.binding["ControlGroup"], native_membership_verified=True,
                               processes=[{key: row[key] for key in ("pid", "uid", "start_ticks", "exe_sha256", "role")} for row in self.known.values()],
@@ -1221,11 +1348,13 @@ class FiniteRuntime:
                     raise RuntimeError("finite journey unit was replaced before stop")
                 self.command("systemctl", "stop", self.unit)
                 phase = observed_phase
-            if cleanup and empty and reaped and no_oom and peak <= self.budget and record["observer_complete"] and not self.error:
+            if cleanup and empty and reaped and no_oom and record["observer_complete"] and not self.error:
                 record["status"] = "passed"
-        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
             record["status"] = "failed"
             record["failure_phase"] = phase
+            if type(error) is MemoryRefusal:
+                record.setdefault("memory_refusal", finite_observer_failure(phase, error))
         finally:
             for fd in (*self.fds.values(), *self.metric_fds.values()):
                 os.close(fd)
@@ -1246,6 +1375,13 @@ def finite_actions_valid(actions, crash_rounds):
     return actions in [order + crash + ["engine_running"] for order in orders]
 
 
+def memory_line(gib, finite):
+    """The numbers of a green unit. Home's own need is looked at, not recorded without a gap."""
+    return (f"Memory of the {gib} GiB unit: Home's own {finite['own_need_highest_look_bytes']} bytes at the highest look "
+            "(more between two looks is possible), "
+            + ", ".join(f"{name} {'unknown' if value is None else value}" for name, value in finite["memory"].items()))
+
+
 def finite_receipt_valid(row, gib):
     """One acceptance predicate for the uploaded finite-memory receipts."""
     if not isinstance(row, dict) or type(gib) is not int or gib not in (1, 4):
@@ -1254,12 +1390,12 @@ def finite_receipt_valid(row, gib):
     if not isinstance(finite, dict) or not isinstance(row.get("results"), dict):
         return False
     runtime, helper = finite.get("actual_runtime_pid"), finite.get("helper_main_pid")
-    peak = finite.get("memory_peak_bytes")
+    peak, own = finite.get("memory_peak_bytes"), finite.get("own_need_highest_look_bytes")
     processes, actions = finite.get("processes"), finite.get("actions")
     group = finite.get("control_group")
     if (not isinstance(group, str) or not re.fullmatch(r"/system.slice/elastos-ci-model-[a-z0-9-]+\.service", group)
             or finite.get("native_membership_verified") is not True
-            or any(type(value) is not int or value <= 0 for value in (runtime, helper, peak))
+            or any(type(value) is not int or value <= 0 for value in (runtime, helper, peak, own))
             or runtime == helper or not isinstance(processes, list) or not 2 <= len(processes) <= 512
             or not isinstance(actions, list) or len(actions) > 16):
         return False
@@ -1290,7 +1426,7 @@ def finite_receipt_valid(row, gib):
             or type(finite.get("swap_limit_bytes")) is not int or finite.get("swap_limit_bytes") != 0 or finite.get("tasks_limit") != 512
             or not all(finite.get(key) is True for key in
                        ("cgroup_empty", "whole_process_exit", "runtime_reaped", "observer_complete", "outside_runtime_unit", "browser_closed"))
-            or peak > gib * 1024 ** 3):
+            or own > gib * 1024 ** 3):
         return False
     before, after = finite.get("memory_events_before", {}), finite.get("memory_events_after", {})
     if not isinstance(before, dict) or not isinstance(after, dict) or any(type(value.get(key)) is not int or value[key] != 0 for value in (before, after) for key in ("oom", "oom_kill")):
@@ -1402,13 +1538,22 @@ def engine_receipt(data):
             "receipt_sha256": digest(path), "executable_sha256": digest(bundle / binary)}
 
 
+def process_birth(pid, printed):
+    # On Linux the start that ps prints moves each time the clock is put right.
+    # The kernel counts it from the start of the computer.
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
+    except OSError:
+        return printed
+
+
 def process_rows():
     output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
     rows = {}
     for line in output.splitlines():
         fields = line.strip().split(None, 7)
         if len(fields) == 8:
-            rows[int(fields[0])] = {"ppid": int(fields[1]), "start": " ".join(fields[2:7]),
+            rows[int(fields[0])] = {"ppid": int(fields[1]), "start": process_birth(fields[0], " ".join(fields[2:7])),
                                    "command": fields[7]}
     return rows
 
@@ -1533,19 +1678,83 @@ def free_port(kind=socket.SOCK_STREAM):
     return PORTS["own_port"](kind)
 
 
-def wait_healthy(child, address, label, stop=None, evidence=None, probe=None):
+# Why a Home that this journey started ended before it was healthy. Only these fixed
+# words can leave the private log, never a line of it. All marks of a row must stand
+# in the log of this one start, and the first such row counts. The marks are Home's
+# own sentences (ci-installed-two-home-test.py finds each in its source) or the
+# system's.
+START_REFUSALS = (
+    ("its Carrier port is taken", ("Configured Carrier listener could not start", "Address already in use")),
+    ("its web port is taken", (" is in use, perhaps by another Home on this computer",)),
+    ("another process holds the lock of its data folder", ("another ElastOS host already owns",)),
+    ("a lock is held", ("Resource temporarily unavailable",)),
+    ("the disk is full", ("No space left on device",)),
+    ("too many files are open", ("Too many open files",)),
+    ("the program panicked", ("panicked at",)),
+    ("a sign-in or identity file is refused", ("Home cannot start: ",)),
+    ("a sign-in or identity file is refused", ("identity/device.key cannot be read",)),
+    ("its audit record is refused", ("Home did not start. ",)),
+    ("its protected folders are not ready", ("Home readiness is blocked until offline recovery completes",)),
+    ("its record of rights is refused", ("capability store unavailable",)),
+    ("its Community settings are refused", ("collaboration startup configuration",)),
+    ("a port is taken", ("Address already in use",)),
+    ("its private network could not be entered", ("network namespace",)),  # said by `ip netns exec`
+    ("its private network could not be entered", ("mount of /sys failed",)),
+    ("the program could not be run", ("exec of ",)),
+    ("a file may not be opened", ("Permission denied",)),
+    ("its Carrier connection could not start", ("Configured Carrier listener could not start",)),
+)
+START_STEPS = (  # the last one that Home reached, latest first
+    ("after its web port was open", "ElastOS Gateway v"),
+    ("after Community had started", "collaboration startup: background workers started"),
+    ("last seen when it began to start Community", "collaboration startup: entering configured collaboration setup"),
+    ("last seen when it began to start Carrier", "collaboration startup: starting Carrier"),
+    ("last seen when it began to start its services", "checking local app files"),
+    ("before it started its services", "[gateway] ElastOS "),
+)
+START_LOG_LIMIT = 4 * 1024 ** 2
+
+
+def start_reason(log, since=0):
+    """The reason class of a start that failed. `since` is the size of the log before that start."""
+    try:
+        with Path(log).open("rb") as source:
+            source.seek(since)
+            said = source.read(START_LOG_LIMIT + 1)
+    except OSError:
+        return "why is not known, its private log cannot be read"
+    if len(said) > START_LOG_LIMIT:
+        return "why is not known, its private log is too long"
+    said = re.sub(r"\x1b\[[0-9;]*m", "", said.decode("utf-8", "replace"))
+    step = next((name for name, mark in START_STEPS if mark in said), None)
+    # A warning names a cause too, and Home goes on after it. What ends Home is its last
+    # "Error: " and what follows, or a panic. Before Home's first line everything counts:
+    # then the program that enters the private network can have spoken.
+    errors = re.split(r"^(?=Error: )", said, flags=re.MULTILINE)[1:]
+    panics = re.findall(r"^.*panicked at", said, flags=re.MULTILINE)
+    ended = errors[-1] if errors else panics[-1] if panics else said if step is None else ""
+    why = next((name for name, marks in START_REFUSALS if all(mark in ended for mark in marks)),
+               "Home gave a reason that this check does not know" if ended else "Home gave no reason")
+    return f"{why}, {step or 'before its first line'}"
+
+
+def wait_healthy(child, address, label, stop=None, evidence=None, probe=None, log=None, since=0):
     """Refuse a Runtime that stops before health or leaves observation.
 
-    The message names the observed status or signal and the evidence file the
-    harness already writes. Runtime output stays in its private log; it never
-    reaches a CI log line, redacted or not.
+    The message names the observed status or signal, the reason class when the
+    caller names the private `log`, and the evidence file the harness already
+    writes. Runtime output stays in its private log; it never reaches a CI log
+    line, redacted or not.
     """
+    def reason():
+        # When the check itself ended the watch, it says why, and Home has no reason of its own.
+        return f": {start_reason(log, since)}" if log and not getattr(child, "failure", None) else ""
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline and not (stop and stop.is_set()):
         code = child.poll()
         if code is not None:
             status = (f" (exit {code})" if code >= 0 else f" (signal {-code})") if type(code) is int else ""
-            raise AssertionError(f"installed {label} did not become healthy{status}"
+            raise AssertionError(f"installed {label} did not become healthy{status}{reason()}"
                                  + failure_suffix(getattr(child, "failure", None))
                                  + (f"; evidence: {evidence}" if evidence else ""))
         try:
@@ -1558,7 +1767,7 @@ def wait_healthy(child, address, label, stop=None, evidence=None, probe=None):
                     return
         except (OSError, subprocess.SubprocessError):
             time.sleep(0.25)
-    raise RuntimeError(f"installed {label} health deadline")
+    raise RuntimeError(f"installed {label} health deadline{reason()}")
 
 
 def post_json(url, body, token=None):
@@ -1607,7 +1816,8 @@ def start_holder(home, data, consumer_data, consumer_environment, evidence=None)
         child = subprocess.Popen([installed, "gateway", "--addr", f"127.0.0.1:{number}"], env=environment,
                                  stdout=log, stderr=log, start_new_session=True)
     try:
-        wait_healthy(child, f"localhost:{number}", "holder Runtime", evidence=evidence)
+        wait_healthy(child, f"localhost:{number}", "holder Runtime", evidence=evidence,
+                     log=home / "holder-runtime.private.log")
         deadline = time.monotonic() + 30
         while not (data / "gateway-runtime-coords.json").is_file() and time.monotonic() < deadline:
             time.sleep(0.25)
@@ -1829,8 +2039,10 @@ class RepairRuntime:
                 value.update(part)
                 remaining -= len(part)
         self.kept = {"weights_bytes": whole, "weights_prefix_sha256": value.hexdigest(), "interrupted_process_cleanup": cleanup}
+        before = Path(self.log.name).stat().st_size
         self.launch()
-        wait_healthy(self.child, self.address, "restarted Runtime", self.stop, evidence=self.evidence)
+        wait_healthy(self.child, self.address, "restarted Runtime", self.stop, evidence=self.evidence,
+                     log=self.log.name, since=before)
         self.record["runtime_episodes"].append(self.identity())
         if weights.lstat().st_size < whole:
             raise RuntimeError("repair journey restart lost its kept prefix")
@@ -2014,17 +2226,19 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
         else:
             log = (home / "journey-runtime.private.log").open("wb")
             child = subprocess.Popen([str(installed), "gateway", "--addr", f"127.0.0.1:{number}"], env=environment, stdout=log, stderr=log, start_new_session=True)
-    except BaseException:
+    except BaseException as error:
         if finite:
+            error = finite.named_first(error)
             record["finite_memory"] = finite.finish()
             record["process_cleanup"] = {"status": record["finite_memory"]["status"]}
             record["results"]["finite_memory_boundary"] = record["finite_memory"]["status"]
             (evidence / "installed-journeys.json").write_text(json.dumps(record, indent=2) + "\n")
         if holder:
             cleanup_runtime(holder, holder_data)
-        raise
+        raise error
     try:
-        wait_healthy(child, address, "Runtime", evidence=evidence / "installed-journeys.json")
+        wait_healthy(child, address, "Runtime", evidence=evidence / "installed-journeys.json",
+                     log=home / "journey-runtime.private.log")
         command = ["node", "scripts/ci-installed-home-journey.mjs", f"http://{address}", str(evidence), str(data)]
         if finite:
             command += ["--memory-refusal" if memory_gib == 1 else "--resource-lifecycle", str(finite.control)]
@@ -2053,7 +2267,7 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
                             while browser_owner.poll() is None and time.monotonic() < deadline and not finite.error:
                                 time.sleep(.1)
                             if browser_owner.poll() != 0 or finite.error:
-                                raise RuntimeError("finite installed UI journey failed" + failure_suffix(finite.failure))
+                                raise RuntimeError("finite installed UI journey failed" + failure_suffix(finite.failure or finite.ended_for_memory()))
                         finally:
                             if browser_owner.poll() is None:
                                 browser_owner.terminate()
@@ -2074,6 +2288,10 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
                     record["engine_box"] = {"status": "not_applicable", "reason": "this journey proves that no engine starts"}
         else:
             subprocess.run([*command, "--home-only"], env=environment, check=True)
+        if not finite and not repair_runtime:
+            # The complete installed Home, after a person signed in and used it.
+            subprocess.run([sys.executable, "-I", "scripts/helper-box-acceptance.py", "--running",
+                            str(child.pid), str(data)], check=True)
         ui = json.loads((evidence / "home-journey.json").read_text())
         record["results"].update(ui["results"])
         if memory_gib == 4:
@@ -2108,6 +2326,8 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
                 record["process_cleanup"] = {"status": record["finite_memory"]["status"],
                                              "before": {role: sum(row["role"] == role for row in finite.known.values())
                                                         for role in ("runtime", "model_provider", "guard", "llama_server", "other")}}
+                if "memory_refusal" in record["finite_memory"]:
+                    record["process_cleanup"]["reason"] = "finite journey memory" + failure_suffix(record["finite_memory"]["memory_refusal"])
                 if record["finite_memory"].get("cgroup_empty") and record["finite_memory"].get("whole_process_exit"):
                     record["process_cleanup"]["after"] = {role: 0 for role in ("runtime", "model_provider", "guard", "llama_server", "other")}
                 record["results"]["finite_memory_boundary"] = record["finite_memory"]["status"]
@@ -2177,6 +2397,9 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
         raise RuntimeError("installed engine box proof is incomplete: " + record["engine_box"].get("reason", "no result"))
     if memory_gib and not finite_receipt_valid(record, memory_gib):
         raise RuntimeError("installed finite-memory journey proof is incomplete")
+    if memory_gib:
+        # A later red is only worth something beside the numbers of a green run.
+        print(memory_line(memory_gib, record["finite_memory"]))
     if repair and any(record["results"].get(name) != "passed" for name in ("model_stop_get_different", "model_interrupted_get_retry", "model_remaining_fetch")):
         raise RuntimeError("installed model repair journey proof is incomplete")
     require_disk_space(data)
@@ -2625,12 +2848,14 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
     def launch(name):
         assert name not in children, "Home already has an owned Runtime"
         owner = fixtures[name]
-        with (owner.home / "runtime.private.log").open("ab") as log:
+        private_log = owner.home / "runtime.private.log"
+        with private_log.open("ab") as log:
+            before = os.fstat(log.fileno()).st_size
             child = subprocess.Popen([*(topology.prefix(name) if topology else []), str(owner.data / "bin/elastos"), "gateway", "--addr", owner.api],
                                      env=environment(owner), stdout=log, stderr=log, start_new_session=True)
         children[name] = child
         probe = (lambda: topology.http_json(name, f"http://{owner.api}/healthz", health=True)) if topology else None
-        wait_healthy(child, owner.api, "two-Home " + name, probe=probe)
+        wait_healthy(child, owner.api, "two-Home " + name, probe=probe, log=private_log, since=before)
         ticket = carrier_ticket(owner, topology, name)
         decoded = json.loads(base64.b32decode(ticket.upper() + "=" * (-len(ticket) % 8)))
         endpoints = decoded["endpoints"]
@@ -2813,8 +3038,8 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
             for name, exchange in observed.pop("exchanges", {}).items():
                 record["transitions"].setdefault(name, {}).update(exchange)
             record.update(observed)
-            if browser.returncode and (control / "error.private.txt").exists():
-                record["browser_failure"] = redact((control / "error.private.txt").read_text(), [str(root)])[:1200]
+            if browser.returncode:
+                record_browser_failure(record, control, [str(root)])
             assert browser.returncode == 0, "installed two-Home browser journey failed"
             require_running()
             assert all(record["results"].get(name) == "passed" for name in (
@@ -2891,6 +3116,15 @@ def certificate_spki_sha256(certificate):
 
 # People is left out: it runs in an app worker, which this small Home does not have. Path 17 of the acceptance tests uses it.
 MESSAGE_CAPSULES = ("home", "home-gui", "inbox", "chat-room", "system")
+# A new Home saves its Recovery Kit when it is set up, and Wallet's keys are in the kit.
+MESSAGE_PROGRAMS = ("localhost-provider", "wallet-provider")
+
+
+def agent_apps(root):
+    """The apps for agents in this source's components.json. The signer refuses a release that lists one and lacks its
+    package, so a Home with this list has them, as every Home of a release does."""
+    external = json.loads((root / "components.json").read_text())["external"]
+    return tuple(name for name, component in external.items() if "agent_app" in component)
 
 
 def stage_runtime_input(source, destination):
@@ -2903,21 +3137,23 @@ def stage_runtime_input(source, destination):
     return destination
 
 
-def prepare_assets(root, data, binary):
+def prepare_assets(root, data, programs):
     journey = runpy.run_path(str(root / "scripts/ci-installed-journeys.py"))
-    names = MESSAGE_CAPSULES
+    names = (*MESSAGE_CAPSULES, *agent_apps(root))
     manifest = json.loads((root / "components.json").read_text())
-    shutil.copy2(binary, data / "bin/localhost-provider")
-    native = manifest["external"]["localhost-provider"]["platforms"]["linux-amd64"]
-    native["checksum"] = "sha256:" + journey["digest"](binary)
-    native["size"] = binary.stat().st_size
+    for name in MESSAGE_PROGRAMS:
+        shutil.copy2(programs / name, data / "bin" / name)
+        native = manifest["external"][name]["platforms"]["linux-amd64"]
+        native["checksum"] = "sha256:" + journey["digest"](programs / name)
+        native["size"] = (programs / name).stat().st_size
     manifest["capsules"] = {name: entry for name, entry in manifest["capsules"].items() if name in names}
-    manifest["profiles"]["source-home"] = {"components": ["localhost-provider", *names]}
+    manifest["profiles"]["source-home"] = {"components": [*MESSAGE_PROGRAMS, *names]}
     (data / "components.json").write_text(json.dumps(manifest))
     for name in names:
         shutil.copytree(root / "capsules" / name, data / "capsules" / name,
                         ignore=shutil.ignore_patterns("target", "node_modules", ".git", ".DS_Store"))
-    capsule_args = [arg for name in names for arg in ("--capsule", name)]
+    # Wallet's program starts only beside its contract, which source setup installs in the same step.
+    capsule_args = [arg for name in (*names, "wallet-provider") for arg in ("--capsule", name)]
     subprocess.run(["python3", "scripts/stamp-source-home-capsule-metadata.py", "--components", str(data / "components.json"),
                     "--data-dir", str(data), "--root", str(root), "--platform", "linux-amd64",
                     "--managed-state", str(data / "receipts/source-home-capsules.json"), *capsule_args], check=True, timeout=60)
@@ -2973,7 +3209,12 @@ def two_home_message_matrix(arguments, platform=sys.platform):
         target = Path(os.environ.get("CARGO_TARGET_DIR", str(root / "elastos/target")))
         if not target.is_absolute():
             target = root / "elastos" / target
-        prepare_assets(root, data, target / "release/localhost-provider")
+        subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", "capsules/wallet-provider/Cargo.toml"],
+                       cwd=root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True, timeout=600)
+        for name in agent_apps(root):
+            subprocess.run(["bash", "scripts/build-component-capsule.sh", str(root / "capsules" / name)],
+                           cwd=root, check=True, timeout=600)
+        prepare_assets(root, data, target / "release")
         runtime_input = stage_runtime_input(target / "release/elastos", work / "runtime-input")
         subprocess.run(["python3", "scripts/install-source-home-runtime.py", "--source-root", str(root), "--data-dir", str(data),
                         "--built-runtime", str(runtime_input), "--platform", "linux-amd64"], check=True, timeout=60)
@@ -3003,20 +3244,21 @@ def two_home_message_matrix(arguments, platform=sys.platform):
                         "candidate", "source_tree", "installed_runtime_sha256", "network_arrangement", "relay_selection", "results",
                         "route_observations", "meeting_point", "discovery_packets", "automatic_direct", "transitions", "visible_failure",
                         "delivery_warning_count", "all_carrier_paths_blocked", "promotion_setup", "status", "failure", "stage", "browser_failure",
-                        "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
+                        "failed_step", "pages_at_failure", "registration_refusals", "process_cleanup", "fixture_removed")}), flush=True)
                     if result.returncode == 0:
                         assert journey["two_home_receipt_valid"](record, journey["installed_message_identity"](data), arrangement), "installed relay receipt failed its complete acceptance guard"
                         if arrangement != "same-host":
                             assert record["relay_selection"] == "compiled_release_default"
                 records[arrangement] = record
-                if result.returncode:
-                    raise RuntimeError("installed message journey failed: " + arrangement)
                 if args.evidence_dir:
                     destination = args.evidence_dir.resolve() / arrangement
                     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png"):
+                    failed = [path.name for path in sorted(evidence.glob("failed-*.png"))]
+                    for name in ("installed-journeys.json", "two-home-ui.json", "direct-unconfirmed-desktop.png", "direct-unconfirmed-phone.png", *failed):
                         if (evidence / name).is_file():
                             shutil.copy2(evidence / name, destination / name)
+                if result.returncode:
+                    raise RuntimeError("installed message journey failed: " + arrangement)
                 print("installed message journey: PASS " + arrangement, flush=True)
         if args.evidence_dir:
             summary = {"identity": identity, "arrangements": records, "fixture_spki_sha256": pin}

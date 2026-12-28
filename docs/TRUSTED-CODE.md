@@ -6,7 +6,7 @@ signed component set in `components.json`. This fork maintains an expanded list:
 candidates plus the ElastOS-written files found by the 13 Nov 2026 sweep where a capsule-rights decision
 lives. The list is that sweep's finding, not a proof that no other file decides. Two files decide and
 stay unlisted because the counter refuses their `include!`: `api/capsule_inventory/preparation.rs`
-(its `authorize` at line 380; `include!` at line 10277) and `api/gateway.rs` (its launch-token context
+(its `authorize` at line 402; `include!` at line 10831) and `api/gateway.rs` (its launch-token context
 check at line 433; `include!` at line 1370).
 `scripts/trusted-code.py` prints their numbers as text and as JSON.
 
@@ -33,7 +33,7 @@ and line, so generated text cannot enter the count unnoticed. Each file is count
 decision. The counter prints a warning for each non-test `mod name;` in a listed file whose target is not listed;
 `elastos-identity/src/store.rs`'s `mod files` (owner and mode checks on the identity files, no authority decision) is the live example.
 `api/capsule_inventory/preparation.rs` is the known gap in that rule: its `authorize` decides at
-line 380, and the counter cannot follow the file because it uses `include!` at line 10277.
+line 402, and the counter cannot follow the file because it uses `include!` at line 10831.
 `api/gateway.rs` is the second: its launch-token context check decides at line 433, and its
 `include!` at line 1370 brings in `gateway_models.rs`.
 

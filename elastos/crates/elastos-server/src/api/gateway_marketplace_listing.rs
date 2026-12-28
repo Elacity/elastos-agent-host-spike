@@ -1706,8 +1706,10 @@ impl MarketChain<'_> {
     }
 }
 
-struct MarketItemOffers {
-    offers: Vec<serde_json::Value>,
+pub(in crate::api::gateway) struct MarketItemOffers {
+    /// The contract that holds the item's copies, as the chain names it.
+    pub(in crate::api::gateway) operative: String,
+    pub(in crate::api::gateway) offers: Vec<serde_json::Value>,
     truncated: bool,
     finalized_block_number: u64,
 }
@@ -1724,19 +1726,56 @@ async fn resolve_market_item_offers(
             .chain_id()
             .map_err(|error| MarketListingRefusal::Unavailable(error.to_string()))?,
     };
+    let read = read_market_item_offers(&chain, &item.ledger, &item.token_id).await?;
+    // Offers read for another operative are not this item's offers.
+    if read.operative != item.operative {
+        return Err(MarketListingRefusal::Unavailable(
+            "malformed item offers".into(),
+        ));
+    }
+    Ok(read)
+}
+
+/// Who sells `(ledger, token_id)` on `network` and for how much, for a caller
+/// that knows the item only as the chain keys it. `Unbound` when the chain has
+/// no such item.
+pub(in crate::api::gateway) async fn market_offers_by_key(
+    state: &GatewayState,
+    network: &str,
+    chain_id: u64,
+    ledger: &str,
+    token_id: &str,
+) -> Result<MarketItemOffers, MarketListingRefusal> {
+    let chain = MarketChain {
+        state,
+        network,
+        chain_id,
+    };
+    let read = read_market_item_offers(&chain, ledger, token_id).await?;
+    if read.operative == MARKET_ZERO_ADDRESS {
+        return Err(MarketListingRefusal::Unbound);
+    }
+    Ok(read)
+}
+
+async fn read_market_item_offers(
+    chain: &MarketChain<'_>,
+    ledger: &str,
+    token_id: &str,
+) -> Result<MarketItemOffers, MarketListingRefusal> {
     let answer: ResolvedProtectedContentItemOffers = chain
         .call(serde_json::json!({
             "op": "resolve_protected_content_item_offers",
-            "network": item.network,
-            "ledger": item.ledger,
-            "token_id": item.token_id,
+            "network": chain.network,
+            "ledger": ledger,
+            "token_id": token_id,
         }))
         .await?;
     let malformed = || MarketListingRefusal::Unavailable("malformed item offers".into());
-    // Offers read for another item or operative are not this item's offers.
-    if canonical_market_address(&answer.operative).as_deref() != Some(item.operative.as_str())
-        || canonical_market_address(&answer.ledger).as_deref() != Some(item.ledger.as_str())
-        || canonical_market_uint256(&answer.token_id).as_deref() != Some(item.token_id.as_str())
+    let operative = canonical_market_address(&answer.operative).ok_or_else(malformed)?;
+    // Offers read for another item are not this item's offers.
+    if canonical_market_address(&answer.ledger).as_deref() != Some(ledger)
+        || canonical_market_uint256(&answer.token_id).as_deref() != Some(token_id)
     {
         return Err(malformed());
     }
@@ -1782,6 +1821,7 @@ async fn resolve_market_item_offers(
         }));
     }
     Ok(MarketItemOffers {
+        operative,
         offers,
         truncated,
         finalized_block_number: answer.finalized_block_number,

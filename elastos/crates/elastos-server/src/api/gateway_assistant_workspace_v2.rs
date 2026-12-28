@@ -14,6 +14,8 @@ const RELATIVE_PATH: &str = ".AppData/ElastOS/Assistant/workspace-v2.json";
 const MIGRATED: &str = "assistant_workspace_migrated";
 const CONFLICT: &str = "assistant_workspace_revision_conflict";
 const SOURCE_CONFLICT: &str = "assistant_workspace_migration_conflict";
+const FULL: &str = "assistant_workspace_full";
+const TOO_LARGE: &str = "All chats together are larger than Assistant can save. Delete a chat you no longer need, then save again.";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,9 +156,18 @@ pub(super) async fn get(State(state): State<GatewayState>, headers: HeaderMap) -
     }
 }
 
+/// Assistant has the document that it saves. With `answer=revision` it does not
+/// get all of it back for each small change.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct PutOptions {
+    #[serde(default)]
+    answer: String,
+}
+
 pub(super) async fn put(
     State(state): State<GatewayState>,
     headers: HeaderMap,
+    Query(options): Query<PutOptions>,
     Json(request): Json<PutRequest>,
 ) -> Response {
     let context = match require_home_launch_token_context(&state.data_dir, &headers, "assistant") {
@@ -167,7 +178,21 @@ pub(super) async fn put(
         return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
     }
     match save(&state.data_dir, context.root(), request) {
-        Ok(value) => Json(value).into_response(),
+        Ok(mut value) => {
+            if options.answer == "revision" {
+                value["document"] = serde_json::json!({});
+            }
+            Json(value).into_response()
+        }
+        Err(error) if error.to_string() == TOO_LARGE => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "schema": "elastos.assistant.workspace.error/v1",
+                "code": FULL,
+                "message": TOO_LARGE
+            })),
+        )
+            .into_response(),
         Err(error) => {
             migration_error_response(&error).unwrap_or_else(|| home_error_response(error))
         }
@@ -176,6 +201,21 @@ pub(super) async fn put(
 
 impl GatewayState {
     pub(crate) const WORKSPACE_BODY_LIMIT: usize = MAX_BYTES;
+
+    /// The id of the model that this person chose in Assistant. `None` when
+    /// they never chose one.
+    pub(crate) fn chosen_model(
+        data_dir: &Path,
+        principal_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let auth_dir = home_launch_auth_data_dir(data_dir);
+        let root = ResolvedPrincipalRoot::resolve(data_dir, &auth_dir, principal_id)?;
+        let saved = load(data_dir, &root)?;
+        let chosen = saved
+            .as_ref()
+            .and_then(|saved| saved.document["liveOfferId"].as_str());
+        Ok(chosen.filter(|id| !id.is_empty()).map(str::to_string))
+    }
 
     // The Bus has already checked the manifest and spent the capability.
     pub(crate) fn bus_assistant_workspace(
@@ -246,6 +286,12 @@ impl GatewayState {
                     "The saved workspace changed. Keep your draft and reload before saving."
                 };
                 (StatusCode::CONFLICT, code, message.to_owned())
+            } else if error.to_string() == TOO_LARGE {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_workspace",
+                    TOO_LARGE.to_owned(),
+                )
             } else {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -454,11 +500,8 @@ fn save(
         migration_revision: source_revision,
     };
     let bytes = serde_json::to_vec_pretty(&stored)?;
-    anyhow::ensure!(
-        bytes.len() <= MAX_BYTES,
-        "Assistant workspace including retained sources exceeds {} bytes",
-        MAX_BYTES
-    );
+    // The limit is on the whole record, retained sources included.
+    anyhow::ensure!(bytes.len() <= MAX_BYTES, TOO_LARGE);
     let (uri, path) = object_location(data_dir, context, RELATIVE_PATH)?;
     crate::auth::write_protected_principal_root_object_resolved(
         data_dir, context, &uri, &path, &bytes,
@@ -763,6 +806,7 @@ mod r8d_rows {
         let answer = put(
             State(person.child_state()),
             person.route_headers("assistant"),
+            Query(PutOptions::default()),
             Json(request),
         )
         .await;

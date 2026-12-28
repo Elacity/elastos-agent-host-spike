@@ -44,6 +44,61 @@ impl InstallTransaction {
         restart.phase = RestartPhase::Restoring;
         self.write_journal(&journal).unwrap();
     }
+
+    /// The record beside `binary` of an update that started `pid` as Home and
+    /// stands at `phase`. The installed program is good for either release.
+    pub(crate) fn record_started_home(
+        data: &Path,
+        binary: &Path,
+        phase: RestartPhase,
+        generation: &str,
+        pid: u32,
+    ) -> PathBuf {
+        let (installed, mode, _) = file_state(binary).unwrap().unwrap();
+        let previous = matches!(
+            phase,
+            RestartPhase::PreviousRunning | RestartPhase::PreviousReady
+        );
+        let journal = Journal {
+            schema: "elastos.install-transaction/v4".into(),
+            transaction_id: "e".repeat(32),
+            data_dir: fs::canonicalize(data).unwrap(),
+            binary_basename: binary.file_name().unwrap().to_str().unwrap().into(),
+            phase: if previous {
+                Phase::Recovering
+            } else {
+                Phase::Committed
+            },
+            entries: ReleaseFile::ALL
+                .map(|id| Entry {
+                    id,
+                    original_sha256: Some(installed.clone()),
+                    original_mode: Some(mode),
+                    staged_sha256: installed.clone(),
+                    staged_mode: mode,
+                })
+                .into(),
+            restart: Some(RestartRecord {
+                plan: RestartPlan {
+                    previous_binary_sha256: installed.clone(),
+                    ..restart_plan()
+                },
+                phase,
+                generation: generation.into(),
+                pid: Some(pid),
+                process_start: Some("Thu Dec 24 11:22:33 2026".into()),
+                boot: None,
+            }),
+            support: Vec::new(),
+            pending_capsule_records: false,
+        };
+        validate_restart_record(&journal).unwrap();
+        let path = Self::pending_recovery_path(binary).unwrap();
+        let mut file = open_new(&path, 0o600).unwrap();
+        file.write_all(&serde_json::to_vec(&journal).unwrap())
+            .unwrap();
+        path
+    }
 }
 
 struct RestartFixture {
@@ -1117,6 +1172,42 @@ fn controller_transaction_refusals_keep_the_controller_recovery_owner() {
     }
     assert!(writer.recover().is_err());
     assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn a_new_release_ends_its_first_start_on_an_older_linux_and_the_earlier_one_starts() {
+    struct ThisLinux;
+    impl Drop for ThisLinux {
+        fn drop(&mut self) {
+            LANDLOCK_FOR_TEST.set(None);
+        }
+    }
+    let _restore = ThisLinux;
+    let fixture = RestartFixture::new();
+    let writer = fixture.activated();
+    let start = |claim: &RestartRecord, pid| {
+        let generation = Some(claim.generation.as_str());
+        authorize_host_start_with_generation(&fixture.data, &fixture.binary, generation, pid)
+    };
+    let candidate = started(&writer, false);
+    let before = fixture.snapshot();
+    // No Landlock at all, Linux 5.13 to 5.18, and Linux 5.19 to 6.1.
+    for version in [-1, 1, 2] {
+        LANDLOCK_FOR_TEST.set(Some(version));
+        let message = start(&candidate, CANDIDATE_PID).unwrap_err().to_string();
+        assert!(message.contains("needs Linux 6.2 or newer"), "{message}");
+        assert_eq!(fixture.snapshot(), before, "{version}");
+    }
+    LANDLOCK_FOR_TEST.set(Some(3));
+    start(&candidate, CANDIDATE_PID).unwrap();
+    // The computer this test runs on starts the helpers, so it passes as well.
+    LANDLOCK_FOR_TEST.set(None);
+    start(&candidate, CANDIDATE_PID).unwrap();
+
+    writer.restore_for_restart().unwrap();
+    let previous = started(&writer, true);
+    LANDLOCK_FOR_TEST.set(Some(1));
+    start(&previous, PREVIOUS_PID).unwrap();
 }
 
 #[test]
@@ -2247,6 +2338,107 @@ fn a_stop_at_any_step_of_the_last_cleanup_is_finished_by_the_next_start() {
             done.unwrap();
             assert!(steps >= 8);
             break;
+        }
+    }
+}
+
+/// A folder as Home seals the local AI engine: no write permission on any folder.
+fn sealed_engine(folder: &Path, bytes: &[u8]) {
+    fs::create_dir_all(folder.join("lib")).unwrap();
+    write_new(&folder.join("llama-server"), bytes, 0o500).unwrap();
+    write_new(&folder.join("lib/ggml"), bytes, 0o400).unwrap();
+    for sealed in [folder.join("lib"), folder.to_path_buf()] {
+        fs::set_permissions(sealed, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+}
+
+const ENGINE: &str = "libexec/llama.cpp/b1/host";
+
+fn engine_tree(fixture: &RestartFixture) -> BTreeMap<PathBuf, (u32, Option<Vec<u8>>)> {
+    let mut files = fixture.snapshot();
+    files.retain(|path, _| path.starts_with("data/libexec"));
+    files
+}
+
+#[test]
+fn an_update_replaces_the_sealed_engine_and_cleans_up_after_it() {
+    let fixture = RestartFixture::new();
+    let live = fixture.data.join(ENGINE);
+    let next = fixture.root.path().join("next");
+    sealed_engine(&live, b"old");
+    sealed_engine(&next, b"new");
+    let modes = |files: BTreeMap<_, (u32, Option<Vec<u8>>)>| {
+        files.into_values().map(|file| file.0).collect::<Vec<_>>()
+    };
+    let before = modes(engine_tree(&fixture));
+    let writer = fixture.writer();
+    prepare_release(&writer);
+    writer
+        .prepare_support(&[(PathBuf::from(ENGINE), next)])
+        .unwrap();
+    writer.prepare_restart(restart_plan()).unwrap();
+    writer.commit_checked(|| Ok(())).unwrap();
+    let candidate = started(&writer, false);
+    record_good(&writer, &candidate.generation);
+    writer.finish_restart().unwrap();
+    assert_eq!(fs::read(live.join("lib/ggml")).unwrap(), b"new");
+    assert_eq!(modes(engine_tree(&fixture)), before);
+    assert_no_transaction_scratch(&writer);
+    crate::setup::remove_tree(fixture.root.path()).unwrap();
+}
+
+/// Power goes at every step while the sealed engine is replaced, installed for the
+/// first time, or taken back. The next start has the folder of before, whole.
+#[test]
+fn a_stop_at_any_step_of_a_sealed_engine_brings_the_folder_of_before_back() {
+    use elastos_common::durable_file::stop_after;
+    for (installed, undo) in [(true, false), (true, true), (false, false), (false, true)] {
+        for steps in 0.. {
+            assert!(steps < 40, "the move has no place to stop it");
+            let fixture = RestartFixture::new();
+            let live = fixture.data.join(ENGINE);
+            let next = fixture.root.path().join("next");
+            sealed_engine(&next, b"new");
+            fs::create_dir_all(live.parent().unwrap()).unwrap();
+            if installed {
+                sealed_engine(&live, b"old");
+            }
+            let before = engine_tree(&fixture);
+            let writer = fixture.writer();
+            prepare_release(&writer);
+            writer
+                .prepare_support(&[(PathBuf::from(ENGINE), next)])
+                .unwrap();
+            let mut journal = writer.read_journal().unwrap().unwrap();
+            journal.phase = Phase::Committing;
+            writer.write_journal(&journal).unwrap();
+            let done = if undo {
+                support::activate(&writer, &journal.support).unwrap();
+                assert_eq!(fs::read(live.join("lib/ggml")).unwrap(), b"new");
+                journal.phase = Phase::Recovering;
+                writer.write_journal(&journal).unwrap();
+                stop_after(steps, || support::restore(&writer, &journal.support))
+            } else {
+                stop_after(steps, || support::activate(&writer, &journal.support))
+            };
+            drop(writer);
+
+            let writer = fixture.writer();
+            writer
+                .recover()
+                .unwrap_or_else(|error| panic!("{installed} {undo} step {steps}: {error:#}"));
+            assert_eq!(
+                engine_tree(&fixture),
+                before,
+                "{installed} {undo} step {steps}"
+            );
+            assert_no_transaction_scratch(&writer);
+            crate::setup::remove_tree(fixture.root.path()).unwrap();
+            if let Some(done) = done {
+                done.unwrap();
+                assert!(steps > 0, "{installed} {undo}");
+                break;
+            }
         }
     }
 }

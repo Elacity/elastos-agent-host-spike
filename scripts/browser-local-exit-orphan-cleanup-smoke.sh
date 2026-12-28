@@ -73,6 +73,7 @@ child = subprocess.Popen(
         **os.environ,
         "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG": json.dumps(config),
         "ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF": "1",
+        "ELASTOS_BROWSER_LOCAL_EXIT_HOME": str(os.getpid()),
     },
 )
 

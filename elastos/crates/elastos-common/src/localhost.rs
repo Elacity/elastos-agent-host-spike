@@ -74,6 +74,24 @@ pub const LOCAL_SERVICE_NAMES: &[&str] = &[
     "wallet",
 ];
 
+/// The folders of `ElastOS` that Home itself uses.
+pub const SYSTEM_FOLDERS: &[&str] = &["Documents", "System", "SystemRegistry", "SystemServices"];
+
+/// What an app hears that asks for a part of `ElastOS` closed to apps.
+pub const CLOSED_FOLDER: &str = "This folder is no longer open to apps. Files an older app saved there are still on this computer.";
+
+/// Whether `path_or_uri` lies in `ElastOS` outside `Documents`. The localhost
+/// helper's box is what keeps it shut; this only lets Home say why.
+pub fn is_closed_to_apps(path_or_uri: &str) -> bool {
+    rooted_localhost_uri(path_or_uri).is_some_and(|uri| {
+        let mut parts = uri
+            .trim_start_matches("localhost://")
+            .split('/')
+            .filter(|part| !matches!(*part, "" | "."));
+        parts.next() == Some("ElastOS") && parts.next() != Some("Documents")
+    })
+}
+
 pub fn is_supported_resource_scheme(uri: &str) -> bool {
     uri.starts_with("elastos://") || uri.starts_with("localhost://")
 }
@@ -550,6 +568,26 @@ pub fn private_dir(path: &Path, relative: &str, create: bool) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_documents_of_the_system_folder_are_open_to_apps() {
+        for closed in [
+            "ElastOS",
+            "localhost://ElastOS/Notes/a.txt",
+            "ElastOS/./SystemServices/Wallet",
+            "ElastOS//DocumentsOld/a",
+        ] {
+            assert!(is_closed_to_apps(closed), "{closed}");
+        }
+        for open in [
+            "localhost://ElastOS/Documents",
+            "ElastOS/Documents/a",
+            "Public/ElastOS/a",
+            "Local/a",
+        ] {
+            assert!(!is_closed_to_apps(open), "{open}");
+        }
+    }
 
     #[test]
     fn v2_read_roots_are_local_public_and_users() {

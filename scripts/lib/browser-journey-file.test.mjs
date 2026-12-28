@@ -91,15 +91,17 @@ test("served opt-in page handles input/change only once and sends only hash/size
   const textInput = { value: "", getBoundingClientRect: () => event(null).input_rect, addEventListener: () => {} };
   const output = { textContent: "" };
   const sent = [];
+  // The page hashes on another thread and tells its server in any case, at the latest after its own five seconds.
+  let told; const measured = new Promise(resolve => { told = resolve; });
   const context = vm.createContext({ crypto: webcrypto, isSecureContext: true, performance, setTimeout, clearTimeout,
     document: { querySelector: selector => ({ "#journey-input": textInput, "#journey-file": inputFile, "#journey-observation": output })[selector] },
     scrollX: 0, scrollY: 0, addEventListener: () => {}, requestAnimationFrame: fn => fn(),
-    fetch: async (url, config) => { sent.push(JSON.parse(config.body)); return fetch(base + url, config); },
+    fetch: async (url, config) => { const event = JSON.parse(config.body); sent.push(event); if (event.type === "file_input") told(); return fetch(base + url, config); },
   });
   vm.runInContext(html.match(/<script>([\s\S]*)<\/script>/)[1], context);
   const input = listeners.get("input"), change = listeners.get("change");
   input(); change(); input();
-  for (let i = 0; i < 100 && !sent.some(e => e.type === "file_input"); i++) await new Promise(setImmediate);
+  await measured;
   await vm.runInContext("pending", context);
   assert.equal(reads, 1); assert.equal(listeners.size, 0);
   assert.equal(sent.filter(e => e.type === "file_input").length, 1);

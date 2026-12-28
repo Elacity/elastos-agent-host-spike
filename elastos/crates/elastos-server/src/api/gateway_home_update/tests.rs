@@ -3,7 +3,7 @@
 use super::super::gateway_home_update::{
     check_matches_source, choice_matches, system_runtime_update_summary_with_cache,
     system_update_failure, SystemUpdateApplyRequest, UpdateCheckCache, UpdateCheckKey,
-    UpdateCheckSnapshot,
+    UpdateCheckSnapshot, NOT_CHECKED,
 };
 use super::home_system::{home_test_get_json, home_test_post_json};
 use super::*;
@@ -387,16 +387,14 @@ async fn completed_check(
     cache: &mut UpdateCheckCache,
     key: &UpdateCheckKey,
 ) -> Option<crate::operator_control::OperatorUpdateCheck> {
-    tokio::time::timeout(std::time::Duration::from_millis(500), async {
+    timeout_on_a_still_clock(std::time::Duration::from_millis(500), async {
         loop {
             match cache
                 .read(key.clone(), std::time::Instant::now(), unexpected_check)
                 .await
             {
                 UpdateCheckSnapshot::Completed(check) => return check.map(|check| *check),
-                UpdateCheckSnapshot::Checking => {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await
-                }
+                UpdateCheckSnapshot::Checking => tokio::task::yield_now().await,
             }
         }
     })
@@ -404,8 +402,7 @@ async fn completed_check(
     .expect("local update worker did not finish")
 }
 
-// The clock is paused: it does not count the time that a slow machine takes.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn system_update_cache_returns_pending_then_completed_without_duplicate_workers() {
     let mut cache = UpdateCheckCache::default();
     let key = cache_key("policy-a");
@@ -419,7 +416,7 @@ async fn system_update_cache_returns_pending_then_completed_without_duplicate_wo
         UpdateCheckSnapshot::Checking
     ));
     for _ in 0..3 {
-        let result = tokio::time::timeout(
+        let result = timeout_on_a_still_clock(
             std::time::Duration::from_millis(50),
             cache.read(key.clone(), std::time::Instant::now(), unexpected_check),
         )
@@ -800,8 +797,7 @@ async fn system_update_summary_refuses_invalid_installed_version_with_local_repa
     assert_update_stays_unqueued(dir.path());
 }
 
-// The clock is paused: it does not count the time that a slow machine takes.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn system_update_summary_stays_fast_while_check_is_pending_and_keeps_queue_eligibility() {
     let dir = tempfile::tempdir().unwrap();
     let _state = test_state(dir.path());
@@ -823,7 +819,7 @@ async fn system_update_summary_stays_fast_while_check_is_pending_and_keeps_queue
     );
     configure_update_summary(dir.path());
     let (release, paused) = tokio::sync::oneshot::channel();
-    let summary = tokio::time::timeout(
+    let summary = timeout_on_a_still_clock(
         std::time::Duration::from_millis(50),
         system_runtime_update_summary_with_cache(
             dir.path(),
@@ -863,7 +859,7 @@ async fn system_update_summary_stays_fast_while_check_is_pending_and_keeps_queue
     assert_eq!(public_status["completed_bytes"], 0);
     assert!(public_status["total_bytes"].is_null());
     release.send(Some(cached_offer())).unwrap();
-    let completed = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+    let completed = timeout_on_a_still_clock(std::time::Duration::from_millis(500), async {
         loop {
             let summary = system_runtime_update_summary_with_cache(
                 dir.path(),
@@ -876,7 +872,7 @@ async fn system_update_summary_stays_fast_while_check_is_pending_and_keeps_queue
             if summary["checking"] == false {
                 break summary;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -913,6 +909,106 @@ async fn system_update_summary_stays_fast_while_check_is_pending_and_keeps_queue
 }
 
 #[tokio::test]
+async fn a_known_offer_stays_while_home_looks_again_and_when_nobody_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let _state = test_state(dir.path());
+    let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    let context = HomeLaunchTokenContext::for_test(
+        owner.principal_id,
+        owner.session_id,
+        Some(owner.proof_binding_id),
+        owner.grant_id,
+        crate::auth::PrincipalKind::Human,
+    );
+    configure_update_summary(dir.path());
+    let cache = tokio::sync::Mutex::new(UpdateCheckCache::default());
+    // One look: what System says while Home waits for the answer, and then with it.
+    let look = |outcome: CheckOutcome| {
+        let (context, cache, path) = (&context, &cache, dir.path());
+        async move {
+            cache.lock().await.expire_response();
+            let mut outcome = Some(outcome);
+            let mut while_checking = None;
+            loop {
+                let next = outcome.take();
+                let summary = system_runtime_update_summary_with_cache(
+                    path,
+                    context,
+                    cache,
+                    |_, _, _| async move { next.expect("one check for each look") },
+                )
+                .await
+                .unwrap();
+                if summary["checking"] == false {
+                    break (while_checking.unwrap(), summary);
+                }
+                while_checking.get_or_insert(summary);
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let offered = |summary: &serde_json::Value, message: &str| {
+        assert_eq!(summary["available"], true, "{summary}");
+        // While nobody answers, an approval could not start the update.
+        assert_eq!(summary["can_apply"], message != NOT_CHECKED, "{summary}");
+        assert_eq!(summary["new_version"], "0.7.1");
+        assert_eq!(summary["message"], message);
+    };
+    let available = "An update is available. Home will restart after your approval.";
+    let (first, answered) = look(CheckOutcome::Confirmed(Box::new(cached_offer()))).await;
+    assert_eq!(first["available"], false, "Home knows no offer yet");
+    assert_eq!(first["message"], "Checking for updates.");
+    offered(&answered, available);
+    let (again, unanswered) = look(CheckOutcome::Unavailable).await;
+    offered(&again, available);
+    offered(&unanswered, NOT_CHECKED);
+    let (again, answered) = look(CheckOutcome::Confirmed(Box::new(cached_offer()))).await;
+    offered(&again, NOT_CHECKED);
+    offered(&answered, available);
+    // An answer that Home does not accept, or one without an update, takes the offer away.
+    let (again, rejected) = look(CheckOutcome::Rejected).await;
+    offered(&again, available);
+    assert_eq!(rejected["available"], false);
+    // What System says is one moment of what Home knows, also when a newer answer waits behind it.
+    let (_, _, key) = update_inputs(dir.path()).unwrap();
+    let held = cache.lock().await;
+    let (same, (), ()) = tokio::join!(
+        biased;
+        system_runtime_update_summary_with_cache(dir.path(), &context, &cache, |_, _, _| {
+            unexpected_check()
+        }),
+        async {
+            let mut cache = cache.lock().await;
+            cache.expire_response();
+            let answer = || async { CheckOutcome::Confirmed(Box::new(cached_offer())) };
+            while matches!(
+                cache.read(key.clone(), std::time::Instant::now(), answer).await,
+                UpdateCheckSnapshot::Checking
+            ) {
+                tokio::task::yield_now().await;
+            }
+        },
+        async { drop(held) },
+    );
+    assert_eq!(same.unwrap()["available"], false);
+    assert!(rejected["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("Could not check"));
+    look(CheckOutcome::Confirmed(Box::new(cached_offer()))).await;
+    let mut current = cached_offer();
+    current.update_available = false;
+    let (_, none) = look(CheckOutcome::Confirmed(Box::new(current))).await;
+    assert_eq!(none["available"], false);
+    let (again, unanswered) = look(CheckOutcome::Unavailable).await;
+    assert_eq!(again["message"], "Checking for updates.");
+    assert!(unanswered["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("Could not check"));
+}
+
+#[tokio::test]
 async fn system_update_summary_never_reoffers_a_refused_release_but_offers_a_new_one() {
     let dir = tempfile::tempdir().unwrap();
     let _state = test_state(dir.path());
@@ -930,22 +1026,22 @@ async fn system_update_summary_never_reoffers_a_refused_release_but_offers_a_new
         serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
     status.phase = "failed".into();
     status.message = crate::update_controller::REFUSED_MESSAGE.into();
-    std::fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
     let offer = cached_offer();
-    crate::update_controller::record_refused_release(
-        &dir.path().join("update-controller"),
-        &crate::update_controller::UpdateRequest {
-            id: "c".repeat(32),
-            source_name: offer.source_name,
-            channel: offer.channel,
-            publisher_did: offer.publisher_did,
-            current_version: offer.current_version,
-            new_version: offer.latest_version,
-            head_cid: TEST_CIDV1.into(),
-            release_cid: TEST_CIDV0.into(),
-        },
-    )
-    .unwrap();
+    let tried = crate::update_controller::UpdateRequest {
+        id: "c".repeat(32),
+        source_name: offer.source_name,
+        channel: offer.channel,
+        publisher_did: offer.publisher_did,
+        current_version: offer.current_version,
+        new_version: offer.latest_version,
+        head_cid: TEST_CIDV1.into(),
+        release_cid: TEST_CIDV0.into(),
+    };
+    status.id = Some(tried.id.clone());
+    status.new_version = Some(tried.new_version.clone());
+    std::fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
+    crate::update_controller::record_refused_release(&dir.path().join("update-controller"), &tried)
+        .unwrap();
     let summary = |offer: crate::operator_control::OperatorUpdateCheck| {
         let context = &context;
         let path = dir.path();
@@ -981,14 +1077,40 @@ async fn system_update_summary_never_reoffers_a_refused_release_but_offers_a_new
             crate::update_controller::REFUSED_MESSAGE
         );
     }
-    let mut next = cached_offer();
-    next.latest_version = "0.7.2".into();
-    next.head_cid = Some("next-head".into());
-    next.release_cid = Some("next-release".into());
-    let offered = summary(next).await;
-    assert_eq!(offered["available"], true);
-    assert_eq!(offered["can_apply"], true);
-    assert_eq!(offered["head_cid"], "next-head");
+    // The publisher can sign another release of the version that did not work. System tells
+    // them apart by what the owner approved last, which Home may also not know.
+    let approved = |id: &str| json!({"id": id, "release_cid": TEST_CIDV0});
+    let mut later = tried.clone();
+    later.id = "d".repeat(32);
+    for (approval, known) in [
+        (None, Value::Null),
+        (Some(&tried), approved(&tried.id)),
+        (Some(&later), approved(&later.id)),
+    ] {
+        if let Some(request) = approval {
+            crate::update_controller::reserve_owner_update(
+                dir.path(),
+                request,
+                &request.id,
+                &"0".repeat(64),
+                false,
+            )
+            .unwrap();
+        }
+        for version in ["0.7.1", "0.7.2"] {
+            let mut next = cached_offer();
+            next.latest_version = version.into();
+            next.head_cid = Some("next-head".into());
+            next.release_cid = Some("next-release".into());
+            let offered = summary(next).await;
+            assert_eq!(offered["available"], true);
+            assert_eq!(offered["can_apply"], true);
+            assert_eq!(offered["head_cid"], "next-head");
+            assert_eq!(offered["release_cid"], "next-release");
+            assert_eq!(offered["controller"]["id"], tried.id.as_str());
+            assert_eq!(offered["last_approved"], known);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1046,14 +1168,13 @@ async fn system_update_guest_summary_skips_discovery_and_keeps_owner_check_unsta
     observed.await.unwrap();
 }
 
-// The clock is paused: it does not count the time that a slow machine takes.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn system_get_summary_returns_offline_update_state_without_waiting_for_carrier() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
     let owner = passkey_authority_with_name(dir.path(), Some("owner"));
     configure_update_summary(dir.path());
-    let (status, summary) = tokio::time::timeout(
+    let (status, summary) = timeout_on_a_still_clock(
         std::time::Duration::from_millis(500),
         home_test_get_json(&app, UPDATE_APPLY_ROUTE, &owner.system_token, "null"),
     )
@@ -1065,7 +1186,7 @@ async fn system_get_summary_returns_offline_update_state_without_waiting_for_car
     assert_eq!(summary["runtime_update"]["can_apply"], false);
     // This source has no transport endpoint. Its retained worker finishes
     // locally, so the fixture leaves no live endpoint or background operation.
-    tokio::time::timeout(std::time::Duration::from_millis(500), async {
+    timeout_on_a_still_clock(std::time::Duration::from_millis(500), async {
         loop {
             let (status, summary) =
                 home_test_get_json(&app, UPDATE_APPLY_ROUTE, &owner.system_token, "null").await;
@@ -1075,7 +1196,7 @@ async fn system_get_summary_returns_offline_update_state_without_waiting_for_car
                 assert_eq!(summary["runtime_update"]["can_apply"], false);
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -1657,13 +1778,13 @@ async fn system_update_failures_explain_the_cause_without_private_error_details(
             anyhow::Error::from(std::io::Error::other("private lock failure"))
                 .context("Home could not lock the owner action."),
             StatusCode::CONFLICT,
-            "release was refused or verification failed",
+            "Home could not start the update. Your current version is unchanged.",
         ),
         (
             anyhow::Error::from(crate::update::UpdateSourceUnavailable)
                 .context("private source endpoint"),
             StatusCode::FAILED_DEPENDENCY,
-            "Connect to the internet and select Update again.",
+            "Check that the computer that runs Home is online, then select Update again.",
         ),
         (
             anyhow::Error::from(crate::update::InvalidInstalledVersion)
@@ -1672,9 +1793,16 @@ async fn system_update_failures_explain_the_cause_without_private_error_details(
             "Home's log has the repair steps",
         ),
         (
+            crate::update::refused::<()>(Err(anyhow::anyhow!("private signature detail")))
+                .unwrap_err()
+                .context("private release detail"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "release was refused or verification failed",
+        ),
+        (
             anyhow::anyhow!("private verification detail"),
             StatusCode::CONFLICT,
-            "release was refused or verification failed",
+            "Home could not start the update. Your current version is unchanged.",
         ),
     ] {
         let response = system_update_failure(&error);
@@ -1691,6 +1819,28 @@ async fn system_update_failures_explain_the_cause_without_private_error_details(
             "terminal repair command on screen: {message}"
         );
     }
+}
+
+/// Each cause without a sentence of its own leaves one line in Home's log.
+#[test]
+fn an_update_that_did_not_start_keeps_its_reason_in_the_log() {
+    let full = || {
+        anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            .context("Home could not save the approval")
+    };
+    // The log line is known after one call, also when other tests run.
+    system_update_failure(&full());
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = std::sync::Mutex::new(log.reopen().unwrap());
+    let lines = tracing_subscriber::fmt().with_writer(writer).finish();
+    let response = tracing::subscriber::with_default(lines, || system_update_failure(&full()));
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.contains("Home could not save the approval: No space left on device"),
+        "{text}"
+    );
 }
 
 // Notice fixtures reuse System's offered release, controller and account setup.
@@ -1834,6 +1984,45 @@ async fn update_notice_real_inbox_accounts_lifecycle_and_shared_system_view() {
     }).await;
 }
 
+/// The owner may sign in with a passkey or a wallet, and puts the notice away
+/// either way. It stays for every other owner.
+#[tokio::test]
+async fn an_owner_with_a_wallet_session_puts_the_update_notice_away() {
+    with_test_check_cache(async {
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_router(test_state(dir.path()));
+        configure_update_summary(dir.path());
+        let owner = passkey_authority_with_name(dir.path(), Some("notice-owner"));
+        let other = passkey_authority_with_name_role_credential(
+            dir.path(),
+            Some("notice-other"),
+            crate::auth::RuntimePrincipalRole::Admin,
+            "notice-other-passkey",
+        );
+        let wallet = super::wallet_signed_owner::wallet_session(dir.path(), &owner);
+        let inbox =
+            projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &wallet);
+        let other_inbox = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &other);
+        notice_seed(dir.path(), CheckOutcome::from(Some(cached_offer()))).await;
+        for (kind, left) in [("read", 1), ("dismiss", 0)] {
+            assert_eq!(notice_list(&app, &inbox).await.len(), 1);
+            let action = format!("notification-{kind}:home-update:{TEST_CIDV0}");
+            let (status, body) = home_test_post_json(
+                &app,
+                "/api/apps/inbox/actions",
+                &inbox,
+                "null",
+                json!({"action_id": action}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+            assert_eq!(notice_list(&app, &inbox).await.len(), left, "{kind}");
+        }
+        assert_eq!(notice_list(&app, &other_inbox).await.len(), 1);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn update_notice_reconciles_live_refusal_queue_failure_channel_and_source() {
     with_test_check_cache(async {
@@ -1923,10 +2112,10 @@ async fn update_notice_typed_failures_preserve_only_unreachable_confirmed_offer(
         let (_, summary) =
             home_test_get_json(&app, UPDATE_APPLY_ROUTE, &owner.system_token, "null").await;
         assert_eq!(summary["runtime_update"]["can_apply"], false);
-        assert!(summary["runtime_update"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("Could not check"));
+        assert_eq!(
+            summary["runtime_update"]["message"],
+            "Could not check for updates. Check that the computer that runs Home is online."
+        );
         notice_seed(dir.path(), CheckOutcome::Rejected).await;
         assert!(
             notice_list(&app, &inbox).await.is_empty(),
@@ -2134,6 +2323,56 @@ async fn update_notice_task_simulated_clock_spread_wake_failures_and_restart_off
             summary["runtime_update"]["checking"], true,
             "System still starts its check while background is off"
         );
+        UpdateCheckCache::cancel_for_home(&cache, dir.path()).await;
+    })
+    .await;
+}
+
+/// The clock was ten days ahead at the last check and is put right.
+#[tokio::test(start_paused = true)]
+async fn update_notice_task_checks_again_after_the_clock_was_put_back() {
+    with_test_check_cache(async {
+        use std::sync::{
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+            Arc,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        configure_update_summary(dir.path());
+        let clock = Arc::new(AtomicU64::new(1_000_000));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = update_check_cache();
+        *cache.lock().await = UpdateCheckCache::default();
+        let (stop, receiver) = tokio::sync::watch::channel(false);
+        let (path, now) = (dir.path().to_path_buf(), clock.clone());
+        let (count, worker_cache) = (calls.clone(), cache.clone());
+        let worker = tokio::spawn(async move {
+            notice::run(
+                path,
+                &worker_cache,
+                receiver,
+                || now.load(Ordering::SeqCst),
+                || 0,
+                move |_, _, _| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    async { CheckOutcome::from(Some(cached_offer())) }
+                },
+            )
+            .await;
+        });
+        tokio::task::yield_now().await;
+        for (at, checks) in [
+            (1_000_180, 1),
+            // Ten days back: one check now, then the usual six hours.
+            (136_180, 2),
+            (136_180 + 21_599, 2),
+            (136_180 + 21_600, 3),
+        ] {
+            cache.lock().await.expire_response();
+            notice_tick(&clock, at).await;
+            assert_eq!(calls.load(Ordering::SeqCst), checks, "at {at}");
+        }
+        stop.send(true).unwrap();
+        worker.await.unwrap();
         UpdateCheckCache::cancel_for_home(&cache, dir.path()).await;
     })
     .await;

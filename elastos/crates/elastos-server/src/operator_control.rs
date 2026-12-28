@@ -65,6 +65,8 @@ const MAX_UPDATE_METADATA_BYTES: usize = 256 * 1024;
 /// It is read before the signature is checked, so it stays small and quick.
 const OPERATOR_REQUEST_MAX_BYTES: u64 = 64 * 1024;
 const OPERATOR_REQUEST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// Requests of one sender under way at once. They are answered one by one.
+const OPERATOR_SENDER_MAX_REQUESTS: usize = 32;
 /// The largest answer carries update metadata, escaped and signed.
 const OPERATOR_RESPONSE_MAX_BYTES: u64 = 4 * MAX_UPDATE_METADATA_BYTES as u64;
 /// `update.apply` answers after the install finishes.
@@ -437,11 +439,15 @@ pub struct OperatorRuntimeContext {
 #[derive(Debug, Clone)]
 pub struct OperatorHandler {
     ctx: OperatorRuntimeContext,
+    places: crate::carrier::SenderPlaces,
 }
 
 impl OperatorHandler {
     pub fn new(ctx: OperatorRuntimeContext) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            places: Default::default(),
+        }
     }
 }
 
@@ -452,8 +458,9 @@ impl ProtocolHandler for OperatorHandler {
         conn: iroh::endpoint::Connection,
     ) -> Boxed<std::result::Result<(), AcceptError>> {
         let ctx = self.ctx.clone();
+        let places = self.places.clone();
         Box::pin(async move {
-            handle_operator_connection(conn, ctx)
+            handle_operator_connection(conn, ctx, places)
                 .await
                 .map_err(|e| AcceptError::from(std::io::Error::other(e.to_string())))
         })
@@ -915,6 +922,11 @@ fn bounded_release_text<'a>(
 pub async fn apply_local_update(data_dir: &Path) -> Result<OperatorUpdateApply> {
     let source = load_default_trusted_source(data_dir)?;
     crate::update::installed_release_version(&source.installed_version)?;
+    // Replacing the program ends the Home that runs it, and with it this answer.
+    anyhow::ensure!(
+        crate::host_lock::active_host_process(data_dir)?.is_none(),
+        "This Home is running, so it cannot be updated from another computer: the update would close it, and only somebody at its own computer can start it again. Nothing was changed. At that computer, open System > About and choose Update and restart Home."
+    );
     let source_name = source.name.clone();
     let channel = normalized_channel(&source);
     let previous_version = source.installed_version.clone();
@@ -1180,7 +1192,7 @@ fn changes_rooms(action: &str) -> bool {
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    crate::tls_provider::reqwest_client_builder()
+    crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(Into::into)
@@ -1553,15 +1565,17 @@ async fn exchange_remote_request(
 async fn handle_operator_connection(
     conn: iroh::endpoint::Connection,
     ctx: OperatorRuntimeContext,
+    places: crate::carrier::SenderPlaces,
 ) -> Result<()> {
     let peer = conn.remote_id();
-    loop {
-        let (mut send, recv) = match conn.accept_bi().await {
-            Ok(streams) => streams,
-            Err(_) => break,
+    while let Some((mut send, recv)) = crate::carrier::next_request_stream(&conn).await {
+        // A sender with all its places taken gets its stream closed unread.
+        let Some(place) = places.take(*peer.as_bytes(), OPERATOR_SENDER_MAX_REQUESTS) else {
+            continue;
         };
         let stream_ctx = ctx.clone();
         tokio::spawn(async move {
+            let _place = place;
             if let Err(err) = handle_operator_stream(&mut send, recv, &stream_ctx, peer).await {
                 tracing::debug!("operator control stream error: {:#}", err);
             }
@@ -1597,7 +1611,7 @@ async fn handle_operator_stream(
         .map(|meta| meta.action.clone())
         .unwrap_or_default();
 
-    let _request_guard = ctx.request_serial.lock().await;
+    let request_guard = ctx.request_serial.lock().await;
 
     let config =
         load_operator_control(&ctx.data_dir).unwrap_or_else(|_| OperatorControlConfig::empty());
@@ -1657,6 +1671,8 @@ async fn handle_operator_stream(
 
     let (signing_key, _did) = elastos_identity::load_or_create_did(&ctx.data_dir)?;
     let envelope = sign_envelope(&signing_key, OPERATOR_RESPONSE_DOMAIN, &response)?;
+    // A peer that does not take its answer holds up nobody else's request.
+    drop(request_guard);
     send_json_line(send, &envelope).await
 }
 
@@ -2201,7 +2217,7 @@ async fn send_json_line<T: Serialize>(
 ) -> Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
-    send.write_all(&bytes).await?;
+    crate::carrier::write_in_time(send, &bytes).await?;
     send.finish()?;
     Ok(())
 }
@@ -2327,11 +2343,9 @@ impl OperatorClient {
     }
 
     async fn send_request<T: Serialize>(&self, value: &T) -> Result<Vec<u8>> {
-        let (mut send, recv) = self.conn.open_bi().await?;
-        let mut bytes = serde_json::to_vec(value)?;
-        bytes.push(b'\n');
-        send.write_all(&bytes).await?;
-        send.finish()?;
+        let connect = Duration::from_secs(OPERATOR_CONNECT_TIMEOUT_SECS);
+        let (mut send, recv) = tokio::time::timeout(connect, self.conn.open_bi()).await??;
+        send_json_line(&mut send, value).await?;
 
         let line = crate::carrier::read_peer_line(
             &mut BufReader::new(recv),
@@ -2493,6 +2507,69 @@ pub(crate) mod tests {
             .await
             .unwrap_err()
             .is::<crate::update::UpdateSourceUnavailable>());
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_leaves_its_answer_holds_up_nobody_else() {
+        use tokio::io::AsyncReadExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let (key, did) = elastos_identity::load_or_create_did(home.path()).unwrap();
+        let node = crate::carrier::start_isolated_carrier_node_with_registry(
+            &key,
+            &did,
+            home.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
+        let address = crate::carrier::tests::wait_for_direct_endpoint_addr(&node.endpoint).await;
+        let ask = async |connection: &iroh::endpoint::Connection| {
+            let (mut send, recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"{}\n").await.unwrap();
+            send.finish().unwrap();
+            recv
+        };
+        let endpoint = |window: u32| {
+            let config = iroh::endpoint::QuicTransportConfig::builder()
+                .stream_receive_window(window.into())
+                .build();
+            Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .transport_config(config)
+                .bind()
+        };
+        // This peer has room for one byte of each answer and takes no more.
+        let idle = endpoint(1).await.unwrap();
+        let mut left = Vec::new();
+        let all_places = async {
+            for _ in 0..4 {
+                let connection = idle.connect(address.clone(), OPERATOR_ALPN).await.unwrap();
+                for _ in 0..8 {
+                    let mut recv = ask(&connection).await;
+                    assert_eq!(recv.read_u8().await.unwrap(), b'{');
+                    left.push((connection.clone(), recv));
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), all_places)
+            .await
+            .expect("an answer that nobody takes held up the next request");
+        // It has all its places now. Its next stream is closed unread, while
+        // another peer gets a whole answer.
+        let connection = idle.connect(address.clone(), OPERATOR_ALPN).await.unwrap();
+        let other = endpoint(64 * 1024).await.unwrap();
+        let served = other.connect(address, OPERATOR_ALPN).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            assert!(ask(&connection).await.read_u8().await.is_err());
+            let answer = ask(&served).await.read_to_end(64 * 1024).await.unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+            assert_eq!(answer["payload"]["accepted"], false, "{answer}");
+        })
+        .await
+        .expect("a peer that takes no answer held up another one");
+        drop(left);
+        idle.close().await;
+        other.close().await;
+        node.shutdown().await;
     }
 
     #[tokio::test]
@@ -2737,6 +2814,24 @@ pub(crate) mod tests {
             assert!(error.is::<crate::update::InvalidInstalledVersion>());
             assert!(error.to_string().contains("elastos update --force"));
         }
+    }
+
+    #[tokio::test]
+    async fn an_operator_update_does_not_close_the_home_that_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, _, _) = signed_check_fixture(|_| {}, |_| {});
+        let mut sources = crate::sources::TrustedSourcesConfig::empty();
+        sources.upsert_source(source);
+        crate::sources::save_trusted_sources(dir.path(), &sources).unwrap();
+        let home =
+            crate::host_lock::acquire_host_process_lock(dir.path(), "gateway", "fixture").unwrap();
+        let refused = apply_local_update(dir.path()).await.unwrap_err();
+        assert!(refused.to_string().contains("Nothing was changed"));
+        assert!(refused.to_string().contains("System > About"));
+        // With no Home running there is nothing to close: the source is asked.
+        drop(home);
+        let asked = apply_local_update(dir.path()).await.unwrap_err();
+        assert!(asked.to_string().contains("connection to trusted source"));
     }
 
     #[test]

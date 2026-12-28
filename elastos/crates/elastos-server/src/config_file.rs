@@ -35,28 +35,68 @@ pub fn update(
     data_dir: &Path,
     change: impl FnOnce(&mut toml::Table) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    std::fs::create_dir_all(data_dir)?;
-    // Keep the lock, read and replacement on the same Home.
-    let data_dir = &std::fs::canonicalize(data_dir)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    Writer::adding(data_dir)?.change(change)
+}
+
+/// Everything that one settings change needs, held from here to its end.
+pub(crate) struct Writer {
+    data_dir: std::path::PathBuf,
+    _installed: Option<crate::install_transaction::InstallationGuard>,
+    _lock: crate::host_lock::FileLock,
+}
+
+impl Writer {
+    /// For a change that no update of Home may run beside.
+    pub(crate) fn adding(data_dir: &Path) -> anyhow::Result<Self> {
+        Self::take(data_dir, true)
     }
-    let file = options.open(data_dir.join(".config.lock"))?;
-    anyhow::ensure!(file.metadata()?.is_file(), "config lock must be a file");
-    let _lock = crate::host_lock::FileLock::try_exclusive(file)?;
-    let _installed = crate::install_transaction::acquire_installed_writer(data_dir)?;
-    let mut config = read(data_dir)?;
-    change(&mut config)?;
-    let text = toml::to_string(&config)?;
-    anyhow::ensure!(
-        text.len() as u64 <= MAX_CONFIG_BYTES,
-        "config.toml exceeds size limit"
-    );
-    crate::auth::atomic_write(&data_dir.join("config.toml"), text.as_bytes())
+
+    /// Takes back something that the settings allow. An update holds the
+    /// installation for as long as it downloads, and `config.toml` is not one of
+    /// its files, so this change waits for other settings writers only.
+    pub(crate) fn withdrawing(data_dir: &Path) -> anyhow::Result<Self> {
+        Self::take(data_dir, false)
+    }
+
+    fn take(data_dir: &Path, needs_installation: bool) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        // Keep the lock, read and replacement on the same Home.
+        let data_dir = std::fs::canonicalize(data_dir)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(data_dir.join(".config.lock"))?;
+        anyhow::ensure!(file.metadata()?.is_file(), "config lock must be a file");
+        let _lock = crate::host_lock::FileLock::try_exclusive(file)?;
+        let _installed = if needs_installation {
+            crate::install_transaction::acquire_installed_writer(&data_dir)?
+        } else {
+            None
+        };
+        Ok(Self {
+            data_dir,
+            _installed,
+            _lock,
+        })
+    }
+
+    pub(crate) fn change(
+        self,
+        change: impl FnOnce(&mut toml::Table) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut config = read(&self.data_dir)?;
+        change(&mut config)?;
+        let text = toml::to_string(&config)?;
+        anyhow::ensure!(
+            text.len() as u64 <= MAX_CONFIG_BYTES,
+            "config.toml exceeds size limit"
+        );
+        crate::auth::atomic_write(&self.data_dir.join("config.toml"), text.as_bytes())
+    }
 }
 
 #[cfg(test)]

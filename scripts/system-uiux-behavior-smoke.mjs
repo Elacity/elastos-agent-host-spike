@@ -495,11 +495,27 @@ async function main() {
         document.querySelector(".settings-sidebar-item.active")?.dataset.settings === "security"
         && document.activeElement?.id === "recovery-download",
     );
+    // The networks are asked for in the section that shows them, not here.
+    await page.waitForLoadState("networkidle");
+    const securityOrder = [...requestOrder];
+    assert(
+      await frame.evaluate(() => document.activeElement?.id === "recovery-download"),
+      "System should keep Recovery focused when it has loaded",
+    );
+    assert(
+      securityOrder.includes("/api/auth/recovery/status")
+        && !securityOrder.some((path) => path.startsWith("/api/provider/chain/")),
+      "System asked the networks for their state before anybody looked at them",
+      { requestOrder: securityOrder },
+    );
     // Chain networks is held, so its read is in flight, never answered, here.
+    await activateTab(frame, "about");
     for (let tries = 0; tries < 250 && !requestOrder.includes("/api/provider/chain/networks"); tries += 1) {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     const securityFocusOrder = [...requestOrder];
+    await activateTab(frame, "security");
+    await frame.locator("#recovery-download").focus();
     assert(
       await frame.evaluate(() => document.activeElement?.id === "recovery-download"),
       "System should keep Recovery focused while later reads run",
@@ -902,12 +918,12 @@ async function main() {
       };
     });
     assert(
-      hostedPause.note?.includes("External HTTPS is paused") &&
-        hostedPause.state === "External HTTPS paused" &&
+      hostedPause.note === "Online AI models do not work on this Home yet." &&
+        hostedPause.state === "Does not work here yet" &&
         hostedPause.useDisabled === true &&
         hostedPause.lensSection === false &&
         hostedPause.decisionButtons.join() === "Edit,Disconnect",
-      "System did not show saved hosted connections as paused",
+      "System did not say that saved hosted connections do not work on this Home",
       hostedPause,
     );
 

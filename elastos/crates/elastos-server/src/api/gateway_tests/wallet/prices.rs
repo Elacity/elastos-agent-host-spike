@@ -16,70 +16,77 @@ fn test_wallet_prices_parse_coingecko_payload() {
 }
 
 #[test]
-fn test_wallet_price_http_source_requires_explicit_approval() {
-    assert!(wallet_price_source_decision(|_| None, || None).is_err());
-    assert!(wallet_price_source_decision(
-        |name| match name {
-            "ELASTOS_WALLET_PRICE_SOURCE" => Some("coingecko".to_string()),
-            _ => None,
-        },
-        || None,
-    )
-    .is_err());
-    assert!(wallet_price_source_decision(
-        |name| match name {
-            "ELASTOS_WALLET_PRICE_SOURCE" => Some("coingecko".to_string()),
-            "ELASTOS_WALLET_PRICE_HTTP_APPROVED" => Some("1".to_string()),
-            _ => None,
-        },
-        || None,
-    )
-    .is_ok());
-    assert!(wallet_price_source_decision(
-        |name| match name {
-            "ELASTOS_WALLET_PRICE_SOURCE" => Some("unknown".to_string()),
-            "ELASTOS_WALLET_PRICE_HTTP_APPROVED" => Some("1".to_string()),
-            _ => None,
-        },
-        || None,
-    )
-    .is_err());
-    assert!(wallet_price_source_decision(
-        |_| None,
-        || Some(WalletPricePolicy {
-            schema: WALLET_PRICE_POLICY_SCHEMA.to_string(),
-            source: "coingecko".to_string(),
-            external_http_approved: true,
-            approved_by_principal_id: "person:local:admin".to_string(),
-            approved_at: 42,
-        }),
-    )
-    .is_ok());
-    assert!(wallet_price_source_decision(
-        |name| match name {
-            "ELASTOS_WALLET_PRICE_SOURCE" => Some("coingecko".to_string()),
-            _ => None,
-        },
-        || Some(WalletPricePolicy {
-            schema: WALLET_PRICE_POLICY_SCHEMA.to_string(),
-            source: "coingecko".to_string(),
-            external_http_approved: false,
-            approved_by_principal_id: "person:local:admin".to_string(),
-            approved_at: 42,
-        }),
-    )
-    .is_err());
+fn test_wallet_price_source_is_the_one_home_knows() {
+    for (source, approved, asked) in [
+        (None, None, true),
+        (Some("coingecko"), None, true),
+        (Some("coingecko"), Some("1"), true),
+        (Some("unknown"), None, false),
+        // What approved prices in older versions does not change the source.
+        (Some("unknown"), Some("1"), false),
+    ] {
+        let decision = wallet_price_source_decision(|name| {
+            let value = match name {
+                "ELASTOS_WALLET_PRICE_SOURCE" => source,
+                "ELASTOS_WALLET_PRICE_HTTP_APPROVED" => approved,
+                _ => None,
+            };
+            value.map(str::to_string)
+        });
+        assert_eq!(decision.is_ok(), asked, "{source:?} {approved:?}");
+    }
 }
 
-#[test]
-fn test_wallet_price_source_policy_round_trips() {
-    let dir = tempfile::tempdir().unwrap();
-    store_wallet_price_http_policy(dir.path(), "person:local:admin", 42).unwrap();
-    let policy = load_wallet_price_policy(dir.path()).unwrap();
-    assert_eq!(policy.schema, WALLET_PRICE_POLICY_SCHEMA);
-    assert_eq!(policy.source, "coingecko");
-    assert!(policy.external_http_approved);
-    assert_eq!(policy.approved_by_principal_id, "person:local:admin");
+/// Where versions up to 2.0.2 saved the answer from Inbox.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn older_price_answer(home: &std::path::Path) -> PathBuf {
+    rooted_localhost_fs_path(home, "localhost://Local/Shared/System/Wallet")
+        .unwrap()
+        .join("price-policy.json")
+}
+
+/// The answer that an older version saved stays on the disk, and Home follows
+/// neither its yes nor its no. The owner's web access list alone decides
+/// whether prices are asked for.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn test_wallet_price_answer_of_an_older_version_stays_and_opens_nothing() {
+    use market_directory::{spawn_directory_server, DirectoryReply};
+    use std::sync::atomic::Ordering::SeqCst;
+    for approved in [true, false] {
+        let answer = r#"{"bitcoin":{"usd":67800.12,"usd_24h_change":1.84}}"#;
+        let (endpoint, accepted) =
+            spawn_directory_server(vec![DirectoryReply::Answer(200, answer)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = older_price_answer(dir.path());
+        let saved = json!({
+            "schema": "elastos.wallet.price-policy/v1",
+            "source": "coingecko",
+            "external_http_approved": approved,
+            "approved_by_principal_id": "person:local:admin",
+            "approved_at": 42,
+        })
+        .to_string();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &saved).unwrap();
+        let ask = || fetch_wallet_prices_at(dir.path(), 1, &endpoint);
+        for list in [None, Some("other.example")] {
+            if let Some(host) = list {
+                crate::carrier_www::set_policy(dir.path(), true, Some(vec![host.into()])).unwrap();
+            }
+            let error = ask().await.map(drop).unwrap_err().to_string();
+            assert!(
+                error.contains("does not allow web access to 127.0.0.1"),
+                "{approved} {list:?}: {error}"
+            );
+        }
+        assert_eq!(accepted.load(SeqCst), 0, "{approved}");
+        crate::carrier_www::set_policy(dir.path(), true, Some(vec!["127.0.0.1".into()])).unwrap();
+        let prices = ask().await.map_err(|error| format!("{approved}: {error}"));
+        assert_eq!(prices.unwrap()["BTC"].usd, 67800.12);
+        assert_eq!(accepted.load(SeqCst), 1, "{approved}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    }
 }
 
 #[cfg(unix)]
@@ -154,38 +161,27 @@ fn test_wallet_qr_svg_rejects_invalid_address_and_encodes_valid_address() {
     assert!(svg.contains("<path d=\"M"));
     assert!(wallet_qr_svg("bad address with spaces").is_err());
 }
-#[cfg(unix)]
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn price_questions(home: &std::path::Path) -> usize {
+    let inbox = crate::notifications::load_summary(home).unwrap();
+    let apps = inbox.entries.iter().map(|entry| &entry.source_app);
+    apps.filter(|app| *app == WALLET_CAPSULE_ID).count()
+}
+
+/// Wallet asks for its price address itself. Inbox does not ask for it too.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
-async fn test_wallet_prices_raise_inbox_request_only_when_wallet_asks_and_not_after_dismissal() {
+async fn test_wallet_prices_raise_no_inbox_question() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
     let token = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &authority);
     let app = gateway_router(test_state(dir.path()));
-    let price_requests = || {
-        crate::notifications::load_summary(dir.path())
-            .unwrap()
-            .entries
-            .into_iter()
-            .filter(|entry| entry.source_app == WALLET_CAPSULE_ID)
-            .count()
-    };
 
-    for (uri, expected_requests) in [
-        ("/api/wallet/prices", 0),
-        ("/api/wallet/prices?request_access=true", 1),
-        // A dismissed request is not raised again on the next Wallet open.
-        ("dismiss", 0),
-        ("/api/wallet/prices?request_access=true", 0),
+    for uri in [
+        "/api/wallet/prices",
+        "/api/wallet/prices?request_access=true",
     ] {
-        if uri == "dismiss" {
-            assert!(crate::notifications::dismiss_external_http_request(
-                dir.path(),
-                WALLET_PRICE_HTTP_REQUEST_ID
-            )
-            .unwrap());
-            assert_eq!(price_requests(), expected_requests);
-            continue;
-        }
         let response = app
             .clone()
             .oneshot(
@@ -203,13 +199,45 @@ async fn test_wallet_prices_raise_inbox_request_only_when_wallet_asks_and_not_af
             .unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["unavailable"], true, "{uri}: {payload}");
-        assert_eq!(price_requests(), expected_requests, "{uri}");
+        assert_eq!(price_questions(dir.path()), 0, "{uri}");
     }
+    // Wallet's own window has the question, for exactly that address.
+    let uri = "/api/apps/wallet/web-access";
+    let read = super::super::home_system::home_test_get_json;
+    let (status, asked) = read(&app, uri, &token, "null").await;
+    assert_eq!(status, StatusCode::OK, "{asked}");
+    let needs = json!([{"host": "api.coingecko.com", "purpose": "prices"}]);
+    assert_eq!(asked["needs"], needs, "{asked}");
 }
 
-#[cfg(unix)]
+/// The question that an older version left in Inbox goes when Home starts.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn test_older_price_question_is_put_away_when_home_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |request_id: &str| {
+        crate::notifications::upsert_external_http_request(
+            dir.path(),
+            request_id,
+            WALLET_CAPSULE_ID,
+            "Wallet requests market prices",
+            "Wallet asks to fetch prices for BTC, ELA, ETH, USDC and USDT from api.coingecko.com.",
+            WALLET_PRICE_HTTP_APPROVE_ACTION_ID,
+            crate::auth::now_ts(),
+        )
+        .unwrap();
+    };
+    ask("wallet-prices");
+    ask("another-question");
+    assert_eq!(price_questions(dir.path()), 2);
+    gateway_web_access::prepare(dir.path());
+    assert_eq!(price_questions(dir.path()), 1, "only the older one goes");
+}
+
+/// A page from before an update can still send the older yes. It allows nothing.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
-async fn inbox_wallet_price_approve_keys_policy_and_audit_to_the_acting_principal_and_session() {
+async fn inbox_wallet_price_approve_allows_nothing_and_audits_the_acting_principal_and_session() {
     let dir = tempfile::tempdir().unwrap();
     let mut authority = passkey_authority_with_name(dir.path(), Some("Alice"));
     // The acting session lives on the fixture grant itself, whose grant id the
@@ -255,16 +283,19 @@ async fn inbox_wallet_price_approve_keys_policy_and_audit_to_the_acting_principa
 
     let principal_id = authority.principal_id.clone();
     let session_id = authority.session_id.clone();
-    let policy = load_wallet_price_policy(dir.path()).unwrap();
-    assert!(policy.external_http_approved);
-    assert_eq!(policy.approved_by_principal_id, principal_id);
+    assert!(!older_price_answer(dir.path()).exists());
+    assert!(!crate::carrier_www::was_saved(dir.path()));
+    assert!(!crate::carrier_www::allows_host(
+        dir.path(),
+        "api.coingecko.com"
+    ));
 
     let auth_state = crate::auth::load_auth_state(dir.path()).unwrap();
     let event = auth_state
         .audit
         .iter()
         .find(|event| {
-            event.event_type == "wallet.price_source.policy" && event.result == "approved"
+            event.event_type == "wallet.price_source.policy" && event.result == "dismissed"
         })
         .expect("wallet price policy audit event");
     assert_eq!(event.principal_id.as_deref(), Some(principal_id.as_str()));

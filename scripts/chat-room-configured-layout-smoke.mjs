@@ -216,6 +216,7 @@ function startServer(scenario) {
     sharedMarkerPolled: false,
     communityDeliveryState: communityEventOrdering ? "unknown" : "sending",
     communityDeliveryPolls: [],
+    directNewestLine: "hello from direct",
     communityHoldExpired: false,
     communityHoldNonterminal: communityPeriodicOrdering,
     communityPollUnavailable: false,
@@ -374,7 +375,7 @@ function startServer(scenario) {
         response.writeHead(200, { "content-type":"application/javascript", "content-length":body.length });
         response.end(body); return;
       }
-      if (["/home-external-link.js", "/home-top-question.js", "/byte-format.js", "/yes-no-sheet.js"].includes(url.pathname)) {
+      if (["/home-external-link.js", "/home-top-question.js", "/home-focus.js", "/byte-format.js", "/yes-no-sheet.js"].includes(url.pathname)) {
         const body = await readFile(join(repoRoot, "capsules/home/browser", url.pathname.slice(1)));
         response.writeHead(200, { "content-type": "application/javascript" }); response.end(body); return;
       }
@@ -609,6 +610,8 @@ function startServer(scenario) {
           origin: request.headers.origin || null,
         });
         trace.lastPollSince = input.since;
+        if (input.since === 0) trace.readFromTheStart ??= "asked";
+        else if (trace.readFromTheStart === "asked") trace.readFromTheStart = "done";
         if (attachmentRetryScenario) {
           const poll = pollView();
           poll.objects = poll.objects.filter((object) => object.seq > input.since);
@@ -741,7 +744,10 @@ function startServer(scenario) {
           await hold.promise;
           trace.heldReleases.push(hold.label);
         }
-        return json(response, { conversations: [{ ...directConversation(), unread: unreadScenario && trace.directUnread }],
+        // The newest line comes only when Chat asks for it.
+        const last = scenario === "direct-unread" && url.searchParams.get("last_messages") === "true"
+          ? { last: { text: trace.directNewestLine, created_at: Math.floor(Date.now() / 1000), outgoing: false } } : {};
+        return json(response, { conversations: [{ ...directConversation(), unread: unreadScenario && trace.directUnread, ...last }],
           ...(url.searchParams.get("community_status") === "true" ? { community_unread:trace.communityUnread } : {}) });
       }
       if (url.pathname === "/api/apps/chat-room/direct/conversations/direct%3Asha256%3Afixture-conversation/messages") {
@@ -764,6 +770,13 @@ function startServer(scenario) {
           hold.reached = true;
           await hold.promise;
           trace.heldReleases.push(hold.label);
+        }
+        if (scenario === "direct-earlier") {
+          // 230 messages, as Home answers: the newest 200, or as many as Chat asks for.
+          const messages = Array.from({ length:230 }, (_, index) => ({ message_id:`message:${index}`,
+            direction:"incoming", text:`stored message ${index}`, created_at:1_725_000_000 + index, delivery_state:"received" }));
+          return json(response, { conversation_id:directConversation().conversation_id,
+            messages:messages.slice(-Math.max(200, Number(url.searchParams.get("count")))) });
         }
         if (retryScenario) {
           const outgoing = { message_id:"message:retry-original", request_id:"chat-message:original",
@@ -852,6 +865,12 @@ async function waitFor(check, timeoutMs = 15_000) {
   throw lastError || new Error("timed out waiting for configured Chat UI");
 }
 
+// Whoever comes from the list reads the room once from the start, so that it counts as read. The poll after that one
+// goes on from the newest message.
+const readFromTheStart = (trace) => waitFor(() => trace.readFromTheStart === "done");
+
+const COMMUNITY_LINE = "Open to everyone with a Home";
+
 async function chatFrame(page) {
   const handle = await page.waitForSelector('iframe[title="Chat"]');
   const frame = await handle.contentFrame();
@@ -897,6 +916,8 @@ async function waitForConfiguredChatWithoutLegacyFlash(frame, label) {
     }
     if (state.active) {
       assert(!firstViolation, `${label} exposed legacy controls before configured Chat opened`, firstViolation);
+      // Chat starts with the list. A person who was not sent to a conversation opens Community.
+      if (await frame.evaluate(() => document.body.dataset.chatView) === "list") await clickSharedChoice(frame);
       return;
     }
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
@@ -927,8 +948,18 @@ async function clickSharedChoice(frame, programmatic = false) {
     });
     return;
   }
-  await frame.locator('[data-conversation-choice="shared"]').click();
+  await chooseConversation(frame, "shared");
 }
+
+// A narrow window shows the list or the conversation, so the way to another one goes over the list.
+async function chooseConversation(frame, id) {
+  const choice = frame.locator(`[data-conversation-choice="${id}"]`);
+  await choice.waitFor({ state: "attached" });
+  if (!await choice.isVisible()) await frame.locator("#conversation-back").click();
+  await choice.click();
+}
+
+const chooseDirect = (frame) => chooseConversation(frame, "direct:sha256:fixture-conversation");
 
 async function directSwitchState(frame) {
   return frame.evaluate(() => ({
@@ -977,9 +1008,10 @@ async function runScenario(scenario) {
     if (scenario === "history-status-order-calendar") {
       await page.clock.setFixedTime("2026-03-09T04:30:00Z");
     }
-    if (scenario.startsWith("direct-retry")) {
-      // Chat's own clock decides when the pending note shows; fast-forwarding
-      // it is the only aging. The fixture never changes the message.
+    if (scenario.startsWith("direct-retry") || scenario === "direct-earlier") {
+      // Chat's own clock decides when the pending note shows, and how long it
+      // scrolls to the newest message; fast-forwarding it is the only aging.
+      // The fixture never changes the message.
       await page.clock.install();
     }
     await page.goto(url, { waitUntil: "domcontentloaded" });
@@ -989,8 +1021,8 @@ async function runScenario(scenario) {
       await waitForConfiguredChatWithoutLegacyFlash(frame, "DID link");
       for (const [mode, did] of [["Community", sharedDid], ["DM", directDid]]) {
         if (mode === "DM") {
-          await frame.locator('[data-conversation-choice="direct:sha256:fixture-conversation"]').click();
-          await frame.waitForFunction(() => document.body.dataset.chatMode === "direct"
+          await chooseDirect(frame);
+          await frame.waitForFunction(() => document.body?.dataset.chatMode === "direct"
             && document.querySelector("#message-list")?.textContent.includes("hello from direct"));
         }
         const link = frame.locator('#message-list a.message-link[data-open-external]');
@@ -1067,7 +1099,7 @@ async function runScenario(scenario) {
         "file post name differs", sharedNames);
       const opened = await page.evaluate(() => window.fixtureFileOpens[0]);
       assert(opened.cid === sharedCid && opened.name === '', "a bare link must open without a name", opened);
-      await frame.locator('[data-conversation-choice="direct:sha256:fixture-conversation"]').click();
+      await chooseDirect(frame);
       const dm = frame.locator('a[data-open-uri]'); await dm.waitFor();
       await dm.press('Enter'); await page.locator('#shared-sheet').waitFor({ state: 'visible' });
       const dmSource = trace.sharedChecks.at(-1).body.source;
@@ -1237,8 +1269,8 @@ async function runScenario(scenario) {
       assert(JSON.stringify(await askedHome()) === JSON.stringify(sharedAsks),
         "a plain click after selecting did not ask Home exactly once", await askedHome());
       // A direct message renders its address the same way.
-      await frame.locator('[data-conversation-choice="direct:sha256:fixture-conversation"]').click();
-      await frame.waitForFunction(() => document.body.dataset.chatMode === "direct"
+      await chooseDirect(frame);
+      await frame.waitForFunction(() => document.body?.dataset.chatMode === "direct"
         && document.querySelector("#message-list")?.textContent.includes("hello from direct"));
       const directLink = frame.locator('#message-list a.message-link[data-open-external]');
       assert(await directLink.count() === 1, "a direct message address did not render as exactly one link");
@@ -1263,6 +1295,7 @@ async function runScenario(scenario) {
     }
     if (scenario === "community-send-stale-snapshot") {
       await waitForConfiguredChatWithoutLegacyFlash(frame, "Community send response ordering");
+      await readFromTheStart(trace);
       const hold = holds["community-before-send"];
       await waitFor(() => hold.reached);
       assert(hold.snapshot.latest_seq === 10
@@ -1293,6 +1326,7 @@ async function runScenario(scenario) {
 
     if (scenario === "community-delivery-response-order") {
       await waitForConfiguredChatWithoutLegacyFlash(frame, "Community delivery response ordering");
+      await readFromTheStart(trace);
       const own = frame.locator('#message-list [data-seq="1"]');
       const sending = holds["community-sending"];
       const expired = holds["community-expired"];
@@ -1357,6 +1391,7 @@ async function runScenario(scenario) {
 
     if (scenario === "community-delivery-older-periodic" || scenario === "community-delivery-older-event") {
       await waitForConfiguredChatWithoutLegacyFlash(frame, "Community nonterminal response ordering");
+      await readFromTheStart(trace);
       const own = frame.locator('#message-list [data-seq="1"]');
       const eventOrdering = scenario === "community-delivery-older-event";
       const olderState = eventOrdering ? "unknown" : "sending";
@@ -1415,6 +1450,7 @@ async function runScenario(scenario) {
 
     if (scenario === "shared-send-intervening-peer") {
       await waitForConfiguredChatWithoutLegacyFlash(frame, "generated Chat cursor regression");
+      await readFromTheStart(trace);
       await frame.locator('#message-list [data-seq="10"]').waitFor({ state: "visible" });
       await frame.locator("#message-input").fill(cursorOwnMarker);
       // Exercise Chat's Enter-to-send control and its real form handler.
@@ -1464,6 +1500,7 @@ async function runScenario(scenario) {
 
     if (scenario === "community-delivery-status") {
       await waitForConfiguredChatWithoutLegacyFlash(frame, "Community delivery status");
+      await readFromTheStart(trace);
       const own = frame.locator('#message-list [data-seq="1"]');
       const other = frame.locator('#message-list [data-seq="2"]');
       await frame.waitForFunction(() =>
@@ -1511,6 +1548,7 @@ async function runScenario(scenario) {
     }
 
     if (scenario === "shared-attachment-retry") {
+      await waitForConfiguredChatWithoutLegacyFlash(frame, "attachment bootstrap");
       await waitFor(() => trace.attachmentRequests.length >= 1);
       const card = frame.locator('#message-list [data-seq="1"] .attachment-card');
       await card.waitFor({ state: "visible" });
@@ -1544,7 +1582,7 @@ async function runScenario(scenario) {
       assert(await marker.count() === 1 && await marker.innerText() === sharedRenderMarker,
         "Shared poll did not render the exact new message while Direct metadata was held");
       const state = await directSwitchState(frame);
-      assert(state.chatMode === "shared" && state.selected === "shared" && state.conversationDetail === "Live",
+      assert(state.chatMode === "shared" && state.selected === "shared" && state.conversationDetail === COMMUNITY_LINE,
         "early Shared render changed the active Runtime view", state);
       assert(await frame.locator("#message-input").inputValue() === draft,
         "early Shared render changed the draft");
@@ -1594,13 +1632,13 @@ async function runScenario(scenario) {
       const draft = "Keep this draft while recent history is checked";
       await frame.locator("#message-input").fill(draft);
       const historyStatus = async (status) => {
-        // Searching and available history leave the header at Live; only
+        // Searching and available history leave the header as it is; only
         // unavailable history is shown.
         await frame.waitForFunction(expected => {
           const detail = document.querySelector("#conversation-detail");
           return expected === "unavailable"
             ? detail?.dataset.historyStatus === "unavailable"
-            : detail?.textContent === "Live" && detail?.dataset.historyStatus === undefined;
+            : detail?.textContent === "Open to everyone with a Home" && detail?.dataset.historyStatus === undefined;
         }, status);
         assert(await frame.locator("#conversation-detail").isVisible(), "history status is hidden in shell mode");
         assert(await frame.locator("#message-input").isEnabled() && await frame.locator("#send-button").isEnabled()
@@ -1637,9 +1675,9 @@ async function runScenario(scenario) {
       await historyStatus("unavailable");
       await page.setViewportSize({ width: 1280, height: 900 });
 
-      await frame.locator('[data-conversation-choice="direct:sha256:fixture-conversation"]').click();
-      await frame.waitForFunction(() => document.body.dataset.chatMode === "direct");
-      assert(await frame.locator("#conversation-detail").innerText() === "Direct message"
+      await chooseDirect(frame);
+      await frame.waitForFunction(() => document.body?.dataset.chatMode === "direct");
+      assert(await frame.locator("#conversation-detail").textContent() === "" && await frame.locator("#conversation-detail").isHidden()
         && await frame.locator("#conversation-detail").getAttribute("data-history-status") === null,
       "Community history status leaked into a Direct conversation");
       await clickSharedChoice(frame);
@@ -1659,7 +1697,7 @@ async function runScenario(scenario) {
 
     if (scenario.startsWith("direct-retry")) {
       await waitForConfiguredChatWithoutLegacyFlash(frame, "retry bootstrap");
-      await frame.locator('[data-conversation-choice="direct:sha256:fixture-conversation"]').click();
+      await chooseDirect(frame);
       const original = frame.locator('[data-direct-message-id="message:retry-original"]');
       await original.locator('[data-direct-action="retry"]').waitFor({ state:"visible" });
       assert((await original.innerText()).includes("Sending"), "pending delivery copy is inaccurate");
@@ -1667,7 +1705,7 @@ async function runScenario(scenario) {
       // message pending. created_at here is two years old and must not count.
       // Polls keep returning the identical message, so only Chat's own
       // threshold timer can show the note.
-      const pendingNote = "Delivery unconfirmed. Your Home keeps trying while it is on, for up to 24 hours.";
+      const pendingNote = "Delivery unconfirmed. Your Home keeps trying while you are signed in, for up to 24 hours.";
       await new Promise(resolveDelay => setTimeout(resolveDelay, 1500));
       assert(!(await original.innerText()).includes(pendingNote), "the pending note appeared before 60 seconds");
       await page.clock.fastForward(45_000);
@@ -1693,7 +1731,7 @@ async function runScenario(scenario) {
         await new Promise(resolveDelay => setTimeout(resolveDelay, 1200));
         assert(await frame.locator("#message-input").inputValue() === "Different Community draft"
           && (await frame.locator("#error-text").innerText()) === "", "stale Retry changed the new selection");
-        await frame.locator('[data-conversation-choice="direct:sha256:fixture-conversation"]').click();
+        await chooseDirect(frame);
       }
       if (["direct-retry-terminal", "direct-retry-unavailable"].includes(scenario)) {
         await original.locator('[data-direct-action="send-again"]').waitFor({ state:"visible" });
@@ -1719,6 +1757,29 @@ async function runScenario(scenario) {
         assert(await frame.locator("#message-input").inputValue() === draft, "Retry cleared the current draft");
         assert(trace.retryPosts.length === 1 && trace.retryPosts[0].retry_existing === true, "Retry sent another fresh intent");
       }
+      return;
+    }
+
+    if (scenario === "direct-earlier") {
+      await waitForConfiguredChatWithoutLegacyFlash(frame, "earlier messages bootstrap");
+      await frame.locator('[data-conversation-choice="direct:sha256:fixture-conversation"]').click();
+      const rows = frame.locator("#message-list [data-direct-message-id]");
+      const earlier = frame.getByRole("button", { name:"Show earlier messages", exact:true });
+      await earlier.waitFor({ state:"visible" });
+      assert(await rows.count() === 200 && await rows.first().getAttribute("data-direct-message-id") === "message:30",
+        "Chat did not open with the newest messages");
+      // Chat scrolls to the newest message for 220 ms after it opened.
+      await page.clock.fastForward(300);
+      await frame.locator("#message-list").evaluate(list => { list.scrollTop = 0; });
+      const reading = frame.locator('[data-direct-message-id="message:30"]');
+      const before = (await reading.boundingBox()).y;
+      await earlier.click();
+      await frame.locator('[data-direct-message-id="message:0"]').waitFor({ state:"attached" });
+      assert(await rows.count() === 230 && await rows.first().getAttribute("data-direct-message-id") === "message:0",
+        "Chat did not show the earlier messages in order");
+      assert(await earlier.count() === 0, "Chat offers earlier messages that Home does not have");
+      const moved = Math.abs((await reading.boundingBox()).y - before);
+      assert(moved < 60, "the message being read jumped away", { moved });
       return;
     }
 
@@ -1780,7 +1841,7 @@ async function runScenario(scenario) {
       await page.evaluate(() => { delete document.hidden; document.dispatchEvent(new Event("visibilitychange")); });
       await restore();
       trace.directUnread = true;
-      await frame.locator('[data-conversation-choice="direct:sha256:fixture-conversation"]').click();
+      await chooseDirect(frame);
       await waitFor(() => !trace.directUnread);
       await hide("visibility:hidden");
       trace.directUnread = true;
@@ -1799,15 +1860,16 @@ async function runScenario(scenario) {
       await frame.locator("#message-input").fill(draft);
       const choice = frame.locator('[data-conversation-choice="direct:sha256:fixture-conversation"]');
       assert(await choice.locator(".conversation-unread-dot").count() === 0, "read conversation already has an unread dot");
+      trace.directNewestLine = "Are you there?";
       trace.directUnread = true;
       await frame.waitForFunction(() => {
         const choice = document.querySelector('[data-conversation-choice="direct:sha256:fixture-conversation"]');
         return choice?.classList.contains("unread") && !!choice.querySelector(".conversation-unread-dot")
-          && choice.querySelector(".conversation-choice-detail")?.textContent === "New message";
+          && choice.querySelector(".conversation-choice-detail")?.textContent === "Are you there?";
       });
       assert(trace.directMessages === 0, "unread refresh opened the conversation before the person chose it");
       await choice.click();
-      await frame.waitForFunction(() => document.body.dataset.chatMode === "direct"
+      await frame.waitForFunction(() => document.body?.dataset.chatMode === "direct"
         && document.querySelector("#message-list")?.textContent.includes("hello from direct"));
       assert(!trace.directUnread, "opening Direct did not use the existing conversation read path");
       await clickSharedChoice(frame);
@@ -1816,9 +1878,11 @@ async function runScenario(scenario) {
         return !!choice && !choice.classList.contains("unread") && !choice.querySelector(".conversation-unread-dot");
       });
       assert(await frame.locator("#message-input").inputValue() === draft, "opening unread Direct replaced the Shared draft");
+      trace.directNewestLine = "One more thing";
       trace.directUnread = true;
       await choice.locator(".conversation-unread-dot").waitFor({ state: "visible" });
-      assert((await choice.innerText()).includes("New message"), "a later message did not restore the unread state");
+      await choice.getByText("One more thing").waitFor();
+      assert(await choice.evaluate((node) => node.classList.contains("unread")), "a later message did not restore the unread state");
       return;
     }
 
@@ -1961,7 +2025,7 @@ async function runScenario(scenario) {
       }
       assert(trace.contactRequests === 1, "acceptance refresh repeated the contact request", trace);
       await frame.locator("#participant-card-action").click();
-      await frame.waitForFunction(() => document.body.dataset.chatMode === "direct"
+      await frame.waitForFunction(() => document.body?.dataset.chatMode === "direct"
         && document.querySelector("[data-conversation-choice].active")?.dataset.conversationChoice
           === "direct:sha256:fixture-conversation");
       return;
@@ -2001,11 +2065,12 @@ async function runScenario(scenario) {
     if (scenario === "session-failure" || scenario === "summary-failure") {
       const expected = scenario === "session-failure"
         ? "Chat session bootstrap was not authorized. Reopen Chat from Home."
-        : "Chat session bootstrap failed. Reopen Chat from Home.";
+        : "Home is not answering. Chat keeps trying.";
       await frame.waitForFunction(
         (message) => document.querySelector("#error-text")?.textContent === message,
         expected,
       );
+      assert(await frame.locator("#error-text").isVisible(), "the person cannot see why Chat did not open");
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 2_200));
       const cycle = trace.cycles[0];
       assert(
@@ -2090,7 +2155,7 @@ async function runScenario(scenario) {
         switched.chatMode === "shared"
           && switched.selected === "shared"
           && switched.conversationTitle === "Community"
-          && switched.conversationDetail === "Live"
+          && switched.conversationDetail === COMMUNITY_LINE
           && switched.errorText === ""
           && !switched.attachHidden,
         "direct-to-shared switch did not leave configured Chat in shared mode",
@@ -2132,7 +2197,7 @@ async function runScenario(scenario) {
       await page.setViewportSize({ width, height: 900 });
       try {
         await frame.waitForFunction(
-          ({ expectedWidth, singleConversation }) => {
+          ({ expectedWidth }) => {
             const sidebar = document.querySelector(".chat-sidebar");
             const sidebarHidden = !sidebar
               || sidebar.hidden
@@ -2142,14 +2207,10 @@ async function runScenario(scenario) {
             if (frameWidth !== expectedWidth || compact !== (expectedWidth <= 760)) {
               return false;
             }
-            if (singleConversation) {
-              return document.body.dataset.roomCompactRail === "hidden" && sidebarHidden;
-            }
-            const sidebarWidth = sidebar?.getBoundingClientRect().width || 0;
-            const expectedSidebarWidth = expectedWidth <= 760 ? 72 : 220;
-            return Math.abs(sidebarWidth - expectedSidebarWidth) <= 1;
+            if (compact) return sidebarHidden;
+            return Math.abs((sidebar?.getBoundingClientRect().width || 0) - 280) <= 1;
           },
-          { expectedWidth: width, singleConversation: scenario === "single-conversation" },
+          { expectedWidth: width },
         );
       } catch {
         const failureState = await frame.evaluate((expectedLoopWidth) => {
@@ -2162,7 +2223,6 @@ async function runScenario(scenario) {
             sidebarHidden: !sidebar
               || sidebar.hidden
               || getComputedStyle(sidebar).display === "none",
-            compactRail: document.body.dataset.roomCompactRail || "",
           };
         }, width);
         const topWidth = await page.evaluate(() => window.innerWidth);
@@ -2199,7 +2259,7 @@ async function runScenario(scenario) {
               sidebarHidden: !sidebar || sidebar.hidden || getComputedStyle(sidebar).display === "none",
               sidebarBeforeThread: !!sidebarRect && !!threadRect && sidebarRect.right <= threadRect.left + 1,
               selectorDirection: selector ? getComputedStyle(selector).flexDirection : "",
-              compactRail: document.body.dataset.roomCompactRail || "",
+              backHidden: hidden("#conversation-back"),
               choices: [...document.querySelectorAll("[data-conversation-choice]")].map((node) => ({
                 id: node.dataset.conversationChoice || "",
                 active: node.classList.contains("active"),
@@ -2219,44 +2279,52 @@ async function runScenario(scenario) {
       assert(state.roomSettingsHidden, "configured Chat exposed legacy room settings", state);
       assert(state.textVisible, "configured Chat text composer is unavailable", state);
       assert(state.messageInputTag === "TEXTAREA", "published Chat composer was not retained", state);
-      assert(state.shellDisplay === "grid" && state.sidebarBeforeThread, "Chat is not a split conversation shell", state);
+      assert(state.shellDisplay === "grid" && (state.compact || state.sidebarBeforeThread), "Chat is not a split conversation shell", state);
+      assert(state.sidebarHidden === state.compact && state.backHidden === !state.compact,
+        "a narrow Chat shows one conversation and the way back, a wide one the list beside it", state);
       assert(state.selectorDirection === "column", "conversation choices are not a vertical list", state);
       if (scenario === "single-conversation") {
         assert(
           state.choices.length === 1
             && state.choices[0]?.id === "shared"
             && state.choices[0]?.name === "Community"
-            && state.choices[0]?.detail === "Live"
+            && state.choices[0]?.detail === COMMUNITY_LINE
             && state.choices[0]?.active,
           "single-conversation Chat projected an unexpected conversation set",
-          state,
-        );
-        assert(
-          state.compactRail === "hidden" && state.sidebarHidden,
-          "single-conversation compact Chat kept the switcher rail visible",
           state,
         );
       } else {
         assert(
           state.choices.length === 2
-            && state.choices[0]?.id === "shared"
-            && state.choices[0]?.name === "Community"
-            && state.choices[0]?.detail === "Live"
-            && state.choices[0]?.active
-            && state.choices[1]?.id === "direct:sha256:fixture-conversation"
-            && state.choices[1]?.name === "Fixture Friend"
-            && state.choices[1]?.detail === "Direct message",
+            && state.choices[0]?.id === "direct:sha256:fixture-conversation"
+            && state.choices[0]?.name === "Fixture Friend"
+            && state.choices[0]?.detail === "No messages yet"
+            && state.choices[1]?.id === "shared"
+            && state.choices[1]?.name === "Community"
+            && state.choices[1]?.detail === COMMUNITY_LINE
+            && state.choices[1]?.active,
           "conversation list does not project the current Runtime conversations",
           state,
         );
-        assert(
-          Math.abs(state.sidebarWidth - (width <= 760 ? 72 : 220)) <= 1,
-          "conversation sidebar width is not responsive",
-          state,
-        );
+        if (state.compact) {
+          // Back to the list: it has the whole window, and every name can be read.
+          await frame.locator("#conversation-back").click();
+          const list = await frame.evaluate(() => {
+            const names = [...document.querySelectorAll(".conversation-choice-name")];
+            return {
+              sidebar: document.querySelector(".chat-sidebar").getBoundingClientRect().width,
+              thread: getComputedStyle(document.querySelector(".chat-thread")).display,
+              read: names.map((node) => node.checkVisibility() && node.scrollWidth <= node.clientWidth + 1),
+              overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            };
+          });
+          assert(Math.abs(list.sidebar - width) <= 1 && list.thread === "none" && list.read.length === 2
+            && list.read.every(Boolean) && list.overflow <= 0, "a narrow Chat does not show its whole list", { width, ...list });
+          await clickSharedChoice(frame);
+        }
       }
       assert(
-        state.conversationTitle === "Community" && state.conversationDetail === "Live",
+        state.conversationTitle === "Community" && state.conversationDetail === COMMUNITY_LINE,
         "active conversation header does not match the selected conversation",
         state,
       );
@@ -2384,6 +2452,7 @@ async function main() {
     "contact-acceptance-from-message",
     "history-status-order-calendar",
     "direct-unread",
+    "direct-earlier",
     "shell-layout-visibility",
     "visible-read",
     "direct-retry",

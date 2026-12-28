@@ -38,7 +38,7 @@ test("model row, detail and Get waits identify the exact step and stop on unavai
   await assert.rejects(showModelDetail({ locator: () => row, getByText: () => ({ isVisible: async () => true }) },
     "fixture", name => checks.push(name)), { message: "Marketplace cannot show the selected model." });
   assert.deepEqual(checks, ["model_row_click"]);
-  for (const text of ["", "The download stopped before it finished. Retry.", "Available on this device. Model service unavailable."]) {
+  for (const text of ["", "The download stopped before it finished. Retry.", "Available on this Home. Model service unavailable."]) {
     checkModelAvailability(text);
   }
 });
@@ -272,7 +272,7 @@ test("model repair failures retain only the fixed journey phase", () => {
   const secret = "home_token=fixture-secret /private/operator/home";
   const stages = {
     model_stop_get_different: ["stop_real_stream", "get_other_model", "open_assistant", "other_model_reply"],
-    model_interrupted_get_retry: ["fresh_get_precondition", "partial_get", "restarted_page_load", "restarted_home_ready", "restarted_signed_in",
+    model_interrupted_get_retry: ["fresh_get_precondition", "partial_get", "restarted_page_load", "restarted_signed_in",
       "restarted_desktop", "restarted_marketplace", "restarted_model_detail", "restarted_retry_text", "retry_retained_get"],
   };
   for (const [stage, checks] of Object.entries(stages)) {

@@ -69,7 +69,9 @@ test("n3_reject_dismiss_acknowledgement: Wallet cards", async t => {
     assert.match(await card.textContent(), dismissed ? /Request dismissed/ : /Request rejected/);
     assert.equal(await card.locator("button,.wallet-request-time").count(), 0);
     assert.equal(await card.getByText(request.reason, { exact: true }).count(), 1);
-    const box = await card.boundingBox();
+    // Wallet replaces its cards when the next read ends, and a card that has just gone has no place.
+    let box;
+    await t.waitFor(async () => assert(box = await card.boundingBox()));
     assert(box.y >= 0 && box.y + box.height <= 682, "the whole answered card, including identity and outcome, remains in view");
     if (failedRefresh) await r.frame.locator("#wallet-status").filter({ hasText:"Wallet could not refresh other requests." }).waitFor();
     assert.equal(await r.frame.locator("#wallet-approvals-badge").isVisible(), false, "a known decision clears the badge even when the next read fails");

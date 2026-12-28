@@ -87,6 +87,7 @@ try {
       ]) {
         document.querySelector(`#${id}`).hidden = false;
       }
+      document.querySelector(".join-link-card").hidden = false;
       document.querySelector("#conversation-invite-output").value =
         "elastos://peer/invite?token=" + "a".repeat(180);
       document.querySelector("#room-policy-list").innerHTML = `
@@ -133,6 +134,28 @@ try {
       entry.right > entry.viewportWidth + 1
     );
     assert(failures.length === 0, `Chat settings overflow at ${width}px`, failures);
+    // The sentence about Community stands beside the text field, and only there.
+    const shown = await page.evaluate(() => {
+      const read = (mode, state) => {
+        document.body.dataset.chatMode = mode;
+        globalThis.elastosChatRenderCommunity(state, mode === "shared", true, "");
+        const line = document.querySelector(".community-public").getBoundingClientRect();
+        const form = document.querySelector("#composer-form").getBoundingClientRect();
+        return line.height > 0 && Math.abs(line.bottom - form.top) < 2;
+      };
+      return {
+        live: read("shared", "live"),
+        reconnecting: read("shared", "reconnecting"),
+        direct: read("direct", "live"),
+        left: read("shared", "left"),
+        thisHomeOnly: read("shared", "not_joined"),
+      };
+    });
+    assert(
+      shown.live && shown.reconnecting && !shown.direct && !shown.left && !shown.thisHomeOnly,
+      `The Community sentence stands in the wrong conversations at ${width}px`,
+      shown,
+    );
     results.push({ width, checked: result.length });
   }
 

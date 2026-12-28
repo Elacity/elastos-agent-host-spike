@@ -80,6 +80,11 @@ pub(super) fn validate_hex_quantity(value: &str, label: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// A checked hex quantity as a number. No coin has as many units as the cap.
+pub(super) fn capped_quantity(value: &str) -> u128 {
+    u128::from_str_radix(value.trim_start_matches("0x"), 16).unwrap_or(u128::MAX)
+}
+
 pub(super) fn validated_rpc_quantity(value: &Value, label: &str) -> Result<String, String> {
     let value = value
         .as_str()

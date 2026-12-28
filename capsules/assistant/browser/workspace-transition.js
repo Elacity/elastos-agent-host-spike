@@ -223,8 +223,16 @@ export function mergeWorkspaceDocuments(base = {}, local = {}, remote = {}) {
   const conflicts = [];
   // Each window keeps the chat it has open.
   if (own(local, "activeSessionId")) remote = { ...remote, activeSessionId: local.activeSessionId };
-  const withoutRecords = doc => Object.fromEntries(Object.entries(doc).filter(([key]) => !["sessions", "projects"].includes(key)));
+  // Every answer adds one entry of usage and none is changed, so two lists join.
+  const joinUsage = [local.usageTurns, remote.usageTurns].every(Array.isArray);
+  const apart = ["sessions", "projects", ...(joinUsage ? ["usageTurns"] : [])];
+  const withoutRecords = doc => Object.fromEntries(Object.entries(doc).filter(([key]) => !apart.includes(key)));
   const document = mergeValue(withoutRecords(base), withoutRecords(local), withoutRecords(remote), [], conflicts);
+  if (joinUsage) {
+    const here = new Set(local.usageTurns.map(stable));
+    document.usageTurns = cloneWorkspace([...local.usageTurns, ...remote.usageTurns.filter(turn => !here.has(stable(turn)))]
+      .sort((a, b) => (a?.at || 0) - (b?.at || 0)));
+  }
   const fieldConflicts = conflicts.slice();
   document.sessions = mergeRecords("sessions", base.sessions, local.sessions, remote.sessions, conflicts);
   document.projects = mergeRecords("projects", base.projects, local.projects, remote.projects, conflicts);

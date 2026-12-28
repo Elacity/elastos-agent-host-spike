@@ -4,13 +4,14 @@ import {
   formatBytes,
   previewKind,
   shortUri,
-} from "./model.js?v=download-progress-20261112";
+} from "./model.js?v=home-sixth-1";
 
 const PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
 const TEXT_PREVIEW_MAX_BYTES = 1 * 1024 * 1024;
 
 export function createLibraryPreview({
   dialog,
+  downloadObjectRaw,
   providerApi,
   setStatus,
   showProperties,
@@ -23,21 +24,30 @@ export function createLibraryPreview({
     }
   }
 
+  // A large picture, video or song comes the way a download does.
+  async function readObject(object, size) {
+    if (size > PREVIEW_MAX_BYTES) {
+      const { blob } = await downloadObjectRaw({ uri: object.uri });
+      return blob.slice(0, blob.size, object.mime);
+    }
+    const data = await providerApi("read", { uri: object.uri });
+    return base64ToBlob(data.data, data.object?.mime || object.mime);
+  }
+
   async function previewObject(object) {
     const kind = previewKind(object);
     if (!kind) {
       showProperties(object);
       return;
     }
-    const maxBytes = kind === "text" ? TEXT_PREVIEW_MAX_BYTES : PREVIEW_MAX_BYTES;
-    if (Number(object.size || 0) > maxBytes) {
-      setStatus(`Preview for ${object.name} is too large. Use Open or Download.`);
+    const size = Number(object.size || 0);
+    if (kind === "text" && size > TEXT_PREVIEW_MAX_BYTES) {
+      setStatus(`${object.name} is too large to show here. Download it to read it.`);
       showProperties(object);
       return;
     }
     setStatus(`Loading preview for ${object.name}...`);
-    const data = await providerApi("read", { uri: object.uri });
-    const blob = base64ToBlob(data.data, data.object?.mime || object.mime);
+    const blob = await readObject(object, size);
     revokePreviewUrl();
     let previewMarkup = "";
     if (kind === "text") {

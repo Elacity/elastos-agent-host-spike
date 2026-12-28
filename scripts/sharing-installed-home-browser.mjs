@@ -45,10 +45,10 @@ async function signIn() {
   assert((await page.goto(`${base}/home/`)).ok());
   await page.locator("#home-unlock-person").waitFor({ state: "visible", ...wait });
   await page.locator("#home-unlock-person").click();
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready"
+  await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
     && document.body.dataset.homeAuthority === "signed", null, wait);
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator("#desktop").waitFor({ state: "visible", ...wait });
+  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible", ...wait });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   return shell;
 }

@@ -185,11 +185,10 @@
 
     .summary-card.active {
       background: var(--accent-soft);
-      color: var(--accent);
     }
 
     .summary-card.active strong {
-      color: var(--accent);
+      color: var(--ink);
     }
 
     .summary-card strong {
@@ -459,10 +458,11 @@
       border-top: 1px solid var(--line);
     }
 
-    .entry-action.primary {
-      background: var(--text);
-      border-color: var(--text);
-      color: var(--bg);
+    .entry-action.primary,
+    .entry-action.primary:is(:hover, :focus-visible) {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--el-accent-ink);
     }
 
     .entry-action.danger {
@@ -524,9 +524,39 @@
       background: var(--panel-soft);
     }
 
+    /* The answers stand right here, the yes at the end. */
     html[data-inbox-presentation="rail"] .entry-rail-card .entry-actions {
-      margin-top: 8px;
-      padding-top: 10px;
+      justify-content: flex-end;
+      margin-top: 6px;
+      padding-top: 0;
+      border-top: 0;
+    }
+
+    html[data-inbox-presentation="rail"] .entry-action {
+      min-height: 36px;
+      padding-inline: 16px;
+      border-radius: 999px;
+      font-size: 14px;
+    }
+
+    html[data-inbox-presentation="rail"] .entry-rail-card :is(.entry-row-title, .entry-row-snippet) {
+      font-size: 14px;
+      line-height: 1.4;
+    }
+
+    .entry-group {
+      margin: 14px 2px 4px;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .entry-group:first-child {
+      margin-top: 2px;
+      color: var(--ink);
+      font-size: 21px;
+      line-height: 1.2;
+      letter-spacing: -0.01em;
     }
 
     @media (max-width: 900px) {
@@ -648,6 +678,189 @@
       border-bottom: 0;
     }
 
+    /* One question, drawn where it belongs (inbox.js, `asked`). Home gives this
+       page the place: a room of an app, a sheet over an app, or a notice. */
+    html[data-inbox-presentation="question"] body {
+      display: grid;
+      min-height: 0;
+      background: var(--bg);
+    }
+    .question {
+      display: grid;
+      place-items: center;
+      width: 100%;
+      min-height: 100dvh;
+    }
+    .question-card {
+      display: grid;
+      justify-items: center;
+      gap: 14px;
+      width: min(100%, 470px);
+      padding: 28px 24px 22px;
+      text-align: center;
+    }
+    .question-face {
+      display: grid;
+      place-items: center;
+      width: 76px;
+      height: 76px;
+      border-radius: 50%;
+      background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 65%, #fff), var(--accent));
+      color: var(--el-accent-ink);
+      font-size: 32px;
+      font-weight: 700;
+    }
+    .question-icon {
+      width: 60px;
+      height: 60px;
+    }
+    .question-copy {
+      display: grid;
+      gap: 8px;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .question-title {
+      font-size: clamp(20px, 6.2vw, 25px);
+      font-weight: 700;
+      line-height: 1.2;
+      letter-spacing: -0.01em;
+      overflow-wrap: anywhere;
+      outline: none;
+    }
+    .question-lead {
+      max-width: 36ch;
+      margin-inline: auto;
+      color: var(--muted);
+      font-size: 15px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+    .question-seen {
+      width: min(100%, 390px);
+      padding: 14px 18px;
+      border: 1px solid var(--line-strong);
+      border-radius: 14px;
+      background: var(--panel);
+      text-align: left;
+    }
+    .question-seen strong {
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .question-seen ul {
+      display: grid;
+      gap: 10px;
+      margin: 12px 0 0;
+      padding: 0;
+      list-style: none;
+    }
+    .question-seen li {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      font-size: 15px;
+      overflow-wrap: anywhere;
+    }
+    .question svg {
+      flex: none;
+      width: 18px;
+      height: 18px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .question-seen svg {
+      color: var(--accent);
+    }
+    .question .question-actions {
+      flex-wrap: nowrap;
+      justify-content: center;
+      width: min(100%, 390px);
+      gap: 10px;
+      margin-top: 8px;
+      padding-top: 0;
+      border-top: 0;
+    }
+    .question-actions .entry-action {
+      display: inline-flex;
+      flex: 1 1 0;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-width: 0;
+      min-height: 44px;
+      border-radius: 999px;
+      font-size: 15px;
+      overflow-wrap: anywhere;
+    }
+    .question-details {
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .question-details summary {
+      cursor: pointer;
+    }
+    .question-details p {
+      max-width: 48ch;
+      margin-top: 8px;
+      line-height: 1.45;
+      text-align: left;
+    }
+    /* A notice is one row and its answers. */
+    html[data-inbox-question="contact"] .question {
+      min-height: 0;
+    }
+    html[data-inbox-question="contact"] .question-card {
+      grid-template-columns: auto minmax(0, 1fr);
+      justify-items: start;
+      gap: 12px;
+      width: 100%;
+      padding: 14px;
+      text-align: left;
+    }
+    html[data-inbox-question="contact"] .question-face {
+      width: 40px;
+      height: 40px;
+      font-size: 17px;
+    }
+    /* Home's own x stands in the corner of the notice. */
+    html[data-inbox-question="contact"] .question-copy {
+      gap: 3px;
+      padding-inline-end: 28px;
+    }
+    html[data-inbox-question="contact"] .question-title {
+      font-size: 14px;
+      letter-spacing: 0;
+    }
+    html[data-inbox-question="contact"] .question-lead {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    html[data-inbox-question="contact"] :is(.question-actions, .entry-refusal) {
+      grid-column: 1 / -1;
+      width: 100%;
+      margin-top: 0;
+    }
+    html[data-inbox-question="contact"] .entry-action {
+      min-height: 36px;
+      font-size: 14px;
+    }
+    html[data-el-form-factor="phone"] :is(.question-actions, .entry-rail-card) .entry-action.entry-action {
+      min-height: var(--el-touch-target, 44px);
+    }
+    @media (max-width: 480px) {
+      .question-card {
+        padding-inline: 18px;
+      }
+      .question-actions .entry-action {
+        min-height: var(--el-touch-target, 44px);
+      }
+    }
     #browser-internet-confirm, #walletconnect-internet-confirm, #public-metadata-confirm {border:1px solid var(--line);border-radius:16px;max-width:440px;padding:24px;color:var(--ink);background:var(--panel);}
     #browser-internet-confirm::backdrop, #walletconnect-internet-confirm::backdrop, #public-metadata-confirm::backdrop {background:rgba(0,0,0,.3);}
     #browser-internet-confirm .entry-actions, #walletconnect-internet-confirm .entry-actions, #public-metadata-confirm .entry-actions {justify-content:flex-end;}
@@ -698,10 +911,11 @@
     </main>
   </section>
 
+  <main id="question" class="question hidden" role="dialog" aria-labelledby="question-title" aria-describedby="question-lead"></main>
   <dialog id="browser-internet-confirm" aria-labelledby="browser-internet-question">
     <form method="dialog">
-      <p id="browser-internet-question">Turn off internet access for Browser? Open Browser windows stop loading pages.</p>
-      <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="off">Turn off internet access</button></div>
+      <p id="browser-internet-question">Stop Browser from opening websites? Open Browser windows stop loading pages.</p>
+      <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="off">Turn off</button></div>
     </form>
   </dialog>
   <dialog id="walletconnect-internet-confirm" aria-labelledby="walletconnect-internet-question">
@@ -716,6 +930,6 @@
       <div class="entry-actions"><button class="entry-action" value="cancel">Cancel</button><button class="entry-action danger" value="stop">Stop sharing</button></div>
     </form>
   </dialog>
-  <script src="./inbox.js?v=home-sixth-3"></script>
+  <script src="./inbox.js?v=inbox-20261226a"></script>
 </body>
 </html>

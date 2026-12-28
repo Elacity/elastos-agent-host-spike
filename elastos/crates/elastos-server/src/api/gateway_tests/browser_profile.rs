@@ -267,6 +267,11 @@ async fn browser_profile_reset_refuses_native_writer_without_registry_session() 
     let after = std::fs::metadata(&disk).unwrap();
     assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
     drop(writer);
+    #[cfg(target_os = "linux")]
+    let disk = {
+        let place = disk.strip_prefix(dir.path()).unwrap();
+        dir.path().join("browser-profiles").join(place)
+    };
     assert!(acquire_profile_reset(dir.path().to_path_buf(), disk)
         .await
         .unwrap()

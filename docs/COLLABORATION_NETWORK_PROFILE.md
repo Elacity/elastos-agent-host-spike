@@ -156,13 +156,20 @@ fetches nothing. An offline update hop refuses a changed pin, like other support
 changes.
 
 The Home's owner can select **Leave Community** in System. This choice applies
-to the whole Home. Runtime stops Community messages, presence and Discovery,
-while it keeps the admitted network, accepted-head witness, contacts, Direct
-messages and stored history. Other Homes keep their own choices. A guest can
-see the setting; the current owner controls it.
+to the whole Home. Runtime leaves the Community topic, so this Home no longer
+receives or passes on posts and no longer gives its addresses to the members. A
+restart does not join it again. Runtime stops Community messages, presence and
+Discovery, while it keeps the admitted network, accepted-head witness, contacts,
+Direct messages and stored history. Other Homes keep their own choices. A guest
+can see the setting; the current owner controls it.
 
-The owner can select **Rejoin Community** to reverse the choice. Runtime uses
-the current admitted network head and the saved Discovery preferences. Restart
+The topic for news of published apps is separate. Every Home with the release
+network joins it through the same Community node, and stays in it after **Leave
+Community**. The Homes in it see each other's Carrier ID and address.
+
+The owner can select **Rejoin Community** to reverse the choice. Runtime joins the
+topic again at once, with the current admitted network head and the saved Discovery
+preferences. Restart
 and update preserve the owner-only membership record separately from the
 network configuration and product state. Previously published Discovery
 announcements keep their signed expiry; leaving stops their renewal.
@@ -182,8 +189,11 @@ change and a Profile change revoke the token; an epoch bump revokes every
 grant, and Chat asks again. A shown person's signed presence carries their
 Profile to the Community topic (including the seed's Community node),
 expiring 45 seconds after the last renewal, and signs the Home's requests for
-earlier posts. Undecided, Later and Never announce nothing. Discovery is a
-separate choice, for being found outside Community and for contact requests.
+earlier posts. Undecided, Later and Never announce nothing to the members. The
+Community node still gets the signed Profile, with the name, of each person who
+is signed in, because their Home asks it for contact requests. Leave Community
+ends that. Discovery is a separate choice, for being found outside Community and
+for contact requests.
 Leave Community stops presence for everyone on the Home, whatever they chose.
 After Undo, Community presence follows the Discovery switch in People again.
 If you chose Hidden or Only while open in alpha.23 and Discovery is on, you

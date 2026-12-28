@@ -828,7 +828,7 @@ pub(super) async fn kept_launch_from_runtime(
     let coords = load_live_runtime_coords(data_dir).await?;
     // No redirect is followed: an answer elsewhere would carry the page's
     // token there. Any answer but 200, a 3xx among them, is `None`.
-    let client = crate::tls_provider::reqwest_client_builder()
+    let client = crate::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -1094,7 +1094,7 @@ async fn open_at_runtime(
 /// A plain path for a URL: each part percent-encoded but for letters, digits
 /// and `-._~`, the parts joined by `/`. An entrypoint may be any file name a
 /// manifest allows, `#`, `?` and spaces among them.
-fn encoded_path(path: &str) -> String {
+pub(in crate::api) fn encoded_path(path: &str) -> String {
     let part = |part: &str| -> String {
         let keep = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte);
         part.bytes()

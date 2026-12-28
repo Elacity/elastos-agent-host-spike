@@ -14,7 +14,8 @@ name: v3 checks in the installed program
 # side, each try one part of the paths with exactly these programs (PARTS in scripts/v3-acceptance/run.py). Each part has
 # a result of its own; combine.py takes them all, names a part that is missing and refuses parts with other programs.
 #
-# It reports and blocks nothing: it is not a required check and no pull request
+# A part is red when one of its checks fails or has no result; its last step names them. That
+# blocks nothing: it is not a required check and no pull request
 # waits for it, so a change of the product alone does not start it before it is
 # on the branch above. The next step, once the core has landed: run it for every
 # product change on both Linux systems and macOS ARM64, put the results
@@ -284,3 +285,15 @@ jobs:
           path: ${{ runner.temp }}/v3-acceptance
           retention-days: 14
           if-no-files-found: error
+      - name: every check of this part has a result and none fails
+        # The table is uploaded by now. What this kind of machine can never do is named and stays open for the lab: GitHub's
+        # ARM64 machines have no KVM and cannot run the pinned builder. For every other reason the job is repeated.
+        run: |
+          jq -r '(if .platform == "Linux-aarch64" then ["kvm", "builder"] else [] end) as $never
+            | [.rows[] | select(.ran)] as $tried
+            | [$tried[] | select(.state == "NO RESULT" or .state == "FAIL")]
+            | map(select(.state == "NO RESULT" and ((.outside // ["unknown"]) - $never) == [])) as $cannot | (. - $cannot) as $open
+            | if $tried == [] then "No check was tried.\n" | halt_error(1)
+              elif $open != [] then [$open[] | "\(.check) \(.state): \(.reason)"] | join("\n") + "\n" | halt_error(1)
+              elif $cannot != [] then "Nothing is open here. Not possible on this machine: \([$cannot[].check] | join(", "))"
+              else "Nothing is open here." end' "$RUNNER_TEMP/v3-acceptance/v3-acceptance.json"

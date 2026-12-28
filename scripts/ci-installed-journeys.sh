@@ -41,6 +41,8 @@ PY
         fi
         ;;
     documents)
+        # The installed program and its installed helpers, on a fresh Home.
+        python3 -I scripts/helper-box-acceptance.py "$DATA/bin/elastos" "$DATA/bin"
         python3 -I - "$CI_HOME" "$DATA" "$EVIDENCE/documents" <<'PYDOCS'
 import json, os, subprocess, sys
 from pathlib import Path
@@ -64,7 +66,7 @@ environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
 with (home / "documents-runtime.private.log").open("wb") as log:
     child = subprocess.Popen([str(data / "bin/elastos"), "gateway", "--addr", f"127.0.0.1:{number}"], env=environment, stdout=log, stderr=log, start_new_session=True)
     try:
-        journey["wait_healthy"](child, address, "Documents")
+        journey["wait_healthy"](child, address, "Documents", log=home / "documents-runtime.private.log")
         subprocess.run(["node", "scripts/documents-typed-frame-installed-smoke.mjs", f"http://{address}", str(data), str(evidence)], env=environment, check=True, timeout=240)
     finally:
         cleanup = journey["cleanup_runtime"](child, data)
@@ -144,7 +146,10 @@ journeys_started = any(path.name != "core-summary.json" for path in root.iterdir
 commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
 runtime = data / "bin/elastos"
-sha = digest(runtime) if runtime.is_file() else "unavailable: installation did not complete"
+# The two-Home matrix installs a Runtime of its own; its shard has no source Home.
+sha = (digest(runtime) if runtime.is_file() else "not installed: this row ran only the two-Home matrix"
+       if os.environ.get("CI_CORE_JOURNEYS") == "false" and os.environ.get("CI_TWO_HOME_NETWORK_MATRIX") == "true"
+       else "unavailable: installation did not complete")
 provider = data / "bin/model-provider"
 provider_sha = digest(provider) if provider.is_file() else "unavailable: provider installation did not complete"
 source_manifest_sha = digest(data / "components.json") if (data / "components.json").is_file() else "unavailable"
@@ -268,7 +273,7 @@ with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
     if carrier:
         summary.write("\nThe reply package lives only in a separate holder Home's Kubo. The consumer Home knows that holder as one Carrier peer and holds no package, so Get reads every piece over Carrier.\n")
     if finite:
-        summary.write("\nThe 1 GiB Home admits the signed model, then refuses Assistant Send before engine spawn. The 4 GiB Home proves Busy, Stop, idle closure and engine crash recovery. Runtime and its native children share each finite unit; the browser, holder and observer run outside it. Both units require zero OOM events and confirmed whole-process cleanup.\n")
+        summary.write("\nThe 1 GiB Home admits the signed model, then refuses Assistant Send before engine spawn. The 4 GiB Home proves Busy, Stop, idle closure and engine crash recovery. Runtime and its native children share each finite unit; the browser, holder and observer run outside it. Both units require an unchanged kernel limit without swap, zero OOM events, Home's own memory within the budget at every look and confirmed whole-process cleanup.\n")
     if repair:
         summary.write("\nA separate production Home proves Stop closes the engine, Get selects a different model and Assistant replies, then interrupted Get survives Home restart. Retry preserves the verified prefix and reads the remaining model bytes over Carrier.\n")
     if core:

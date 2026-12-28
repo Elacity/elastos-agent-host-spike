@@ -51,12 +51,12 @@ def fetch(source, cache):
                     os.replace(verified, destination)
                     return destination
                 if result.returncode != 75:
-                    raise ValueError("Kubo input verification failed")
+                    raise ValueError(f"Kubo input verification failed: {source.get('url') or source['path']}")
             except subprocess.TimeoutExpired:
-                print(f"Kubo download attempt {attempt + 1} timed out", file=sys.stderr)
+                print(f"Kubo download attempt {attempt + 1} timed out: {source.get('url') or source['path']}", file=sys.stderr)
         if attempt < 2:
             sleep(5)
-    raise ValueError("Kubo download failed after three bounded attempts")
+    raise ValueError(f"Kubo download failed after three bounded attempts: {source.get('url') or source['path']}")
 
 
 def main():
@@ -84,7 +84,10 @@ def main():
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write(f"key={key}\npaths<<KUBO_PATHS\n" + "\n".join(paths) + "\nKUBO_PATHS\n")
     else:
-        for source in sources:
+        archive = fetch(sources[0], args.cache)
+        # Kubo's own archive holds its licence texts, so their server is asked only for what it lacks.
+        upstream.take_from_archives(sources[1:], [archive], args.cache)
+        for source in sources[1:]:
             fetch(source, args.cache)
         print("Verified every Kubo cache input against its recorded pins")
     return 0

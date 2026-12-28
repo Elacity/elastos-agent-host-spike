@@ -158,7 +158,7 @@ button {
 }
 
 .store-nav-item.selected {
-  color: var(--el-accent);
+  color: var(--text-primary);
   background: var(--el-lift-strong);
   font-weight: 600;
 }
@@ -810,6 +810,12 @@ button {
   flex: 0 0 auto;
 }
 
+/* The price of a paid app: what Home says about it, and the one next step. */
+#found-pass .offer-list + .modal-description,
+.found-pass-action {
+  margin-top: 10px;
+}
+
 .offer-row-empty {
   color: var(--text-muted);
   font-size: 13px;
@@ -1164,7 +1170,7 @@ button {
 }
 
 .media-tab.selected {
-  color: var(--el-accent);
+  color: var(--text-primary);
   background: var(--el-lift-strong);
   font-weight: 600;
 }
@@ -1230,6 +1236,36 @@ button {
   font-size: 13px;
   letter-spacing: 0;
   overflow-wrap: anywhere;
+}
+
+/* What a purchase costs: the price first and large, the rest below it. */
+.buy-terms .item-property {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.buy-terms .item-property dd {
+  text-align: right;
+}
+
+.buy-terms .buy-price dd {
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.buy-details > summary {
+  padding: 10px 0;
+  color: var(--accent, var(--text-primary));
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.buy-details > summary:focus-visible {
+  outline: 2px solid var(--focus, currentColor);
+  outline-offset: 2px;
 }
 
 /* The shelf: one card per item, after `media-studio.html`.

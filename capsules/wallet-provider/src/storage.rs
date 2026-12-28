@@ -257,8 +257,10 @@ pub(super) fn prune_store(mut store: WalletStore, now: u64) -> WalletStore {
         if approval_authority_is_active(request, now) {
             return true;
         }
+        // Counted for itself: no other history takes the place of a payment
+        // that the chain has not confirmed.
         let retained = retained_resolved_by_principal
-            .entry(request.principal_id.clone())
+            .entry((request.principal_id.clone(), unconfirmed_payment(request)))
             .or_insert(0usize);
         if *retained >= MAX_RESOLVED_APPROVAL_HISTORY_PER_PRINCIPAL {
             return false;
@@ -294,6 +296,24 @@ pub(super) fn approval_authority_is_active(request: &WalletApprovalRequest, now:
     {
         return true;
     }
+    // Signed payments wait for the chain as long as WalletConnect's do. After
+    // that they stay in the history, and a late outcome is still recorded.
+    let signed_at = request.completed_at.unwrap_or(request.expires_at);
+    unconfirmed_payment(request)
+        && signed_at.saturating_add(
+            elastos_wallet_contract::WALLETCONNECT_TRANSACTION_COMPLETION_GRACE_SECS,
+        ) > now
+}
+
+/// A payment that was signed and that the chain can still confirm.
+fn unconfirmed_payment(request: &WalletApprovalRequest) -> bool {
+    signed_without_outcome(request)
+        && request.rejection_reason.as_deref()
+            != Some(elastos_wallet_contract::TRANSACTION_NUMBER_USED_REASON)
+}
+
+/// A payment that is signed, and the chain's answer is not recorded here.
+pub(super) fn signed_without_outcome(request: &WalletApprovalRequest) -> bool {
     request.status == ApprovalStatus::Completed
         && request.intent == "transaction_intent"
         && request.signed_result.is_some()

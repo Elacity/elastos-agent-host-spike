@@ -57,6 +57,7 @@ function homeGuiPreferences() {
     shellState: { windows: new Map() },
     walletRailFrame: () => null,
     inboxRailFrame: () => null,
+    askedFrames: () => [],
     OPAQUE_FRAME_TARGET: "*",
     rememberSharedUiPreferences: core.rememberSharedUiPreferences,
     postToAssistantFrame: face.postToAssistantFrame,

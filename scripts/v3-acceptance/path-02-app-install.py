@@ -1,4 +1,4 @@
-"""Path 2: app install and admission (CORE-1, BUS-1, NS-1, KIT-2)."""
+"""Path 2: app install and admission (CORE-1, BUS-1, NS-1, KIT-2). app_interfaces.py says what BUS-1 promises."""
 import hashlib
 import json
 import os
@@ -15,7 +15,8 @@ import app_interfaces
 import app_parts
 import local_names
 import native_programs
-from v3home import LIMIT, PERSON, ROOT, Case, NoResult, edit_manifest, said, script, sha
+from v3home import (LIMIT, PERSON, ROOT, Case, NoResult, Outside, edit_manifest, let_macos_check, said, script, sha,
+                    stand_in_kubo)
 
 
 def copy(bundle, name):
@@ -60,6 +61,21 @@ BROWSER_ANSWERS = {
     "browser-vm-engine-supervisor": [{"schema": "elastos.browser.vm-engine-prewarm/v1", "ok": True,
                                       "network_mode": "runtime_net_only", "direct_network": False}],
     "browser-vz-engine-supervisor": [{"schema": "elastos.browser.vm-host-capabilities/v1", "available": True}]}
+# A stand-in for each of Browser's programs, compiled, because Home starts no script as a helper. Where its box lets it
+# write nothing, as when Home only asks about this computer, it writes no note and answers all the same.
+BROWSER_PROGRAM = r"""
+#include <stdio.h>
+int main(int count, char **words) {
+  FILE *notes = fopen(NOTES, "a");
+  if (notes) {
+    fprintf(notes, "%s ", NAME);
+    for (int n = 1; n < count; n++) fprintf(notes, n > 1 ? " %s" : "%s", words[n]);
+    fprintf(notes, "\n");
+    fclose(notes);
+  }
+  return fputs(ANSWERS, stdout) < 0;
+}
+"""
 BROWSER_NAMES = {"ELASTOS_BROWSER_VM_CONTROL_LAUNCHER": "browser-vz-engine-supervisor",
                  "ELASTOS_BROWSER_VM_TURN_PROGRAM": "turnserver", "ELASTOS_BROWSER_VM_PYTHON": "python3",
                  "ELASTOS_DEBUGFS_BIN": "debugfs"}
@@ -87,28 +103,15 @@ def refusal(name, file):
     return rf"installed component '{name}' at .* {CHECKSUM}" if file.startswith("bin/") else rf"{RECORD} {name}:"
 
 
-def stand_in_kubo(home, label):
-    """A kubo that writes down each call and does just enough for ipfs-provider to start its daemon."""
-    return f"""#!/bin/sh
-echo "{label} kubo $*" >> '{home.folder / "kubo-ran"}'
-case "$1" in
-init) mkdir -p "$IPFS_PATH" && echo '{{}}' > "$IPFS_PATH/config" ;;
-daemon) exec sleep 60 ;;
-esac
-"""
-
-
 def with_kubo(home):
     """Put a stand-in kubo into the release, in the shape of the shipped one."""
-    program = stand_in_kubo(home, "signed")
     capsule, binary, key = home.data / "capsules/kubo", home.data / "bin/kubo", home.platform_key()
     capsule.mkdir(parents=True)
-    (capsule / "ipfs").write_text(program)
+    stand_in_kubo(binary, "signed")
+    shutil.copy(binary, capsule / "ipfs")
     (capsule / "capsule.json").write_text(json.dumps({
         "schema": "elastos.capsule/v1", "name": "kubo", "version": "0.1.0", "role": "content", "type": "data",
         "projections": ["content"], "entrypoint": "ipfs", "requires": []}))
-    binary.write_text(program)
-    binary.chmod(0o755)
     row = {"release_path": "kubo.tar.gz", "extract_path": "kubo/ipfs", "install_path": "bin/kubo",
            "checksum": "sha256:" + sha(binary)}
     manifest = json.loads((home.data / "components.json").read_text())
@@ -133,11 +136,13 @@ def family(pid):
 def kubo_that_ran(home):
     """Start ipfs-provider, which starts kubo itself, while the environment names another kubo:
     (what the kubo that ran wrote down, how the command ended or None, all it said)."""
-    ran, planted = home.folder / "kubo-ran", home.folder / "planted-kubo"
-    ran.write_text("")
-    planted.write_text(stand_in_kubo(home, "planted"))
-    planted.chmod(0o755)
+    ran, planted = home.data / "ipfs-repo/kubo-ran", home.folder / "planted-kubo"
+    ran.unlink(missing_ok=True)
+    stand_in_kubo(planted, "planted")
     program = home.installed()
+
+    def noted():
+        return ran.read_text() if ran.is_file() else ""
     with (home.folder / "provider.log").open("w") as log:
         provider = subprocess.Popen([str(home.elastos), "run", "ipfs-provider"], stdin=subprocess.DEVNULL, stdout=log,
                                     stderr=log, env=dict(home.env, ELASTOS_IPFS_KUBO_PATH=str(planted)),
@@ -145,9 +150,9 @@ def kubo_that_ran(home):
         with open(os.path.join(os.environ["V3_WORK"], "sessions"), "a") as sessions:  # what the runner must stop
             sessions.write(f"{provider.pid}\n")
         try:
-            if not home.until(lambda: "kubo daemon" in ran.read_text() or provider.poll() is not None, 120):
+            if not home.until(lambda: "kubo daemon" in noted() or provider.poll() is not None, 120):
                 words = said((home.folder / "provider.log").read_text(errors="replace"))
-                raise NoResult(f"ipfs-provider neither started kubo's daemon nor ended: {ran.read_text()!r}; {words}")
+                raise NoResult(f"ipfs-provider neither started kubo's daemon nor ended: {noted()!r}; {words}")
         finally:
             ended = provider.poll()
             # A provider that is left over would hold the lock that the next one waits for.
@@ -158,7 +163,7 @@ def kubo_that_ran(home):
                     pass
             provider.wait(30)
     home.record(program, "command run ipfs-provider")
-    return ran.read_text(), ended, (home.folder / "provider.log").read_text(errors="replace")
+    return noted(), ended, (home.folder / "provider.log").read_text(errors="replace")
 
 
 KUBO_REFUSALS = {
@@ -207,9 +212,13 @@ def with_browser_host(home):
 
     def program(name, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"""#!/bin/sh\necho "{name} $*" >> '{home.folder / "browser-ran"}'\n"""
-                        + "".join(f"echo '{json.dumps(line)}'\n" for line in BROWSER_ANSWERS.get(name, ())))
+        answers = "".join(json.dumps(line) + "\n" for line in BROWSER_ANSWERS.get(name, ()))
+        words = {"NAME": name, "NOTES": str(home.folder / "browser-ran"), "ANSWERS": answers}
+        subprocess.run(["cc", "-x", "c", "-o", str(path), *(f"-D{word}={json.dumps(text)}" for word, text in
+                                                            words.items()), "-"],
+                       input=BROWSER_PROGRAM, text=True, check=True)
         path.chmod(0o755)
+        let_macos_check(path)
         return path.read_bytes()
     listed = {}
     for name in shipped["profiles"]["browser-host"]["components"]:
@@ -264,7 +273,7 @@ def with_browser_host(home):
     row("browser-vm-image", "browser-vm/image-set", b"the archive the image came in", extract_path="browser-vm-image",
         strategy="browser-vm-image", vm_image={
             "path": "rootfs.ext4", **parts["rootfs.ext4"],
-            "cid": raw_cid(bytes.fromhex(parts["rootfs.ext4"]["sha256"])),
+            "image_cid": raw_cid(bytes.fromhex(parts["rootfs.ext4"]["sha256"])),
             "kernel": {"path": "vmlinux", **parts["vmlinux"]}, "initrd": {"path": "initrd", **parts["initrd"]}})
     manifest["profiles"] = {"browser-host": {"components": [name for name in listed if listed[name]]}}
     (home.data / "components.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
@@ -524,8 +533,8 @@ def programs_of_the_browser(home, service):
         finally:
             put_back()
     if not can_ask:
-        raise NoResult("this computer has no KVM, so nobody can see here that a running Browser Engine is asked only "
-                       "with the signed programs")
+        raise Outside("kvm", "this computer has no KVM, so nobody can see here that a running Browser Engine is asked only "
+                             "with the signed programs")
     return ""
 
 
@@ -540,7 +549,7 @@ def without_kvm(home):
               f'--map-group={os.getgid()} "$@"', str(plain)]
     tried = subprocess.run([*within, "sh", "-c", "test ! -c /dev/kvm && id -u"], capture_output=True, text=True)
     if tried.returncode or tried.stdout.strip() != str(os.getuid()):
-        raise NoResult(f"this computer cannot run a program without its KVM: {said(tried.stderr or tried.stdout)}")
+        raise Outside("tool", f"this computer cannot run a program without its KVM: {said(tried.stderr or tried.stdout)}")
 
     def in_front(command, *more, **options):  # each of these programs becomes the next one, so Home keeps its process
         return popen([*within, *command] if command[0] == str(home.elastos) else command, *more, **options)

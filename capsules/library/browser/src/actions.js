@@ -6,6 +6,7 @@ import {
   contentCid,
   decimalIntegerToHexQuantity,
   hasCapability,
+  homeErrorText,
   inTrash,
   isArchiveObject,
   isBlockedObject,
@@ -19,6 +20,7 @@ import {
   copiedText,
   libraryErrorText,
   movedText,
+  nameKey,
   nextObjectName,
   outsideNameHtml,
   parentUri,
@@ -36,6 +38,7 @@ export function createLibraryActions({
   confirmPublish,
   currentFolderReadOnly,
   deliverToTarget,
+  documentsApi,
   downloadObjectRaw,
   loadCurrentFolder,
   loadRoots,
@@ -63,6 +66,11 @@ export function createLibraryActions({
   const RUNTIME_CUSTODY_METADATA_SCHEMA = "elastos.library.protected-content-identity/v1";
   // Chat accepts files up to 8 MiB; Library does not read a larger file for it.
   const CHAT_ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024;
+  // What Home takes: MAX_GATEWAY_FILE_SIZE, and MAX_SPACE_FILE_BYTES in a Space.
+  const UPLOAD_LIMIT = { bytes: 100 * 1024 * 1024, text: "Larger than 100 MB." };
+  const SPACE_LIMIT = { bytes: 8 * 1024 * 1024, text: "Larger than 8 MB, the limit of a Space." };
+  // Documents reads a text of up to 16 KiB. Library shows a longer one itself.
+  const DOCUMENTS_MAX_BYTES = 16 * 1024;
   const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
   const protectAndListInFlight = new Map();
   const activeUploads = new Set();
@@ -98,7 +106,8 @@ export function createLibraryActions({
       return;
     }
     const viewer = viewerOptions(object)[0];
-    if (viewer && openWithViewer(object, viewer.id)) {
+    const tooLong = viewer?.id === "documents" && Number(object.size || 0) > DOCUMENTS_MAX_BYTES;
+    if (viewer && !tooLong && openWithViewer(object, viewer.id)) {
       return;
     }
     if (canPreviewObject(object)) {
@@ -169,7 +178,7 @@ export function createLibraryActions({
       }
       setStatus(`${targetLabel} did not confirm this item. Check it before trying again.`);
     } catch (error) {
-      setStatus(error?.message || "Could not attach this Library item.");
+      setStatus(homeErrorText(error, "Could not attach this Library item."));
     }
   }
 
@@ -182,17 +191,25 @@ export function createLibraryActions({
   }
 
   // Nothing that is there is written over: Home refuses that. The person says
-  // whether an old file goes to Trash first or the new one takes a free name.
-  async function uploadFiles(files, folderUri = "") {
-    const list = Array.from(files || []);
-    if (!list.length) return;
+  // whether an old file goes to Trash or the new one takes a free name.
+  // A file that cannot be sent says so on its row, and the others go on.
+  async function uploadFiles(files, folderUri = "", folders = new Set()) {
+    const all = Array.from(files || []);
+    if (!all.length) return;
+    const destinationUri = folderUri || state.currentUri;
+    const limit = isWebSpaceUri(destinationUri) ? SPACE_LIMIT : UPLOAD_LIMIT;
+    const refusal = (file) => {
+      if (folders.has(file)) return "Folders cannot be uploaded.";
+      return Number(file.size) > limit.bytes ? limit.text : "";
+    };
+    const list = all.filter((file) => !refusal(file));
+    const reasons = all.map(refusal).filter(Boolean);
     if (currentFolderReadOnly()) {
       setStatus("This Space is read-only.");
       return;
     }
-    const destinationUri = folderUri || state.currentUri;
     const there = (folderUri ? (await providerApi("list", { uri: folderUri })).objects : state.objects) || [];
-    const sameName = (object, name) => String(object.name).toLowerCase() === name.toLowerCase();
+    const sameName = (object, name) => nameKey(object.name) === nameKey(name);
     const inTheWay = there.filter((object) => list.some((file) => sameName(object, file.name)));
     const answer = inTheWay.length ? await askSameName(inTheWay) : "both";
     if (!answer) {
@@ -201,20 +218,23 @@ export function createLibraryActions({
     }
     const replaced = new Set(answer === "replace" ? inTheWay : []);
     const taken = there.filter((object) => !replaced.has(object));
+    const freeName = (objects, wanted) => {
+      const [, base, extension] = wanted.match(/^([^]+?)(\.[^.]*)?$/);
+      return nextObjectName(objects, base, extension);
+    };
     const names = list.map((file) => {
-      const [, base, extension] = file.name.match(/^([^]+?)(\.[^.]*)?$/);
-      const name = nextObjectName(taken, base, extension);
+      const name = freeName(taken, file.name.normalize("NFC"));
       taken.push({ name });
       return name;
     });
     const batch = ++uploadBatchId;
-    const uploads = list.map((file, index) => ({
+    const uploads = list.concat(all.filter(refusal)).map((file, index) => ({
       id: `${batch}:${index}`,
-      name: names[index],
+      name: names[index] || file.name,
       progress: 0,
       completed_bytes: 0,
       total_bytes: file.size,
-      status: "Queued",
+      status: refusal(file) ? `Not uploaded. ${refusal(file)}` : "Queued",
       confirmed: false,
     }));
     // A new selection replaces old results while active batches keep their rows.
@@ -225,16 +245,17 @@ export function createLibraryActions({
       for (let index = 0; index < list.length; index += 1) {
         const file = list[index];
         const upload = uploads[index];
-        let oldFile = "Check the destination before retrying.";
+        const oldFiles = [...replaced].filter((object) => sameName(object, upload.name));
+        // An old file keeps its place until the new one is there under a free name.
+        const firstName = oldFiles.length ? freeName([...there, ...taken], upload.name) : upload.name;
+        const firstUri = childUri(destinationUri, firstName);
+        let stopped = "Upload not confirmed.";
+        let whereNow = oldFiles.length ? "The old file is still there." : "Check the destination before retrying.";
         try {
           setStatus(`Uploading ${upload.name}...`);
           setUploadProgress(upload.id, { status: "Preparing", progress: 0 });
-          for (const object of [...replaced].filter((object) => sameName(object, upload.name))) {
-            await providerApi("trash", { uri: object.uri, if_revision: object.revision });
-            oldFile = "The old file is in Trash.";
-          }
           await uploadObject({
-            uri: childUri(destinationUri, upload.name),
+            uri: firstUri,
             file,
             mime: file.type || "application/octet-stream",
             onProgress: (fraction) => {
@@ -250,18 +271,35 @@ export function createLibraryActions({
             progress: 100,
             completed_bytes: file.size,
           });
+          for (const object of oldFiles) {
+            stopped = "Replace did not finish.";
+            whereNow = `The new file is there as "${firstName}". Look for the old file here and in Trash.`;
+            await providerApi("trash", { uri: object.uri, if_revision: object.revision });
+          }
+          if (firstName !== upload.name) {
+            whereNow = `The new file is there as "${firstName}". The old file is in Trash.`;
+            await providerApi("rename", { uri: firstUri, name: upload.name });
+          }
           setUploadProgress(upload.id, { status: "Complete", progress: 100, confirmed: true });
         } catch (error) {
+          const reason = error?.refused ? homeErrorText(error).replace(/\.?$/, ".") : "";
           setUploadProgress(upload.id, {
-            status: `Upload not confirmed. ${oldFile}`,
+            status: [stopped, reason, whereNow].filter(Boolean).join(" "),
           });
-          for (const pending of uploads.slice(index + 1)) {
+          if (reason) {
+            reasons.push(reason);
+            continue;
+          }
+          for (const pending of uploads.slice(index + 1, list.length)) {
             setUploadProgress(pending.id, { status: "Not started" });
           }
           throw error;
         }
       }
-      const completedStatus = `Uploaded ${list.length} file${list.length === 1 ? "" : "s"}.`;
+      const done = uploads.filter((upload) => upload.confirmed).length;
+      const completedStatus = done === all.length
+        ? `Uploaded ${done} file${done === 1 ? "" : "s"}.`
+        : `Uploaded ${done} of ${all.length} file${all.length === 1 ? "" : "s"}.${reasons.length === 1 ? ` ${reasons[0]}` : ""}`;
       try {
         await loadCurrentFolder();
         setStatus(completedStatus);
@@ -280,15 +318,21 @@ export function createLibraryActions({
     }
   }
 
+  // The name the person sees. The one in Home's answer has only plain letters.
+  function downloadName(object, answered, folderEnding) {
+    if (!object.name) return answered || "download";
+    return isDirectory(object) ? `${object.name}${folderEnding}` : object.name;
+  }
+
   async function downloadObject(object) {
     const data = await downloadObjectRaw({ uri: object.uri });
-    saveDownloadBlob(data.blob, data.filename || object.name || "download");
+    saveDownloadBlob(data.blob, downloadName(object, data.filename, ".tar.gz"));
   }
 
   async function downloadObjectAsZip(object) {
     if (!isDirectory(object)) return;
     const data = await downloadObjectRaw({ uri: object.uri, archive: "zip" });
-    saveDownloadBlob(data.blob, data.filename || `${object.name || "Library"}.zip`);
+    saveDownloadBlob(data.blob, downloadName(object, data.filename, ".zip"));
     setStatus(`Downloaded ${object.name} as ZIP.`);
   }
 
@@ -315,8 +359,7 @@ export function createLibraryActions({
     if (!object || !hasCapability(object, "compress_archive")) return;
     setStatus(`Compressing ${object.name}...`);
     await providerApi("compress_archive", { uri: object.uri, if_revision: object.revision });
-    setStatus(`Compressed ${object.name} to ZIP.`);
-    await loadCurrentFolder();
+    await showAfterReload(`Compressed ${object.name} to ZIP.`);
   }
 
   async function compressSelectedObjectsToZip() {
@@ -324,15 +367,13 @@ export function createLibraryActions({
     if (objects.length < 2) return;
     setStatus(`Compressing ${objects.length} selected items...`);
     await providerApi("compress_archive", { uris: objects.map((object) => object.uri) });
-    setStatus(`Compressed ${objects.length} selected items to ZIP.`);
-    await loadCurrentFolder();
+    await showAfterReload(`Compressed ${objects.length} selected items to ZIP.`);
   }
 
   async function extractArchiveObject(object) {
     setStatus(`Extracting ${object.name}...`);
-    await providerApi("extract_archive", { uri: object.uri, if_revision: object.revision });
-    setStatus(`Extracted ${object.name}.`);
-    await loadCurrentFolder();
+    const result = await providerApi("extract_archive", { uri: object.uri, if_revision: object.revision });
+    await showAfterReload([`Extracted ${object.name}.`, result?.note].filter(Boolean).join(" "));
   }
 
   function downloadableSelectedObjects() {
@@ -413,8 +454,7 @@ export function createLibraryActions({
         setStatus(protectAndListFailureStatus(object, error));
         return;
       }
-      setStatus(`Protected and listed ${object.name}.`);
-      await loadCurrentFolder();
+      await showAfterReload(`Protected and listed ${object.name}.`);
     })();
     protectAndListInFlight.set(operationKey, operation);
     try {
@@ -445,6 +485,13 @@ export function createLibraryActions({
     setStatus(`Stopping sharing ${object.name}...`);
     const result = await providerApi("unpublish", { uri: object.uri, if_revision: object.revision });
     await showAfterReload(withCopyResult(`Stopped sharing ${object.name}.`, result?.availability?.note));
+  }
+
+  // Takes back what an earlier release of Documents published of this file.
+  async function unpublishDocument(object) {
+    setStatus(`Unpublishing ${object.name}...`);
+    await documentsApi("unpublish", { doc_did: object.published_document });
+    await showAfterReload(withCopyResult(`Unpublished ${object.name}.`));
   }
 
   function withCopyResult(message, note) {
@@ -541,8 +588,7 @@ export function createLibraryActions({
   async function repairObject(object) {
     setStatus(`Repairing availability for ${object.name}...`);
     await providerApi("repair", { uri: object.uri });
-    setStatus(`Repaired availability for ${object.name}.`);
-    await loadCurrentFolder();
+    await showAfterReload(`Repaired availability for ${object.name}.`);
   }
 
   async function showStatusObject(object) {
@@ -569,9 +615,8 @@ export function createLibraryActions({
 
   async function trashObject(object) {
     const result = await providerApi("trash", { uri: object.uri, if_revision: object.revision });
-    setStatus(movedText(`Moved ${object.name} to Trash.`, [result]));
     await loadRoots?.();
-    await loadCurrentFolder();
+    await showAfterReload(movedText(`Moved ${object.name} to Trash.`, [result]));
   }
 
   // An item whose old place Home does not know goes to Documents.
@@ -599,9 +644,8 @@ export function createLibraryActions({
     });
     if (!confirmed) return;
     await providerApi("delete_permanently", { uri: object.uri, if_revision: object.revision });
-    setStatus(`Deleted ${object.name}.`);
     await loadRoots?.();
-    await loadCurrentFolder();
+    await showAfterReload(`Deleted ${object.name}.`);
   }
 
   async function runBatchAction(label, objects, action) {
@@ -610,16 +654,21 @@ export function createLibraryActions({
     setStatus(`${label} ${list.length} item${list.length === 1 ? "" : "s"}...`);
     let note;
     let confirmed = true;
+    let older = false;
     const results = [];
     for (const object of list) {
       const result = await action(object);
       results.push(result);
       const next = result?.availability?.note || "";
-      confirmed &&= next === "Home deleted the stored copy." || next === "Home kept the stored copy because another item uses it.";
+      const olderNow = next === "An older copy of this file stays on this computer.";
+      older ||= olderNow;
+      confirmed &&= olderNow || next === "Home deleted the stored copy." || next === "Home kept the stored copy because another item uses it.";
       if (note === undefined) note = next;
-      else if (note !== next) note = confirmed
-        ? "Home deleted some stored copies and kept others because another item uses them."
-        : "Home could not confirm deletion for every item.";
+      else if (note !== next || olderNow) note = !confirmed
+        ? "Home could not confirm deletion for every item."
+        : older
+          ? "An older copy of at least one of these files stays on this computer."
+          : "Home deleted some stored copies and kept others because another item uses them.";
     }
     clearSelection(false);
     const message = movedText(`${label} ${list.length} item${list.length === 1 ? "" : "s"}.`, results);
@@ -687,8 +736,7 @@ export function createLibraryActions({
     if (op === "move") {
       state.clipboard = { op: "", uris: [] };
     }
-    setStatus(transferText(op, uris.length, results));
-    await loadCurrentFolder();
+    await showAfterReload(transferText(op, uris.length, results));
   }
 
   async function transferSelectedObjectsTo(targetParentUri, op) {
@@ -715,8 +763,7 @@ export function createLibraryActions({
       }));
     }
     if (results.length) {
-      setStatus(transferText(op, results.length, results));
-      await loadCurrentFolder();
+      await showAfterReload(transferText(op, results.length, results));
     }
   }
 
@@ -781,12 +828,11 @@ export function createLibraryActions({
     if (!confirmed) return;
     const result = await providerApi("empty_trash", {});
     const count = Number(result?.deleted_count || 0);
-    setStatus(`Emptied Trash${count ? ` (${count} item${count === 1 ? "" : "s"})` : ""}.`);
     await loadRoots?.();
-    await loadCurrentFolder();
+    await showAfterReload(`Emptied Trash${count ? ` (${count} item${count === 1 ? "" : "s"})` : ""}.`);
   }
 
-  async function copyText(value, label, purpose = "resource.uri") {
+  async function copyText(value, _label, purpose = "resource.uri") {
     if (purpose === "resource.identifier") {
       await writeResourceIdentifier(value);
     } else if (purpose === "resource.uri") {
@@ -794,7 +840,8 @@ export function createLibraryActions({
     } else {
       throw new Error("Library Clipboard purpose is denied.");
     }
-    setStatus(`Copied ${label}.`);
+    // The button names what was copied; the line says that it worked.
+    setStatus("Copied.");
   }
 
   function isAttachMode() {
@@ -862,6 +909,7 @@ export function createLibraryActions({
     showStatusObject,
     trashObject,
     trashSelectedObjects,
+    unpublishDocument,
     unpublishObject,
     unpublishSelectedObjects,
     uploadFiles,

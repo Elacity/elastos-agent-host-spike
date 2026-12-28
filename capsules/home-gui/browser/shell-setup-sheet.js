@@ -1,75 +1,55 @@
-import { shellState, targetById, saveShellLayoutState } from "./shell-core.js?v=home-20261101d";
+import { mountGlyph, shellState, targetById, trapTabWithin, saveShellLayoutState } from "./shell-core.js?v=home-20261101d";
 import {
   forgetChromeNotification,
   rememberChromeNotification,
   setHomeSetupNotificationHandler,
 } from "./shell-notifications.js?v=home-20261101d";
 import { registerStageLayer } from "./shell-popovers.js?v=home-20261101d";
+import { showHomeReminderToast } from "./shell-surface.js?v=home-20261101d";
 import { openTarget, openSystemRecoverySave } from "./shell-windows.js?v=home-20261101d";
 
+// The first desktop of a person asks what they would like to do first. One
+// press, or Escape, ends it for good. What setup still lacks, the Recovery Kit
+// above all, is a reminder and never lies over an app.
 const PROFILE_READINESS_SCHEMA = "elastos.profile.readiness/v1";
 const RECOVERY_READINESS_SCHEMA = "elastos.recovery.readiness/v1";
 const SETUP_HOLD_TARGETS = new Set(["chat-room"]);
 const SETUP_REMINDER_ID = "home-setup:profile-and-recovery";
 
 let sheet = null;
-let card = null;
-let titleNode = null;
-let leadNode = null;
-let recoveryButton = null;
-let recoveryBody = null;
-let recoveryStep = null;
 let closeButton = null;
-let goalSteps = [];
+let wishes = [];
 let bound = false;
-let dismissedThisSession = false;
 let recoveryActBusy = false;
-let drag = null;
 
 export function bindSetupSheet() {
   if (bound) {
     return;
   }
   sheet = document.querySelector("#setup-sheet");
-  card = document.querySelector(".setup-sheet-card");
-  titleNode = document.querySelector("#setup-sheet-title");
-  leadNode = document.querySelector("#setup-sheet-lead");
-  recoveryButton = document.querySelector("#setup-sheet-recovery");
-  recoveryBody = document.querySelector("#setup-sheet-recovery-body");
-  recoveryStep = document.querySelector("#setup-sheet-step-recovery");
   closeButton = document.querySelector("#setup-sheet-close");
-  goalSteps = [...document.querySelectorAll("#setup-sheet [data-setup-goal]")];
+  wishes = [...document.querySelectorAll("#setup-sheet [data-setup-wish]")];
   if (!sheet) {
     return;
   }
   bound = true;
-  registerStageLayer("setup-sheet", { selector: "#setup-sheet", close: () => hideSetupSheet() });
-  closeButton?.addEventListener("click", () => hideSetupSheet());
-  document.querySelector("#setup-sheet-later")?.addEventListener("click", () => hideSetupSheet());
-  recoveryButton?.addEventListener("click", () => openRecoveryAct());
-  for (const step of goalSteps) {
-    step.querySelector("button")?.addEventListener("click",
-      () => openGoal(step.dataset.setupGoal, step.dataset.setupSettings));
+  // The window's size is not an answer: this frame can be narrow while it still loads.
+  registerStageLayer("setup-sheet", { selector: "#setup-sheet", close: () => endSetupSheet(), staysOnReset: true });
+  closeButton?.addEventListener("click", () => endSetupSheet());
+  for (const wish of wishes) {
+    wish.addEventListener("click", () => {
+      endSetupSheet({ restoreFocus: false });
+      openTarget(wish.dataset.setupWish);
+    });
   }
-  setHomeSetupNotificationHandler(() => {
-    dismissedThisSession = false;
-    showSetupSheet();
-  });
-  card?.addEventListener("pointerdown", onSetupCardPointerDown);
-  window.addEventListener("pointermove", onSetupCardPointerMove);
-  window.addEventListener("pointerup", onSetupCardPointerUp);
-  window.addEventListener("pointercancel", onSetupCardPointerUp);
+  setHomeSetupNotificationHandler(() => { void openRecoveryAct(); });
   sheet.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      hideSetupSheet();
-    } else if ((event.key === "Enter" || event.key === " ") && event.target === card
-      && sheet.classList.contains("is-yielded")) {
-      // Enter here opens the sheet only, not the selected desktop item.
-      event.preventDefault();
-      event.stopPropagation();
-      returnSetupSheet();
+      endSetupSheet();
+    } else {
+      trapTabWithin(sheet, event);
     }
   });
 }
@@ -112,13 +92,11 @@ export function setupSheetOpen() {
   return Boolean(sheet) && !sheet.hidden;
 }
 
-// The sheet is modal again: keyboard focus moves into it from System.
-function returnSetupSheet() {
-  restoreSetupSheetOverlay();
-  (recoveryButton && !recoveryButton.disabled ? recoveryButton : closeButton)?.focus();
-}
-
+// Runs before an app opens. Whatever opens it answers the first question, so
+// that nothing lies over the app. Chat waits for the Profile, and System is
+// where a Profile is made or brought back.
 export function holdHomeSetupAct(targetId) {
+  endSetupSheet({ restoreFocus: false });
   if (!SETUP_HOLD_TARGETS.has(targetId)) {
     return false;
   }
@@ -126,32 +104,26 @@ export function holdHomeSetupAct(targetId) {
   if (profileStatus === "ready" || profileStatus === "signed_out") {
     return false;
   }
-  showSetupSheet();
+  void openRecoveryAct();
   return true;
 }
 
 export function syncSetupSheet(previous, summary) {
-  if (previous?.authority?.signed_in !== true && summary?.authority?.signed_in === true) {
-    dismissedThisSession = shellState.shellLayoutState.setupReminderDismissed === true;
-  }
-  if (!homeSetupNeedsAct(summary)) {
-    forgetChromeNotification(SETUP_REMINDER_ID);
-    if (setupFinished(summary) && setupSheetOpen()) {
-      // Step 1 done: keep the sheet as the guide to the next steps. It comes back once when
-      // setup finishes; afterwards an app opened from it keeps the front until the card is clicked.
-      renderSetupSheet(summary);
-      if (!setupFinished(previous) && sheet.classList.contains("is-yielded")) returnSetupSheet();
-      return;
-    }
-    hideSetupSheet({ restoreFocus: false, rememberDismiss: false });
+  if (summary?.authority?.signed_in !== true) {
+    hideSetupSheet({ restoreFocus: false });
     return;
   }
-  if (setupSheetOpen()) renderSetupSheet(summary);
-  // Recover already opens System import. Summary refresh must keep that form usable.
-  if (homeSetupStatus(summary) !== "ready" || dismissedThisSession) {
-    rememberSetupReminder();
-  } else {
-    showSetupSheet();
+  // The passphrase comes first: without it a new Home has no Profile yet.
+  if (homeSetupStatus(summary) === "ready" && shellState.shellLayoutState.firstWishDue === true) showSetupSheet();
+  if (!homeSetupNeedsAct(summary)) {
+    forgetChromeNotification(SETUP_REMINDER_ID);
+    return;
+  }
+  rememberSetupReminder();
+  // Whoever has no kit at all reads it once each time their desktop opens.
+  if (previous?.authority?.signed_in !== true && !setupSheetOpen() && homeSetupStatus(summary) === "ready"
+    && summary.identity.recovery_readiness?.reason === "recovery_kit_missing") {
+    showHomeReminderToast("Save your Recovery Kit", "It brings back your name, your people and your Wallet.", "Save", () => { void openRecoveryAct(); });
   }
 }
 
@@ -161,29 +133,34 @@ function rememberSetupReminder() {
   const unavailable = homeSetupStatus(shellState.currentSummary) === "unavailable" ||
     homeRecoveryStatus(shellState.currentSummary) === "unavailable";
   const outdated = shellState.currentSummary?.identity?.recovery_readiness?.reason === "recovery_kit_outdated";
+  // Only the kit that the person used has the Wallet accounts that are not here yet.
+  const unfinished = !unavailable && shellState.currentSummary?.identity?.recovery_readiness?.reason === "recovery_unfinished";
   rememberChromeNotification({
     id: SETUP_REMINDER_ID, kind: "home_setup",
-    title: unavailable ? "Check Home setup" : profileReady ? outdated ? "Save a new Recovery Kit" : "Save your Recovery Kit" : "Continue recovery",
+    title: unfinished ? "Recovery is not finished" : unavailable ? "Check Home setup" : profileReady ? outdated ? "Save a new Recovery Kit" : "Save your Recovery Kit" : "Continue recovery",
     body: unavailable ? "Open System to check setup."
+      : unfinished ? "Import the same Recovery Kit again in System, and keep that file."
       : profileReady
-      ? outdated ? "Your last Recovery Kit does not have everything on this Home. Download a new one in System and keep it off this device."
-      : "Download your Recovery Kit in System and keep it off this device. It restores your identity and wallet keys if you lose this device. Your files need their own backup."
+      ? outdated ? "Your last Recovery Kit does not have everything on this Home. Download a new one in System and keep it off the computer that runs Home."
+      : "Download your Recovery Kit in System and keep it off the computer that runs Home. It restores your identity and wallet keys if you lose that computer. Your files need their own backup: in Library, select your folders and choose Download."
       : "Open System to finish setup or restore your Profile from a Recovery Kit.",
   });
 }
 
-export function hideSetupSheet({ restoreFocus = true, rememberDismiss = true } = {}) {
+// The first press ends the question for good.
+function endSetupSheet(options) {
+  if (!setupSheetOpen()) return;
+  shellState.shellLayoutState.firstWishDue = false;
+  // An earlier Home reads this one, and then does not bring its own list back.
+  shellState.shellLayoutState.setupReminderDismissed = true;
+  saveShellLayoutState();
+  hideSetupSheet(options);
+}
+
+export function hideSetupSheet({ restoreFocus = true } = {}) {
   if (!sheet || sheet.hidden) {
     return;
   }
-  if (rememberDismiss) {
-    dismissedThisSession = true;
-    shellState.shellLayoutState.setupReminderDismissed = true;
-    saveShellLayoutState();
-    rememberSetupReminder();
-  }
-  drag = null;
-  restoreSetupSheetOverlay();
   sheet.hidden = true;
   sheet.inert = true;
   sheet.setAttribute("aria-hidden", "true");
@@ -192,170 +169,33 @@ export function hideSetupSheet({ restoreFocus = true, rememberDismiss = true } =
   }
 }
 
-export function showSetupSheet() {
-  if (!sheet || !homeSetupNeedsAct(shellState.currentSummary)) {
-    return false;
+function showSetupSheet() {
+  if (!sheet) return;
+  for (const wish of wishes) {
+    const targetId = wish.dataset.setupWish;
+    wish.hidden = !targetById(shellState.currentSummary, targetId);
+    const icon = wish.querySelector(".setup-wish-icon");
+    if (!wish.hidden && !icon.firstChild) mountGlyph(icon, targetId);
   }
-  const alreadyOpen = !sheet.hidden;
-  const yielded = sheet.classList.contains("is-yielded");
-  renderSetupSheet(shellState.currentSummary);
+  const first = wishes.find((wish) => !wish.hidden);
+  if (setupSheetOpen() || !first) return;
   sheet.hidden = false;
   sheet.inert = false;
   sheet.setAttribute("aria-hidden", "false");
-  if (!alreadyOpen && !yielded) {
-    (recoveryButton && !recoveryButton.disabled ? recoveryButton : closeButton)?.focus();
-  }
-  return true;
-}
-
-function renderSetupSheet(summary) {
-  const unavailable = homeSetupStatus(summary) === "unavailable" || homeRecoveryStatus(summary) === "unavailable";
-  const complete = setupFinished(summary);
-  const profileReady = homeSetupStatus(summary) === "ready";
-  const outdated = summary?.identity?.recovery_readiness?.reason === "recovery_kit_outdated";
-  if (titleNode) titleNode.textContent = "Welcome to Home";
-  if (leadNode) leadNode.textContent = complete ? "Home is set up."
-    : unavailable ? "Open System to check setup."
-    : profileReady ? outdated ? "Save a new Recovery Kit. Your last one does not have everything on this Home."
-      : "Save your Recovery Kit to finish setting up Home."
-    : "Create your Profile and save a complete Recovery Kit in System.";
-  recoveryStep?.classList.toggle("is-complete", complete);
-  recoveryStep?.classList.toggle("is-current", !complete && !unavailable);
-  if (recoveryBody) recoveryBody.textContent = unavailable
-    ? "Open System to check setup."
-    : complete ? "Profile and Recovery Kit are ready."
-    : profileReady ? "Your Profile is ready. Save the kit somewhere safe and offline."
-    : "Confirm your name and save the kit offline.";
-  if (recoveryButton) {
-    recoveryButton.textContent = complete ? "Ready" : unavailable ? "Open System"
-      : profileReady ? "Save Recovery Kit" : "Finish setup";
-    recoveryButton.disabled = recoveryActBusy || complete || !targetById(summary, "system");
-    recoveryButton.setAttribute("aria-busy", String(recoveryActBusy));
-    recoveryButton.classList.toggle("el-button-primary", !complete);
-  }
-  let index = 1;
-  for (const step of goalSteps) {
-    const targetId = step.dataset.setupGoal;
-    step.hidden = !targetById(summary, targetId);
-    if (step.hidden) continue;
-    index += 1;
-    step.querySelector(".setup-sheet-step-index").textContent = String(index);
-    // Chat waits for the Profile (SETUP_HOLD_TARGETS).
-    step.querySelector("button").disabled = SETUP_HOLD_TARGETS.has(targetId) && !profileReady;
-  }
-}
-
-function openGoal(targetId, settings) {
-  if (!targetById(shellState.currentSummary, targetId)) return;
-  // The sheet collapses to its card; clicking the card brings it back. Only Close or Later dismiss it.
-  yieldSetupSheet();
-  if (settings) openTarget(targetId, { query: { settings } });
-  else openTarget(targetId);
+  first.focus();
 }
 
 async function openRecoveryAct() {
-  if (recoveryActBusy) return;
-  const profileStatus = homeSetupStatus(shellState.currentSummary);
-  const unavailable = profileStatus === "unavailable" || homeRecoveryStatus(shellState.currentSummary) === "unavailable";
-  if (!targetById(shellState.currentSummary, "system")) {
-    return;
-  }
-  yieldSetupSheet();
-  if (profileStatus !== "ready" || unavailable) {
-    const query = { settings: "security" };
-    openTarget("system", { query });
+  if (recoveryActBusy || !targetById(shellState.currentSummary, "system")) return;
+  const unfinished = shellState.currentSummary?.identity?.recovery_readiness?.reason === "recovery_unfinished";
+  if (homeSetupStatus(shellState.currentSummary) !== "ready" || homeRecoveryStatus(shellState.currentSummary) === "unavailable" || unfinished) {
+    openTarget("system", { query: { settings: "security" } });
     return;
   }
   recoveryActBusy = true;
-  renderSetupSheet(shellState.currentSummary);
-  let saved = false;
   try {
-    saved = await openSystemRecoverySave();
+    await openSystemRecoverySave();
   } finally {
     recoveryActBusy = false;
-    renderSetupSheet(shellState.currentSummary);
-    if (sheet && !sheet.hidden) {
-      if (!saved && recoveryBody) recoveryBody.textContent = "Recovery Kit was not saved. Try again, or choose Later.";
-      returnSetupSheet();
-    }
   }
-}
-
-function yieldSetupSheet() {
-  if (!sheet) {
-    return;
-  }
-  sheet.classList.add("is-yielded");
-  sheet.setAttribute("aria-modal", "false");
-  // The card is the way back: click it, or focus it and press Enter.
-  card?.setAttribute("tabindex", "0");
-}
-
-function restoreSetupSheetOverlay() {
-  if (!sheet) {
-    return;
-  }
-  sheet.classList.remove("is-yielded");
-  sheet.setAttribute("aria-modal", "true");
-  if (card) {
-    card.removeAttribute("tabindex");
-    card.classList.remove("is-dragging");
-    card.style.left = "";
-    card.style.top = "";
-    card.style.right = "";
-    card.style.position = "";
-  }
-}
-
-function onSetupCardPointerDown(event) {
-  if (!sheet || !card || sheet.hidden || !sheet.classList.contains("is-yielded")) {
-    return;
-  }
-  if (event.button !== 0) {
-    return;
-  }
-  if (event.target.closest("button, a, input, textarea, select, label")) {
-    return;
-  }
-  const rect = card.getBoundingClientRect();
-  drag = {
-    startX: event.clientX,
-    startY: event.clientY,
-    moved: false,
-    offsetX: event.clientX - rect.left,
-    offsetY: event.clientY - rect.top,
-    width: rect.width,
-    height: rect.height,
-  };
-  card.classList.add("is-dragging");
-  event.preventDefault();
-}
-
-function onSetupCardPointerMove(event) {
-  if (!drag || !card) {
-    return;
-  }
-  if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) {
-    return;
-  }
-  drag.moved = true;
-  const maxX = Math.max(8, window.innerWidth - drag.width - 8);
-  const maxY = Math.max(8, window.innerHeight - drag.height - 8);
-  const x = Math.min(Math.max(8, event.clientX - drag.offsetX), maxX);
-  const y = Math.min(Math.max(8, event.clientY - drag.offsetY), maxY);
-  card.style.position = "fixed";
-  card.style.left = `${x}px`;
-  card.style.top = `${y}px`;
-  card.style.right = "auto";
-}
-
-function onSetupCardPointerUp(event) {
-  if (!drag || !card) {
-    return;
-  }
-  const clicked = !drag.moved && event?.type === "pointerup";
-  drag = null;
-  card.classList.remove("is-dragging");
-  // A click without a drag brings the full sheet back.
-  if (clicked) returnSetupSheet();
 }

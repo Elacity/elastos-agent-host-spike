@@ -7,6 +7,7 @@ export const RUNTIME_OWNED_PAGE_FAILURE_KINDS = Object.freeze([
   "malformed_response",
   "timeout",
   "no_first_frame",
+  "viewer_elsewhere",
 ]);
 
 function runtimeOwnedPageFailure(failure) {

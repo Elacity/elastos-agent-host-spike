@@ -75,8 +75,8 @@ impl IpfsStreamingProvider {
     /// caller-supplied `reqwest::ClientBuilder`.
     /// No public gateway fallback — fail closed if local node is unavailable.
     ///
-    /// Callers in `elastos-server` pass `elastos_server::tls_provider::reqwest_client_builder()`
-    /// so outbound TLS uses the ElastOS aws-lc-rs post-quantum provider.
+    /// The node is on this computer, so callers in `elastos-server` pass
+    /// `elastos_server::tls_provider::reqwest_loopback_client_builder()`.
     /// Crates that do not depend on `elastos-server` may pass
     /// `reqwest::Client::builder()` (classical TLS until PQC TLS part 2).
     pub fn new(api_url: impl Into<String>, client_builder: reqwest::ClientBuilder) -> Self {

@@ -141,6 +141,8 @@ class FakeElement {
 
   set src(value) {
     this.attributes.set("src", String(value));
+    // A frame says when its page and all files of it have come.
+    setTimeout(() => this.listeners.get("load")?.forEach((callback) => callback({ target: this })), 0);
   }
 
   addEventListener(type, callback) {

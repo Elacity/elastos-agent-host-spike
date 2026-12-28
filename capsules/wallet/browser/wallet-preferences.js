@@ -13,14 +13,14 @@ import {
   chainLabel,
   methodForAccount,
   readText,
-} from "./wallet-format.js?v=wallet-20260720k";
+} from "./wallet-format.js?v=wallet-20261225a";
 import {
   actionButton,
   methodMark,
   showChildren,
   walletDisplayMark,
   textNode,
-} from "./wallet-render.js?v=wallet-20261224a";
+} from "./wallet-render.js?v=wallet-20261225a";
 import { inventoryEntryUses } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-4";
 import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-4";
 
@@ -113,7 +113,7 @@ export function createWalletPreferences({
     const walletConnectConnected = connectedNames("wc");
     const walletConnectAvailable = approvalMethods.walletconnect?.available === true;
     const methods = [
-      { id: "passkey", label: "Built-in addresses", hint: "Passkey-controlled · Wallet Send", connected: connectedNames("passkey") },
+      { id: "passkey", label: "Built-in addresses", hint: "Passkey-controlled · Wallet Send and sites in Browser need one", connected: connectedNames("passkey") },
       { id: "metamask", label: "MetaMask", hint: "MetaMask or another wallet in this browser", connected: connectedNames("metamask"), target: "wallet-metamask", addLabel: "Connect", openLabel: "Add address" },
       { id: "btc", label: "UniSat", hint: "Connect with UniSat", connected: connectedNames("btc"), target: "wallet-unisat", addLabel: "Connect", openLabel: "Add address" },
       {

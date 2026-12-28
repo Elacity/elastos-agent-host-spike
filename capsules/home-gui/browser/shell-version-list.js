@@ -1,6 +1,7 @@
-/* Home shows versions the journal already recorded. This screen does not
-   mint a grant, and choosing a row does not change the page. The saved
-   page is examples/agent-host/file-versions.json. */
+/* version-list.html shows versions the journal already recorded. Home does
+   not open it. This screen does not mint a grant, and choosing a row does
+   not change the page. The saved page is
+   examples/agent-host/file-versions.json. */
 
 export function hostPath(text) {
   return (
@@ -238,30 +239,6 @@ export function mountVersionList(root, model = {}) {
   return { rows, current, pageText: page.textContent };
 }
 
-let versionSheet = null;
-let versionBody = null;
-let readVersionModel = () => ({ resource: "", observations: [] });
-
-export function bindVersionList(options = {}) {
-  if (typeof options.readModel === "function") {
-    readVersionModel = options.readModel;
-  }
-  if (versionSheet) {
-    return;
-  }
-  versionSheet = document.querySelector("#version-list-sheet");
-  versionBody = document.querySelector("#version-list-body");
-  document.querySelector("#identity-menu-versions")?.addEventListener("click", () => {
-    const model = readVersionModel();
-    window.setTimeout(() => {
-      loadSavedVersions(model).then((loaded) => showVersionList(loaded));
-    }, 0);
-  });
-  document.querySelector("#version-list-close")?.addEventListener("click", () => {
-    hideVersionList();
-  });
-}
-
 export async function loadSavedVersions(model) {
   const resource = typeof model?.resource === "string" ? model.resource : "";
   if (resource.length > 0) {
@@ -283,21 +260,4 @@ export async function loadSavedVersions(model) {
   } catch (_error) {
     return { resource: "", observations: [] };
   }
-}
-
-export function showVersionList(model) {
-  if (!versionSheet || !versionBody) {
-    return;
-  }
-  versionSheet.hidden = false;
-  versionSheet.removeAttribute("inert");
-  mountVersionList(versionBody, model || { resource: "", observations: [] });
-}
-
-export function hideVersionList() {
-  if (!versionSheet) {
-    return;
-  }
-  versionSheet.hidden = true;
-  versionSheet.setAttribute("inert", "");
 }

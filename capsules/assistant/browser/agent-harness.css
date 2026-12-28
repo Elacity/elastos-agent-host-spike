@@ -1095,6 +1095,13 @@ body.agent-harness-sidebar-collapsed #agent-harness-search-open-main {
   text-transform: uppercase;
 }
 
+.agent-session-actions-question {
+  margin: 8px 10px 4px;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.35;
+}
+
 .agent-session-action {
   appearance: none;
   width: 100%;
@@ -2046,9 +2053,20 @@ html[data-agent-reasoning="off"] .agent-thinking {
   letter-spacing: 0;
   line-height: var(--text-body-line);
   color: var(--prose);
-  text-align: left;
+  text-align: start;
   word-break: break-word;
   overflow-wrap: break-word;
+}
+
+/* Each paragraph starts on the side its own language reads from. */
+.agent-msg-body,
+.agent-msg-user-text,
+.agent-stream-frozen-block,
+.agent-md-p,
+.agent-md-h,
+.agent-md-quote,
+.agent-md-list li {
+  unicode-bidi: plaintext;
 }
 
 .agent-harness-stream ::selection {
@@ -2066,8 +2084,8 @@ html[data-agent-reasoning="off"] .agent-thinking {
   align-self: flex-end;
   width: auto;
   max-width: min(85%, 560px);
-  /* Bubble sits on the right; lines read LTR left-aligned inside it. */
-  text-align: left;
+  /* Bubble sits on the right; its lines start where their language does. */
+  text-align: start;
 }
 
 .agent-msg-user .agent-msg-body {
@@ -2406,8 +2424,9 @@ html[data-agent-reasoning="off"] .agent-thinking {
 
 .agent-md-quote {
   margin: 0 0 var(--space-4);
-  padding: 0 0 0 0.85em;
-  border-left: 2px solid color-mix(in srgb, var(--text) 22%, transparent);
+  padding: 0;
+  padding-inline-start: 0.85em;
+  border-inline-start: 2px solid color-mix(in srgb, var(--text) 22%, transparent);
   color: var(--prose-muted);
   font-style: normal;
 }
@@ -2457,7 +2476,7 @@ html[data-agent-reasoning="off"] .agent-thinking {
   border: 0;
   border-bottom: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
   padding: 6px 10px;
-  text-align: left;
+  text-align: start;
   vertical-align: top;
 }
 

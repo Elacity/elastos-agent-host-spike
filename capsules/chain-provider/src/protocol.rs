@@ -515,6 +515,9 @@ pub(super) enum Request {
         value: String,
         #[serde(default)]
         data: Option<String>,
+        /// Also say what the address can pay with.
+        #[serde(default)]
+        with_funds: bool,
     },
     BroadcastTransaction {
         network: String,

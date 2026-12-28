@@ -681,6 +681,59 @@ fn a_protected_file_moved_by_hand_opens_only_in_its_old_place() {
     assert_eq!(opened, b"my list");
 }
 
+/// Mac OS Extended, exFAT and FAT disks store "ä" as an "a" and a mark. A data
+/// folder that comes back from such a disk opens all its files.
+#[cfg(unix)]
+#[test]
+fn a_protected_file_opens_under_its_name_written_the_other_way() {
+    let fixture = Fixture::new("person:local:other-letters");
+    let (dir, person) = (fixture.dir.path(), &fixture.principal_id);
+    let root = &fixture.localhost_root;
+    let place = |name: &str| {
+        let uri = fixture.uri(name);
+        let path = fixture.path(&uri);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        (uri, path)
+    };
+    let aside = dir.join("aside");
+    for (whole, apart, looks_alike) in [
+        ("März.pdf", "Ma\u{308}rz.pdf", "Marz.pdf"),
+        ("Büro/a.txt", "Bu\u{308}ro/a.txt", "Buro/a.txt"),
+        ("Việt.txt", "Vie\u{323}\u{302}t.txt", "Viêt.txt"),
+        (
+            "한글.txt",
+            "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}.txt",
+            "한굴.txt",
+        ),
+    ] {
+        let (uri, path) = place(&format!("Documents/{whole}"));
+        write_principal_root_object(dir, person, root, &uri, &path, b"kept").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::rename(&path, &aside).unwrap();
+
+        // Another layout of the same envelope goes through the full parser.
+        let other_layout = serde_json::to_vec(&fixture.envelope_struct(&uri, b"kept")).unwrap();
+        for (label, bytes) in [("as saved", &bytes), ("other layout", &other_layout)] {
+            let (apart_uri, apart_path) = place(&format!("Documents/{apart}"));
+            assert_ne!(uri, apart_uri);
+            std::fs::write(&apart_path, bytes).unwrap();
+            let opened = read_principal_root_object(dir, person, root, &apart_uri, &apart_path);
+            assert_eq!(opened.unwrap(), b"kept", "{apart} {label}");
+            std::fs::remove_file(&apart_path).unwrap();
+
+            let (other_uri, other_path) = place(&format!("Documents/{looks_alike}"));
+            std::fs::write(&other_path, bytes).unwrap();
+            let refused = read_principal_root_object(dir, person, root, &other_uri, &other_path);
+            assert!(refused.is_err(), "{looks_alike} {label}");
+            std::fs::remove_file(&other_path).unwrap();
+        }
+        assert_eq!(
+            fixture.classify(&fixture.uri(&format!("Documents/{apart}")), &bytes),
+            PrincipalRootObjectClass::Envelope
+        );
+    }
+}
+
 /// #450 L8: a FIFO swapped in for a protected object after the walk must not
 /// block the open, which runs while the caller holds its locks.
 #[cfg(unix)]

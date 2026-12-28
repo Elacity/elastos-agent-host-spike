@@ -105,6 +105,37 @@ test("behaviour gate reports every result under pipe backpressure", t => {
   assert.equal((result.stdout.match(/✔ declared /g) ?? []).length, 1000);
 });
 
+test("the parts of the behaviour suite run every file once", t => {
+  const root = mkdtempSync(join(tmpdir(), "node-runner-part-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const files = ["a", "b", "c", "d", "e"].map(name => {
+    const file = join(root, `${name}.test.mjs`);
+    writeFileSync(file, `import test from "node:test";\ntest("only ${name}", () => {});\n`);
+    return file;
+  });
+  const run = (...args) => spawnSync(process.execPath, [join(scripts, "run-node-tests.mjs"), ...args], { env, encoding: "utf8", timeout: 30_000 });
+  const ran = result => [...result.stdout.matchAll(/only ([a-e])\b/g)].map(match => match[1]).sort().join("");
+  for (const [part, expected] of [["1/2", "ace"], ["2/2", "bd"], ["1/1", "abcde"], ["3/3", "c"]]) {
+    // A file that two patterns name is one file.
+    const result = run(`--part=${part}`, ...files, files[0]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(ran(result), expected, part);
+  }
+  for (const part of ["0/2", "3/2", "2/0", "1", "a/b", "", "6/6"]) {
+    const result = run(`--part=${part}`, ...files);
+    assert.notEqual(result.status, 0, part);
+    assert.match(result.stderr, /usage: node scripts\/run-node-tests\.mjs/, part);
+    assert.equal(ran(result), "", part);
+  }
+  // A red file in one part is a red part.
+  writeFileSync(files[1], 'import test from "node:test";\ntest("only b", () => { throw new Error("red"); });\n');
+  assert.equal(run("--part=2/2", ...files).status, 1);
+  assert.equal(run("--part=1/2", ...files).status, 0);
+  // The suite itself hands its part to the runner, and none means all.
+  const suite = readFileSync(join(scripts, "test-behaviour.sh"), "utf8");
+  assert.ok(suite.includes('\npart="${1:-}"\nexec node scripts/run-node-tests.mjs ${part:+"--part=$part"} elastos/'));
+});
+
 test("runner accepts a completed plain assertion script", () => {
   const result = spawnSync(process.execPath, [join(scripts, "run-node-tests.mjs"), join(fixtures, "assertions.mjs")], { encoding: "utf8", timeout: 30_000 });
   assert.ifError(result.error);

@@ -27,6 +27,8 @@ pub mod invoke;
 mod isolated_test_subscriber;
 #[cfg(test)]
 pub mod messaging;
+#[cfg(test)]
+mod older_launch_path_tests;
 pub mod primitives;
 pub mod provider;
 pub mod session;

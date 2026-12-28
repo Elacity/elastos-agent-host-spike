@@ -1,6 +1,7 @@
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import { isTopQuestion } from "./home-top-question.js";
 import { formatBytes as formatSize } from "./byte-format.js?v=download-progress-20261112";
+import { rememberFocus } from "./home-focus.js";
 // Home opens an app's web link or shared file after the person sees the exact address
 // and chooses Open link (#430). App documents have no popup permission.
 //
@@ -186,6 +187,7 @@ export function createHomeExternalLinkPrompt({
     throw new TypeError("Home link sheet nodes are required");
   }
   let active = null;
+  let returnFocus = null;
   let sequence = 0;
   let pointerPress = null;
   let keyboardPress = null;
@@ -202,6 +204,8 @@ export function createHomeExternalLinkPrompt({
     appName.textContent = "";
     host.textContent = "";
     address.textContent = "";
+    returnFocus?.();
+    returnFocus = null;
   }
 
   function close() {
@@ -477,6 +481,7 @@ export function createHomeExternalLinkPrompt({
         openButton.hidden = false;
         openButton.disabled = false;
       }
+      returnFocus = rememberFocus(windowRef.document);
       root.hidden = false;
       root.setAttribute("aria-hidden", "false");
       cancelButton.focus({ preventScroll: true });
@@ -491,6 +496,7 @@ export function createHomeExternalLinkPrompt({
       active.state = "check_failed";
       active.shownAt = now();
       renderShared(active);
+      returnFocus = rememberFocus(windowRef.document);
       root.hidden = false;
       root.setAttribute("aria-hidden", "false");
       cancelButton.focus({ preventScroll: true });

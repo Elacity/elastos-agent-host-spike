@@ -2,7 +2,8 @@
 //!
 //! A record holds one exact typed step (scheme, operation, body) and the ESP
 //! binding over it, in the same file-backed Inspector action store and under the
-//! same binding rule. Creating a record has no effect: the gate preview comes
+//! same binding rule. A plan of several steps is as many records, tied together
+//! by `plan_steps`. Creating a record has no effect: the gate preview comes
 //! from the Inspector `scheme` planner, and no grant, token or provider dispatch
 //! exists on this path.
 
@@ -13,6 +14,7 @@ use serde_json::{json, Value};
 use super::binding::{
     inspect_action_request_binding, inspect_action_request_id, inspect_action_request_nonce,
 };
+use super::plan_steps::{self, ChosenModel, PlanPart};
 use super::store::{
     write_inspect_action_record, InspectActionRequestRecord, AGENT_PLAN_KIND, INSPECT_ACTION_SCHEMA,
 };
@@ -31,7 +33,7 @@ pub(super) struct AgentPlanContext<'a> {
     pub(super) session_id: &'a str,
 }
 
-/// Record one pending agent plan without any effect.
+/// Record one pending agent plan of one step without any effect.
 #[cfg(test)]
 pub(super) fn create_pending_agent_plan_record(
     data_dir: &Path,
@@ -39,18 +41,21 @@ pub(super) fn create_pending_agent_plan_record(
     plan: &Value,
     now: u64,
 ) -> anyhow::Result<InspectActionRequestRecord> {
-    create_pending_agent_plan_record_with_envelope(data_dir, context, plan, None, now)
+    let mut records = create_pending_agent_plan_records(data_dir, context, plan, None, None, now)?;
+    Ok(records.remove(0))
 }
 
-/// Record one pending agent plan with what its agent signed. Without that, it
-/// can be read and denied, and never approved.
-pub(super) fn create_pending_agent_plan_record_with_envelope(
+/// Record a pending agent plan with what its agent signed, one record for each
+/// step. Without that signature it can be read and denied, and never approved.
+/// `model` is the one that a question of this plan goes to.
+pub(super) fn create_pending_agent_plan_records(
     data_dir: &Path,
     context: &AgentPlanContext<'_>,
     plan: &Value,
     agent_envelope: Option<Value>,
+    model: Option<&ChosenModel>,
     now: u64,
-) -> anyhow::Result<InspectActionRequestRecord> {
+) -> anyhow::Result<Vec<InspectActionRequestRecord>> {
     for value in [
         context.principal_id,
         context.requester_id,
@@ -63,55 +68,66 @@ pub(super) fn create_pending_agent_plan_record_with_envelope(
             );
         }
     }
-    let step = agent_plan_step(plan)?;
-    let scheme = step["scheme"].as_str().unwrap_or_default();
-    let operation = step["operation"].as_str().unwrap_or_default();
-    let gate_preview = plan_scheme(operation, scheme, &step["request"]);
-    if gate_preview.get("status").and_then(Value::as_str) != Some("ok") {
-        anyhow::bail!(
-            "{}",
-            gate_preview
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("agent plan step is not a supported provider operation")
+    let steps = agent_plan_steps(plan)?;
+    let handed_in_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?;
+    let mut records: Vec<InspectActionRequestRecord> = Vec::new();
+    for step in &steps {
+        let model = model.filter(|_| plan_steps::asks_model(step));
+        if model.is_none() && plan_steps::asks_model(step) {
+            anyhow::bail!("this Home has no model for this agent plan");
+        }
+        let operation = step["operation"].as_str().unwrap_or_default();
+        let request_id = inspect_action_request_id(
+            context.capsule_id,
+            operation,
+            now,
+            &inspect_action_request_nonce(),
         );
+        let part = (steps.len() > 1).then(|| PlanPart {
+            plan_id: records
+                .first()
+                .map_or_else(|| request_id.clone(), |first| first.request_id.clone()),
+            number: records.len() + 1,
+            of: steps.len(),
+            handed_in_ms,
+            waits: false,
+            asked_at: None,
+            shown: Default::default(),
+        });
+        let mut record = InspectActionRequestRecord {
+            schema: INSPECT_ACTION_SCHEMA.to_string(),
+            kind: AGENT_PLAN_KIND.to_string(),
+            request_id,
+            principal_id: context.principal_id.to_string(),
+            requester_id: Some(context.requester_id.to_string()),
+            session_id: context.session_id.to_string(),
+            id: context.capsule_id.to_string(),
+            operation: operation.to_string(),
+            request: step.clone(),
+            plan: gate_preview(step, model)?,
+            request_binding: None,
+            status: "pending".to_string(),
+            created_at: now,
+            updated_at: now,
+            result: None,
+            error: None,
+            audit_recorded: false,
+            agent_envelope: agent_envelope.clone(),
+            part,
+            model: model.cloned(),
+        };
+        let request_binding = agent_plan_request_binding(&record)
+            .ok_or_else(|| anyhow::anyhow!("agent plan requires a requester"))?;
+        let fullest = agent_plan_request_binding(&plan_steps::fullest(&record));
+        if request_binding.truncated || fullest.is_none_or(|binding| binding.truncated) {
+            anyhow::bail!("agent plan step preview is too large and is refused rather than cut");
+        }
+        record.request_binding = Some(request_binding);
+        records.push(record);
     }
-    let preview = gate_preview
-        .get("data")
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("agent plan step preview is missing"))?;
-    let request_id = inspect_action_request_id(
-        context.capsule_id,
-        operation,
-        now,
-        &inspect_action_request_nonce(),
-    );
-    let mut record = InspectActionRequestRecord {
-        schema: INSPECT_ACTION_SCHEMA.to_string(),
-        kind: AGENT_PLAN_KIND.to_string(),
-        request_id,
-        principal_id: context.principal_id.to_string(),
-        requester_id: Some(context.requester_id.to_string()),
-        session_id: context.session_id.to_string(),
-        id: context.capsule_id.to_string(),
-        operation: operation.to_string(),
-        request: step,
-        plan: preview,
-        request_binding: None,
-        status: "pending".to_string(),
-        created_at: now,
-        updated_at: now,
-        result: None,
-        error: None,
-        audit_recorded: false,
-        agent_envelope,
-    };
-    let request_binding = agent_plan_request_binding(&record)
-        .ok_or_else(|| anyhow::anyhow!("agent plan requires a requester"))?;
-    if request_binding.truncated {
-        anyhow::bail!("agent plan step preview is too large and is refused rather than cut");
-    }
-    record.request_binding = Some(request_binding);
     let open = super::store::load_agent_plan_records(data_dir)?;
     let open_ids: Vec<&str> = open
         .iter()
@@ -119,7 +135,7 @@ pub(super) fn create_pending_agent_plan_record_with_envelope(
         .map(|row| row.request_id.as_str())
         .collect();
     crate::resource_bridge::drop_closed_plan_authorities(data_dir, &open_ids);
-    if open_ids.len() >= OPEN_AGENT_PLANS_PER_HOME {
+    if open_ids.len() + records.len() > OPEN_AGENT_PLANS_PER_HOME {
         anyhow::bail!(
             "submit_agent_plan refused: this Home has {OPEN_AGENT_PLANS_PER_HOME} open agent plans"
         );
@@ -128,42 +144,82 @@ pub(super) fn create_pending_agent_plan_record_with_envelope(
         .iter()
         .filter(|row| agent_plan_is_open(&row.status) && row.session_id == context.session_id)
         .count();
-    if session_open >= OPEN_AGENT_PLANS_PER_SESSION {
+    if session_open + records.len() > OPEN_AGENT_PLANS_PER_SESSION {
         anyhow::bail!(
             "submit_agent_plan refused: this session has {OPEN_AGENT_PLANS_PER_SESSION} open agent plans"
         );
     }
-    write_inspect_action_record(data_dir, &record)?;
-    Ok(record)
+    for (at, record) in records.iter().enumerate() {
+        if let Err(error) = write_inspect_action_record(data_dir, record) {
+            // A plan is there whole or not at all.
+            for written in &records[..at] {
+                super::store::remove_agent_plan_record(data_dir, &written.request_id)?;
+            }
+            return Err(error);
+        }
+    }
+    Ok(records)
+}
+
+/// What this step may touch, from the planner that provider calls use.
+pub(super) fn gate_preview(step: &Value, model: Option<&ChosenModel>) -> anyhow::Result<Value> {
+    let (scheme, operation, body) = plan_steps::gate_of(step, model);
+    let preview = plan_scheme(&operation, &scheme, &body);
+    if preview.get("status").and_then(Value::as_str) != Some("ok") {
+        anyhow::bail!(
+            "{}",
+            preview
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("agent plan step is not a supported provider operation")
+        );
+    }
+    preview
+        .get("data")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("agent plan step preview is missing"))
 }
 
 const OPEN_AGENT_PLANS_PER_SESSION: usize = 8;
 const OPEN_AGENT_PLANS_PER_HOME: usize = 32;
 
-fn agent_plan_is_open(status: &str) -> bool {
+pub(super) fn agent_plan_is_open(status: &str) -> bool {
     matches!(status, "pending" | "approved" | "dispatching" | "started")
 }
 
-/// The one binding of an agent plan: the ESP sha256 over its exact typed step
-/// and the identities the Runtime supplied, none read from the submitted plan.
+/// The one binding of an agent plan step: the ESP sha256 over the exact typed
+/// step and the identities the Runtime supplied, none read from the submitted
+/// plan. In a plan of several steps it also covers the step's place, and what
+/// the card shows beside the step: the model, and texts that earlier steps found.
 /// Creating the record stores it; the Inbox recomputes it from the stored
 /// fields. A record with no requester has none.
 pub(super) fn agent_plan_request_binding(
     record: &InspectActionRequestRecord,
 ) -> Option<EspRequestBinding> {
     let requester = record.requester_id.as_deref()?;
+    let mut body = json!({
+        "owner": record.principal_id,
+        "requester": requester,
+        "session": record.session_id,
+        "step": record.request,
+    });
+    if let Some(part) = &record.part {
+        body["part"] = json!({"plan": part.plan_id, "number": part.number, "of": part.of});
+        if !part.shown.is_empty() {
+            body["part"]["shown"] = json!(part.shown);
+        }
+    }
+    if let Some(model) = &record.model {
+        body["model"] = json!({"id": model.offer_id, "title": model.title, "outside": model.outside,
+                "tokens": model.most_tokens});
+    }
     Some(inspect_action_request_binding(
         &record.request_id,
         &record.principal_id,
         &record.id,
         &record.operation,
         &record.plan,
-        &json!({
-            "owner": record.principal_id,
-            "requester": requester,
-            "session": record.session_id,
-            "step": record.request,
-        }),
+        &body,
     ))
 }
 
@@ -227,10 +283,17 @@ pub(super) fn check_agent_signature(
             capsule_id: &record.id,
             session_id: &record.session_id,
         };
+        let steps = agent_plan_steps(&signed["plan"])?;
+        let (number, of) = match &record.part {
+            Some(part) => (part.number, part.of),
+            None => (1, 1),
+        };
+        let step = number.checked_sub(1).and_then(|at| steps.get(at));
         Ok(
             crate::agents::live_agent_did(data_dir, &record.principal_id, agent)? == Some(signer)
                 && signed == signed_content(&context, &signed["plan"], record.created_at)
-                && agent_plan_step(&signed["plan"])? == record.request,
+                && steps.len() == of
+                && step == Some(&record.request),
         )
     };
     match checked() {
@@ -243,16 +306,28 @@ pub(super) fn check_agent_signature(
     }
 }
 
-/// The one typed step a record keeps. More than one step fails closed until the
-/// multi-step decision is made.
-fn agent_plan_step(plan: &Value) -> anyhow::Result<Value> {
-    let steps = plan
+/// The typed steps of a plan, at most as many as one run may have open. The
+/// plan holds nothing else, and the steps fit together.
+fn agent_plan_steps(plan: &Value) -> anyhow::Result<Vec<Value>> {
+    let submitted = plan
         .get("steps")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow::anyhow!("agent plan requires steps"))?;
-    let [step] = steps.as_slice() else {
-        anyhow::bail!("agent plan must carry exactly one step");
-    };
+    if submitted.is_empty() || submitted.len() > OPEN_AGENT_PLANS_PER_SESSION {
+        anyhow::bail!("agent plan must carry 1 to {OPEN_AGENT_PLANS_PER_SESSION} steps");
+    }
+    let steps: Vec<Value> = submitted
+        .iter()
+        .map(agent_plan_step)
+        .collect::<anyhow::Result<_>>()?;
+    if plan != &json!({ "steps": steps }) {
+        anyhow::bail!("agent plan must match the typed step exactly");
+    }
+    plan_steps::check_links(&steps)?;
+    Ok(steps)
+}
+
+fn agent_plan_step(step: &Value) -> anyhow::Result<Value> {
     let scheme = step
         .get("scheme")
         .and_then(Value::as_str)
@@ -278,15 +353,11 @@ fn agent_plan_step(plan: &Value) -> anyhow::Result<Value> {
     if let Some(field) = super::super::provider_proxy_runtime_metadata_field(&body) {
         anyhow::bail!("agent plan step request must not predeclare Runtime metadata field {field}");
     }
-    let canonical_step = json!({
+    Ok(json!({
         "scheme": scheme,
         "operation": operation,
         "request": body,
-    });
-    if plan != &json!({ "steps": [canonical_step.clone()] }) {
-        anyhow::bail!("agent plan must match the typed step exactly");
-    }
-    Ok(canonical_step)
+    }))
 }
 
 #[cfg(test)]

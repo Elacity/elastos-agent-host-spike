@@ -43,7 +43,7 @@ for (const engine of ['chromium','webkit']) test(`extension_request_feedback_in_
       assert.equal(url.hostname,'wallet-view.test','headless test attempted network');
       if(url.pathname==='/geometry'){
         const width=Number(url.searchParams.get('width')),height=Number(url.searchParams.get('height'));
-        assert([[320,220],[360,640]].some(([w,h])=>w===width&&h===height));
+        assert([[320,220],[360,624]].some(([w,h])=>w===width&&h===height));
         return route.fulfill({contentType:'text/html',body:`<!doctype html><link rel="stylesheet" href="/capsules/home-gui/browser/style.css"><body style="margin:0"><div class="window window-active" style="left:0;top:0;width:${width}px;height:${height}px"><div class="window-head"></div><div class="window-body window-body-frame"><iframe class="window-frame is-ready" src="/fixture"></iframe></div></div>`});
       }
       if(url.pathname==='/fixture')return route.fulfill({contentType:'text/html',body:'<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/capsules/wallet-metamask/browser/elastos-ui.css"><link rel="stylesheet" href="/capsules/_shared/wallet-connection-view.css"></head><body class="el-app" style="margin:0"><div id="mount"></div></body></html>'});
@@ -54,7 +54,7 @@ for (const engine of ['chromium','webkit']) test(`extension_request_feedback_in_
     });
     const page=await context.newPage();await page.goto('http://wallet-view.test/fixture');
     frameGeometry[engine]={};
-    for(const [name,width,height]of [['small',320,220],['phone',360,640]]){
+    for(const [name,width,height]of [['small',320,220],['phone',360,624]]){
       await page.setViewportSize(name==='small'?{width:1280,height:720}:{width:360,height:778});await page.goto(`http://wallet-view.test/geometry?width=${width}&height=${height}`);
       frameGeometry[engine][name]=await page.locator('iframe').evaluate(e=>{
         const frame=e.getBoundingClientRect(),outer=document.querySelector('.window').getBoundingClientRect();
@@ -64,7 +64,7 @@ for (const engine of ['chromium','webkit']) test(`extension_request_feedback_in_
       assert.equal(frameGeometry[engine][name].outerWidth,width);assert.equal(frameGeometry[engine][name].outerHeight,height);
     }
     for(const theme of ['dark','light'])for(const size of sizes){
-      if(size.compact){const [width,height]=size.name==='small'?[320,220]:[360,640];await page.setViewportSize(size.name==='small'?{width:1280,height:720}:{width:360,height:778});await page.goto(`http://wallet-view.test/geometry?width=${width}&height=${height}`);}
+      if(size.compact){const [width,height]=size.name==='small'?[320,220]:[360,624];await page.setViewportSize(size.name==='small'?{width:1280,height:720}:{width:360,height:778});await page.goto(`http://wallet-view.test/geometry?width=${width}&height=${height}`);}
       else{await page.setViewportSize({width:size.width,height:size.height});await page.goto('http://wallet-view.test/fixture');}
       const surface=size.compact?page.frames().find(f=>f.url()==='http://wallet-view.test/fixture'):page;
       const actualSize=size.compact?frameGeometry[engine][size.name]:size;

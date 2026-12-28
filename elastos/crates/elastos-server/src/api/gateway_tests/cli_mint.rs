@@ -59,11 +59,15 @@ fn cose_es256_public_key() -> String {
     URL_SAFE_NO_PAD.encode(cose)
 }
 
-fn install_owner_credential(data_dir: &std::path::Path, public_key: &str) {
+pub(super) fn install_credential(
+    data_dir: &std::path::Path,
+    credential_id: &str,
+    public_key: &str,
+) {
     let mut store = elastos_identity::IdentityStore::new(data_dir).unwrap();
     store.load().unwrap();
     store.add_credential(elastos_identity::StoredCredential {
-        credential_id: CREDENTIAL_ID.to_string(),
+        credential_id: credential_id.to_string(),
         public_key: public_key.to_string(),
         sign_count: 0,
         rp_id: RP_ID.to_string(),
@@ -72,16 +76,26 @@ fn install_owner_credential(data_dir: &std::path::Path, public_key: &str) {
 }
 
 fn software_owner(data_dir: &std::path::Path) -> TestPasskeyAuthority {
+    let admin = crate::auth::RuntimePrincipalRole::Admin;
+    software_person(data_dir, CREDENTIAL_ID, admin)
+}
+
+/// Somebody with a software passkey, signed in with Home open.
+pub(super) fn software_person(
+    data_dir: &std::path::Path,
+    credential_id: &str,
+    role: crate::auth::RuntimePrincipalRole,
+) -> TestPasskeyAuthority {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let public_key = cose_es256_public_key();
-    install_owner_credential(data_dir, &public_key);
+    install_credential(data_dir, credential_id, &public_key);
     let now = crate::auth::now_ts();
     let binding = ProofBinding::passkey_webauthn(PasskeyWebAuthnBinding {
-        credential_id: CREDENTIAL_ID.to_string(),
+        credential_id: credential_id.to_string(),
         public_key,
         sign_count: 0,
         user_verified: true,
@@ -91,13 +105,13 @@ fn software_owner(data_dir: &std::path::Path) -> TestPasskeyAuthority {
         last_used_at: now,
         revoked_at: None,
     });
-    let principal_id = crate::auth::passkey_credential_principal_id(RP_ID, CREDENTIAL_ID).unwrap();
+    let principal_id = crate::auth::passkey_credential_principal_id(RP_ID, credential_id).unwrap();
     let principal = crate::auth::upsert_principal_for_binding_as_role_named(
         data_dir,
         binding,
         principal_id,
-        crate::auth::RuntimePrincipalRole::Admin,
-        Some("cli mint owner"),
+        role,
+        Some(credential_id),
         now,
     )
     .unwrap();
@@ -125,11 +139,16 @@ fn software_owner(data_dir: &std::path::Path) -> TestPasskeyAuthority {
     }
 }
 
+/// The server gives each call its sender. Here a program on this computer calls.
 fn app(data_dir: &std::path::Path) -> Router {
-    gateway_router(test_state(data_dir))
+    gateway_router(test_state(data_dir)).layer(axum::Extension(sender("127.0.0.1")))
 }
 
-async fn post_json(
+fn sender(address: &str) -> axum::extract::ConnectInfo<std::net::SocketAddr> {
+    axum::extract::ConnectInfo((address.parse::<std::net::IpAddr>().unwrap(), 50_000).into())
+}
+
+pub(super) async fn post_json(
     app: &Router,
     request: axum::http::request::Builder,
     body: Value,
@@ -146,14 +165,14 @@ async fn post_json(
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-fn terminal_request() -> axum::http::request::Builder {
+pub(super) fn terminal_request() -> axum::http::request::Builder {
     Request::builder()
         .method("POST")
         .uri("/api/home/cli-mint/request")
         .header(HOST, "localhost:61180")
 }
 
-fn admin_post(uri: &str, token: &str) -> axum::http::request::Builder {
+pub(super) fn admin_post(uri: &str, token: &str) -> axum::http::request::Builder {
     test_browser_request("localhost:61180", ORIGIN)
         .method("POST")
         .uri(uri)
@@ -172,7 +191,7 @@ async fn register(app: &Router, secret: &str) -> (StatusCode, String) {
     .await
 }
 
-async fn mint_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+pub(super) async fn mint_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     let guard = LOCK
         .get_or_init(|| tokio::sync::Mutex::new(()))
@@ -191,7 +210,7 @@ fn rewrite_record(request_id: &str, field: &str, value: &str) {
     super::super::gateway_home_cli_mint::cli_mint_rewrite_for_test(request_id, field, value);
 }
 
-fn assertion(challenge: &str, signature_ok: bool) -> Value {
+pub(super) fn assertion(challenge: &str, signature_ok: bool) -> Value {
     assertion_at(challenge, signature_ok, 1)
 }
 
@@ -623,6 +642,127 @@ async fn request_refuses_a_null_origin() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// Home puts a question on its owner's screen only for a program on this
+/// computer, and hands the answer only to such a program.
+#[tokio::test]
+async fn only_a_program_on_this_computer_asks_the_owner() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = software_owner(dir.path());
+    // The owner gave this Home an address of its own.
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "gateway_allowed_hosts = [\"home.example.com\"]\n",
+    )
+    .unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let key = ed25519_dalek::SigningKey::from_bytes(&[41; 32]).verifying_key();
+    let did = crate::crypto::encode_did_key(&key).unwrap();
+    let id = "0".repeat(32);
+    let calls = [
+        (
+            "/api/home/cli-mint/request",
+            json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET}),
+        ),
+        (
+            "/api/home/publisher-trust/request",
+            json!({"requester_secret": SECRET, "did": did, "app_name": "Notes"}),
+        ),
+        (
+            "/api/home/cli-mint/claim",
+            json!({"schema": CLAIM_SCHEMA, "request_id": id, "requester_secret": SECRET}),
+        ),
+        (
+            "/api/home/publisher-trust/claim",
+            json!({"request_id": id, "requester_secret": SECRET}),
+        ),
+    ];
+    let waiting = async || {
+        let mut found = 0;
+        for (path, body) in [
+            (
+                "/api/home/cli-mint/waiting",
+                json!({"schema": WAITING_SCHEMA}),
+            ),
+            ("/api/home/publisher-trust/waiting", json!({})),
+        ] {
+            let request = admin_post(path, &owner.home_token);
+            let (status, body) = post_json(&app, request, body).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            found += body["requests"].as_array().unwrap().len();
+        }
+        found
+    };
+    let public = ("host", "home.example.com");
+    let here = ("host", "localhost:61180");
+    type Sent<'a> = &'a [(&'a str, &'a str)];
+    let elsewhere: [(Option<&str>, Sent); 7] = [
+        (Some("203.0.113.7"), &[here]),
+        (Some("203.0.113.7"), &[public]),
+        // A server on this computer passes calls on to Home.
+        (Some("127.0.0.1"), &[public]),
+        (
+            Some("127.0.0.1"),
+            &[here, ("x-forwarded-for", "203.0.113.7")],
+        ),
+        (
+            Some("127.0.0.1"),
+            &[public, ("referer", "http://localhost:61180/")],
+        ),
+        // A session of the owner does not make another computer this one.
+        (
+            Some("203.0.113.7"),
+            &[
+                here,
+                ("origin", ORIGIN),
+                ("x-elastos-home-token", owner.home_token.as_str()),
+            ],
+        ),
+        (None, &[here]),
+    ];
+    let send = async |path: &str, body: &Value, peer: Option<&str>, headers: &[(&str, &str)]| {
+        let mut request = Request::builder().method("POST").uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        if let Some(peer) = peer {
+            request = request.extension(sender(peer));
+        }
+        post_json(&app, request, body.clone()).await
+    };
+    for (path, body) in &calls {
+        for (peer, headers) in elsewhere {
+            let (status, text) = send(path, body, peer, headers).await;
+            assert_eq!(
+                (status, text.as_str()),
+                (
+                    StatusCode::FORBIDDEN,
+                    "Ask for this on the computer that runs Home."
+                ),
+                "{path} {peer:?} {headers:?}"
+            );
+        }
+    }
+    assert_eq!(waiting().await, 0, "nothing reached the owner's screen");
+    // The same calls from this computer, over each form of its own address.
+    for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+        for (path, body) in &calls[..2] {
+            let (status, text) = send(path, body, Some(peer), &[here]).await;
+            assert_eq!(status, StatusCode::OK, "{path} {peer}: {text}");
+        }
+        for (path, body) in &calls[2..] {
+            let (_, text) = send(path, body, Some(peer), &[here]).await;
+            assert!(
+                text.contains("is not waiting for approval") || text.contains("unavailable"),
+                "{path} {peer}: {text}"
+            );
+        }
+    }
+    // One question for each terminal, and one for the publisher.
+    assert_eq!(waiting().await, 4);
 }
 
 #[tokio::test]
@@ -1421,6 +1561,55 @@ async fn cancel_during_commit_is_kept_when_the_signer_fails() {
     assert_eq!(body, "cli mint request was cancelled");
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(signature_calls(dir.path()), before);
+}
+
+/// Home's page hears of a waiting request through its events, so it need not ask again and again. A guest, whom
+/// nobody asks, hears nothing of it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_events_of_an_admin_tell_that_a_request_waits() {
+    let _mint = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = software_owner(dir.path());
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let app = app(dir.path());
+    let look = |token: String, cursor: String| {
+        let app = app.clone();
+        async move {
+            let request = test_browser_request("localhost:61180", ORIGIN)
+                .uri(format!("/api/apps/home/events?wait_ms=0&cursor={cursor}"))
+                .header("x-elastos-home-token", token)
+                .body(Body::empty())
+                .unwrap();
+            let answer = app.oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+            let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+            let told = body["events"].as_array().unwrap().iter();
+            let told = told.filter(|event| event["kind"] == "home.prompts.changed");
+            (told.count(), body["cursor"].as_str().unwrap().to_string())
+        }
+    };
+    let (_, owner_saw) = look(owner.home_token.clone(), String::new()).await;
+    let (_, guest_saw) = look(guest.home_token.clone(), String::new()).await;
+    let (status, body) = register(&app, SECRET).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request_id = serde_json::from_str::<Value>(&body).unwrap()["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (told, owner_saw) = look(owner.home_token.clone(), owner_saw).await;
+    assert_eq!(told, 1, "the request came");
+    assert_eq!(look(guest.home_token.clone(), guest_saw).await.0, 0);
+    let (told, owner_saw) = look(owner.home_token.clone(), owner_saw).await;
+    assert_eq!(told, 0, "the same request is told once");
+    let (status, body) = cancel(&app, &owner.home_token, &request_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(look(owner.home_token, owner_saw).await.0, 1, "it is gone");
 }
 
 #[cfg(unix)]
@@ -2238,4 +2427,156 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
     let old = approve_and_claim(&id, 3).await;
     drop(skew);
     assert_eq!(send(remove, &old, change).await, StatusCode::FORBIDDEN);
+}
+
+/// The owner removes one service from a terminal and keeps the others.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_terminal_removes_exactly_the_service_its_owner_approved_for_removal() {
+    use crate::bundle_admission::tests::CID_A as UPDATE;
+    use crate::provider_install::{self as install, Grant, InstallRequest};
+    const OTHER: &str = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    let _guard = mint_test_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = software_owner(dir.path()).home_token;
+    let app = app(dir.path());
+    let files = |cid: &str| {
+        let cid = cid.parse().unwrap();
+        let slot = crate::bundle_admission::bundle_slot(dir.path(), &cid);
+        let signature = crate::bundle_admission::bundle_signature_path(dir.path(), &cid);
+        [slot, signature]
+    };
+    for (cid, scheme) in [(TEST_CIDV1, "example"), (OTHER, "other")] {
+        let request = InstallRequest {
+            bundle_cid: cid.into(),
+            publisher_did: "did:key:publisher".into(),
+            scheme: scheme.into(),
+            operations: vec!["get".into()],
+            asks: vec![],
+            rights: vec![],
+        };
+        let grant = Grant {
+            request,
+            granted_by_principal_id: "owner".into(),
+            proof_binding_id: "proof".into(),
+            granted_at: 1,
+            signed_approval: None,
+        };
+        install::with_store(dir.path(), true, |store| {
+            store.grants.insert(cid.into(), grant);
+            Ok(((), true))
+        })
+        .unwrap();
+        let [slot, signature] = files(cid);
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join("capsule.json"), b"{}").unwrap();
+        std::fs::write(signature, b"{}").unwrap();
+    }
+    let saved = dir.path().join("provider-data-0/note");
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&saved, b"saved").unwrap();
+    let approved = || {
+        let list = |store: &mut install::Store| Ok((store.grants.keys().cloned().collect(), false));
+        install::with_store::<Vec<String>>(dir.path(), false, list).unwrap()
+    };
+    let request = async |change: Option<Value>| {
+        let mut body = json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET});
+        if let Some(change) = change {
+            body["change"] = change;
+        }
+        post_json(&app, terminal_request(), body).await
+    };
+    let approve_and_claim = async |body: &str, count: u32| {
+        let asked = serde_json::from_str::<Value>(body).unwrap();
+        let id = asked["request_id"].as_str().unwrap();
+        let (status, body) = begin(&app, &token, id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let begun = serde_json::from_str::<Value>(&body).unwrap();
+        let challenge = begun["options"]["publicKey"]["challenge"].as_str().unwrap();
+        let (status, body) = approve(&app, &token, id, assertion_at(challenge, true, count)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = claim(&app, id, SECRET).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        grant_text(&body)
+    };
+    let send = async |path: &str, grant: &str, body: Value| {
+        let request = terminal_request()
+            .uri(path)
+            .header("x-elastos-home-token", grant);
+        post_json(&app, request, body).await
+    };
+    let remove = "/api/home/provider-bundles/uninstall";
+    let removal = |cid: &str| json!({"remove_service": {"cid": cid}});
+
+    // The owner reads what it is. A service that nobody approved is no question.
+    let unknown = "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
+    let (status, body) = request(Some(removal(unknown))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("This service is not installed."), "{body}");
+    // Nor is an update that waits in Inbox. The service it updates still runs.
+    install::with_store(dir.path(), false, |store| {
+        let mut update = store.grants[TEST_CIDV1].request.clone();
+        update.bundle_cid = UPDATE.into();
+        store.pending.insert(UPDATE.into(), update);
+        store.replacements.insert(UPDATE.into(), TEST_CIDV1.into());
+        Ok(((), true))
+    })
+    .unwrap();
+    let (status, body) = request(Some(removal(UPDATE))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("This service is not installed."), "{body}");
+    let (status, asked) = request(Some(removal(TEST_CIDV1))).await;
+    assert_eq!(status, StatusCode::OK, "{asked}");
+    let (_, waiting) = post_json(
+        &app,
+        admin_post("/api/home/cli-mint/waiting", &token),
+        json!({"schema": "elastos.home.cli-mint.waiting/v1"}),
+    )
+    .await;
+    let question = "Remove the service example and keep its saved data.";
+    assert!(waiting.contains(question), "{waiting}");
+
+    // Neither no grant, nor the general one, nor this one for something else.
+    let this = json!({"cid": TEST_CIDV1});
+    let grant = approve_and_claim(&asked, 1).await;
+    let (_, asked) = request(None).await;
+    let general = approve_and_claim(&asked, 2).await;
+    let app_change =
+        json!({"publisher_did":"did:key:zNotes", "app_name":"notes", "install_number":0});
+    for (path, grant, body) in [
+        (remove, "", this.clone()),
+        (remove, general.as_str(), this.clone()),
+        (remove, grant.as_str(), json!({"cid": OTHER})),
+        ("/api/home/apps/remove", grant.as_str(), app_change),
+    ] {
+        let (status, body) = send(path, grant, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} {body}");
+    }
+    assert_eq!(approved().len(), 2);
+
+    // The update takes over after the owner approved this removal.
+    let take_over = |old: &str, new: &str| {
+        install::with_store(dir.path(), false, |store| {
+            let grant = store.grants.remove(old).unwrap();
+            store.grants.insert(new.into(), grant);
+            Ok(((), true))
+        })
+        .unwrap();
+    };
+    take_over(TEST_CIDV1, UPDATE);
+    let (status, body) = send(remove, &grant, this.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let changed = "This service changed since this was asked. Nothing was removed.";
+    assert!(body.contains(changed), "{body}");
+    assert!(approved().contains(&UPDATE.to_string()));
+    assert!(files(TEST_CIDV1).iter().all(|path| path.exists()));
+    take_over(UPDATE, TEST_CIDV1);
+
+    let (status, body) = send(remove, &grant, this).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("The service is removed."), "{body}");
+    assert_eq!(approved(), [OTHER]);
+    assert!(files(TEST_CIDV1).iter().all(|path| !path.exists()));
+    assert!(files(OTHER).iter().all(|path| path.exists()));
+    assert_eq!(std::fs::read(saved).unwrap(), b"saved");
 }

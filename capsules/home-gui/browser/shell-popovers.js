@@ -63,7 +63,9 @@ export function handleShellEscape() {
      the element that actually animates. The default is for a surface whose
      registered element is the one that animates: closed while not shown,
      closing while its dismissWithMotion leave plays, open otherwise;
-   - close: the same dismissal as the surface's own Close (animation included).
+   - close: the same dismissal as the surface's own Close (animation included);
+   - staysOnReset (optional): closing it is an answer, so only the person closes
+     it. A stage reset leaves it open.
    The phone stage closes exactly one layer per Back. The layer it took stops
    counting until it reports closed, or reports open again after it reported
    closing (a reopen mid-dismiss is a fresh open layer). No Escape is
@@ -72,11 +74,11 @@ export function handleShellEscape() {
 export const LAYER_STATE = Object.freeze({ open: "open", closing: "closing", closed: "closed" });
 const stageLayers = new Map();
 
-export function registerStageLayer(id, { selector, state = null, close } = {}) {
+export function registerStageLayer(id, { selector, state = null, close, staysOnReset = false } = {}) {
   if (typeof id !== "string" || !id || typeof selector !== "string" || !selector || typeof close !== "function") {
     return;
   }
-  stageLayers.set(id, { id, selector, state: typeof state === "function" ? state : null, close });
+  stageLayers.set(id, { id, selector, state: typeof state === "function" ? state : null, close, staysOnReset });
 }
 
 export function registeredStageLayers() {

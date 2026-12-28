@@ -1,5 +1,5 @@
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
-import { publicWalletText, textNode } from "./wallet-render.js?v=wallet-20260720k";
+import { publicWalletText, textNode } from "./wallet-render.js?v=wallet-20261225a";
 
 export function createWalletFlows({
   modalNode,
@@ -13,13 +13,21 @@ export function createWalletFlows({
   const FLIP_MS = 420;
   const MORPH_FACE_MS = 200;
   // Each sheet is one run. Closing it, or opening the next, ends its work.
-  const sheetRun = elastosSheet.run(() => closeModal());
+  const sheetRun = elastosSheet.run(() => {
+    afterNote = null; // It was for the person who left.
+    closeNote();
+    closeModal();
+  });
   let openSheet = null;
   let heroFlowActive = false;
   let accountsFlowActive = false;
   let heroResizeObserver = null;
   let accountsResizeObserver = null;
   let restoreFocusNode = null;
+  // A note lies over the page and is no page itself. Only the person closes it:
+  // no answer that comes later does, and what they typed below it stays.
+  let note = null;
+  let afterNote = null;
   let heroHeightReleaseTimer = 0;
   let accountsHeightReleaseTimer = 0;
   let heroMorphTimer = 0;
@@ -35,7 +43,7 @@ export function createWalletFlows({
   }
 
   function shouldUseAccountsFlip(title, options = {}) {
-    if (options.surface === "modal" || options.surface === "hero") {
+    if (["modal", "note", "hero"].includes(options.surface)) {
       return false;
     }
     if (options.surface === "accounts" || accountsFlowActive) {
@@ -51,7 +59,7 @@ export function createWalletFlows({
   }
 
   function shouldUseHeroFlip(title, options = {}) {
-    if (options.surface === "modal" || options.surface === "accounts") {
+    if (["modal", "note", "accounts"].includes(options.surface)) {
       return false;
     }
     if (options.surface === "hero" || heroFlowActive) {
@@ -67,7 +75,19 @@ export function createWalletFlows({
     if (!host) {
       return;
     }
-    openSheet = sheetRun.begin();
+    if (options.surface === "note") {
+      // A second note does not take the place of the first.
+      const earlier = note?.nodes || [];
+      if (!note && !modalNode.hidden) closeModal();
+      const focus = note ? note.focus : document.activeElement;
+      note = { focus, nodes: [textNode("p", subtitle), ...nodes, ...earlier] };
+      nodes = [...nodes, ...earlier];
+    } else if (note && host === modalNode) {
+      afterNote = () => openFlowModal(title, subtitle, nodes, actions, options);
+      return;
+    } else {
+      openSheet = sheetRun.begin();
+    }
     host.replaceChildren();
     const header = document.createElement("header");
     header.className = options.headerInline
@@ -93,7 +113,7 @@ export function createWalletFlows({
       accountsBackNode.setAttribute("role", "dialog");
       accountsBackNode.setAttribute("aria-modal", "true");
       accountsBackNode.setAttribute("aria-label", title);
-      showAccountsBack(() => heading.focus({ preventScroll: true }));
+      showAccountsBack(() => { if (!note) heading.focus({ preventScroll: true }); });
       return;
     }
     if (useHero) {
@@ -102,11 +122,22 @@ export function createWalletFlows({
       heroBackNode.setAttribute("role", "dialog");
       heroBackNode.setAttribute("aria-modal", "true");
       heroBackNode.setAttribute("aria-label", title);
-      showHeroBack(() => heading.focus({ preventScroll: true }));
+      showHeroBack(() => { if (!note) heading.focus({ preventScroll: true }); });
       return;
     }
+    if (!note) captureRestoreFocus();
+    modalNode.setAttribute("aria-label", elastosSheet.clean(title));
     modalNode.hidden = false;
     modalBackdropNode.hidden = false;
+    holdBehindNote();
+    heading.focus({ preventScroll: true });
+  }
+
+  /** While a note is open, nothing behind it takes a key. */
+  function holdBehindNote() {
+    for (const node of modalNode.parentNode?.children || []) {
+      if (node !== modalNode && node !== modalBackdropNode) node.inert = Boolean(note);
+    }
   }
 
   function showHeroBack(onReady = null) {
@@ -315,7 +346,9 @@ export function createWalletFlows({
         backNode.replaceChildren();
         sectionNode.classList.remove("is-morph-back");
       }
-      if (focusTarget?.isConnected) {
+      if (!modalNode.hidden) {
+        restoreFocusNode ||= focusTarget; // The question that opened meanwhile gives it back.
+      } else if (focusTarget?.isConnected) {
         focusTarget.focus({ preventScroll: true });
       }
     };
@@ -429,6 +462,11 @@ export function createWalletFlows({
 
   function closeModal() {
     sheetRun.end();
+    const question = !note && !modalNode.hidden && !accountsFlowActive && !heroFlowActive;
+    if (!note) {
+      modalNode.hidden = true;
+      modalBackdropNode.hidden = true;
+    }
     if (accountsFlowActive) {
       accountsFlowActive = false;
       hideAccountsBack();
@@ -437,8 +475,25 @@ export function createWalletFlows({
       heroFlowActive = false;
       hideHeroBack();
     }
+    if (question) {
+      if (restoreFocusNode?.isConnected && document.hasFocus()) restoreFocusNode.focus({ preventScroll: true });
+      restoreFocusNode = null;
+    }
+  }
+
+  /** The person closes the note. Says whether there was one. */
+  function closeNote() {
+    if (!note) return false;
+    const focus = note.focus, next = afterNote, page = accountsFlowActive || heroFlowActive;
+    note = afterNote = null;
     modalNode.hidden = true;
     modalBackdropNode.hidden = true;
+    holdBehindNote();
+    const back = focus?.isConnected && focus !== document.body ? focus : page ? flowHost().querySelector("h2") : restoreFocusNode;
+    if (!page) restoreFocusNode = null;
+    if (back?.isConnected && document.hasFocus()) back.focus({ preventScroll: true });
+    next?.();
+    return true;
   }
 
   function flowHost() {
@@ -494,6 +549,7 @@ export function createWalletFlows({
 
   return {
     closeModal,
+    closeNote,
     currentSheet,
     flowHost,
     flowRow,

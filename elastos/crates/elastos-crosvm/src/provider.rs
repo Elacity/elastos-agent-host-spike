@@ -97,6 +97,8 @@ impl ComputeProvider for CrosvmProvider {
             )));
         }
 
+        let mut kernel = crate::BootFiles::default();
+        kernel.add(vm_config.kernel_path.clone()).await;
         // An app's own kernel is one of its checked files.
         if vm_config.kernel_path == self.config.kernel_path {
             (self.kernel_check)(&vm_config.kernel_path)
@@ -106,13 +108,15 @@ impl ComputeProvider for CrosvmProvider {
         let id = CapsuleId::new(format!("microvm-{}", uuid::Uuid::new_v4()));
         let socket_path = self.socket_path(&id);
 
-        let overlay_path = self
-            .rootfs_manager
-            .get_or_create_overlay(&vm_config.vm_id, &rootfs_path)
-            .await?;
-
         let mut vm_config = vm_config;
-        vm_config.rootfs_path = overlay_path;
+        (vm_config.rootfs_path, vm_config.kernel_path) = self
+            .rootfs_manager
+            .create_overlay(&vm_config.vm_id, &rootfs_path, &vm_config.kernel_path)
+            .await?;
+        if let Err(changed) = kernel.check() {
+            self.rootfs_manager.remove_overlay(&vm_config.vm_id).await?;
+            return Err(changed);
+        }
 
         if let Some(size_mb) = manifest
             .microvm
@@ -293,6 +297,45 @@ mod tests {
         assert!(!matches!(CapsuleType::Oci, CapsuleType::MicroVM));
     }
 
+    fn machine(own: Option<&str>) -> CapsuleManifest {
+        CapsuleManifest {
+            schema: elastos_common::SCHEMA_V1.into(),
+            version: "0.1.0".into(),
+            name: "machine".into(),
+            description: None,
+            author: None,
+            role: elastos_common::CapsuleRole::App,
+            capsule_type: elastos_common::CapsuleType::MicroVM,
+            runtime_abi: None,
+            bus_contract: None,
+            wit_world_sha256: None,
+            wit_interfaces: Default::default(),
+            execution: None,
+            projections: Vec::new(),
+            window_policy: None,
+            model_content: None,
+            entrypoint: "rootfs.ext4".into(),
+            requires: Vec::new(),
+            provides: None,
+            authority: None,
+            agent: None,
+            asks: Vec::new(),
+            access: None,
+            capabilities: Vec::new(),
+            interfaces: Vec::new(),
+            resources: Default::default(),
+            permissions: Default::default(),
+            microvm: Some(elastos_common::MicroVmConfig {
+                kernel: own.map(str::to_owned),
+                ..Default::default()
+            }),
+            providers: None,
+            icon: None,
+            viewer: None,
+            signature: None,
+        }
+    }
+
     /// Every load asks about the kernel of the Home. An app with a kernel of
     /// its own among its files is not asked about that one.
     #[tokio::test]
@@ -323,42 +366,7 @@ mod tests {
         ] {
             let provider = CrosvmProvider::new(config.clone(), check).unwrap();
             provider.init().await.unwrap();
-            let manifest = CapsuleManifest {
-                schema: elastos_common::SCHEMA_V1.into(),
-                version: "0.1.0".into(),
-                name: "machine".into(),
-                description: None,
-                author: None,
-                role: elastos_common::CapsuleRole::App,
-                capsule_type: elastos_common::CapsuleType::MicroVM,
-                runtime_abi: None,
-                bus_contract: None,
-                wit_world_sha256: None,
-                wit_interfaces: Default::default(),
-                execution: None,
-                projections: Vec::new(),
-                window_policy: None,
-                model_content: None,
-                entrypoint: "rootfs.ext4".into(),
-                requires: Vec::new(),
-                provides: None,
-                authority: None,
-                agent: None,
-                asks: Vec::new(),
-                access: None,
-                capabilities: Vec::new(),
-                interfaces: Vec::new(),
-                resources: Default::default(),
-                permissions: Default::default(),
-                microvm: Some(elastos_common::MicroVmConfig {
-                    kernel: own.map(str::to_owned),
-                    ..Default::default()
-                }),
-                providers: None,
-                icon: None,
-                viewer: None,
-                signature: None,
-            };
+            let manifest = machine(own);
             let loaded = provider.load(&app, manifest).await;
             assert_eq!(loaded.is_ok(), loads, "{own:?}");
             if let Err(error) = loaded {
@@ -368,5 +376,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A machine starts from copies that belong to it alone: what happens to
+    /// the checked files later does not reach it, and it leaves none behind.
+    #[tokio::test]
+    async fn a_loaded_machine_has_its_own_image_and_kernel() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("app");
+        for file in [
+            "app/rootfs.ext4",
+            "app/boot/vmlinux",
+            "bin/crosvm",
+            "bin/vmlinux",
+        ] {
+            let path = home.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"ext4 virtio_blk virtio_pci").unwrap();
+        }
+        let mut config = CrosvmConfig::new()
+            .with_crosvm_bin(home.path().join("bin/crosvm"))
+            .with_kernel_path(home.path().join("bin/vmlinux"))
+            .with_rootfs_cache_dir(home.path().join("cache"));
+        config.socket_dir = home.path().join("sockets");
+        let copies = || {
+            std::fs::read_dir(home.path().join("cache/overlays"))
+                .unwrap()
+                .count()
+        };
+        for (own, kernel) in [
+            (None, "bin/vmlinux"),
+            (Some("boot/vmlinux"), "app/boot/vmlinux"),
+        ] {
+            let provider = CrosvmProvider::new(config.clone(), |_| Ok(())).unwrap();
+            provider.init().await.unwrap();
+            let handle = provider.load(&app, machine(own)).await.unwrap();
+            std::fs::write(app.join("rootfs.ext4"), b"changed").unwrap();
+            std::fs::write(home.path().join(kernel), b"changed").unwrap();
+            {
+                let vms = provider.vms.read().await;
+                let config = &vms[&handle.id].config;
+                for file in [&config.rootfs_path, &config.kernel_path] {
+                    assert!(file.starts_with(home.path().join("cache/overlays")));
+                    let bytes = std::fs::read(file).unwrap();
+                    assert_eq!(bytes, b"ext4 virtio_blk virtio_pci", "{own:?}");
+                }
+            }
+            assert_eq!(copies(), 2);
+            provider.stop(&handle).await.unwrap();
+            assert_eq!(copies(), 0);
+            for file in [app.join("rootfs.ext4"), home.path().join(kernel)] {
+                std::fs::write(file, b"ext4 virtio_blk virtio_pci").unwrap();
+            }
+        }
+
+        // The kernel changes while it is checked.
+        let changes: KernelCheck = |kernel| std::fs::write(kernel, b"x").map_err(|e| e.to_string());
+        let provider = CrosvmProvider::new(config, changes).unwrap();
+        let error = provider.load(&app, machine(None)).await.unwrap_err();
+        assert!(
+            error.to_string().contains("vmlinux changed while"),
+            "{error}"
+        );
+        assert_eq!(copies(), 0);
     }
 }

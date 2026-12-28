@@ -1,9 +1,9 @@
 //! Runtime forwards closed model requests to its exact owned engine generation.
 
 use std::io;
+#[cfg(target_os = "macos")]
 use std::mem::size_of;
 #[cfg(target_os = "macos")]
-use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -65,7 +65,6 @@ pub(super) fn start(
     let slot = broker_path.to_string();
     Ok(tokio::spawn(async move {
         let mut connections = JoinSet::new();
-        let mut monitor = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
@@ -95,13 +94,6 @@ pub(super) fn start(
                     });
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
-                _ = monitor.tick() => {
-                    let pid = provider_pid.load(Ordering::Acquire);
-                    if pid != 0 && process_birth(pid) != Some(provider_birth.load(Ordering::Acquire)) {
-                        owner.provider_exited().await;
-                        break;
-                    }
-                }
             }
         }
     }))
@@ -132,8 +124,10 @@ async fn forward(
     response_started: &mut bool,
 ) -> io::Result<()> {
     let expected = provider_pid.load(Ordering::Acquire);
+    // On Linux Runtime itself opens the connection and hands it to the helper.
+    let opener = [expected, std::process::id()][usize::from(cfg!(target_os = "linux"))];
     if expected == 0
-        || peer_pid(client)? != expected
+        || peer_pid(client)? != opener
         || process_birth(expected) != Some(provider_birth.load(Ordering::Acquire))
     {
         return Err(io::Error::new(
@@ -376,23 +370,8 @@ fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     }
     #[cfg(target_os = "linux")]
     {
-        let mut credentials = std::mem::MaybeUninit::<libc::ucred>::zeroed();
-        let mut size = size_of::<libc::ucred>() as libc::socklen_t;
-        let status = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                credentials.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        if status != 0 || size as usize != size_of::<libc::ucred>() {
-            return Err(io::Error::last_os_error());
-        }
-        let pid = unsafe { credentials.assume_init() }.pid;
-        (pid > 1)
-            .then_some(pid as u32)
+        let pid = stream.peer_cred()?.pid().filter(|pid| *pid > 1);
+        pid.map(|pid| pid as u32)
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "invalid peer pid"))
     }
 }
@@ -479,52 +458,15 @@ fn release_reason(body: &[u8]) -> io::Result<ReleaseReason> {
     Ok(release.reason)
 }
 
-#[cfg(target_os = "macos")]
+/// The kernel's start time of a live process. Together with the pid it names one process.
 pub(super) fn process_birth(pid: u32) -> Option<u64> {
-    let info = process_info(pid)?;
-    Some((info.pbi_start_tvsec << 20) | info.pbi_start_tvusec)
+    Some(elastos_common::process_identity::live_process(pid)?.1)
 }
 
 #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
 pub(super) fn child_birth(pid: u32, parent: u32) -> Option<u64> {
-    let info = process_info(pid)?;
-    (info.pbi_ppid == parent).then_some((info.pbi_start_tvsec << 20) | info.pbi_start_tvusec)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn process_birth(pid: u32) -> Option<u64> {
-    Some(linux_process_info(pid)?.1)
-}
-
-#[cfg(target_os = "linux")]
-fn linux_process_info(pid: u32) -> Option<(u32, u64)> {
-    // The comm field is parenthesized and may contain spaces or ')' itself.
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let fields: Vec<_> = stat.rsplit_once(") ")?.1.split_whitespace().collect();
-    if fields.first().copied() == Some("Z") || fields.first().copied() == Some("X") {
-        return None;
-    }
-    Some((fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
-}
-
-#[cfg(target_os = "macos")]
-fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
-    let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = size_of::<libc::proc_bsdinfo>();
-    let result = unsafe {
-        libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size as libc::c_int,
-        )
-    };
-    if result != size as libc::c_int {
-        return None;
-    }
-    let info = unsafe { info.assume_init() };
-    (info.pbi_pid == pid && info.pbi_status != libc::SZOMB).then_some(info)
+    let (owner, birth) = elastos_common::process_identity::live_process(pid)?;
+    (owner == parent).then_some(birth)
 }
 
 #[cfg(test)]
@@ -871,7 +813,8 @@ mod tests {
 
     // The broker serves one provider process. A peer with another PID, or
     // the right PID after its birth changed, is refused before the broker
-    // reads the request, asks the owner or connects to the engine.
+    // reads the request, asks the owner or connects to the engine. On Linux
+    // the peer is Runtime itself, which hands the connection to the provider.
     #[tokio::test]
     async fn r40_wrong_provider_client_is_refused_before_request_bytes() {
         use super::super::engine_owner::tests::{broker_sink_owner, Fixture};
@@ -885,12 +828,31 @@ mod tests {
         let birth = process_birth(pid).unwrap();
         let other = r40_other_process();
         for (label, expected) in [
-            ("another process", other),
+            #[cfg(not(target_os = "linux"))]
+            ("another provider", other),
+            ("another process", (pid, birth)),
+            ("an ended provider", (other.0, other.1 + 1)),
             ("a stale birth", (pid, birth + 1)),
             ("no provider", (0, birth)),
         ] {
             let (mut client, mut accepted) = UnixStream::pair().unwrap();
-            client.write_all(R40_REQUEST).await.unwrap();
+            let mut stranger = None;
+            if label == "another process" {
+                let door = root.path().join("door.sock");
+                let listener = UnixListener::bind(&door).unwrap();
+                let program = "import socket, sys\nclient = socket.socket(socket.AF_UNIX)\nclient.connect(sys.argv[1])\nclient.sendall(sys.argv[2].encode())\nclient.recv(1)";
+                let request = std::str::from_utf8(R40_REQUEST).unwrap();
+                stranger = Some(
+                    tokio::process::Command::new("python3")
+                        .args(["-c", program, door.to_str().unwrap(), request])
+                        .kill_on_drop(true)
+                        .spawn()
+                        .unwrap(),
+                );
+                accepted = listener.accept().await.unwrap().0;
+            } else {
+                client.write_all(R40_REQUEST).await.unwrap();
+            }
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
                 forward(
@@ -914,6 +876,7 @@ mod tests {
             let mut unread = vec![0; R40_REQUEST.len()];
             accepted.read_exact(&mut unread).await.unwrap();
             assert_eq!(unread, R40_REQUEST, "{label}: request bytes were consumed");
+            drop(stranger);
         }
         owner.provider_exited().await;
     }

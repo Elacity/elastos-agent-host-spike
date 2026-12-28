@@ -66,7 +66,7 @@ struct World {
     agent_b: String,
 }
 
-fn install_probe(data: &std::path::Path) {
+fn install_probe(data: &std::path::Path, version: &str) {
     use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
     let dir = data.join("capsules").join(HOST);
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -75,6 +75,7 @@ fn install_probe(data: &std::path::Path) {
     let mut manifest: elastos_common::CapsuleManifest =
         serde_json::from_slice(&std::fs::read(fixture.join("capsule.json")).unwrap()).unwrap();
     manifest.name = HOST.to_string();
+    manifest.version = version.to_string();
     manifest.signature = None;
     sign_capsule(
         &SigningKey::from_bytes(&[71; 32]),
@@ -607,7 +608,7 @@ async fn guest_is_live(world: &World, agent_id: &str, session_id: &str) -> bool 
 
 fn installed_probe() -> crate::installed_release::tests::Fixture {
     let mut home = installed_agent_host(Signed::ByPublisher);
-    install_probe(&home.data);
+    install_probe(&home.data, "0.1.0");
     crate::agent_admission::tests::publish_agent_folders(&mut home);
     home
 }
@@ -904,6 +905,54 @@ async fn an_agent_that_cannot_be_compiled_is_not_signed_as_started() {
     assert_eq!(completed.len(), 1, "{completed:?}");
     assert_eq!(completed[0].result, "failed", "{completed:?}");
     assert_eq!(guests(&world).await, 0);
+}
+
+fn stored_package(world: &World) -> crate::auth::AgentHostPackage {
+    let stored = crate::agents::agent_record(&world.home.data, &world.agent_a).unwrap();
+    stored.record.agent_host_package.unwrap()
+}
+
+/// An update brings new files of the agent's app. The agent made before it
+/// starts with them, and its record names them from then on.
+#[tokio::test]
+async fn an_agent_starts_again_after_an_update_of_its_app() {
+    let mut world = world().await;
+    let made_with = stored_package(&world);
+    install_probe(&world.home.data, "0.2.0");
+    crate::agent_admission::tests::publish_agent_folders(&mut world.home);
+
+    started(&world, &world.agent_a).await;
+    let now = stored_package(&world);
+    assert_ne!(now.bundle_cid, made_with.bundle_cid);
+    let installed = crate::agent_admission::verify_agent_host(&world.home.data, HOST).unwrap();
+    assert_eq!(&now, installed.package());
+    let rows = signed_audit_rows(&world, "agent.record.host");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].principal_id.as_deref(),
+        Some(world.agent_a.as_str())
+    );
+
+    // The next Start finds the record current and changes nothing more.
+    let (status, body) = stop(&world, &world.admin, &world.agent_a).await;
+    assert_eq!(status, StatusCode::OK, "stop: {body}");
+    started(&world, &world.agent_a).await;
+    assert_eq!(signed_audit_rows(&world, "agent.record.host").len(), 1);
+}
+
+/// Files that no signed release brought are not the agent's app, whatever name
+/// they carry: the agent does not start and its record stays.
+#[tokio::test]
+async fn an_agent_does_not_start_with_files_no_release_brought() {
+    let world = world().await;
+    let made_with = stored_package(&world);
+    install_probe(&world.home.data, "0.2.0");
+    let token = step_up(&world.app, &world.admin, &world.agent_a).await;
+    let (status, body) = start(&world, &world.admin, &world.agent_a, &token).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!((guests(&world).await, mints(&world)), (0, 0), "{body}");
+    assert_eq!(stored_package(&world), made_with);
+    assert!(signed_audit_rows(&world, "agent.record.host").is_empty());
 }
 
 #[tokio::test]

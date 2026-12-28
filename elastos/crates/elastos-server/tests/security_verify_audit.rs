@@ -1,6 +1,6 @@
 use ed25519_dalek::SigningKey;
 use elastos_identity::encode_signing_key_did;
-use elastos_server::signature_envelope::{sign_envelope, MAX_ENVELOPE_BYTES};
+use elastos_server::signature_envelope::{sign_envelope, MAX_ENVELOPE_BYTES, MAX_REVIEW_BYTES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -68,7 +68,7 @@ impl Fixture {
         let hash = hex::encode(Sha256::digest(SOURCE));
         let surfaces = SURFACES.map(|name| {
             let files = scope[name].as_array().unwrap().iter();
-            let files = files.map(|path| json!({"path": path, "sha256": hash}));
+            let files = files.map(|path| json!([path, hash]));
             json!({"name": name, "files": files.collect::<Vec<_>>()})
         });
         let read =
@@ -193,11 +193,13 @@ fn verify_audit_accepts_valid_fixture_and_boundary_inputs() {
         ok(&fx.verify(), "closed SECURITY.md");
     }
     fs::write(fx.repo.join("SECURITY.md"), "## Open Findings\n").unwrap();
-    // At-limit envelope size (exact MAX_ENVELOPE_BYTES) passes.
+    // A record as large as the earlier limit passes, and so does one at the limit of today.
     let mut padded = fs::read(&fx.envelope).unwrap();
-    padded.resize(MAX_ENVELOPE_BYTES, b' ');
-    fs::write(&fx.envelope, &padded).unwrap();
-    ok(&fx.verify(), "exact MAX_ENVELOPE_BYTES");
+    for limit in [MAX_ENVELOPE_BYTES, MAX_REVIEW_BYTES] {
+        padded.resize(limit, b' ');
+        fs::write(&fx.envelope, &padded).unwrap();
+        ok(&fx.verify(), "exact limit");
+    }
 }
 
 #[test]
@@ -245,11 +247,11 @@ fn verify_audit_rejects_changed_byte_missing_files_and_oversized_inputs() {
         &fx.run(&fx.envelope, Some(&fx.envelope), &pin, None),
         "must be a directory",
     );
-    // Oversized envelope (> MAX_ENVELOPE_BYTES).
+    // Oversized envelope (> MAX_REVIEW_BYTES).
     let mut oversized = fs::read(&fx.envelope).unwrap();
-    oversized.resize(MAX_ENVELOPE_BYTES + 1, b' ');
+    oversized.resize(MAX_REVIEW_BYTES + 1, b' ');
     fs::write(&fx.envelope, &oversized).unwrap();
-    fail(&fx.verify(), "Audit envelope exceeds 65536 bytes");
+    fail(&fx.verify(), "Audit envelope exceeds 106496 bytes");
     fx.write_signed(&fx.key, &fx.record, DOMAIN);
     #[cfg(unix)]
     {
@@ -531,4 +533,35 @@ fn a_person_signs_a_review_only_after_reading_it() {
     let kept = fs::read_dir(&fx.home).unwrap();
     let kept = kept.filter(|entry| entry.as_ref().unwrap().path().is_file());
     assert_eq!(kept.count(), 4);
+}
+
+/// A review with many findings in long words: a person reads all of it, signs it, and
+/// everybody can check it.
+#[cfg(unix)]
+#[test]
+fn a_person_signs_a_review_with_sixty_long_findings() {
+    let mut fx = Fixture::new();
+    let id = "Capability state and key rotation are not restart safe: agents, off until the owner turns them on";
+    let test = "tests::test_try_use_token_fails_closed_when_use_counts_target_is_directory";
+    let issue = "https://github.com/elastos/elastos-runtime/issues/285";
+    let findings = (0..60).map(|n| {
+        json!({"id": format!("{n} {id}"), "severity": "Low", "status": "AcceptedFollowUp",
+            "regression_test": test, "tracking_issue": issue, "security": true, "changed_code": true})
+    });
+    fx.record["findings"] = findings.collect();
+    let (draft, key) = (fx.home.join("draft.json"), fx.home.join("mine.key"));
+    fs::write(&key, hex::encode(fx.key.to_bytes())).unwrap();
+    // A person may lay the draft out to read it. That form has to fit as well.
+    fs::write(&draft, serde_json::to_vec_pretty(&fx.record).unwrap()).unwrap();
+    let (ended, screen) = sign_in_terminal(&fx, &draft, &key, "SIGN");
+    assert!(ended, "{screen}");
+    for n in 0..60 {
+        let row = format!("  Low: {n} {id} (followed up in {issue})");
+        assert!(screen.contains(&row), "missing {row:?}: {screen}");
+    }
+    let signed = fx.home.join("signed.json");
+    assert!(fs::metadata(&signed).unwrap().len() > MAX_ENVELOPE_BYTES as u64);
+    let pin = [fx.custodian_did.as_str()];
+    let shown = ok(&fx.run(&signed, Some(&fx.repo), &pin, None), "long review");
+    assert!(shown.contains("Findings:  60 recorded"), "{shown}");
 }

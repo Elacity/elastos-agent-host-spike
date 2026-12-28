@@ -72,7 +72,8 @@ export function bindCapsuleLayout(doc = document, view = window) {
     const frame = [...doc.querySelectorAll("iframe")].find(frame => frame.contentWindow === event.source);
     if (frame) postFrame(frame, true);
   };
-  const handleTransitionEnd = (event) => handlePresentationChange([{ target: event.target }]);
+  // A side panel slides in: it is on the screen when its motion ends.
+  const handleMotionEnd = (event) => handlePresentationChange([{ target: event.target }]);
   const observer = new view.MutationObserver(handlePresentationChange);
   observer.observe(doc.documentElement, {
     subtree: true, childList: true, attributes: true,
@@ -80,7 +81,8 @@ export function bindCapsuleLayout(doc = document, view = window) {
   });
   doc.addEventListener("load", handleFrameLoad, true);
   doc.addEventListener("visibilitychange", postToAllFrames);
-  doc.addEventListener("transitionend", handleTransitionEnd, true);
+  doc.addEventListener("transitionend", handleMotionEnd, true);
+  doc.addEventListener("animationend", handleMotionEnd, true);
   view.addEventListener("resize", postToAllFrames);
   view.addEventListener(FORM_FACTOR_EVENT, postToAllFrames);
   view.addEventListener("message", handleLayoutRequest);
@@ -89,7 +91,8 @@ export function bindCapsuleLayout(doc = document, view = window) {
     observer.disconnect();
     doc.removeEventListener("load", handleFrameLoad, true);
     doc.removeEventListener("visibilitychange", postToAllFrames);
-    doc.removeEventListener("transitionend", handleTransitionEnd, true);
+    doc.removeEventListener("transitionend", handleMotionEnd, true);
+    doc.removeEventListener("animationend", handleMotionEnd, true);
     view.removeEventListener("resize", postToAllFrames);
     view.removeEventListener(FORM_FACTOR_EVENT, postToAllFrames);
     view.removeEventListener("message", handleLayoutRequest);

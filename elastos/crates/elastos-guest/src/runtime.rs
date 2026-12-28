@@ -369,7 +369,8 @@ impl RuntimeClient {
                     let status_url = format!("{}/api/capability/request/{}", api_url, req_id);
                     for _ in 0..30 {
                         std::thread::sleep(std::time::Duration::from_millis(100));
-                        if let Ok(status_body) = Self::http_get(&status_url, token) {
+                        if let Ok(status_body) = Self::http_without_body("GET", &status_url, token)
+                        {
                             if let Ok(status) =
                                 serde_json::from_str::<serde_json::Value>(&status_body)
                             {
@@ -404,7 +405,9 @@ impl RuntimeClient {
                             }
                         }
                     }
-                    // Timeout — still pending
+                    // Timeout — still pending. Nobody waits for the answer any
+                    // more, so the owner is not asked any more either.
+                    let _ = Self::http_without_body("DELETE", &status_url, token);
                     Ok(RuntimeResponse::Error {
                         code: "timeout".to_string(),
                         message: "capability request still pending after 3s".to_string(),
@@ -484,9 +487,9 @@ impl RuntimeClient {
         body
     }
 
-    /// Minimal blocking HTTP GET (no external dependencies).
+    /// Minimal blocking HTTP GET or DELETE (no external dependencies).
     #[cfg(feature = "serde")]
-    fn http_get(url: &str, auth_token: &str) -> io::Result<String> {
+    fn http_without_body(method: &str, url: &str, auth_token: &str) -> io::Result<String> {
         use std::net::TcpStream;
 
         let url = url.strip_prefix("http://").unwrap_or(url);
@@ -497,8 +500,8 @@ impl RuntimeClient {
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
 
         let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            path, host_port, auth_token
+            "{} {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            method, path, host_port, auth_token
         );
 
         stream.write_all(request.as_bytes())?;

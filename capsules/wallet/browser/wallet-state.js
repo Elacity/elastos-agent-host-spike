@@ -4,16 +4,17 @@ import {
   readText,
   servesAllEvmChains,
   unitsToNumber,
-} from "./wallet-format.js?v=wallet-20261224d";
+} from "./wallet-format.js?v=wallet-20261225a";
 import { WEB_ACCESS_REFUSED } from "./wallet-web-access.js?v=wallet-20261222a";
 
+const REAL_ADDRESS_HIDDEN = "real_address_unavailable";
+
 export function createWalletStateLoader({ fetchJson, shellHeaders }) {
-  // requestAccess asks Runtime to raise the market-price approval in Inbox
-  // when prices are not approved yet; only a Wallet the user is viewing asks.
-  async function loadPrices({ requestAccess = false } = {}) {
+  // Prices that nobody has allowed yet are a question on Wallet's own page
+  // (wallet-web-access.js). Reading them asks nobody.
+  async function loadPrices() {
     try {
-      const path = requestAccess ? "/api/wallet/prices?request_access=true" : "/api/wallet/prices";
-      const payload = await fetchJson(path, { headers: shellHeaders() });
+      const payload = await fetchJson("/api/wallet/prices", { headers: shellHeaders() });
       return {
         stale: Boolean(payload.stale),
         prices: payload.prices || {},
@@ -69,6 +70,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
       };
     }
     let refused = false;
+    let hidden = false;
     try {
       const payload = await fetchJson("/api/provider/chain/balance", {
         method: "POST",
@@ -80,6 +82,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
       });
       if (payload.status !== "ok") {
         refused = payload.code === WEB_ACCESS_REFUSED;
+        hidden = payload.code === REAL_ADDRESS_HIDDEN;
         throw new Error(readText(payload.message) || "balance unavailable");
       }
       const data = payload.data || {};
@@ -104,6 +107,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
         rawValue: 0n,
         available: false,
         refused,
+        hidden,
         network: config.network,
         note: String(error.message || error),
       };

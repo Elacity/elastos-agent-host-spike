@@ -82,7 +82,11 @@ def package(image, platform, archive, manifest_output, release_path):
     env["ELASTOS_BROWSER_VM_INITRAMFS" if platform == "darwin-arm64" else "ELASTOS_BROWSER_VM_INITRD"] = str(files["initrd"])
     verified = subprocess.run([str(Path(__file__).resolve().parent / "browser-vm-artifact-preflight.sh"),
                                "--verify-image-set"], env=env, capture_output=True, text=True, timeout=600)
-    proof = json.loads(verified.stdout)
+    try:
+        proof = json.loads(verified.stdout)
+    except ValueError as error:
+        said = verified.stderr.strip().splitlines() or ["it gave no answer"]
+        raise ValueError("Browser image set was not checked: " + said[-1]) from error
     if verified.returncode or proof.get("schema") != "elastos.browser.vm-image-set/v1" or proof.get("ok") is not True:
         raise ValueError("Browser image set failed verification; source and existing package preserved")
     receipt = json.loads(files["browser-vm-rootfs-manifest.json"].read_bytes())
@@ -129,7 +133,7 @@ def package(image, platform, archive, manifest_output, release_path):
                                               "checksum": checksum, "size": size,
                                               "vm_image": {"path": "rootfs.ext4", "size": receipt["size"],
                                                            "sha256": receipt["sha256"],
-                                                           "cid": "b" + base64.b32encode(bytes.fromhex("01551220" + receipt["sha256"])).decode().lower().rstrip("="),
+                                                           "image_cid": "b" + base64.b32encode(bytes.fromhex("01551220" + receipt["sha256"])).decode().lower().rstrip("="),
                                                            "kernel": {"path": "vmlinux", "size": receipt["kernel"]["size"], "sha256": receipt["kernel"]["sha256"]},
                                                            "initrd": {"path": "initrd", "size": receipt["initrd"]["size"], "sha256": receipt["initrd"]["sha256"]}}}}}
         overlay = {"external": {"browser-vm-image": component}, "profiles": {}}

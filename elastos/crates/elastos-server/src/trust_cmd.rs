@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
 use elastos_runtime::signature::{
@@ -28,12 +28,21 @@ pub fn run_keys(keys_cmd: KeysCommand) -> anyhow::Result<()> {
             std::fs::create_dir_all(&output)?;
 
             let private_path = output.join("private.key");
-            let private_hex = hex::encode(signing_key.to_bytes());
-            std::fs::write(&private_path, &private_hex)?;
-
             let public_path = output.join("public.key");
+            // Nobody can sign with a key again once its file is replaced.
+            for path in [&private_path, &public_path] {
+                anyhow::ensure!(
+                    path.symlink_metadata()
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                    "{} is there already, so no new key was made. Choose another folder with --output.",
+                    path.display()
+                );
+            }
+            let private_hex = hex::encode(signing_key.to_bytes());
+            std::fs::File::create_new(&private_path)?.write_all(private_hex.as_bytes())?;
+
             let public_hex = hex::encode(verifying_key.as_bytes());
-            std::fs::write(&public_path, &public_hex)?;
+            std::fs::File::create_new(&public_path)?.write_all(public_hex.as_bytes())?;
 
             println!("Generated new keypair:");
             println!("  Private key: {}", private_path.display());
@@ -164,6 +173,7 @@ pub async fn run_attest(
     println!("  Provenance CID: {}", prov_cid);
     println!("  Builder DID:    {}", did);
 
+    let _changing = elastos_server::shares::lock_share_catalog().await?;
     let mut catalog = elastos_server::shares::load_share_catalog()?;
     let mut updated = false;
     for ch in catalog.channels.values_mut() {
@@ -314,8 +324,37 @@ pub(crate) fn load_signing_key_or_default(key: Option<PathBuf>) -> anyhow::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{run_sign, run_verify_capsule};
+    use super::{run_keys, run_sign, run_verify_capsule, KeysCommand};
     use elastos_runtime::signature::generate_keypair;
+
+    /// Only the first run makes a key in a folder. What is there stays as it is.
+    #[test]
+    fn a_new_key_never_replaces_one_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        let files = ["private.key", "public.key"].map(|name| keys.join(name));
+        let generate = || {
+            run_keys(KeysCommand::Generate {
+                output: keys.clone(),
+            })
+        };
+        let read = || files.each_ref().map(|file| std::fs::read(file).ok());
+        generate().unwrap();
+        let first = read();
+        assert!(first.iter().all(|file| file.is_some()));
+        assert!(generate().is_err());
+        assert_eq!(read(), first);
+        // One of the two is enough to refuse, and no second file appears.
+        for file in &files {
+            let kept = std::fs::read(file).unwrap();
+            std::fs::remove_file(file).unwrap();
+            let before = read();
+            let error = generate().unwrap_err().to_string();
+            assert!(error.contains("is there already"), "{error}");
+            assert_eq!(read(), before);
+            std::fs::write(file, kept).unwrap();
+        }
+    }
 
     #[test]
     fn sign_and_verify_refuse_a_pinned_manifest() {

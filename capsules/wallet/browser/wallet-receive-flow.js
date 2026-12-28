@@ -1,4 +1,4 @@
-import { servesAllEvmChains } from "./wallet-format.js?v=wallet-20261224d";
+import { BITCOIN_STAYS, EVM_COINS, servesAllEvmChains } from "./wallet-format.js?v=wallet-20261225a";
 
 export function createWalletReceiveFlow({
   buildViewAccounts,
@@ -60,7 +60,7 @@ export function createWalletReceiveFlow({
     qrBox.append(textNode("p", "Preparing QR.", "wallet-state"));
     const address = textNode("div", account.address, "wallet-qr-address");
     const warningText = servesAllEvmChains(account)
-      ? "This EVM address can receive assets on supported EVM networks. Always choose the correct chain in the sending wallet."
+      ? `${EVM_COINS} Always choose the correct chain in the sending wallet.`
       : account.proof_type === "siwe_erc1271"
       ? `This is a contract wallet. It exists only on ${account.network}. Coins sent to this address on another chain may be lost.`
       : `Send only ${account.network} assets to this address. Other assets may be lost.`;
@@ -69,6 +69,8 @@ export function createWalletReceiveFlow({
       warningText,
       "wallet-flow-hint",
     );
+    // Another wallet's address can send with that wallet.
+    if (account.proof_type === "managed_btc_p2wpkh") warning.textContent += ` ${BITCOIN_STAYS}`;
     const copy = copyButton(account.address);
     openFlowModal("Receive", account.name, [qrBox, address, copy, warning], [
       modalButton("Done", closeModal),

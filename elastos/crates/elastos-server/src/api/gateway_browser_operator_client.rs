@@ -2,6 +2,7 @@
 //! inspection. Runtime projects the existing owner path internally and rechecks
 //! the operator before releasing content. Detach releases a lease, not a page.
 use super::*;
+use crate::api::handlers::capability::cancel_pending_request;
 
 fn inspection_resource(page: &str, admission: &str) -> ResourceId {
     ResourceId::new(format!(
@@ -213,10 +214,17 @@ pub(in crate::api::gateway) async fn detach_operator(
         }
         if record.owner.is_none() {
             record.phase = "revoked";
-            service
-                .pending
-                .revoke_request_by(&id, "Revoked by user", Settler::Shell)
-                .await;
+            let (pending, capabilities) = (&service.pending, &service.capabilities);
+            let reason = "Browser operator detached";
+            if cancel_pending_request(pending, capabilities, &id, reason)
+                .await
+                .is_err()
+            {
+                return failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "revocation_persistence_failed",
+                );
+            }
             return Json(
                 serde_json::json!({"schema":"elastos.browser.operator-admission/v1",
                 "request_id":id,"status":"revoked","writer_acquired":false}),

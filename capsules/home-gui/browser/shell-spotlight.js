@@ -1,13 +1,14 @@
 import {
   shellState,
+  choosesWord,
   mountGlyph,
-  allVisibleTargets,
   desktopObjects,
+  startableTargets,
 } from "./shell-core.js?v=home-20261101d";
 import { openFileObject } from "./shell-surface.js?v=home-20261101d";
 import {
   openTarget,
-  focusWindow,
+  activateWindow,
   browserWindowEntries,
   sortWindowEntriesByZOrder,
   browserWindowDisplayTitle,
@@ -62,13 +63,13 @@ function windowResults() {
     title: browserWindowDisplayTitle(entry) || entry.title || entry.id,
     detail: "Switch to window",
     glyphTarget: entry.targetId || entry.id,
-    activate: () => focusWindow(entry.id, { moveFocus: true }),
+    activate: () => activateWindow(entry.id),
   }));
 }
 
 function targetResults() {
   const recents = shellState.recentTargetIds || [];
-  return allVisibleTargets(shellState.currentSummary).map((target) => ({
+  return startableTargets(shellState.currentSummary).map((target) => ({
     kind: target.target_kind === "object" ? "library" : "app",
     group: target.target_kind === "object" ? "Library" : "Applications",
     title: target.title || target.target,
@@ -78,6 +79,19 @@ function targetResults() {
     recentRank: recents.indexOf(target.target),
     activate: () => openTarget(target.target),
   }));
+}
+
+/* Who looks for "Documents" finds the folder of that name. */
+function placeResults() {
+  const root = shellState.currentSummary?.browser_state?.localhost_root;
+  return typeof root === "string" && root !== "" ? [{
+    kind: "place",
+    group: "Files",
+    title: "Documents",
+    detail: "Folder",
+    glyphTarget: "file-folder",
+    activate: () => openTarget("library", { query: { uri: `${root.replace(/\/+$/, "")}/Documents` } }),
+  }] : [];
 }
 
 function documentResults() {
@@ -133,8 +147,13 @@ function refreshDocuments() {
 
 const GROUP_ORDER = ["Windows", "Applications", "Documents", "Files", "Library", "People"];
 
+/* The letters count, not how they are written: "ä" may be one character or two. */
+function searchable(text) {
+  return text.normalize("NFKC").toLowerCase();
+}
+
 function matchScore(item, query) {
-  const title = item.title.toLowerCase();
+  const title = searchable(item.title);
   if (title.startsWith(query)) {
     return 3;
   }
@@ -148,7 +167,7 @@ function matchScore(item, query) {
 }
 
 function collectResults(rawQuery) {
-  const query = rawQuery.trim().toLowerCase();
+  const query = searchable(rawQuery.trim());
   if (query === "") {
     const recents = shellState.recentTargetIds || [];
     const apps = targetResults()
@@ -162,6 +181,7 @@ function collectResults(rawQuery) {
     ...windowResults(),
     ...targetResults(),
     ...documentResults(),
+    ...placeResults(),
     ...fileResults(),
     ...peopleResults(),
   ];
@@ -433,6 +453,9 @@ export function bindSpotlight() {
     tapCloses: true,
   });
   spotlight.addEventListener("keydown", (event) => {
+    if (choosesWord(event)) {
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();

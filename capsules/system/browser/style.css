@@ -188,7 +188,7 @@ code {
 }
 
 .settings-sidebar-item.active {
-  color: var(--el-accent, var(--brand));
+  color: var(--el-text);
   background: var(--el-lift-strong);
   font-weight: 600;
 }
@@ -396,6 +396,10 @@ code {
   gap: 12px;
 }
 
+#app-rights-list .pc2-card-row {
+  margin-top: 8px;
+}
+
 .pc2-card-row-stack {
   align-items: flex-start;
 }
@@ -484,26 +488,6 @@ code {
   margin-top: 0;
 }
 
-.shell-picker {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: min(260px, 48%);
-}
-
-.shell-picker-select {
-  min-width: 0;
-  flex: 1 1 150px;
-  height: 30px;
-  padding: 4px 8px;
-  border: 1px solid #d0d0d0;
-  border-radius: 4px;
-  background: #fff;
-  color: #333;
-  font: inherit;
-  font-size: 12px;
-}
-
 .pc2-btn,
 .system-button {
   font-size: 12px;
@@ -564,6 +548,8 @@ code {
 .models-row > p:empty { display: none; }
 .ai-provider-form h3 { font-weight: 600; }
 .agent-files { display: grid; justify-items: start; gap: 8px; padding: 8px 0; }
+.agent-task { display: grid; justify-items: start; gap: 8px; padding: 8px 0; }
+.agent-task textarea { width: 100%; resize: vertical; }
 .agent-file-text { margin: 0; font-size: 12px; color: var(--el-text); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .ai-provider-form .pc2-card-row > .pc2-input { flex: 0 1 320px; min-width: 0; }
 .ai-provider-instances:empty { display: none; }
@@ -611,8 +597,7 @@ code {
   .model-controls { flex-direction: column; align-items: stretch; }
 }
 
-.pc2-input,
-.system-input {
+.pc2-input {
   font-size: 11px;
   padding: 4px 8px;
   border: 1px solid var(--el-hairline);
@@ -624,8 +609,7 @@ code {
   color: var(--el-text);
 }
 
-.pc2-input:focus-visible,
-.system-input:focus-visible {
+.pc2-input:focus-visible {
   border-color: var(--el-brand);
   outline: 2px solid var(--el-focus);
   outline-offset: 0;
@@ -1917,10 +1901,6 @@ input[type="file"].visually-hidden {
   text-transform: uppercase;
 }
 
-.settings-sidebar-burger {
-  display: none;
-}
-
 .settings-sidebar-icon-account::before {
   border-radius: 50%;
   box-shadow: 0 7px 0 -3px currentColor;
@@ -2010,6 +1990,11 @@ input[type="file"].visually-hidden {
 :root[data-el-form-factor="phone"] .settings-content .pc2-btn,
 :root[data-el-form-factor="phone"] .settings-content .pc2-input {
   min-height: var(--el-touch-target);
+}
+
+/* Safari on a Mac keeps a select's own min-height (18px), but takes a height. */
+:root[data-el-form-factor="phone"] .settings-content select.pc2-input {
+  height: var(--el-touch-target);
 }
 
 /* Under 16px, iOS zooms the page when a field takes focus. */

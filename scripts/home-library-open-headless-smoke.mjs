@@ -238,7 +238,7 @@ async function handleApi(req, res, url) {
     if (!TITLES[target]) return json(req, res, 404, { error: "Home target not found" }), true;
     return json(req, res, 200, launchResponse(String(input?.query?.home_origin || ""), target, input?.query || {})), true;
   }
-  const provider = url.pathname.match(/^\/api\/provider\/object\/([^/]+)$/);
+  const provider = url.pathname.match(/^\/api\/provider\/(?:object|documents)\/([^/]+)$/);
   if (provider && req.method === "POST") {
     const payload = (await readBody(req)) || {};
     if (provider[1] === "roots") {

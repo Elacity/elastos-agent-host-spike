@@ -535,6 +535,12 @@ async fn content_sandbox_browser() {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     copy_operator_site(&repo.join("website/elastos"), &site_root.join("operator"));
     let authority = passkey_authority_with_name(dir.path(), Some("browser-sandbox-fixture"));
+    // Home offers sign-in only where the list of passkeys is still there.
+    super::cli_mint::install_credential(
+        dir.path(),
+        "gateway-test-passkey",
+        "gateway-test-public-key",
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = content_fixture_state(dir.path()).await;

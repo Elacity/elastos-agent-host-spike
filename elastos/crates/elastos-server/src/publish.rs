@@ -29,6 +29,7 @@ const HOME_PUBLISH_CAPSULES: &[&str] = &[
     "wallet",
     "browser",
     "documents",
+    "helper",
     "library",
     "marketplace",
     "archive-manager",
@@ -327,7 +328,10 @@ async fn run_signed_publication(
     std::fs::create_dir_all(&data_dir)?;
     let data_dir = data_dir.canonicalize()?;
     let budget = publication_storage_budget(&publication)?;
-    let mut preflight = PublicationProvider::start(&provider, &data_dir).await?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".release-import-")
+        .tempdir_in(&data_dir)?;
+    let mut preflight = PublicationProvider::start(&provider, &data_dir, scratch.path()).await?;
     let imported: anyhow::Result<_> = async {
         preflight
             .request(serde_json::json!({"op":"runtime_prepare_backend"}))
@@ -335,9 +339,6 @@ async fn run_signed_publication(
         preflight
             .check_capacity(&data_dir, budget.repo_bytes, budget.local_bytes)
             .await?;
-        let scratch = tempfile::Builder::new()
-            .prefix(".release-import-")
-            .tempdir_in(&data_dir)?;
         let snapshot = scratch.path().join("snapshot");
         publication.snapshot_into(&snapshot)?;
         let frozen = Publication::open_published(&snapshot, signer)?;
@@ -369,14 +370,14 @@ async fn run_signed_publication(
             .import_file(&snapshot.join("release-head.json"))
             .await?;
         elastos_server::update::verify_release_metadata_cid(&head_cid, publication.head_bytes())?;
-        Ok((scratch, snapshot, release_cid, head_cid))
+        Ok((snapshot, release_cid, head_cid))
     }
     .await;
     let finished = preflight.finish().await;
     if finished.is_err() {
         let _ = preflight.child.kill().await;
     }
-    let (scratch, snapshot, release_cid, head_cid) = imported?;
+    let (snapshot, release_cid, head_cid) = imported?;
     finished?;
     let state = PublishState {
         publisher_did: Some(signer.to_owned()),
@@ -537,10 +538,8 @@ async fn publication_raw_block_put(
         .as_str()
         .context("Qualified Kubo API endpoint missing")?;
     let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(endpoint)?;
-    let client = elastos_server::tls_provider::reqwest_client_builder()
-        .no_proxy()
+    let client = elastos_server::tls_provider::reqwest_loopback_client_builder()
         .timeout(std::time::Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let part = reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned());
     let mut response = client
@@ -620,21 +619,27 @@ struct PublicationProvider {
 }
 
 impl PublicationProvider {
-    async fn start(provider: &Path, data_dir: &Path) -> anyhow::Result<Self> {
+    /// `import` is the verified snapshot folder. The provider may read it and
+    /// write its own store; the rest of the Home stays closed to it.
+    #[cfg(unix)]
+    async fn start(provider: &Path, data_dir: &Path, import: &Path) -> anyhow::Result<Self> {
         let prepared = elastos_server::setup::verify_installed_component_start(
             data_dir,
             "ipfs-provider",
             provider,
         )?;
         prepared.signed_checksum()?;
-        let mut command = tokio::process::Command::new(prepared.exec_path());
+        let plan = elastos_runtime::provider::FencePlan::ipfs_import(
+            data_dir.to_path_buf(),
+            import.to_path_buf(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let mut command = tokio::process::Command::from(prepared.confined_command(plan)?);
         command
-            .env("ELASTOS_DATA_DIR", data_dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        prepared.attach_tokio(&mut command, false)?;
         let mut child = command
             .spawn()
             .context("Cannot start the qualified IPFS publication provider")?;
@@ -658,6 +663,11 @@ impl PublicationProvider {
             return Err(error);
         }
         Ok(session)
+    }
+
+    #[cfg(windows)]
+    async fn start(_provider: &Path, _data_dir: &Path, _import: &Path) -> anyhow::Result<Self> {
+        anyhow::bail!("publication is refused: Windows has no confined provider launcher")
     }
 
     async fn request(&mut self, request: serde_json::Value) -> anyhow::Result<serde_json::Value> {
@@ -716,10 +726,8 @@ impl PublicationProvider {
             .as_str()
             .context("Model repository API endpoint missing")?;
         let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(endpoint)?;
-        let client = elastos_server::tls_provider::reqwest_client_builder()
-            .no_proxy()
+        let client = elastos_server::tls_provider::reqwest_loopback_client_builder()
             .timeout(std::time::Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let mut response = client
             .post(base.join("/api/v0/repo/stat")?)
@@ -2464,44 +2472,47 @@ mod tests {
     fn provider_session_fixture(root: &Path, mode: &str) -> (PathBuf, PathBuf, PathBuf) {
         let artifacts = root.join("artifacts");
         std::fs::create_dir(&artifacts).unwrap();
-        let provider_program = r#"#!/usr/bin/env python3
+        // The provider's box lets it write its own store, so the record is there.
+        let provider_program = r#"#!/bin/sh
+exec /usr/bin/python3 -c '
 import base64, hashlib, http.server, json, os, pathlib, sys, threading
-cid = 'b' + base64.b32encode(b'\x01\x55\x12\x20' + hashlib.sha256(b'public model provider fixture').digest()).decode().lower().rstrip('=')
-provider = pathlib.Path(os.environ['ELASTOS_DATA_DIR']) / 'bin/ipfs-provider'
-with open(str(provider) + '.starts', 'a') as sink: sink.write(str(os.getpid()) + '\n')
-repo = pathlib.Path(os.environ['ELASTOS_DATA_DIR']) / 'ipfs-repo'
+cid = "b" + base64.b32encode(b"\x01\x55\x12\x20" + hashlib.sha256(b"public model provider fixture").digest()).decode().lower().rstrip("=")
+provider = pathlib.Path(os.environ["ELASTOS_DATA_DIR"]) / "ipfs-repo/ipfs-provider"
+with open(str(provider) + ".starts", "a") as sink: sink.write(str(os.getpid()) + "\n")
+repo = pathlib.Path(os.environ["ELASTOS_DATA_DIR"]) / "ipfs-repo"
 class API(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_POST(self):
-        path = str(repo) if __MODE__ != 'wrong-repo' else str(repo.parent / 'other-repo')
-        value = {'RepoPath':path, 'RepoSize':0} if self.path == '/api/v0/repo/stat' else {'Key':cid}
+        path = str(repo) if __MODE__ != "wrong-repo" else str(repo.parent / "other-repo")
+        value = {"RepoPath":path, "RepoSize":0} if self.path == "/api/v0/repo/stat" else {"Key":cid}
         data = json.dumps(value).encode()
         self.send_response(200)
-        self.send_header('Content-Length', str(len(data)))
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
-server = http.server.HTTPServer(('127.0.0.1', 0), API)
-endpoint = 'http://127.0.0.1:' + str(server.server_port)
-pathlib.Path(str(provider) + '.api').write_text(endpoint + '/')
+server = http.server.HTTPServer(("127.0.0.1", 0), API)
+endpoint = "http://127.0.0.1:" + str(server.server_port)
+pathlib.Path(str(provider) + ".api").write_text(endpoint + "/")
 worker = threading.Thread(target=server.serve_forever, daemon=True)
 worker.start()
 try:
     for line in sys.stdin:
-        with open(str(provider) + '.requests', 'a') as sink: sink.write(line)
+        with open(str(provider) + ".requests", "a") as sink: sink.write(line)
         request = json.loads(line)
         data = {}
-        if request['op'] == 'add_path': data = {'cid':cid}
-        if request['op'] == 'status': data = {'api_endpoint':endpoint}
-        if request['op'] == 'runtime_check_capacity':
+        if request["op"] == "add_path": data = {"cid":cid}
+        if request["op"] == "status": data = {"api_endpoint":endpoint}
+        if request["op"] == "runtime_check_capacity":
             stats = os.statvfs(repo)
-            data = {'volume_id':os.stat(repo).st_dev, 'capacity_bytes':stats.f_blocks * stats.f_frsize,
-                'available_bytes':stats.f_bavail * stats.f_frsize, 'required_bytes':request['required_bytes']}
-        print(json.dumps({'status':'ok','data':data}), flush=True)
-        if request['op'] == 'shutdown': break
+            data = {"volume_id":os.stat(repo).st_dev, "capacity_bytes":stats.f_blocks * stats.f_frsize,
+                "available_bytes":stats.f_bavail * stats.f_frsize, "required_bytes":request["required_bytes"]}
+        print(json.dumps({"status":"ok","data":data}), flush=True)
+        if request["op"] == "shutdown": break
 finally:
     server.shutdown()
     worker.join()
     server.server_close()
+'
 "#.replace("__MODE__", &serde_json::to_string(mode).unwrap());
         let (provider, data) = install_publication_provider(root, provider_program);
         std::fs::create_dir(data.join("ipfs-repo")).unwrap();
@@ -2510,10 +2521,29 @@ finally:
 
     #[cfg(unix)]
     fn provider_guard_fixture(root: &Path) -> (PathBuf, PathBuf) {
-        install_publication_provider(
+        let (provider, data) = install_publication_provider(
             root,
-            b"#!/bin/sh\nprintf started > \"$ELASTOS_DATA_DIR/bin/ipfs-provider.starts\"\nread -r _\nprintf '{\"status\":\"ok\"}\\n'\n",
-        )
+            b"#!/bin/sh\nif cat \"$ELASTOS_DATA_DIR/identity/device.key\"; then exit 9; fi\nprintf started > \"$ELASTOS_DATA_DIR/ipfs-repo/ipfs-provider.starts\"\nread -r _\nprintf '{\"status\":\"ok\"}\\n'\n",
+        );
+        std::fs::create_dir_all(data.join("identity")).unwrap();
+        std::fs::write(data.join("identity/device.key"), b"private").unwrap();
+        (provider, data)
+    }
+
+    /// Where a boxed fixture may leave its record.
+    #[cfg(unix)]
+    fn in_store(provider: &Path) -> PathBuf {
+        let data = provider.parent().and_then(Path::parent).unwrap();
+        data.join("ipfs-repo/ipfs-provider")
+    }
+
+    #[cfg(unix)]
+    fn import_dir(data: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = data.join(".release-import-fixture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
     }
 
     #[cfg(unix)]
@@ -2522,10 +2552,10 @@ finally:
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let (provider, data) = provider_guard_fixture(&root);
-        let session = super::PublicationProvider::start(&provider, &data)
+        let session = super::PublicationProvider::start(&provider, &data, &import_dir(&data))
             .await
             .unwrap();
-        assert!(provider.with_extension("starts").exists());
+        assert!(in_store(&provider).with_extension("starts").exists());
         drop(session);
     }
 
@@ -2537,7 +2567,7 @@ finally:
         let (provider, data) = provider_guard_fixture(&root);
         // Keep the signed executable digest and omit only the provider record.
         crate::server_infra::tests::sign_test_home_except(&data, &["ipfs-provider"]);
-        let error = super::PublicationProvider::start(&provider, &data)
+        let error = super::PublicationProvider::start(&provider, &data, &import_dir(&data))
             .await
             .err()
             .expect("a signed digest alone must not admit the provider");
@@ -2545,7 +2575,7 @@ finally:
             format!("{error:#}").contains("no signed capsule record for ipfs-provider"),
             "{error:#}"
         );
-        assert!(!provider.with_extension("starts").exists());
+        assert!(!in_store(&provider).with_extension("starts").exists());
     }
 
     #[cfg(unix)]
@@ -2557,7 +2587,7 @@ finally:
         let mut changed = std::fs::read(&provider).unwrap();
         changed.extend_from_slice(b"\n# changed after signing\n");
         std::fs::write(&provider, changed).unwrap();
-        let error = super::PublicationProvider::start(&provider, &data)
+        let error = super::PublicationProvider::start(&provider, &data, &import_dir(&data))
             .await
             .err()
             .expect("changed provider must be refused");
@@ -2566,7 +2596,7 @@ finally:
                 .contains("installed executable differs from signed release digest"),
             "{error:#}"
         );
-        assert!(!provider.with_extension("starts").exists());
+        assert!(!in_store(&provider).with_extension("starts").exists());
     }
 
     #[cfg(unix)]
@@ -2577,7 +2607,7 @@ finally:
         let (provider, data) = provider_guard_fixture(&root);
         std::fs::remove_file(data.join("sources.json")).unwrap();
         std::fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
-        let error = super::PublicationProvider::start(&provider, &data)
+        let error = super::PublicationProvider::start(&provider, &data, &import_dir(&data))
             .await
             .err()
             .expect("unchecked source Home provider must be refused");
@@ -2585,7 +2615,7 @@ finally:
             format!("{error:#}").contains("no signed release digest"),
             "{error:#}"
         );
-        assert!(!provider.with_extension("starts").exists());
+        assert!(!in_store(&provider).with_extension("starts").exists());
     }
 
     #[cfg(unix)]
@@ -2596,7 +2626,7 @@ finally:
         let (provider, data, artifacts) = provider_session_fixture(&root, "success");
         let file = artifacts.join("public-file.tar");
         std::fs::write(&file, b"public fixture").unwrap();
-        let mut session = super::PublicationProvider::start(&provider, &data)
+        let mut session = super::PublicationProvider::start(&provider, &data, &import_dir(&data))
             .await
             .unwrap();
         let expected = import_fixture_raw_cid(b"public model provider fixture");
@@ -2609,9 +2639,9 @@ finally:
             expected
         );
         session.finish().await.unwrap();
-        let starts = std::fs::read_to_string(format!("{}.starts", provider.display())).unwrap();
+        let starts = std::fs::read_to_string(in_store(&provider).with_extension("starts")).unwrap();
         assert_eq!(starts.lines().count(), 1);
-        let requests = import_fixture_requests(&provider);
+        let requests = import_fixture_requests(&in_store(&provider));
         assert_eq!(
             requests
                 .iter()
@@ -2635,7 +2665,7 @@ finally:
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let (provider, data, _artifacts) = provider_session_fixture(&root, "wrong-repo");
-        let mut session = super::PublicationProvider::start(&provider, &data)
+        let mut session = super::PublicationProvider::start(&provider, &data, &import_dir(&data))
             .await
             .unwrap();
         let error = session.check_capacity(&data, 1, 0).await.unwrap_err();

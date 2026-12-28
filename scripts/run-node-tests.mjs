@@ -12,8 +12,16 @@ process.on("exit", code => writeSync(1, `Node test guard: ${code === 0 ? "PASS" 
 
 const args = process.argv.slice(2);
 const timeout = args[0]?.startsWith("--timeout=") ? Number(args.shift().split("=")[1]) : 60_000;
+// --part=1/2 runs the first, third, ... of the files and --part=2/2 the others, so that
+// jobs side by side run each file once. An impossible part, or one without a file, is refused.
+if (args[0]?.startsWith("--part=")) {
+  const [, part, parts] = /^--part=([1-9]\d?)\/([1-9]\d?)$/.exec(args.shift())?.map(Number) ?? [];
+  const every = [...new Set(args)];
+  args.length = 0;
+  if (part <= parts) args.push(...every.filter((_, index) => index % parts === part - 1));
+}
 if (!Number.isSafeInteger(timeout) || timeout < 1 || !args.length || args.some(arg => arg.startsWith("-"))) {
-  throw new Error("usage: node scripts/run-node-tests.mjs [--timeout=milliseconds] FILE...");
+  throw new Error("usage: node scripts/run-node-tests.mjs [--timeout=milliseconds] [--part=NUMBER/OF] FILE...");
 }
 // Plain assertion scripts cover a whole journey. Their file inactivity budget
 // permits two per-test budgets; Node still enforces the per-test timeout.

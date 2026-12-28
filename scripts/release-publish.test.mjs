@@ -16,6 +16,10 @@ const ciRun = { id: 456, html_url: 'https://github.com/elastos/elastos-runtime/a
   status: 'completed', conclusion: 'success' };
 const queueRun = { ...ciRun, event: 'merge_group', head_branch: `gh-readonly-queue/develop/pr-1-${commit}` };
 const requiredJobs = ['test-elastos', 'source-home-macos'];
+// What a develop push runs of the jobs that every release needs; branch protection may name fewer.
+const releaseJobs = ['required', 'source-home-macos', 'engine-box-static (x86_64-unknown-linux-musl)',
+  'engine-box-static (aarch64-unknown-linux-musl)', 'release-upstream-inputs'];
+const passed = names => [...new Set(names)].map(name => ({ name, status: 'completed', conclusion: 'success' }));
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const workflowCommit = 'b'.repeat(40);
 const workflowTree = 'c'.repeat(40);
@@ -73,7 +77,7 @@ function fixture(t, changes = {}) {
   mkdirSync(helperDir, { recursive: true });
   writeFileSync(join(helperDir, 'bundle-cid'), '#!/bin/sh\nprintf "bafybei-fixture\\n"\n', { mode: 0o755 });
   const config = { root, repo, commit, tree, artifacts: {}, ciRuns: [ciRun], requiredJobs,
-    ciJobs: requiredJobs.map(name => ({ name, status: 'completed', conclusion: 'success' })),
+    ciJobs: passed([...requiredJobs, ...releaseJobs]),
     packageRun, workflowCommit, workflowTree, delivery, trees: {}, updatePin, oldestPin,
     tagOid: 'e'.repeat(40), mainOid: 'd'.repeat(40), ...changes };
   for (const [root, blob] of [[tree, '7'.repeat(40)], [config.workflowTree, changes.workflowBlob || '7'.repeat(40)]]) {
@@ -554,6 +558,18 @@ test('seed-upgrade verifies an attested receipt and prints pinned payload hashes
   assert.equal(readFileSync(join(installed, 'release-tools/elastos'), 'utf8'), 'approved CI publication tool');
 });
 
+test('the printed seed commands name a missing tool before they download or write anything', async t => {
+  const f = fixture(t, { ciOnly: true, seedFixture: true });
+  const result = await f.seedUpgrade();
+  assert.equal(result.status, 0, result.stderr);
+  const tools = join(f.root, 'seed-tools');
+  mkdirSync(tools);
+  for (const tool of ['curl', 'jq', 'sha256sum', 'install']) writeFileSync(join(tools, tool), `#!/bin/sh\necho ${tool} ran >&2\n`, { mode: 0o755 });
+  const printed = await runCommand('/bin/bash', ['-c', result.stdout], { env: { ...f.env, PATH: tools, GH_TOKEN: 'fixture' } });
+  assert.equal(printed.status, 1);
+  assert.equal(printed.stderr, 'install unzip on the seed first\n');
+});
+
 test('seed-upgrade refuses an unapproved attestation before printing service mutation', async t => {
   const f = fixture(t, { ciOnly: true, seedFixture: true, certificate: { buildSignerDigest: 'd'.repeat(40) } });
   const result = await f.seedUpgrade();
@@ -588,6 +604,16 @@ for (const [label, changes, error] of [
   ['PR CI', { ciRuns: [{ ...ciRun, event: 'pull_request' }] }, /successful develop CI run/],
   ['wrong branch CI', { ciRuns: [{ ...ciRun, head_branch: 'main' }] }, /successful develop CI run/],
   ['incomplete CI', { ciRuns: [{ ...ciRun, status: 'in_progress' }] }, /successful develop CI run/],
+  // Branch protection names only the job that sums up the run, and the run itself succeeded.
+  ['merge queue run without the Mac Home', { ciRuns: [queueRun], requiredJobs: ['required'],
+    ciJobs: [...passed(releaseJobs).filter(job => job.name !== 'source-home-macos'),
+      { name: 'source-home-macos', status: 'completed', conclusion: 'skipped' }] }, /refused: source-home-macos: skipped/],
+  ['merge queue run without the static box', { ciRuns: [queueRun], requiredJobs: ['required'],
+    ciJobs: [...passed([...releaseJobs.slice(0, 2), releaseJobs[4]]), { name: 'engine-box-static (${{ matrix.target }})', status: 'completed', conclusion: 'skipped' }] },
+    /refused: engine-box-static \(\$\{\{ matrix\.target \}\}\): skipped/],
+  ['run without one static box', { requiredJobs: ['required'], ciJobs: [...passed([...releaseJobs.slice(0, 3), releaseJobs[4]]),
+    { name: releaseJobs[3], status: 'completed', conclusion: 'failure' }] }, /engine-box-static \(aarch64-unknown-linux-musl\): failure/],
+  ['run without its sum', { requiredJobs: ['test-elastos'], ciJobs: passed(['test-elastos', ...releaseJobs.slice(1)]) }, /refused: required: missing/],
   ['empty required jobs', { requiredJobs: [] }, /cannot read develop required jobs/],
   ['unreadable branch protection', { failCiApi: '/branches/develop/protection' }, /cannot read develop required jobs/],
   ['unreadable CI jobs', { failCiApi: '/runs/456/jobs?' }, /cannot read develop CI jobs/],
@@ -600,8 +626,18 @@ for (const [label, changes, error] of [
     assert.throws(() => f.args(), { code: 'ENOENT' });
     const calls = readFileSync(join(f.root, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
     assert.equal(calls.some(c => (c.command === 'git' && c.args.includes('worktree')) || c.command === 'scp'), false);
+    assert.equal(calls.some(c => c.args.some(arg => arg.endsWith('/zip'))), false, 'refused before any download');
   });
 }
+
+test('the release jobs hold every CI job that a merge queue leaves for after the merge', () => {
+  const workflow = readFileSync(join(source, '../.github/workflows/ci.yml'), 'utf8').split('\njobs:\n')[1];
+  const jobs = workflow.split(/^  (?=[\w-]+:$)/m).slice(1).map(text => [text.split(':')[0], text.match(/^    if: (.*)$/m)?.[1] || '']);
+  assert.ok(jobs.length > 30 && jobs.some(([name]) => name === 'required'), 'the jobs of ci.yml were read');
+  const afterMerge = jobs.filter(([, guard]) => guard.includes("github.event_name == 'push'") && !guard.includes('merge_group'));
+  const needed = JSON.parse(readFileSync(join(source, 'release-publish.sh'), 'utf8').match(/^RELEASE_CI_JOBS='(.*)'$/m)[1]);
+  assert.deepEqual(needed.toSorted(), ['required', ...afterMerge.map(([name]) => name)].toSorted());
+});
 
 for (const [label, changes, error] of [
   ['wrong SHA', { ciRuns: [{ ...queueRun, head_sha: 'c'.repeat(40) }] }, /successful develop CI run/],
@@ -1403,6 +1439,7 @@ test('relay publish requires an attested seed receipt before preparing signing i
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /seed receipt required; build with seed_package enabled/);
   assert.equal(existsSync(f.env.ARGUMENT_LOG), false);
+  assert.doesNotMatch(readFileSync(join(f.root, 'calls.jsonl'), 'utf8'), /\/zip"/, 'refused before any download');
 });
 
 });

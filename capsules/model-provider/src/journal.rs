@@ -35,6 +35,7 @@ pub const MAX_JOURNAL_GROWTH_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_RECOVERY_JOURNAL_ENTRIES: usize = 512;
 pub const MAX_RECOVERY_SCAN_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_REQUEST_FLOOR_BYTES: u64 = 1024;
+const MAX_PRUNED_REQUESTS: usize = 4096;
 const REQUEST_FLOOR_SCHEMA: &str = "elastos.model.pruned-request-floor/v1";
 pub const MAX_RUN_ERROR_CODE_BYTES: usize = 128;
 pub const MAX_RUN_ERROR_MESSAGE_BYTES: usize = 1024;
@@ -91,6 +92,12 @@ impl StoredRun {
         }
     }
 
+    /// Dates a change. After the clock was put back it keeps the date of the
+    /// change before, because a run never ends before it begins.
+    pub fn touch(&mut self) {
+        self.updated_at_ms = now_ms().max(self.updated_at_ms);
+    }
+
     pub fn to_view(&self) -> RunView {
         RunView {
             schema: crate::contract::RUN_SCHEMA.to_string(),
@@ -116,6 +123,7 @@ impl StoredRun {
 pub struct RunJournal {
     runs_dir: PathBuf,
     request_floor_path: PathBuf,
+    pruned_requests_dir: PathBuf,
     recovery_dir: PathBuf,
     recovery_ack_path: PathBuf,
 }
@@ -177,6 +185,7 @@ impl RunJournal {
         let journal = Self {
             runs_dir,
             request_floor_path: root.join("pruned-request-floor.json"),
+            pruned_requests_dir: root.join("pruned-requests"),
             recovery_dir: root.join("recovery-runs"),
             recovery_ack_path: root.join("recovery-complete.json"),
         };
@@ -190,8 +199,108 @@ impl RunJournal {
         Ok(journal)
     }
 
+    /// The time up to which an unseen request is refused. A floor more than a
+    /// minute ahead of the clock is from before the clock was put back. So is
+    /// each one ahead that is the time of a kept name, because a request is
+    /// removed minutes after its time. Such a floor would refuse every new
+    /// request until its time comes. The names of the removed requests then
+    /// refuse them one by one. Once names made room, the oldest one still kept
+    /// is the floor when its own time has come.
     pub fn pruned_issued_floor_ms(&self) -> Result<u64, ProviderFault> {
-        self.load_request_floor().map(|(floor, _)| floor)
+        let (floor, _) = self.load_request_floor()?;
+        let now = now_ms();
+        if floor <= now {
+            return Ok(floor);
+        }
+        let names = self.pruned_requests()?;
+        let is_named = names
+            .last()
+            .is_some_and(|(newest_ms, _)| *newest_ms == floor);
+        if !is_named && floor - now <= elastos_model_contract::MODEL_REQUEST_FUTURE_SKEW_MS {
+            return Ok(floor);
+        }
+        Ok(match names.first() {
+            Some((oldest_ms, _)) if names.len() >= MAX_PRUNED_REQUESTS && *oldest_ms <= now => {
+                *oldest_ms
+            }
+            _ => 0,
+        })
+    }
+
+    /// Whether this exact request was removed after its history window.
+    pub fn was_pruned(&self, request_id: &str, run_id: &str) -> Result<bool, ProviderFault> {
+        let Some(path) = self.pruned_request_path(request_id, run_id) else {
+            return Ok(false);
+        };
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(ProviderFault::corrupt_journal(
+                "pruned request name is unreadable",
+            )),
+        }
+    }
+
+    /// One empty file: its name holds the issue time and the run identity.
+    fn pruned_request_path(&self, request_id: &str, run_id: &str) -> Option<PathBuf> {
+        let issued_ms = elastos_model_contract::model_request_issued_ms(request_id)?;
+        let run = run_id.rsplit(':').next()?;
+        Some(self.pruned_requests_dir.join(format!("{issued_ms}-{run}")))
+    }
+
+    /// The names of removed requests, the oldest first.
+    fn pruned_requests(&self) -> Result<Vec<(u64, PathBuf)>, ProviderFault> {
+        let unreadable = || ProviderFault::corrupt_journal("pruned request names are unreadable");
+        match fs::symlink_metadata(&self.pruned_requests_dir) {
+            Ok(metadata) => validate_existing_directory(&self.pruned_requests_dir, &metadata)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(unreadable()),
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.pruned_requests_dir).map_err(|_| unreadable())? {
+            let path = entry.map_err(|_| unreadable())?.path();
+            let name = path.file_name().and_then(|name| name.to_str());
+            // Another file here names no request.
+            if let Some(issued_ms) = name.and_then(|name| name.split_once('-')?.0.parse().ok()) {
+                names.push((issued_ms, path));
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Keeps the name of a request before its record goes.
+    fn keep_pruned_name(&self, run: &StoredRun) -> Result<(), ProviderFault> {
+        let request_id = &run.runtime_binding.request_id;
+        let Some(path) = self.pruned_request_path(request_id, &run.run_id) else {
+            // Retained legacy IDs cannot authorize a new request.
+            return Ok(());
+        };
+        if self.was_pruned(request_id, &run.run_id)? {
+            return Ok(());
+        }
+        ensure_journal_dir_owner_only(&self.pruned_requests_dir)?;
+        open_temp_file_owner_only(&path)?;
+        sync_directory(&self.pruned_requests_dir)
+    }
+
+    /// The oldest names make room, and the floor then stands for them. Names
+    /// ahead of the clock stay until their time comes, because no floor stands
+    /// for them before that. At least half as many other names stay with them.
+    fn trim_pruned_names(&self) -> Result<(), ProviderFault> {
+        let names = self.pruned_requests()?;
+        let now = now_ms();
+        let reached = names.partition_point(|(issued_ms, _)| *issued_ms <= now);
+        let surplus = names
+            .len()
+            .saturating_sub(MAX_PRUNED_REQUESTS)
+            .min(reached.saturating_sub(MAX_PRUNED_REQUESTS / 2));
+        for (_, oldest) in &names[..surplus] {
+            fs::remove_file(oldest).map_err(|_| {
+                ProviderFault::corrupt_journal("an old pruned request name could not be removed")
+            })?;
+        }
+        Ok(())
     }
 
     fn load_request_floor(&self) -> Result<(u64, Option<fs::Metadata>), ProviderFault> {
@@ -590,22 +699,71 @@ impl RunJournal {
         Ok(())
     }
 
+    /// Removes the answers whose history window is over.
     pub fn prune_expired_terminal_runs(&self) -> Result<(), ProviderFault> {
+        self.prune_terminal_runs(false)
+    }
+
+    /// Prunes just before a new run is stored. The window of an answer that
+    /// ended ahead of the clock is over only when that time comes again. So
+    /// when the new run finds no room, the oldest of these go too, as many as
+    /// it needs, and none when all of them are not enough.
+    pub fn make_room_for_new_run(&self) -> Result<(), ProviderFault> {
+        self.prune_terminal_runs(true)
+    }
+
+    fn prune_terminal_runs(&self, for_new_run: bool) -> Result<(), ProviderFault> {
         self.pruned_issued_floor_ms()?;
         let mut expired = Vec::new();
-        self.visit_runs(|path, run, _| {
+        let mut ahead = Vec::new();
+        let mut freed_bytes = 0;
+        let usage = self.visit_runs(|path, run, bytes| {
             if is_expired_terminal_run(run, now_ms()) {
                 expired.push((path.to_path_buf(), run.run_id.clone()));
+                freed_bytes += bytes;
+            } else if for_new_run
+                && known_answer_ended_after(
+                    run,
+                    now_ms().saturating_add(elastos_model_contract::MODEL_REQUEST_FUTURE_SKEW_MS),
+                )
+            {
+                ahead.push((
+                    run.terminal_at_ms,
+                    path.to_path_buf(),
+                    run.run_id.clone(),
+                    bytes,
+                ));
             }
             Ok(())
         })?;
+        let has_room = |freed_entries: usize, freed_bytes: u64| {
+            usage.entries - freed_entries < MAX_NEW_JOURNAL_ENTRIES
+                && usage.charged_bytes - freed_bytes + MAX_NEW_RUN_JOURNAL_BYTES
+                    <= MAX_JOURNAL_GROWTH_BYTES
+        };
+        let over = expired.len();
+        ahead.sort();
+        for (_, path, run_id, bytes) in ahead {
+            if has_room(expired.len(), freed_bytes) {
+                break;
+            }
+            expired.push((path, run_id));
+            freed_bytes += bytes;
+        }
+        if !has_room(expired.len(), freed_bytes) {
+            expired.truncate(over);
+        }
+        if expired.is_empty() {
+            return Ok(());
+        }
         // Validate the entire bounded journal before any deletion.
         for (path, run_id) in expired {
             delete_verified_run_file(&path, &self.runs_dir, &run_id, |run| {
+                self.keep_pruned_name(run)?;
                 self.record_pruned_issuance(&run.runtime_binding.request_id)
             })?;
         }
-        Ok(())
+        self.trim_pruned_names()
     }
 
     pub fn prune_expired_loaded_run(&self, run: &StoredRun) -> Result<bool, ProviderFault> {
@@ -619,8 +777,10 @@ impl RunJournal {
         self.pruned_issued_floor_ms()?;
         let path = hashed_path(&self.runs_dir, &run.run_id);
         delete_verified_run_file(&path, &self.runs_dir, &run.run_id, |run| {
+            self.keep_pruned_name(run)?;
             self.record_pruned_issuance(&run.runtime_binding.request_id)
         })?;
+        self.trim_pruned_names()?;
         Ok(true)
     }
 
@@ -1966,6 +2126,13 @@ fn validate_stored_output(
     Ok(())
 }
 
+/// Whether this answer ended later than `at_ms`. Only an answer from before the
+/// clock was put back can make room for a new run. An unknown outcome is no
+/// answer yet, so it keeps its whole window.
+fn known_answer_ended_after(run: &StoredRun, at_ms: u64) -> bool {
+    run.status != RunStatus::SettlementUnknown && run.terminal_at_ms.is_some_and(|at| at > at_ms)
+}
+
 fn is_expired_terminal_run(run: &StoredRun, now_ms: u64) -> bool {
     run.status.is_terminal()
         // Unknown remains truthful while retained. Expiry retires history,
@@ -1994,7 +2161,9 @@ fn delete_verified_run_file(
     })?;
     validate_existing_file(path, &snapshot)?;
     let run = load_verified_run_snapshot(path, runs_dir, Some(expected_run_id), &snapshot)?;
-    if !is_expired_terminal_run(&run, now_ms()) {
+    let now = now_ms();
+    // An answer that ended ahead of the clock can make room for a new run.
+    if !is_expired_terminal_run(&run, now) && !known_answer_ended_after(&run, now) {
         return Err(ProviderFault::corrupt_journal(format!(
             "model run journal is not expired at {}",
             path.display()
@@ -2756,17 +2925,11 @@ mod tests {
     fn abandoned_fixture_pid() -> u32 {
         #[cfg(unix)]
         {
-            static PID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-            *PID.get_or_init(|| {
-                let mut child = std::process::Command::new("/bin/sh")
-                    .args(["-c", "exit 0"])
-                    .spawn()
-                    .unwrap();
-                let pid = child.id();
-                assert!(child.wait().unwrap().success());
-                require_absent_creator(pid as i32).unwrap();
-                pid
-            })
+            // Above every system's limit. The number of a program that has ended
+            // can be given to a new one while the tests run.
+            let pid = i32::MAX;
+            require_absent_creator(pid).unwrap();
+            pid as u32
         }
         #[cfg(not(unix))]
         std::process::id()
@@ -4191,6 +4354,156 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(reopened.pruned_issued_floor_ms().unwrap(), issued);
+    }
+
+    /// With the clock put back the oldest name still kept is the floor once
+    /// older names made room. The floor on disk never goes down.
+    #[test]
+    fn pruned_names_are_bounded_and_the_oldest_kept_one_is_the_floor() {
+        let root = temp_root("pruned-names");
+        let journal = RunJournal::open(root).unwrap();
+        let ahead = now_ms() + 3_600_000;
+        journal.record_pruned_issuance_ms(ahead).unwrap();
+        let floor_before = file_bytes(&journal.request_floor_path);
+        assert_eq!(journal.pruned_issued_floor_ms().unwrap(), 0);
+        ensure_journal_dir_owner_only(&journal.pruned_requests_dir).unwrap();
+        for issued in 1..=MAX_PRUNED_REQUESTS as u64 + 1 {
+            let name = format!("{issued}-{issued:064x}");
+            open_temp_file_owner_only(&journal.pruned_requests_dir.join(name)).unwrap();
+        }
+        open_temp_file_owner_only(&journal.pruned_requests_dir.join(".DS_Store")).unwrap();
+        journal.trim_pruned_names().unwrap();
+        assert_eq!(
+            journal.pruned_requests().unwrap().len(),
+            MAX_PRUNED_REQUESTS
+        );
+        assert_eq!(journal.pruned_issued_floor_ms().unwrap(), 2);
+        // One run is named once, and a second try after a stop changes nothing.
+        let id = crate::test_support::fixture_model_request_id_at("named", ahead);
+        let run = completed_run(&id, ahead, ahead, 1);
+        assert!(!journal.was_pruned(&id, &run.run_id).unwrap());
+        for _ in 0..2 {
+            journal.keep_pruned_name(&run).unwrap();
+            assert!(journal.was_pruned(&id, &run.run_id).unwrap());
+        }
+        journal.trim_pruned_names().unwrap();
+        assert_eq!(journal.pruned_issued_floor_ms().unwrap(), 3);
+        assert_eq!(file_bytes(&journal.request_floor_path), floor_before);
+        assert_eq!(journal.load_request_floor().unwrap().0, ahead);
+    }
+
+    /// Every kept name is ahead of the clock, because more requests than Home
+    /// keeps names for were removed before the clock was put back. A new
+    /// request passes. The kept names stay, and a request that is removed now
+    /// stays refused beside them, also after another step back.
+    #[test]
+    fn names_ahead_of_the_clock_are_no_floor_for_a_new_request() {
+        let journal = RunJournal::open(temp_root("pruned-names-ahead")).unwrap();
+        let ahead = now_ms() + 24 * 3_600_000;
+        let last = ahead + MAX_PRUNED_REQUESTS as u64;
+        journal.record_pruned_issuance_ms(last).unwrap();
+        ensure_journal_dir_owner_only(&journal.pruned_requests_dir).unwrap();
+        for issued in ahead + 1..=last {
+            let name = format!("{issued}-{issued:064x}");
+            open_temp_file_owner_only(&journal.pruned_requests_dir.join(name)).unwrap();
+        }
+        let refused = |issued: u64, now: u64| {
+            elastos_model_contract::validate_new_model_request_id(
+                &crate::test_support::fixture_model_request_id_at("fresh", issued),
+                now,
+                journal.pruned_issued_floor_ms().unwrap(),
+            )
+            .is_err()
+        };
+        assert!(!refused(now_ms(), now_ms()));
+        let removed = [now_ms() - 7_200_000, now_ms() - 3_600_000].map(|issued| {
+            let id = crate::test_support::fixture_model_request_id_at("removed", issued);
+            let run = completed_run(&id, issued, issued, 1);
+            journal.store_run(&run).unwrap();
+            journal.prune_expired_terminal_runs().unwrap();
+            (id, run.run_id)
+        });
+        for (id, run_id) in &removed {
+            assert!(journal.was_pruned(id, run_id).unwrap());
+        }
+        assert!(!refused(now_ms(), now_ms()));
+        let names = journal.pruned_requests().unwrap();
+        assert_eq!(names.len(), MAX_PRUNED_REQUESTS + removed.len());
+        assert_eq!(names[removed.len()].0, ahead + 1);
+    }
+
+    /// The clock is less than a minute before the time of every kept name, and
+    /// the newest one is the floor on disk. A new request passes, no name makes
+    /// room for another one, and each removed request stays refused.
+    #[test]
+    fn a_floor_whose_time_comes_soon_does_not_refuse_a_new_request() {
+        let journal = RunJournal::open(temp_root("pruned-names-soon")).unwrap();
+        let refused = |issued: u64, run: &str| {
+            let id = crate::test_support::fixture_model_request_id_at("soon", issued);
+            let floor = journal.pruned_issued_floor_ms().unwrap();
+            elastos_model_contract::validate_new_model_request_id(&id, issued, floor).is_err()
+                || journal.was_pruned(&id, run).unwrap()
+        };
+        ensure_journal_dir_owner_only(&journal.pruned_requests_dir).unwrap();
+        let soon = now_ms() + 50_000;
+        let last = soon + MAX_PRUNED_REQUESTS as u64 + 1;
+        for issued in soon..=last {
+            let name = format!("{issued}-{issued:064x}");
+            open_temp_file_owner_only(&journal.pruned_requests_dir.join(name)).unwrap();
+            if issued == soon || issued == last {
+                journal.record_pruned_issuance_ms(issued).unwrap();
+                assert!(!refused(now_ms(), "new"), "{issued}");
+            }
+        }
+        journal.trim_pruned_names().unwrap();
+        for issued in [soon, soon + 1, last] {
+            assert!(refused(issued, &format!("{issued:064x}")), "{issued}");
+        }
+    }
+
+    /// The history has no bytes left for a new run. The answer that ended
+    /// ahead of the clock makes room once its place is enough, and the one that
+    /// ended now stays.
+    #[test]
+    fn an_answer_from_ahead_of_the_clock_makes_room_in_a_history_without_bytes() {
+        let root = temp_root("ahead-bytes");
+        let journal = RunJournal::open(root.clone()).unwrap();
+        crash_transaction(&root, 0, 32 * 1024 * 1024);
+        let filler = crash_transaction(&root, 1, 31 * 1024 * 1024);
+        let answer = |label: &str, at: u64| {
+            let id = crate::test_support::fixture_model_request_id_at(label, at);
+            let mut run = completed_run(&id, at, at, 3_600);
+            run.offer.policy.inline_output_bytes_limit = 64 * 1024;
+            run.offer.policy.event_bytes_limit = 64 * 1024;
+            let text = serde_json::json!({
+                "schema": RUN_OUTPUT_TEXT_SCHEMA,
+                "text": "a".repeat(32 * 1024)
+            });
+            run.events[0].data = text.clone();
+            run.output = Some(text);
+            run
+        };
+        let ended = answer("ended", now_ms());
+        let ahead = answer("ahead", now_ms() + 3_600_000);
+        journal.store_run(&ended).unwrap();
+        journal.store_run(&ahead).unwrap();
+        journal.make_room_for_new_run().unwrap();
+        journal.load_run(&ahead.run_id).unwrap();
+        let filler = fs::OpenOptions::new().write(true).open(filler).unwrap();
+        filler.set_len(31 * 1024 * 1024 - 96 * 1024).unwrap();
+        let next = prepared_run("next");
+        assert_eq!(journal.store_run(&next).unwrap_err().code(), "policy_limit");
+        journal.make_room_for_new_run().unwrap();
+        assert!(!run_path(&root, &ahead.run_id).exists());
+        assert!(journal
+            .was_pruned(&ahead.runtime_binding.request_id, &ahead.run_id)
+            .unwrap());
+        journal.store_run(&next).unwrap();
+        // The history is full again, and its window alone ends an answer.
+        journal.make_room_for_new_run().unwrap();
+        for run in [&ended, &next] {
+            journal.load_run(&run.run_id).unwrap();
+        }
     }
 
     #[cfg(unix)]

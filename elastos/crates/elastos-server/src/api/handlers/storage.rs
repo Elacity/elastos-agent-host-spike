@@ -18,7 +18,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use elastos_common::localhost::{parse_localhost_uri, rooted_localhost_uri};
+use elastos_common::localhost::{
+    is_closed_to_apps, parse_localhost_uri, rooted_localhost_uri, CLOSED_FOLDER,
+};
 use elastos_runtime::capability::{Action, CapabilityManager, ResourceId};
 use elastos_runtime::primitives::audit::AuditLog;
 use elastos_runtime::provider::{
@@ -127,6 +129,9 @@ async fn refuse_local_apps(
     let path = normalize_path(path);
     reject_principal_root_storage_path(&path, op == "list")?;
     enforce_capability(state, session, headers, &path, row_right(op)?).await?;
+    if is_closed_to_apps(&path) {
+        return Err(StorageApiError::PermissionDenied(CLOSED_FOLDER.into()));
+    }
     let Some(sentence) = crate::local_apps::await_local_apps_decision(&state.data_dir).await else {
         return Ok(path);
     };

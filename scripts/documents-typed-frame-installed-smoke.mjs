@@ -66,7 +66,7 @@ try {
   assert((await registered).ok());
   await openInstalledHomeKeys(page);
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator("#desktop").waitFor({ state: "visible" });
+  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   // The shell clears location.hash before Desktop is shown. The parent frame's
   // data-route still carries the token the host checks on a launch message.
@@ -188,6 +188,12 @@ try {
   const boundaryText = JSON.stringify(boundaryFrame.nodes);
   assert(boundaryText.includes(marker));
   assert(boundaryText.includes("more content is not shown"));
+  await page.locator("#home-v2-frame").getByRole("button", { name: "Next", exact: true }).click();
+  await page.locator("#home-v2-frame").getByRole("button", { name: "Next", exact: true }).waitFor({ state: "detached" });
+  const lastText = JSON.stringify((await readFrame()).nodes);
+  assert(!lastText.includes("more content is not shown"), "the last page says nothing is left out");
+  const body = (text) => (text.match(/b{9,}/g) || []).join("").length;
+  assert.equal(body(boundaryText) + body(lastText), target - marker.length, "both pages hold the whole text");
   let over = "";
   while (Buffer.byteLength(over) < 20 * 1024) {
     const room = Math.min(900, 20 * 1024 - Buffer.byteLength(over));
@@ -271,9 +277,9 @@ try {
     const registered = guestPage.waitForResponse(r => r.url().endsWith("/api/auth/passkey/register/complete"));
     await guestPage.locator("#home-unlock-primary").click();
     assert((await registered).ok());
-    await guestPage.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
+    await guestPage.waitForFunction(() => document.body?.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
     const guestShell = await (await guestPage.locator("#active-shell-frame").elementHandle()).contentFrame();
-    await guestShell.locator("#desktop").waitFor({ state: "visible" });
+    await guestShell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible" });
     if (await guestShell.locator("#setup-sheet").isVisible()) await guestShell.locator("#setup-sheet-close").click();
     const guestHomeToken = await guestPage.locator("#active-shell-frame").evaluate((frame) => {
       const route = frame.dataset.route || frame.getAttribute("src") || "";

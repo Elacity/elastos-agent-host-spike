@@ -49,7 +49,7 @@ async fn exchange_once<B: peer_route::CarrierPeerRoute>(
     // any stream opens.
     let bytes = carrier_provider_invoke_line(invocation, request)?;
     let (mut send, recv) = B::open(client).await.context(CarrierTransportFailure)?;
-    send.write_all(&bytes)
+    super::write_in_time(&mut send, &bytes)
         .await
         .context(CarrierTransportFailure)?;
     B::finish(&mut send)
@@ -358,6 +358,11 @@ pub(super) fn legacy_content_line(value: &serde_json::Value) -> Vec<u8> {
     })
 }
 
+pub(super) fn says_too_large(line: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(line)
+        .is_ok_and(|answer| answer["code"] == super::CARRIER_CONTENT_TOO_LARGE)
+}
+
 // For a range or metadata read, only the reply is known to exceed the cap.
 // Report the same limit as read_peer_line even when the holder catches it first.
 pub(super) fn bounded_content_line(value: &serde_json::Value) -> Vec<u8> {
@@ -537,7 +542,8 @@ mod tests {
         let imports = ipfs.imports.lock().unwrap();
         assert_eq!(imports.len(), 2, "oversize must stop before add_path");
         for path in imports.iter() {
-            assert_eq!(path.parent().unwrap(), std::env::temp_dir());
+            let folder = path.parent().unwrap().parent().unwrap();
+            assert_eq!(folder, home.path().join("ipfs-in"));
             assert!(
                 !path.exists(),
                 "remove the staged file after either CID outcome"

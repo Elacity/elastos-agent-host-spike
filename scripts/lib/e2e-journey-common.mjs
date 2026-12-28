@@ -510,3 +510,16 @@ export function writeRedactedE2eReceipt(path, payload) {
   writeReceiptFile(path, body);
   return bytes;
 }
+
+// Presses an app's icon on a phone's screen. Home's notice about a new request lies over the first icons for 12 seconds:
+// a person puts it away and then presses, and the request waits in Inbox. Without this the browser tool looks for the icon
+// by moving the pages, and one page further is the Assistant, which opens and covers everything. The notice can also go by
+// itself at any moment, so the press on its button does not wait until the button shows.
+export async function pressPhoneIcon(desktop, target, limit) {
+  const notice = desktop.locator("#home-notification-toast");
+  if (await notice.isVisible()) {
+    await notice.locator("#home-notification-dismiss").dispatchEvent("click");
+    await notice.waitFor({ ...limit, state: "hidden" });
+  }
+  await desktop.locator(`#phone-home .phone-home-app[data-target="${target}"]`).first().click(limit);
+}

@@ -262,6 +262,13 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "device DID", "recovered person", "Recovery signs the restored profile with this device"),
     ),
     row(
+        "elastos-server/src/api/auth_gateway.rs",
+        "people_identity_is_here",
+        "load_or_create_did",
+        1,
+        mark("home-own", "device DID", "recovered person", "When the same Recovery Kit comes again, Home asks whether the Profile here knows this device"),
+    ),
+    row(
         "elastos-server/src/api/browser_sessions.rs",
         "browser_session_request",
         "load_or_create_did",
@@ -1521,7 +1528,7 @@ fn rows() -> Vec<HeldRow> {
         "spawn_custody_provider",
         "require_isolated_provider",
         1,
-        mark("dkm", "custody spawn", "custody provider", "The custody provider is spawned through the generic bridge"),
+        mark("dkm", "custody spawn", "custody provider", "The custody provider starts under its pool-root fence"),
     ),
     row(
         "elastos-server/src/protected_content_runtime/custody.rs",
@@ -1608,11 +1615,25 @@ fn rows() -> Vec<HeldRow> {
         mark("delegated", "launch handle", "launching app", "Home holds the launch handle until the start ends"),
     ),
     row(
+        "elastos-server/src/app_catalog_sync.rs",
+        "refresh_by_running_home",
+        "bearer_auth",
+        1,
+        mark("home-own", "Home shell session", "elastos catalog refresh", "The command asks the running Home to refresh one publisher"),
+    ),
+    row(
         "elastos-server/src/runtime_control.rs",
         "home_says_it_is_open",
         "bearer_auth",
         1,
         mark("home-own", "Home shell session", "elastos run", "The command asks the running Home whether it is open"),
+    ),
+    row(
+        "elastos-server/src/runtime_control.rs",
+        "ask_whether_home_is_open",
+        "bearer_auth",
+        1,
+        mark("home-own", "Home shell session", "elastos home --status", "The command that shows whether Home is open ends the session it asked with"),
     ),
     row(
         "elastos-server/src/runtime_control.rs",
@@ -1779,6 +1800,13 @@ fn rows() -> Vec<HeldRow> {
         "load_existing_device_signing_key",
         1,
         mark("home-own", "listing access key", "Home", "Home derives its own listing access key from this device key under its own label; the key never leaves this Home"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_marketplace_pass.rs",
+        "app_pass",
+        "require_runtime_wallet_authority",
+        1,
+        mark("delegated", "Marketplace launch token", "person", "The price of a paid app's pass and its purchase require the Marketplace launch token, and the purchase requires the owner too"),
     ),
     row(
         "elastos-server/src/api/gateway_wallet_signin.rs",
@@ -2594,9 +2622,13 @@ fn localhost_object_and_chain_start_on_the_path_allow_list() {
     let windows = helpers
         .iter()
         .copied()
-        .find(|body| body.contains("ProviderBridge::spawn("))
+        .find(|body| body.contains("ProviderBridge::spawn_stdio("))
         .expect("windows helper");
     assert!(!windows.contains("spawn_path_allow"));
+    assert!(
+        !raw.contains(&["ProviderBridge::", "spawn("].concat()),
+        "every provider start carries a plan"
+    );
     let setup = function_raw_bodies(raw, "setup_server_infrastructure_impl");
     assert_eq!(setup.len(), 1);
     let plane = function_raw_bodies(raw, "register_chain_provider_plane");
@@ -2616,7 +2648,12 @@ fn localhost_object_and_chain_start_on_the_path_allow_list() {
         !plane[0].contains("ProviderBridge::spawn("),
         "the chain plane has an unconfined spawn"
     );
-    assert!(setup[0].contains("ProviderBridge::spawn("));
+    assert!(setup[0].contains("ProviderBridge::spawn_content_block_graph("));
+    assert!(setup[0].contains("ProviderBridge::spawn_media("));
+    assert!(
+        !setup[0].contains("ProviderBridge::spawn("),
+        "setup starts each provider with its plan"
+    );
     let spawn = "ProviderBridge::spawn(";
     let mut from = 0;
     while let Some(at) = raw[from..].find(spawn) {

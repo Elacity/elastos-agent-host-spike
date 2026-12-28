@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { canSignalWorkerGroup, spawnOwnedTestWorker } from "./owned-test-worker.mjs";
 
@@ -68,4 +71,24 @@ test("an exited worker cannot authorize a later group signal", async t => {
   assert.equal(worker.child.exitCode, 0);
   assert.equal(worker.stop(), false);
   assert.equal(process.kill(neighbour.pid, 0), true);
+});
+
+// A Mac keeps the start of a process as it was written down; there ps stays as it is.
+test("a worker group stops although the clock is put right while it runs", async t => {
+  const tools = mkdtempSync(join(tmpdir(), "clock-put-right-"));
+  t.after(() => rmSync(tools, { recursive: true, force: true }));
+  const path = process.env.PATH, real = execFileSync("sh", ["-c", "command -v ps"], { encoding: "utf8" }).trim();
+  t.after(() => { process.env.PATH = path; });
+  const worker = spawnOwnedTestWorker(["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  t.after(() => stopExactChild(worker.child));
+  if (process.platform === "linux") {
+    // What ps prints from now on: every start two seconds from where it was.
+    writeFileSync(join(tools, "ps"), `#!/bin/sh\n"${real}" "$@" | sed -E 's/:[0-5][0-9] ([0-9]{4})/:99 \\1/'\n`);
+    chmodSync(join(tools, "ps"), 0o755);
+    process.env.PATH = tools + delimiter + path;
+    assert.match(execFileSync("ps", ["-p", String(worker.child.pid), "-o", "lstart="], { encoding: "utf8" }), /:99 /);
+  }
+  const exit = once(worker.child, "exit", { signal: AbortSignal.timeout(30_000) });
+  assert.equal(worker.stop(), true);
+  assert.equal((await exit)[1], "SIGKILL");
 });

@@ -21,7 +21,11 @@ def identity(pid):
     process exists; None if it could not be observed."""
     result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
     if result.returncode == 0 and result.stdout.strip():
-        return result.stdout.strip()
+        # On Linux the start that ps prints moves each time the clock is put right.
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
+        except OSError:
+            return result.stdout.strip()
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

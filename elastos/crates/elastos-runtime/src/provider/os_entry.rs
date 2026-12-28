@@ -272,7 +272,9 @@ pub(super) async fn start_provider(
 pub(super) fn start_generic_child(
     spec: super::child::ChildSpec<'_>,
 ) -> Result<super::child::Started, String> {
-    require_grant(&spec.admitted)?;
+    if spec.helper.is_none() {
+        require_grant(&spec.admitted)?;
+    }
     #[cfg(all(
         not(elastos_unsupported_os_check),
         target_os = "linux",
@@ -311,6 +313,7 @@ pub(super) fn start_generic_child(
             spec.executable.path(),
             spec.root,
             spec.stdio,
+            spec.helper.is_some(),
         )
         .map(|launched| super::child::Started {
             launched,
@@ -901,17 +904,19 @@ pub(super) fn refuse_unsupported_os(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
     executable: &Path,
-    checked: CheckedDirectory<'_>,
+    checked: Option<CheckedDirectory<'_>>,
     stdio: ChildStdio,
+    helper: bool,
 ) -> Result<Launched, String> {
-    require_grant(admitted)?;
+    if !helper {
+        require_grant(admitted)?;
+    }
     let _ = (
         provider,
         executable,
-        checked.path,
-        checked.dev,
-        checked.ino,
+        checked.as_ref().map(|root| (root.path, root.dev, root.ino)),
         stdio,
+        helper,
     );
     Err(UNSUPPORTED_OS.to_string())
 }
@@ -935,7 +940,14 @@ fn dispatch(
     checked: CheckedDirectory<'_>,
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
-    refuse_unsupported_os(provider, admitted, executable.path(), checked, stdio)
+    refuse_unsupported_os(
+        provider,
+        admitted,
+        executable.path(),
+        Some(checked),
+        stdio,
+        false,
+    )
 }
 
 #[cfg(any(
@@ -2058,13 +2070,7 @@ mod tests {
         )
     ))]
     fn full_grant() -> ProviderAuthority {
-        serde_json::from_value(serde_json::json!({
-            "reason": "runtime grant",
-            "capabilities": [],
-            "audit_events": [],
-            "rights": []
-        }))
-        .expect("full grant authority")
+        super::super::rights::declared_runtime_grant(RuntimeProviderId::Chain)
     }
 
     /// Retained peers prove closure even when parallel tests reuse fd numbers.
@@ -2185,12 +2191,15 @@ mod tests {
             let manifest: elastos_common::CapsuleManifest =
                 serde_json::from_str(raw).unwrap_or_else(|err| panic!("{key}: {err}"));
             let authority = manifest.authority.expect("authority");
-            assert!(
-                authority.rights.is_empty(),
-                "{key} product manifest declares rights"
-            );
-            admit_path_allow(key, &authority)
+            let (provider, admitted) = admit_path_allow(key, &authority)
                 .unwrap_or_else(|err| panic!("{key} embedded manifest refused: {err}"));
+            assert_eq!(
+                authority.rights,
+                super::super::rights::declared_runtime_grant(provider).rights,
+                "{key} product manifest declares its Runtime grant"
+            );
+            let ids: Vec<_> = admitted.rows().iter().map(|row| row.id).collect();
+            assert_eq!(ids, provider.rights(), "{key} admitted rows");
             let mut value = serde_json::to_value(&authority).unwrap();
             value["rights"] = serde_json::json!([{
                 "id": "storage",
@@ -2321,8 +2330,9 @@ mod tests {
             RuntimeProviderId::Did,
             &admitted,
             &program,
-            checked_directory(dir.path()),
+            Some(checked_directory(dir.path())),
             stdio(),
+            false,
         )
         .unwrap_err();
         assert_eq!(
@@ -2365,17 +2375,19 @@ mod tests {
     #[test]
     fn unsupported_dispatch_only_calls_the_refusal() {
         let production = production_source();
-        let call = "refuse_unsupported_os(provider, admitted, executable.path(), checked, stdio)";
-        assert_eq!(production.matches(call).count(), 1);
-        let at = production.find(call).unwrap();
-        let head = production[..at].rfind("fn dispatch").unwrap();
+        let head = production
+            .find("_prepared: super::checked_executable::PreparedExecutable,")
+            .expect("unsupported dispatch");
         let open = production[head..].find('{').unwrap() + head;
         let close = production[open..].find('}').unwrap() + open;
         let body = production[open + 1..close]
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert_eq!(body, call);
+        assert_eq!(
+            body,
+            "refuse_unsupported_os( provider, admitted, executable.path(), Some(checked), stdio, false, )"
+        );
     }
 
     #[test]
@@ -2695,8 +2707,8 @@ mod tests {
         assert_eq!(definitions, 1);
         assert_eq!(
             mentions - definitions,
-            2,
-            "only assemble and prepare_engine build a filter"
+            3,
+            "assemble, prepare_engine, and prepare_helper build a filter"
         );
     }
 
@@ -2841,13 +2853,46 @@ mod tests {
         assert!(!marker.exists(), "the provider binary never runs");
     }
 
+    /// Both production gates refuse a provider that declares no rights, name
+    /// it, and start nothing.
+    #[test]
+    fn a_provider_without_declared_rights_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, marker) = marker_program(dir.path());
+        let executable = super::super::CheckedExecutable::for_test(&program);
+        let refusal = |key: &str| {
+            format!("provider start is refused: {key} declares no rights, and the Runtime grants only declared rights")
+        };
+        for name in ["did", "wallet", "model"] {
+            let key = format!("{name}-provider");
+            let mut authority = committed_authority(name);
+            authority.rights.clear();
+            let started = start_provider(
+                RuntimeProviderId::from_component_key(&key).unwrap(),
+                &authority,
+                &executable,
+                checked_directory(dir.path()),
+                stdio(),
+            );
+            assert_eq!(started.map(|_| ()), Err(refusal(&key)));
+        }
+        let omitted: ProviderAuthority = serde_json::from_value(serde_json::json!({
+            "reason": "a package without rights", "capabilities": [], "audit_events": []
+        }))
+        .unwrap();
+        for key in ["localhost-provider", "object-provider", "chain-provider"] {
+            let started = start_path_allow(key, &omitted, &executable, dir.path(), stdio());
+            assert_eq!(started.map(|_| ()), Err(refusal(key)));
+        }
+        assert!(!marker.exists(), "the provider binary never runs");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_changed_storage_root_refuses_before_spawn() {
         let dir = tempfile::tempdir().unwrap();
         let (program, marker) = marker_program(dir.path());
-        let mut authority = committed_authority("did");
-        authority.rights.clear();
+        let authority = committed_authority("did");
         let mut checked = checked_directory(dir.path());
         checked.ino += 1;
         assert_eq!(
@@ -2938,7 +2983,11 @@ mod tests {
             let mut probe = String::new();
             probe.push_str("use std::io::Read;\n");
             probe.push_str("use std::os::unix::fs::PermissionsExt;\n");
+            #[cfg(target_os = "macos")]
+            probe.push_str("extern \"C\" { fn sandbox_check(pid: i32, op: *const i8, filter: i32, ...) -> i32; }\n");
             probe.push_str("fn main() {\n");
+            #[cfg(target_os = "macos")]
+            probe.push_str("    assert_eq!(unsafe { sandbox_check(std::process::id() as i32, std::ptr::null(), 0) }, 1);\n");
             probe.push_str("    let mut hold = [0u8; 1];\n");
             probe.push_str("    let _ = std::io::stdin().read(&mut hold);\n");
             probe.push_str("    let mut report = String::new();\n");
@@ -2976,6 +3025,19 @@ mod tests {
                 pipes,
             );
             let mut launched = started.unwrap_or_else(|err| panic!("{key} did not start: {err}"));
+            #[cfg(target_os = "linux")]
+            {
+                let status =
+                    std::fs::read_to_string(format!("/proc/{}/status", launched.pid)).unwrap();
+                assert!(
+                    status.lines().any(|line| line == "NoNewPrivs:\t1"),
+                    "{key}: {status}"
+                );
+                assert!(
+                    status.lines().any(|line| line == "Seccomp:\t2"),
+                    "{key}: {status}"
+                );
+            }
             let release = std::fs::File::open("/dev/null").expect("the probe release");
             drop(std::mem::replace(
                 &mut launched.to_child,

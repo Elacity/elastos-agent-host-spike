@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -18,6 +18,29 @@ const INSPECT_ACTIONS_DIR: &str = "inspect-actions";
 /// so a Home that is gone leaves no lock behind.
 static INSPECT_ACTION_STORE_LOCKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Files of records that ended for good. Every open Home page looks for open
+/// work each second and passes these by. Home's start reads every file once,
+/// and a record that is written again is looked at again.
+static ENDED_RECORDS: std::sync::LazyLock<Mutex<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn ended_records() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
+    ENDED_RECORDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// An ended plan stays open work until its signed row is in the chain.
+fn has_ended(record: &InspectActionRequestRecord) -> bool {
+    let status = record.status.as_str();
+    if record.kind == AGENT_PLAN_KIND {
+        let open = matches!(status, "pending" | "approved" | "dispatching" | "started");
+        !open && record.audit_recorded
+    } else {
+        matches!(status, "completed" | "failed" | "stale" | "denied")
+    }
+}
 
 fn default_record_kind() -> String {
     INSPECT_ACTION_KIND.to_string()
@@ -56,6 +79,12 @@ pub(super) struct InspectActionRequestRecord {
     /// What the agent signed when it handed the plan in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) agent_envelope: Option<serde_json::Value>,
+    /// Its place in a plan of more than one step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) part: Option<super::plan_steps::PlanPart>,
+    /// The model that this step asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model: Option<super::plan_steps::ChosenModel>,
 }
 
 pub(super) fn pending_inspect_action_requests(
@@ -63,12 +92,19 @@ pub(super) fn pending_inspect_action_requests(
     principal_id: &str,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     let mut records = load_inspect_action_records(data_dir)?;
-    records.sort_by_key(|record| record.created_at);
+    records.sort_by_key(|record| {
+        let part = record.part.as_ref();
+        (
+            record.created_at,
+            part.map(|part| (part.plan_id.clone(), part.number)),
+        )
+    });
     Ok(records
         .into_iter()
         .filter(|record| {
             record.status == "pending"
                 && record.principal_id == principal_id
+                && !record.part.as_ref().is_some_and(|part| part.waits)
                 && !(record.kind == AGENT_PLAN_KIND
                     && approval_landed(data_dir, &record.request_id))
         })
@@ -117,6 +153,11 @@ fn pending_request_view(record: InspectActionRequestRecord) -> Option<serde_json
     if agent_plan {
         view["steps"] = serde_json::json!([record.request]);
         view["requester_id"] = serde_json::json!(record.requester_id);
+        if let Some(part) = &record.part {
+            view["part"] = serde_json::json!(part);
+            view["model"] = serde_json::json!(record.model);
+            view["created_at"] = part.asked_at.unwrap_or(record.created_at).into();
+        }
     }
     Some(view)
 }
@@ -275,18 +316,16 @@ pub(super) fn claim_approved_agent_plan_for_dispatch(
         anyhow::bail!("agent plan is not approved for dispatch");
     }
     let step = &record.request;
-    let scheme = step["scheme"].as_str().unwrap_or_default();
     let operation = step["operation"].as_str().unwrap_or_default();
     let body = &step["request"];
     let current = super::agent_plan::agent_plan_request_binding(&record);
-    let gate = crate::inspect_provider::plan_scheme(operation, scheme, body);
+    let gate = super::agent_plan::gate_preview(step, record.model.as_ref());
     if record.operation != operation
         || !body.is_object()
         || body.get("op").is_some()
         || record.request_binding != current
         || current.as_ref().is_none_or(|binding| binding.truncated)
-        || gate.get("status").and_then(serde_json::Value::as_str) != Some("ok")
-        || gate.get("data") != Some(&record.plan)
+        || gate.ok().as_ref() != Some(&record.plan)
     {
         record.status = "stale".to_string();
         record.error = Some("agent plan binding or gate changed before dispatch".to_string());
@@ -334,6 +373,7 @@ fn write_inspect_action_record_unlocked(
     }
     std::fs::create_dir_all(&root)?;
     let path = inspect_action_path(data_dir, &record.request_id)?;
+    ended_records().remove(&path);
     let data = serde_json::to_vec_pretty(record)?;
     let mut pending = tempfile::NamedTempFile::new_in(&root)?;
     std::io::Write::write_all(&mut pending, &data)?;
@@ -377,6 +417,13 @@ fn inspect_action_path(data_dir: &Path, request_id: &str) -> anyhow::Result<Path
 fn load_inspect_action_records_skipping_unreadable(
     data_dir: &Path,
 ) -> anyhow::Result<Vec<(PathBuf, InspectActionRequestRecord)>> {
+    scan_inspect_action_records(data_dir, &HashSet::new())
+}
+
+fn scan_inspect_action_records(
+    data_dir: &Path,
+    pass_by: &HashSet<PathBuf>,
+) -> anyhow::Result<Vec<(PathBuf, InspectActionRequestRecord)>> {
     let root = inspect_actions_root(data_dir);
     let Ok(entries) = std::fs::read_dir(root) else {
         return Ok(Vec::new());
@@ -398,7 +445,8 @@ fn load_inspect_action_records_skipping_unreadable(
         if !file_type.is_file() {
             continue;
         }
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") || pass_by.contains(&path)
+        {
             continue;
         }
         let Ok(data) = std::fs::read_to_string(&path) else {
@@ -414,6 +462,8 @@ fn load_inspect_action_records_skipping_unreadable(
         };
         records.push((path, record));
     }
+    let ended = records.iter().filter(|(_, record)| has_ended(record));
+    ended_records().extend(ended.map(|(path, _)| path.clone()));
     Ok(records)
 }
 
@@ -429,6 +479,77 @@ pub(super) fn load_agent_plan_records(
         .into_iter()
         .filter(|record| record.kind == AGENT_PLAN_KIND)
         .collect())
+}
+
+/// Every step of every plan, also those that ended, which other reads pass by.
+pub(super) fn load_all_plan_steps(
+    data_dir: &Path,
+) -> anyhow::Result<Vec<InspectActionRequestRecord>> {
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
+    let records = load_inspect_action_records_skipping_unreadable(data_dir)?;
+    Ok(records
+        .into_iter()
+        .map(|(_, record)| record)
+        .filter(|record| record.kind == AGENT_PLAN_KIND)
+        .collect())
+}
+
+/// The steps of one plan, in order.
+pub(super) fn load_plan_steps(
+    data_dir: &Path,
+    plan_id: &str,
+) -> anyhow::Result<Vec<InspectActionRequestRecord>> {
+    let mut steps: Vec<_> = load_all_plan_steps(data_dir)?
+        .into_iter()
+        .filter(|record| {
+            let part = record.part.as_ref();
+            part.is_some_and(|part| part.plan_id == plan_id)
+        })
+        .collect();
+    steps.sort_by_key(|record| record.part.as_ref().map(|part| part.number));
+    Ok(steps)
+}
+
+/// Changes the steps of one plan that still wait for the owner, all under the
+/// lock, and gives each its new binding. `false` leaves a step as it is.
+/// Answers whether any step still waits.
+pub(super) fn update_pending_steps(
+    data_dir: &Path,
+    plan_id: &str,
+    change: impl Fn(&mut InspectActionRequestRecord) -> bool,
+) -> anyhow::Result<bool> {
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
+    let mut any = false;
+    for mut record in load_inspect_action_records(data_dir)? {
+        let part = record.part.as_ref();
+        let named = part.is_some_and(|part| part.plan_id == plan_id);
+        if record.kind != AGENT_PLAN_KIND || !named || record.status != "pending" {
+            continue;
+        }
+        any = true;
+        if change(&mut record) {
+            record.request_binding = super::agent_plan::agent_plan_request_binding(&record);
+            write_inspect_action_record_unlocked(data_dir, &record)?;
+        }
+    }
+    Ok(any)
+}
+
+/// Takes back a record of a plan that could not be written whole.
+pub(super) fn remove_agent_plan_record(data_dir: &Path, request_id: &str) -> anyhow::Result<()> {
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
+    Ok(std::fs::remove_file(inspect_action_path(
+        data_dir, request_id,
+    )?)?)
 }
 
 /// Close pending agent plans the predicate names. The status becomes `outcome`.
@@ -503,8 +624,10 @@ pub(super) fn set_agent_plan_status(
     Ok(record)
 }
 
+/// Every record that did not end for good before the last read.
 fn load_inspect_action_records(data_dir: &Path) -> anyhow::Result<Vec<InspectActionRequestRecord>> {
-    Ok(load_inspect_action_records_skipping_unreadable(data_dir)?
+    let pass_by = ended_records().clone();
+    Ok(scan_inspect_action_records(data_dir, &pass_by)?
         .into_iter()
         .map(|(_, record)| record)
         .collect())
@@ -760,6 +883,8 @@ mod tests {
             error: None,
             audit_recorded: false,
             agent_envelope: None,
+            part: None,
+            model: None,
         }
     }
 
@@ -777,6 +902,62 @@ mod tests {
         assert_eq!(second[0].1.request_id, "inspect-good");
         let pending = pending_inspect_action_requests(dir.path(), "person:test").unwrap();
         assert_eq!(pending.len(), 1);
+    }
+
+    /// The files of ended records change behind the store's back here, so a
+    /// read that opens one of them shows it as a new request.
+    #[test]
+    fn a_read_for_the_inbox_opens_no_record_that_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        write_inspect_action_record(dir.path(), &pending_record("inspect-open")).unwrap();
+        let file = |id: &str| dir.path().join(format!("inspect-actions/{id}.json"));
+        let put = |record: &InspectActionRequestRecord| {
+            std::fs::write(
+                file(&record.request_id),
+                serde_json::to_vec(record).unwrap(),
+            )
+            .unwrap()
+        };
+        let ids: Vec<_> = (0..1_000).map(|n| format!("inspect-ended-{n}")).collect();
+        for (index, id) in ids.iter().enumerate() {
+            let mut ended = pending_record(id);
+            ended.status = "completed".into();
+            if index % 2 == 0 {
+                ended.kind = AGENT_PLAN_KIND.into();
+                ended.audit_recorded = true;
+            }
+            put(&ended);
+        }
+        settle_agent_plans_lost_before_start(dir.path(), 2).unwrap();
+        ids.iter().for_each(|id| put(&pending_record(id)));
+        let shown = || -> Vec<String> {
+            let rows = pending_inspect_action_requests(dir.path(), "person:test").unwrap();
+            rows.iter()
+                .map(|row| row["request_id"].as_str().unwrap().into())
+                .collect()
+        };
+        assert_eq!(shown().len(), 1, "the Inbox read opened ended records");
+        // One that is written again is open work again, and none is lost.
+        write_inspect_action_record(dir.path(), &pending_record(&ids[7])).unwrap();
+        assert_eq!(shown().len(), 2);
+        assert!(ids
+            .iter()
+            .all(|id| read_inspect_action_record(dir.path(), id).is_ok()));
+
+        // A plan whose signed row is still owed is read until it is there.
+        let mut owed = pending_record("inspect-owed");
+        (owed.kind, owed.status) = (AGENT_PLAN_KIND.into(), "completed".into());
+        write_inspect_action_record(dir.path(), &owed).unwrap();
+        let seen = || {
+            let plans = load_agent_plan_records(dir.path()).unwrap();
+            plans.iter().any(|plan| plan.request_id == "inspect-owed")
+        };
+        assert!(seen() && seen());
+        mark_plan_audit_recorded(dir.path(), "inspect-owed").unwrap();
+        assert!(seen() && !seen());
+        // How far a plan is counts its ended steps too.
+        let all = load_all_plan_steps(dir.path()).unwrap();
+        assert!(all.iter().any(|plan| plan.request_id == "inspect-owed"));
     }
 
     #[test]

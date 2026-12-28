@@ -162,7 +162,9 @@ A release moves through three places: GitHub builds it without keys, the
 operator Mac prepares and signs it, and the seed imports and serves it. Choose
 the version by the contract change (see Meaning) and update the changelog first;
 `scripts/publish-release.sh` checks the version format with
-[`scripts/check-versioning.sh`](../scripts/check-versioning.sh).
+[`scripts/check-versioning.sh`](../scripts/check-versioning.sh). The changelog needs a
+`[X.Y.Z]` section of the version itself, in words for people: System shows it before the
+update, and `python3 scripts/release-platform-input.py changes X.Y.Z` says whether it is there.
 
 A new model catalogue is produced, signed and pinned before release preparation, with the same key.
 The release refuses a pin without `model-catalog.json`, and a source whose `components.json` pins no model catalogue
@@ -234,10 +236,18 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
 1. **Build.** Run the `Release package` workflow from `develop`
    ([`.github/workflows/release-package.yml`](../.github/workflows/release-package.yml))
    with the source commit, the install version N and the update version N+1.
+   Leave `seed_package` on: `prepare` compares the seed's attested receipt too.
    Supply the qualified common ARM64 Browser archive's CID, independent SHA-256
    and exact byte size. The operator builds that guest outside CI from the
    committed Debian and Python locks, packages it once, and retains it in the
-   publisher artifact store under its canonical CID filename. Configure the
+   publisher artifact store under its canonical CID filename. The archive of an
+   earlier release fits only while the guest's inputs are the same; otherwise the
+   Mac and ARM64 jobs refuse it after they have built Runtime and fetched it. Look first:
+   `python3 scripts/browser-vm-image-inputs.py | jq -r .sha256` must equal
+   `inputs_sha256` in the archive's `browser-vm-rootfs-manifest.json`. If it
+   differs, run `scripts/build/build-browser-vm-rootfs.sh --out-dir DIR` on ARM64
+   Linux as root, put its four files into a folder of their own beside `bin/node`,
+   and pack that folder with `scripts/package-browser-vm-image.py`. Configure the
    repository variables `BROWSER_IMAGE_PUBLISHER_DID` and
    `BROWSER_IMAGE_PUBLISHER_NODE_ID`; an optional
    `BROWSER_IMAGE_CONNECT_TICKET` secret supplies the direct bootstrap route.
@@ -247,7 +257,10 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    selects a remote Engine. Guest images remain outside CI builds.
    The source is the approved commit on `develop`. The run builds native pairs for
    `aarch64-darwin`, `x86_64-linux` and `aarch64-linux` (Jetson). N+1 reuses
-   N's support bytes. Each pair uses fresh Cargo directories and checks versions,
+   N's support bytes. Home's own compiled apps (Documents, Archive, People,
+   Sharing and Helper) are compiled once by `scripts/build-release-components.sh`, and all
+   three systems pack those files: a release has one file of each app, and the
+   compilers of two systems make other bytes of the same source. Each pair uses fresh Cargo directories and checks versions,
    source and support parity; ARM64 also passes the Jetson compatibility gate.
    Build jobs have read-only permissions. Fresh hosted attester jobs execute W's
    helpers, read the downloaded payloads as inert data, and seal source H/tree and
@@ -255,6 +268,7 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    hash every payload and publish small `release-proof-*` artifacts with receipts
    and bundles. Candidate scripts and executables stay in the build jobs.
    The job summary records each native artifact's ID and digest.
+   Leave `seed_package` on, as it is by default: step 2 refuses a run without the seed's attested receipt.
 2. **Prepare.** On the operator Mac, from a clone of this repository, run
    `scripts/release-publish.sh prepare RUN_ID VERSION`. Before it downloads
    anything, it refuses unless `scripts/update-hop-previous-release.json` at
@@ -276,7 +290,10 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    Prepare passes one
    `--platform-input PLATFORM=DIR` per platform. Prepare also requires successful
    CI at that exact source commit, from a `develop` push or `develop` merge group,
-   with every required job completed successfully. For a Mac-only preview, run
+   with every required job completed successfully. Whatever branch protection
+   requires, a release needs the CI jobs `required`, `source-home-macos`,
+   `engine-box-static` and `release-upstream-inputs`. A merge group skips the last
+   three, so wait until the CI run of the push to `develop` has ended. For a Mac-only preview, run
    `scripts/release-publish.sh prepare RUN_ID VERSION aarch64-darwin`. The Mac
    coordinator requires `aarch64-darwin` in every selection; only a single
    platform uses `--preview-platform`. Prepare checks out the exact source as
@@ -337,7 +354,16 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    before this import. The tool uses the seed's existing signed provider; its
    preflight admits the new release files. An older publication tool's preflight
    refuses an unknown release file before it imports anything. A release lists
-   paired capsule records as described below.
+   paired capsule records as described below. **3.0.0 is the exception:** import it
+   with the publication tool of 2.x that the seed has. A tool of 3.0 starts the
+   seed's provider only from an installed release with v2 records, and 3.0.0 is the
+   first one that has them. Its preflight still passes; the import then says "this
+   Home's release predates signed capsule records" and changes nothing. Upgrade the seed's
+   own installation to 3.0.0 after the import, and run `seed-upgrade` after that.
+   After the import, and after every later start of the service, ask for
+   `PUBLISHER_GATEWAY/release.json` once yourself: the seed hashes its whole
+   publication for the first request, about 3.3 GB, and `install.sh` waits at most
+   30 seconds for an answer.
 5. **Pin for CI.** Run `python3 scripts/update-hop-compare.py pin-previous-release`
    and merge the updated `scripts/update-hop-previous-release.json` into `develop`.
    It checks the signed head and release the seed now serves. Every pull
@@ -371,6 +397,16 @@ its release dependencies with the walk budget left after counting the tree. Fold
 within the walk limits still launch through the folder walk. Two empty lists
 describe a release with zero capsule rows. A Home whose release lacks v2 records
 requires an update before capsule admission.
+
+A component that `components.json` marks with `"agent_app": true` gets one more
+statement. The signer adds `agent_apps` to the release: for each marked app an
+`elastos.capsule.agent/v1` payload with its name and `bundle_cid`, signed under
+`elastos.capsule.agent.v1`, and it prints them before the operator confirms. The
+packaging workers have no key, so the app's own manifest carries no signature.
+Runtime lets an agent run only as a folder that is named there. A Home that does
+not know the list ignores it. The signer refuses a release in which a marked app
+is missing, so `scripts/publish-release.sh` packs it with Home's other apps.
+`scripts/check-product-data.mjs` says before a push when it does not.
 
 **A final release** (`X.Y.Z`) uses the same steps and is published on
 `stable`; prereleases are published on `canary`. The seed serves one head, and
@@ -415,7 +451,12 @@ The seed's signed installation owns its service Runtime, IPFS provider,
 upgrades preserve this set. Signed publication uses that installed provider,
 and the tool checks its bytes against the seed's signed release at every start.
 A service Runtime upgrade uses the signed release installation flow, which
-updates the complete set together. The seed needs glibc 2.39 or newer.
+updates the complete set together. A seed is its own source, and the update
+stops the service that gives it the files, so a copy of the installation has to answer
+meanwhile: stop the service, copy the service's whole home, start the copy's
+`gateway` at the same addresses, run `elastos update` and `elastos setup` on the
+original (without `carrier_bind_addr` in its `config.toml` for that time, because the copy
+has that port), end the copy, start the service. The seed needs glibc 2.39 or newer.
 
 Both seed sequences check sudo and their output paths before stopping the
 service. An `EXIT` trap starts the service again after a failed step.
@@ -440,6 +481,11 @@ GitHub OIDC certificate and CLI integration. Install the updated signer and veri
 the new preparation flow; retain independent tool pins and the operator approval
 under their existing access controls. Changing the workflow ref, source, ticket or
 tools is an explicit new approval, rather than preparation-time discovery.
+
+The seed needs `curl`, `jq` and `unzip`, and about 35 GB of free space for a release of
+three systems: the import keeps the downloads, the unpacked inputs, the signed set, a
+snapshot, the served files and the copy in Kubo side by side. About 6 GB of that stay;
+remove `RELEASE_SEED_STAGE/VERSION` when the release is accepted.
 
 Seed details come from `RELEASE_SEED`, `RELEASE_SEED_DATA`,
 `RELEASE_SEED_UNIT`, `RELEASE_SEED_STAGE`, `RELEASE_SEED_RUNTIME`,
@@ -469,6 +515,14 @@ runs that start in full. To ship such a change anyway, decide that Homes on the
 pinned release run install.sh once, say so in the release notes, and move the
 pin with `python3 scripts/update-hop-compare.py pin-oldest-release` (it takes
 the previous pin and reads that release's signed components from the origin).
+
+An installed AI engine is a folder without write permission, and updaters before
+3.0.0 cannot replace one. While the oldest release is older than that, the same
+check requires the engine packages of 2.0.2 byte for byte, which every updater
+leaves alone. `published` in `scripts/release-upstream-recipes.json` names them.
+Release preparation fetches those bytes from the publisher and ships them again;
+`source` names the engine that CI builds and tests. From 3.0.0 on, a Home
+replaces its engine itself.
 
 A Home that still meets such a release does not change. From the release after
 0.8.0-alpha.15, System and `elastos update` then say the install command is

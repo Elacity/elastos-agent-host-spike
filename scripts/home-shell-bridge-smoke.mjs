@@ -1908,6 +1908,7 @@ window.top={postMessage:data=>sendChildMessage("null",walletFrameWindow,data)};
 requestsNode.children[0].children[1].children[0].onclick(); await tick();
 assert(requestsNode.children[0].children[0].children.at(-1).textContent===elementForSelector("#transaction-fields").textContent,"Wallet and Home show the same fields");
 assert(/^App bro\uFFFDwser · Chain 20\n/.test(elementForSelector("#transaction-fields").textContent),"Home shows a direction mark in the app name as a sign");
+assert(/\nAmount 0\.000000000000000001 ELA · Nonce 1\nHighest fee 0\.000021 ELA \(21000 units at 1000000000 wei\)\n/.test(elementForSelector("#transaction-fields").textContent),"Home says the payment in coins");
 assert(prompt.open && !approve.disabled && !consent,"Home needs explicit confirmation");
 metamaskFrame.source.closed = failMetaMaskLaunch = true;
 approve.onclick({isTrusted:true}); await tick();

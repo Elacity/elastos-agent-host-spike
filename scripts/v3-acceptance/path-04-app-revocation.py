@@ -112,9 +112,10 @@ def fingerprint(did):
 
 
 def asks_in_inbox(home, did, action):
-    """Inbox names the app that asks, the key of its publisher, and the note in the app's own folder."""
+    """Inbox names the app that asks, the key of its publisher, the note in the app's own folder, and how long a yes holds."""
     token, expected = home.open_app("inbox"), \
-        f'"{APP}" (publisher key {fingerprint(did)}) asks to {action} "note.txt" in its own folder.'
+        f'"{APP}" (publisher key {fingerprint(did)}) asks to {action} "note.txt" in its own folder. ' \
+        "This lasts until you take it back in System under Security, the app ends, Home locks or you sign out everywhere. Closing its window does not end it."
 
     def cards():
         entries = home.app("/api/apps/inbox/summary", token=token).json["notifications"]["entries"]
@@ -154,6 +155,45 @@ def stays_closed(home, cid, name=APP):
             ("by installing it again", home.post("/api/home/apps/install", {"cid": cid}))):
         assert reply.status in (400, 403), f"a withdrawn app opened {how}: {reply}"
         assert "bundle_revoked" in reply.text, f"refused {how}, but not because it was withdrawn: {reply}"
+
+
+def wider_updates(home, publisher, did, bundle, running, sequence):
+    """The next two versions of an app want one more right. The one that the owner has stays and goes on running until
+    they say yes in Inbox, and it stays after a no. Returns the content ID of the version they said yes to."""
+    inbox, kept = home.open_app("inbox"), listed(home, OTHER)
+
+    def cards():
+        entries = home.app("/api/apps/inbox/summary", token=inbox).json["notifications"]["entries"]
+        return [(entry["title"], entry["body"]) for entry in entries if entry["kind"] == "app_update_request"]
+    for version, answer in (("0.2.0", "deny"), ("0.3.0", "approve")):
+        folder = publisher.folder / f"{OTHER}-{version}"
+        copy_to_sign(bundle, folder)
+        edit_manifest(folder, version=version, asks=[{"resource": "localhost://Users/self/Documents/*", "actions": ["read"]}])
+        wider = publish(publisher, folder, OTHER)[1]["bundle_cid"]
+
+        def stays(when):
+            assert listed(home, OTHER) == kept, f"{when} Home lists {listed(home, OTHER)}, not {kept}"
+            assert not stopped(home, running), f"{when} the version that the owner has does not run any more"
+            reply = home.launch(wider)
+            assert reply.status == 403 and "bundle_not_active_version" in reply.text, \
+                f"{when} the version that wants more opened: {reply}"
+        refresh(home, did, sequence)
+        assert home.until(cards, 30), "Inbox does not say that the update wants more"
+        (title, body), = cards()
+        assert title == f"Update {OTHER} to {version}" and wider in body and "Documents folder" in body, \
+            f"the card does not say what the update wants: {title}: {body}"
+        stays("before the owner answered")
+        done = home.app("/api/apps/inbox/actions", {"action_id": f"app-update-{answer}:{wider}"}, token=inbox)
+        assert done.status == 200, f"the owner's answer was not taken: {done}"
+        if answer == "deny":
+            refresh(home, did, sequence)
+            assert not cards(), "Inbox asks again although the owner said no"
+            stays("after the owner's no")
+        sequence += 1
+    assert listed(home, OTHER) == (wider, version), f"after the owner's yes Home lists {listed(home, OTHER)}"
+    home.frame(home.open_from_launcher(OTHER, wider), "The other app")
+    assert home.until(lambda: stopped(home, running), 60), f"{OTHER} still runs in its old version beside the new one"
+    return wider
 
 
 with Case("CC-4") as case:
@@ -238,7 +278,8 @@ with Case("CC-4") as case:
         accepted, cid = home.stage(nosy, seal)
         assert accepted, f"the app cannot even be staged: {cid}"
         code, out, err = asked(home, "Install nosy-demo 0.1.0.", "capsule", "install", cid)
-        assert code == 1 and "bundle_asks_for_another_apps_data" in err, f"it was not refused: {said(err or out)}"
+        why = "Home declined. This app asks for the saved data of another app. Home does not allow that."
+        assert code == 1 and why in err, f"it was not refused in these words: {said(err or out)}"
 
         # 4. The publisher withdraws it. The refresh stops it here, and only it.
         publisher.run("catalog", "revoke", second, "--reason", REASON)
@@ -258,6 +299,9 @@ with Case("CC-4") as case:
         home.frame(extra, "The other app")
         remove(home, SPARE)
         assert home.until(lambda: stopped(home, extra), 10), "the removed app still runs"
+
+        # An update that wants more rights waits for the owner's answer.
+        other = wider_updates(home, publisher, did, other_bundle, beside, 6)
 
         # 6. All of it still holds after Home starts again.
         home.stop()
@@ -279,7 +323,8 @@ with Case("CC-4") as case:
             "nobody typed the refresh command, and this Home did not learn of the withdrawal by itself"
         stays_closed(home, other, OTHER)
         proven("the owner installs with a command that shows what the app wants and waits for their yes; an update "
-               "arrives by refresh and the app still has its saved note; a withdrawal stops the running app, no way "
+               "arrives by refresh and the app still has its saved note; an update that wants more rights waits, and only "
+               "the owner's yes in Inbox brings it; a withdrawal stops the running app, no way "
                "to open it works, also after a restart, Home shows the reason, and another app of the same publisher "
                "goes on running; an app the owner removes stops, stays away and finds its note when it is installed "
                "again, and no app of another publisher reads that note; and when Home starts, it learns of a "

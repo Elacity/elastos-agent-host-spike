@@ -699,7 +699,7 @@ async function mountWalletFrame({ preload = false } = {}) {
     // chrome (those live in this head). Window launches omit the flag.
     const route = new URL(String(launched.route || ""), window.location.origin);
     route.searchParams.set("presentation", "rail");
-    // A preloaded Wallet stays out of sight, so it must not ask for market
+    // A preloaded Wallet stays out of sight, so it must not check balances or
     // prices until the rail opens (see postWalletSoftRefresh).
     if (preload) route.searchParams.set("preload", "1");
     frame.src = route.href;
