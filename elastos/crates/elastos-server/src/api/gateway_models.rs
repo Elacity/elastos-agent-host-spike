@@ -11,6 +11,8 @@ struct HomeSummaryResponse {
     site: HomeSiteSummary,
     room: HomeRoomSummary,
     people: HomePeopleSummary,
+    /// False on a Home whose release names no network: it has no way to other people's Homes.
+    other_homes: bool,
     services: HomeServicesSummary,
     notifications: HomeNotificationsSummary,
     desktop_objects: HomeDesktopObjectsSummary,
@@ -27,11 +29,8 @@ struct HomeRouteInfo {
 
 #[derive(Serialize)]
 struct HomeIdentitySummary {
-    /// The local Runtime device identity. Serialized to exactly one browser
-    /// surface: System, the runtime-inspection page. Every other capsule read
-    /// model strips it via `without_device_identity` — invariant 1 keeps
-    /// device identity out of app-facing projections, and no other surface
-    /// consumes it.
+    /// The local Runtime device identity. Only System, the runtime-inspection page, gets it. For every other
+    /// app `without_device_identity` takes it out: invariant 1 keeps it out of what apps read.
     device_did: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile_readiness: Option<ProfileReadinessSummary>,
@@ -414,13 +413,6 @@ struct SystemGuestRegistrationRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WalletApprovalRejectRequest {
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WalletApprovalApproveRequest {
     #[serde(default)]
     reason: Option<String>,
@@ -438,23 +430,6 @@ struct WalletManagedApproveRequest {
     step_up_token: Option<String>,
     #[serde(default)]
     review_hash: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WalletApprovalCompleteRequest {
-    #[serde(default)]
-    declined: bool,
-    payload_hash: String,
-    #[serde(default)]
-    signature: Option<String>,
-    #[serde(default)]
-    signature_type: Option<String>,
-    #[serde(default)]
-    public_key: Option<String>,
-    signer: String,
-    #[serde(default)]
-    transaction_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -567,6 +542,32 @@ struct SystemSummaryResponse {
     wallet_accounts: SystemWalletAccountsSummary,
     wallet_approvals: SystemWalletApprovalsSummary,
     runtime_log: SystemRuntimeLogSummary,
+    public_ipfs: SystemPublicIpfsSummary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct PublicIpfsStoreView {
+    pub(super) liveness: &'static str,
+    pub(super) ready: bool,
+    pub(super) peers: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) swarm_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) preferred_swarm_port: Option<u16>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) preferred_port_busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) detail: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SystemPublicIpfsSummary {
+    offered: bool,
+    consent_enabled: bool,
+    #[serde(flatten)]
+    store: PublicIpfsStoreView,
 }
 
 #[derive(Serialize)]
@@ -947,23 +948,23 @@ struct HomeNotificationEntrySummary {
     secondary_action_ref: Option<HomeNotificationActionSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_binding: Option<serde_json::Value>,
-    /// The bindings of all steps that an agent's plan card shows, when there
-    /// is more than one. `request_binding` is the first of them.
+    /// The steps of an agent's plan, if several. `request_binding` is the first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     step_bindings: Vec<serde_json::Value>,
     severity: String,
     read: bool,
     created_at: u64,
-    /// A wallet approval Inbox can sign itself: a built-in wallet, after a
-    /// fresh passkey. Any other account is approved in Wallet.
+    /// What a wallet request is for, as a word of Home's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asks: Option<String>,
+    /// A wallet approval that Inbox signs itself. There is none: Wallet does it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     passkey_approval: bool,
     /// The app in whose window Home puts this question, over its page. It waits
     /// there and not in Inbox: it does not count and raises no notice.
     #[serde(skip_serializing_if = "Option::is_none")]
     asked_in: Option<&'static str>,
-    /// The exact request the entry's passkey approval signs, which Inbox
-    /// hands to Home's prompt unchanged and sends back with the action.
+    /// What the entry's passkey approval signs. Inbox hands it on unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     step_up_request: Option<serde_json::Value>,
 }
@@ -1026,15 +1027,14 @@ struct HomeLaunchRequest {
 #[serde(deny_unknown_fields)]
 struct InboxActionRequest {
     action_id: String,
-    #[serde(default)]
     step_up_token: Option<String>,
     /// An agent-plan approve sends back the exact binding its card showed.
-    #[serde(default)]
     request_binding: Option<serde_json::Value>,
     /// The request the client's passkey approved, compared with the one
     /// Runtime rebuilds before the approval is spent.
-    #[serde(default)]
     step_up_request: Option<serde_json::Value>,
+    /// The time of the entry that is read or dismissed, as its card had it.
+    seen: Option<u64>,
 }
 
 #[derive(Serialize)]

@@ -320,7 +320,8 @@ fn save_file(
 
 /// Remove `token_id`'s grant if it is still the one on file; a newer
 /// decision written meanwhile is kept.
-fn drop_grant(data_dir: &std::path::Path, principal_id: &str, token_id: &str) {
+async fn drop_grant(data_dir: &std::path::Path, principal_id: &str, token_id: &str) {
+    let _turn = ANSWERS.lock().await;
     let Ok(mut file) = load_file(data_dir, principal_id) else {
         return;
     };
@@ -373,6 +374,7 @@ async fn renewed_grant(
     else {
         return Some((grant, token));
     };
+    let turn = ANSWERS.lock().await;
     let mut file = load_file(data_dir, principal_id).ok()?;
     let saved = file.grants.iter_mut().find(|saved| **saved == grant)?;
     saved.token = renewed.to_base64().ok()?;
@@ -383,10 +385,11 @@ async fn renewed_grant(
             tracing::warn!("could not renew a Community presence grant: {error:#}")
         })
         .ok()?;
+    drop(turn);
     // A new answer revokes the token it read before it saves. If that was the
     // earlier token, the new answer decides.
     if !is_earlier_grant(authority, principal_id, &grant, &token).await {
-        drop_grant(data_dir, principal_id, &grant.token_id);
+        drop_grant(data_dir, principal_id, &grant.token_id).await;
         return None;
     }
     crate::saved_permission::retire(&authority.manager, &token).await;
@@ -440,13 +443,14 @@ pub(crate) fn open_request_at(
 /// Chat asks once: a first Community open, or the person's own "Show me in
 /// Community" after Later. Never, Hidden and any grant are kept. It never
 /// grants anything.
-pub(crate) fn request(
+pub(crate) async fn request(
     data_dir: &std::path::Path,
     principal_id: &str,
     scope: &PresenceScope,
     asked_by_person: bool,
     now: u64,
 ) -> anyhow::Result<()> {
+    let _turn = ANSWERS.lock().await;
     let mut file = load_file(data_dir, principal_id)?;
     if file.grants.iter().any(|grant| &grant.scope == scope) {
         return Ok(());
@@ -496,7 +500,7 @@ pub(crate) async fn presence_grant(
         Ok(token) if token.id().to_string() == grant.token_id => token,
         _ => {
             authority.forget(&grant.token_id);
-            drop_grant(data_dir, principal_id, &grant.token_id);
+            drop_grant(data_dir, principal_id, &grant.token_id).await;
             return None;
         }
     };
@@ -509,7 +513,7 @@ pub(crate) async fn presence_grant(
                 |error| tracing::error!(%error, "Presence revocation persistence failed"),
             );
         authority.forget(&grant.token_id);
-        drop_grant(data_dir, principal_id, &grant.token_id);
+        drop_grant(data_dir, principal_id, &grant.token_id).await;
         return None;
     }
     let (grant, token) = renewed_grant(authority, data_dir, principal_id, grant, token).await?;
@@ -517,7 +521,7 @@ pub(crate) async fn presence_grant(
         Some(GrantedPresence::from_grant(&grant))
     } else {
         authority.forget(&grant.token_id);
-        drop_grant(data_dir, principal_id, &grant.token_id);
+        drop_grant(data_dir, principal_id, &grant.token_id).await;
         None
     }
 }
@@ -619,7 +623,7 @@ pub(crate) async fn own_presence_operation_authorized(
         _ => {
             if retire_denied {
                 authority.forget(&grant.token_id);
-                drop_grant(data_dir, principal_id, &grant.token_id);
+                drop_grant(data_dir, principal_id, &grant.token_id).await;
             }
             return false;
         }
@@ -644,10 +648,15 @@ pub(crate) async fn own_presence_operation_authorized(
     };
     if !allowed && retire_denied {
         authority.forget(&grant.token_id);
-        drop_grant(data_dir, principal_id, &grant.token_id);
+        drop_grant(data_dir, principal_id, &grant.token_id).await;
     }
     allowed
 }
+
+/// Answers come one after the other: the later press counts, also while the
+/// earlier one still waits for its revocation. Whatever else changes the file
+/// takes its turn too, so that it does not save over an answer.
+static ANSWERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Records the person's own answer, from Inbox or System → Security (Community section) only.
 /// Always and Only-while-open mint a token for `principal_id`; any change
@@ -661,6 +670,7 @@ pub(crate) async fn set_presence_grant(
     decision: PresenceDecision,
     now: u64,
 ) -> anyhow::Result<()> {
+    let _turn = ANSWERS.lock().await;
     let mut file = load_file(data_dir, principal_id)?;
     let mode = match decision {
         PresenceDecision::Always => Some(PresenceMode::Always),
@@ -1018,8 +1028,12 @@ mod tests {
         assert_eq!(state(data, &principal, &scope()).unwrap(), None);
 
         // Chat asks once; asking again keeps the open request.
-        request(data, &principal, &scope(), false, 10).unwrap();
-        request(data, &principal, &scope(), false, 11).unwrap();
+        request(data, &principal, &scope(), false, 10)
+            .await
+            .unwrap();
+        request(data, &principal, &scope(), false, 11)
+            .await
+            .unwrap();
         assert_eq!(
             state(data, &principal, &scope()).unwrap(),
             Some("requested")
@@ -1041,9 +1055,11 @@ mod tests {
         )
         .await
         .unwrap();
-        request(data, &principal, &scope(), false, 13).unwrap();
+        request(data, &principal, &scope(), false, 13)
+            .await
+            .unwrap();
         assert_eq!(state(data, &principal, &scope()).unwrap(), Some("deferred"));
-        request(data, &principal, &scope(), true, 14).unwrap();
+        request(data, &principal, &scope(), true, 14).await.unwrap();
         assert_eq!(
             open_request_at(data, &principal, &scope()).unwrap(),
             Some(14)
@@ -1062,7 +1078,9 @@ mod tests {
         .await
         .unwrap();
         for asked_by_person in [false, true] {
-            request(data, &principal, &scope(), asked_by_person, 16).unwrap();
+            request(data, &principal, &scope(), asked_by_person, 16)
+                .await
+                .unwrap();
             assert_eq!(state(data, &principal, &scope()).unwrap(), Some("refused"));
         }
 
@@ -1088,7 +1106,7 @@ mod tests {
             "elastos://chat/presence/elastos.community/community/always"
         );
         assert!(token.expiry().is_none());
-        request(data, &principal, &scope(), true, 18).unwrap();
+        request(data, &principal, &scope(), true, 18).await.unwrap();
         assert_eq!(state(data, &principal, &scope()).unwrap(), Some("always"));
 
         // Hidden revokes the token and is kept as an answer.
@@ -1115,8 +1133,99 @@ mod tests {
             )
             .await
             .is_err());
-        request(data, &principal, &scope(), true, 20).unwrap();
+        request(data, &principal, &scope(), true, 20).await.unwrap();
         assert_eq!(state(data, &principal, &scope()).unwrap(), Some("hidden"));
+    }
+
+    /// "Always" in one window has read the file and not saved yet when "Hidden"
+    /// is pressed in another. Hidden was the later answer, so it stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_on_its_way_does_not_undo_a_later_hidden() {
+        use std::future::Future;
+        let (temp, principal) = home();
+        let (data, scope, authority) = (temp.path(), scope(), test_authority());
+        let runtime = PresencePublisher::Runtime;
+        let always = PresenceDecision::Always;
+        set_presence_grant(&authority, data, &principal, ME, &scope, always, 1)
+            .await
+            .unwrap();
+        let earlier = ANSWERS.lock().await;
+        let on_its_way = load_file(data, &principal).unwrap();
+        let hidden = PresenceDecision::Hidden;
+        let mut later = Box::pin(set_presence_grant(
+            &authority, data, &principal, ME, &scope, hidden, 2,
+        ));
+        let done = std::future::poll_fn(|task| {
+            std::task::Poll::Ready(later.as_mut().poll(task).is_ready())
+        });
+        let done = done.await;
+        save_file(data, &principal, &on_its_way).unwrap();
+        drop(earlier);
+        if !done {
+            later.await.unwrap();
+        }
+        assert_eq!(state(data, &principal, &scope).unwrap(), Some("hidden"));
+        let shown = gate(&authority, data, &principal, ME, runtime, 3).await;
+        assert_eq!(shown, None);
+    }
+
+    /// Chat's question, a token that is renewed and one that has ended save the
+    /// same file. An answer that is on its way comes first, and stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_that_home_saves_by_itself_undoes_an_answer() {
+        let always = PresenceDecision::Always;
+        for (what, answer) in [
+            ("question", "always"),
+            ("renewal", "hidden"),
+            ("end", "always"),
+        ] {
+            let (temp, principal) = home();
+            let (data, scope) = (temp.path(), scope());
+            let authority = PresenceAuthority::new(crate::saved_permission::fixture::manager(data));
+            set_presence_grant(&authority, data, &principal, ME, &scope, always, 1)
+                .await
+                .unwrap();
+            let mut answered = load_file(data, &principal).unwrap();
+            if answer == "hidden" {
+                answered.grants.clear();
+                answered.requests.push(PresenceRequest {
+                    scope: scope.clone(),
+                    status: PresenceStatus::Hidden,
+                    at: 2,
+                });
+            }
+            let mut before =
+                save_earlier_answer(data, &principal, PresenceMode::Always, "presence_always");
+            let ended = before.grants[0].token_id.clone();
+            if what == "question" {
+                before.grants.clear();
+                save_file(data, &principal, &before).unwrap();
+            }
+            let on_its_way = ANSWERS.lock().await;
+            let mut other = Box::pin(async {
+                match what {
+                    "question" => request(data, &principal, &scope, false, 3).await.unwrap(),
+                    "renewal" => {
+                        let runtime = PresencePublisher::Runtime;
+                        gate(&authority, data, &principal, ME, runtime, 3).await;
+                    }
+                    _ => drop_grant(data, &principal, &ended).await,
+                }
+            });
+            let soon = std::time::Duration::from_millis(500);
+            let waits = tokio::time::timeout(soon, &mut other).await.is_err();
+            assert!(waits, "{what} saved while an answer was on its way");
+            save_file(data, &principal, &answered).unwrap();
+            drop(on_its_way);
+            other.await;
+            assert_eq!(
+                state(data, &principal, &scope).unwrap(),
+                Some(answer),
+                "{what}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1219,7 +1328,7 @@ mod tests {
             PresenceDecision::Never,
             PresenceDecision::Hidden,
         ] {
-            request(data, &principal, &scope(), true, 1).unwrap();
+            request(data, &principal, &scope(), true, 1).await.unwrap();
             set_presence_grant(&authority, data, &principal, ME, &scope(), decision, 2)
                 .await
                 .unwrap();
@@ -1389,7 +1498,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before_bytes = snapshot(&before);
-        request(data, &principal, &scope(), false, 1).unwrap();
+        request(data, &principal, &scope(), false, 1).await.unwrap();
         set_presence_grant(
             &authority,
             data,

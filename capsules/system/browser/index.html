@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>System · ElastOS</title>
 <link rel="modulepreload" href="./model-management.js?v=download-progress-20261112">
-<link rel="modulepreload" href="./system.js?v=kit-saved-1">
+<link rel="modulepreload" href="./system.js?v=no-server-1">
 <script src="./elastos-theme.js"></script>
 <script src="./yes-no-sheet.js?v=yes-no-sheet-1"></script>
 <script src="./elastos-drawer.js"></script>
@@ -67,7 +67,7 @@
           <span class="settings-sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.2"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.2"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.2"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.2"/></svg></span>
           <span class="settings-sidebar-text">Models</span>
         </button>
-        <button class="settings-sidebar-item disable-context-menu disable-user-select" type="button" data-el-drawer-close data-settings="sharing">
+        <button class="settings-sidebar-item disable-context-menu disable-user-select" type="button" data-el-drawer-close data-part="people" data-settings="sharing">
           <span class="settings-sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="12" r="2.5"/><circle cx="17" cy="6.5" r="2.5"/><circle cx="17" cy="17.5" r="2.5"/><path d="M8.8 10.9 14.7 7.6M8.8 13.1l5.9 3.3"/></svg></span>
           <span class="settings-sidebar-text">Sharing</span>
         </button>
@@ -237,7 +237,8 @@
                   <input id="recovery-password" class="pc2-input" type="password" autocomplete="new-password" placeholder="Optional password" aria-describedby="recovery-password-hint">
                   <label class="visually-hidden" for="recovery-password-repeat">Recovery Kit password again</label>
                   <input id="recovery-password-repeat" class="pc2-input" type="password" autocomplete="new-password" placeholder="Same password again" aria-describedby="recovery-password-hint">
-                  <button id="recovery-download" class="pc2-btn" type="button">Download Recovery Kit</button>
+                  <button id="recovery-download" class="pc2-btn" type="button" disabled>Download Recovery Kit</button>
+                  <button id="recovery-save-local" class="pc2-btn pc2-btn-secondary" type="button" hidden disabled>Save kit on Home computer</button>
                   <label class="pc2-btn pc2-btn-secondary system-file-button" for="recovery-import">Import Recovery Kit</label>
                   <input id="recovery-import" class="visually-hidden" type="file" accept="application/json,.json" aria-label="Import Recovery Kit">
                 </div>
@@ -251,6 +252,7 @@
                     <button id="recovery-save-again" class="pc2-btn pc2-btn-secondary" type="button">Save again</button>
                   </span>
                 </div>
+                <div id="recovery-local-archives" class="recovery-local-archives" hidden></div>
                 <div id="recovery-pending" class="recovery-pending" hidden>
                   <span class="recovery-pending-text" data-field="recovery-pending-text"></span>
                   <span class="recovery-pending-actions">
@@ -261,6 +263,22 @@
                 <dl class="system-fields compact-proof">
                   <div><dt>Recovery</dt><dd></dd></div>
                 </dl>
+              </div>
+            </div>
+          </section>
+
+          <section class="pc2-section" id="passphrase" aria-labelledby="passphrase-title" hidden>
+            <h2 id="passphrase-title" class="pc2-section-title">Passphrase</h2>
+            <div class="pc2-group">
+              <div class="pc2-group-row">
+                <div class="pc2-card-row">
+                  <div>
+                    <div class="pc2-card-label">Home passphrase</div>
+                    <div class="pc2-card-sublabel">It opens this Home after a restart or a lock. You need the one you have now to change it.</div>
+                  </div>
+                  <button id="passphrase-change" class="pc2-btn" type="button">Change passphrase</button>
+                </div>
+                <p id="passphrase-status" class="pc2-card-sublabel" role="status"></p>
               </div>
             </div>
           </section>
@@ -345,7 +363,7 @@
 
         <section class="settings-content" data-settings="models" aria-labelledby="models-title">
           <h1 id="models-title">Models</h1>
-          <section id="local-models" class="pc2-section" aria-labelledby="local-models-title">
+          <section id="local-models" data-part="models" class="pc2-section" aria-labelledby="local-models-title">
             <h2 id="local-models-title" class="pc2-section-title">On this Home</h2>
             <div class="pc2-group">
               <div class="pc2-group-row models-row">
@@ -424,7 +442,7 @@
             </div></div>
           </section>
         </section>
-        <section class="settings-content" data-settings="sharing" aria-labelledby="sharing-title">
+        <section class="settings-content" data-settings="sharing" data-part="people" aria-labelledby="sharing-title">
           <section class="pc2-section" aria-labelledby="sharing-title">
             <h1 id="sharing-title" class="pc2-section-title">Sharing</h1>
             <div class="pc2-group">
@@ -544,9 +562,14 @@
                   <div><dt>Version</dt><dd></dd></div>
                 </dl>
               </div>
+              <div class="pc2-group-row" data-field="start">
+                <div class="pc2-card-label">Start Home</div>
+                <p class="pc2-card-sublabel">Home does not start with its computer. After a restart, open a terminal there and run: <code>elastos home --browser</code></p>
+                <p class="pc2-card-sublabel">This page is not there while Home is stopped, so write the line down.</p>
+              </div>
               <div class="pc2-group-row" data-field="help">
                 <div class="pc2-card-label">Help</div>
-                <p class="pc2-card-sublabel">Ask at https://github.com/elastos/elastos-runtime/issues. Everybody can read what you write there. Say your version, your system and the exact words you saw.</p>
+                <p class="pc2-card-sublabel" data-field="help-ask">Ask at https://github.com/elastos/elastos-runtime/issues. Everybody can read what you write there. Say your version, your system and the exact words you saw.</p>
                 <p class="pc2-card-sublabel">Home's log is the file update-controller/runtime.log in Home's data folder. It can name people and folders, so do not post it in public.</p>
                 <p class="pc2-card-sublabel">Nobody from ElastOS ever asks for your Recovery Kit, its password, your passphrase or a Wallet key.</p>
               </div>
@@ -580,11 +603,12 @@
                 </div>
                 <dl class="system-fields compact-proof">
                   <div><dt>Chains</dt><dd></dd></div>
+                  <div><dt>Public IPFS</dt><dd data-field="public-ipfs-status" data-missing="true"></dd></div>
                 </dl>
               </div>
             </div>
           </section>
-          <section class="pc2-section" id="connection" aria-labelledby="connection-title" hidden>
+          <section class="pc2-section" id="connection" data-part="people" data-known aria-labelledby="connection-title" hidden>
             <h2 id="connection-title" class="pc2-section-title">Connection</h2>
             <div class="pc2-group"><div class="pc2-group-row models-row">
               <div class="pc2-card-row">

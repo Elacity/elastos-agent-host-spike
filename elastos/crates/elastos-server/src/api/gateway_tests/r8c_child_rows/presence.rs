@@ -25,7 +25,7 @@ fn presence_state(dir: &std::path::Path) -> GatewayState {
 }
 
 async fn presence_steps(steps: &mut Steps, state: &GatewayState, ctx: &HomeLaunchTokenContext) {
-    let asked = request_community_presence(state, ctx, true);
+    let asked = request_community_presence(state, ctx, true).await;
     steps.step(
         "request a presence grant (request_community_presence)",
         asked,
@@ -78,7 +78,7 @@ async fn r8c_child_presence_request_and_grant_under_the_parent_root() {
     let mut steps = Steps::new("presence: parent-signed device, child Runtime");
     // No Profile is stored yet: the request must answer exactly that one is
     // required. Any other answer, or a granted request, fails this step.
-    let asked = request_community_presence(&state, &child.ctx, true);
+    let asked = request_community_presence(&state, &child.ctx, true).await;
     let asked = asked.map_err(|error| format!("{error:#}"));
     steps.check(
         "as launched, no Profile yet: the request answers that a Profile is required",

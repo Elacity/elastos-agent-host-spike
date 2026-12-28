@@ -122,6 +122,7 @@ pub async fn install_discovered_capsule(
     let p = &notice.payload;
     name_is_free(home, p)?;
     // Read before anything is loaded: this is the installation the owner sees.
+    let listed = app_install::list_number(home)?;
     let before = app_install::active_app(home, &p.publisher_did, &p.name)?;
     if !p.trusted(runtime.signature_verifier().await.approved_publishers()) {
         return Ok(InstallOutcome::PublisherTrustRequired {
@@ -141,7 +142,7 @@ pub async fn install_discovered_capsule(
     // The one list of installed apps. Home launches, updates and removes from it.
     let app = match before {
         Some((_, number)) => app_install::update_installed_app(runtime, home, cid, number).await,
-        None => app_install::install_or_update_staged_app(runtime, home, cid).await,
+        None => app_install::install_new_app(runtime, home, cid, listed).await,
     }?;
     // The app is installed, also when its publisher's address cannot be kept.
     if let Err(error) = app_install::remember_publisher(home, &p.publisher_did, ticket) {

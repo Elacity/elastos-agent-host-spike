@@ -56,7 +56,8 @@ it when it starts. A command must not silently start a competing host.
 Setup of a new Home ends with a Home passphrase of 12 to 128 characters. Runtime
 then creates the Home keys and stores them only wrapped:
 `recovery-archive.key.enc` and `wallet-key.enc`. Runtime does not store the
-passphrase and cannot reset it. It cannot be changed yet.
+passphrase and cannot reset it. An owner who knows it changes it in
+**System > Security**. There is no command for that.
 
 An updated Home works as before with the keys it has until its owner sets a
 passphrase. The owner can answer "Later", and Inbox then reminds them at most
@@ -116,6 +117,7 @@ target.
 | Setup | `elastos setup`, `elastos setup --list`; hidden developer flags `--profile`, `--with`, and `--without` | Installs Home or lists components and external dependencies. |
 | Project creation | `elastos init <name>`, `elastos init <name> --type content` | Creates files in the current directory. Without `--type` it makes the same project as `elastos capsule init <name>`. |
 | Configuration | `elastos config show`, `elastos config set` | Reads or writes local configuration. `set` refuses a name that Home does not know and shows the names it knows. |
+| Recovery Kit | `elastos recovery-kit stage --file <archive>`, `elastos recovery-kit enable-export`, `elastos recovery-kit list`, `elastos recovery-kit remove (--sha256 <digest> \| --all)` | Stages a private large archive for recovery, enables local archive export in System, lists local saved kits (marking plain-text exports), or removes them after copying offline. |
 | Identity | `elastos identity show`, `elastos identity nickname get`, `elastos identity nickname set`, `elastos identity arm-owner`, `elastos identity arm-owner-recovery` | Reads or updates the local DID-backed profile. `nickname set` prompts only when no value is supplied and a TTY is available. `arm-owner` admits one first-owner passkey at an exact public HTTPS Home address. `arm-owner-recovery` prints a one-time code for recovering this Home's admin with the Recovery Kit; use the command shown on the sign-in screen. |
 | TLS | `elastos tls trust`, `elastos tls regen` | `trust` shows where the certificate of `elastos serve --capsule` is and says that nobody has to trust it: Home's pages do not use it. `regen` regenerates the local leaf certificate. |
 | Emergency | `elastos emergency rotate` | Reports success after Runtime saves the new signing key and epoch. If either update fails, the command exits with an error. The rotation is added to this Home's signed audit record; when that fails, no key changes unless the command has `--without-record`. Restart Home to load the new key: only then do the earlier permissions end. Sign-ins stay as they are. See [key rotation and recovery](../SECURITY.md#capability-state-and-key-rotation-are-not-restart-safe). |

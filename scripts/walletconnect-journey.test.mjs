@@ -119,18 +119,21 @@ test('WalletConnect permission, expiry and Turn Off journeys in real capsules',{
     await page.evaluate(()=>inbox.style.display='none');await shot('r4-waiting-dark');await page.evaluate(()=>inbox.style.display='block');
     await theme('light');await shot('r4-r5-permission-light');
     await page.evaluate(()=>inbox.style.display='none');await shot('r4-waiting-light');await page.evaluate(()=>inbox.style.display='block');
+    // The window looks each second, so its next look can be answered while the press is still under way.
+    const permissionRead=wanted=>page.waitForResponse(async response=>response.url().endsWith('/api/apps/wallet-walletconnect/internet')&&response.request().method()==='GET'&&(await response.json()).status===wanted);
+    const refusedRead=permissionRead('refused');
     await inbox.locator('#entry-detail').getByRole('button',{name:"Don't allow",exact:true}).click();
     await inbox.locator('#entry-detail').getByRole('button',{name:'Allow',exact:true}).waitFor();
     await shot('r12-off-light');await theme('dark');await shot('r12-off-dark');
     // A refusal clears the saved action. A later Allow from the off entry cannot resume it.
-    const refusedRead=page.waitForResponse(async response=>response.url().endsWith('/api/apps/wallet-walletconnect/internet')&&response.request().method()==='GET'&&(await response.json()).status==='refused');
-    await refusedRead;
+    await refusedRead;await wallet.locator('main[data-state=internet-refused]').waitFor();
     await initialWalletFrame.waitForFunction(()=>window.fixtureIntervals.at(-1)===1000);
     await inbox.locator('#entry-detail button:not(:disabled)').filter({hasText:/^Allow$/}).waitFor();
     for(const value of ['dark','light']){await theme(value);await shot(`r15-off-no-action-${value}`);}
 
+    const grantedRead=permissionRead('granted');
     await inbox.locator('#entry-detail').getByRole('button',{name:'Allow',exact:true}).click();
-    await page.waitForResponse(async response=>response.url().endsWith('/api/apps/wallet-walletconnect/internet')&&response.request().method()==='GET'&&(await response.json()).status==='granted');
+    await grantedRead;await wallet.locator('main[data-state=internet-ready]').waitFor();
     assert.equal(await wallet.locator('[role=dialog]').count(),0,'later Allow from off entry leaves the saved action cleared');
     assert.equal(methods.filter(method=>method==='wc_proposeSession').length,0);
     await invoke('connect');

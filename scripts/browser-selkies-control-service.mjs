@@ -1501,7 +1501,7 @@ function chainNamespaceToHex(namespace) {
   return decimal == null ? null : `0x${decimal.toString(16)}`;
 }
 
-function walletInitScript(wallet) {
+export function walletInitScript(wallet) {
   const initialState = {
     chainId: chainNamespaceToHex(wallet.default_chain_namespace),
     selectedAddress: null,
@@ -1567,7 +1567,9 @@ function walletInitScript(wallet) {
             event.target && typeof event.target.closest === "function"
               ? event.target.closest("a[target]")
               : null;
-          if (!anchor || anchor.download) {
+          // Chromium saves a file only from the page's own site. It ignores
+          // the word "download" on any other link and would open a new window.
+          if (!anchor || (anchor.hasAttribute("download") && anchor.origin === window.location.origin)) {
             return;
           }
           const target = String(anchor.target || "").toLowerCase();
@@ -1900,10 +1902,12 @@ function walletInitScript(wallet) {
         ) ||
         state.accounts.find((account) => chainNamespaceToHex(account.chain_namespace) === chainId);
       if (!next) {
-        const decimal = parseInt(chainId, 16);
-        const error = new Error("No ElastOS Wallet account is available for eip155:" + decimal + ". Open Wallet to create or link this network first.");
-        error.code = 4902;
-        throw error;
+        if (["0x14", "0x2105"].includes(chainId)) {
+          throw runtimeError("Connect this site to ElastOS Wallet first.");
+        }
+        // The site hears it here. The person hears it from Browser.
+        runtimeCall({ action: "chainNotHere", chain_id: chainId }).catch(() => {});
+        throw runtimeError("ElastOS Wallet has no eip155:" + parseInt(chainId, 16) + ". Sites can use eip155:20 (Elastos Smart Chain) and eip155:8453 (Base) here.", 4902);
       }
       applyChain(next);
       return null;
@@ -4468,7 +4472,27 @@ function walletRuntimeFetchViaProxy(
   });
 }
 
+// What a site asked for that Wallet does not have. Browser says it to the
+// person as long as that site is shown; the site has its own answer.
+export function noteForPerson(runtime, context, about, chain = "") {
+  const asked = `${about} ${context.pageOrigin} ${chain}`, at = performance.now(), last = runtime.walletNotice;
+  if (!context.pageOrigin || last?.asked === asked && at - last.at < 5000) return;
+  runtime.walletNotice = { asked, at, origin: context.pageOrigin, shown: {
+    schema: "elastos.browser.wallet-notice/v1", id: crypto.randomUUID(), about, site: new URL(context.pageOrigin).host, ...(chain ? { chain } : {}),
+  } };
+}
+
+export function walletNoticeOf(browserPage) {
+  const notice = browserPage?._cdp?.walletRuntime?.walletNotice;
+  const url = browserPage?._cdp?.shown?.url || browserPage?.url || "";
+  return notice && URL.canParse(url) && new URL(url).origin === notice.origin ? notice.shown : null;
+}
+
 export function walletRuntimeRequestedAccount(runtime, rawBody, { required = true } = {}) {
+  if (!runtime.wallet.accounts.length) {
+    if (!required) return null;
+    throw walletRuntimeHttpError("ElastOS Wallet has no address that a site can use.");
+  }
   const body = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody) ? rawBody : {};
   const requestedChain =
     typeof body.chain_namespace === "string" && body.chain_namespace
@@ -4745,7 +4769,13 @@ async function dispatchWalletRuntimeBinding(runtime, message, context) {
     );
     return granted ? [granted.address] : [];
   }
+  if (message.action === "chainNotHere") {
+    const chain = /^0x[0-9a-f]{1,13}$/.test(message.chain_id) ? `eip155:${parseInt(message.chain_id, 16)}` : "";
+    if (chain && !["eip155:20", "eip155:8453"].includes(chain)) noteForPerson(runtime, context, "chain", chain);
+    return {};
+  }
   if (message.action === "requestAccounts") {
+    if (!runtime.wallet.accounts.length) noteForPerson(runtime, context, "address");
     const account = walletRuntimeRequestedAccount(runtime, message.body || {});
     const granted = walletRuntimeGrantedAccount(
       runtime,
@@ -5233,6 +5263,7 @@ export function cachedBrowserPageState(browserPage) {
     can_go_forward: browserPage?.can_go_forward === true,
     file_chooser: summarizeBrowserFileChooser(browserPage),
     page_question: browserPage?._cdp?.question || null,
+    wallet_notice: walletNoticeOf(browserPage),
     state_source: "cache",
   };
 }
@@ -7065,6 +7096,7 @@ async function main() {
           can_go_forward: browserState.can_go_forward === true,
           file_chooser: browserState.file_chooser || summarizeBrowserFileChooser(page.browserPage),
           page_question: page.browserPage?._cdp?.question || null,
+          wallet_notice: walletNoticeOf(page.browserPage),
           principal_id: page.launchRequest?.principal_id || null,
           runtime_fetch_proxy_url: runtimeFetchProxyOrigin(config.runtimeFetchProxyUrl),
           wallet_bridge: {

@@ -231,6 +231,12 @@ const damagedComicBytes = Buffer.from(buildStoredZip({
   "3.png": pngBytes(7, 4, [200, 40, 40]),
 }));
 damagedComicBytes[damagedComicBytes.indexOf("2.png") + 40] ^= 0xff;
+/** The same, but the second page is whole and no picture. */
+const brokenComicBytes = Buffer.from(buildStoredZip({
+  "1.png": pngBytes(3, 4, [40, 200, 40]),
+  "2.png": Buffer.from("no picture"),
+  "3.png": pngBytes(7, 4, [200, 40, 40]),
+}));
 
 // Just over one part long, and over the number of characters the reader will
 // put on screen at once, so both the second part and the cap are exercised.
@@ -282,6 +288,10 @@ const FIXTURES = new Map([
   [
     "4a".repeat(32),
     { label: "damaged comic", contentType: "application/vnd.comicbook+zip", bytes: damagedComicBytes },
+  ],
+  [
+    "4b".repeat(32),
+    { label: "comic with a page that is no picture", contentType: "application/vnd.comicbook+zip", bytes: brokenComicBytes },
   ],
   [
     "55".repeat(32),
@@ -695,32 +705,34 @@ async function run() {
     }));
     assert(state.position === "Page 2 of 2" && state.width === 7, "the pager must reach page 10", state);
 
-    // --- a comic with a damaged page: only that page is missing -----------
-    frame = await openCase(page, "4a".repeat(32), port);
-    await frame.click("#reader-next");
-    await frame.waitForFunction(
-      () => document.getElementById("reader-position").textContent === "Page 2 of 3",
-    );
-    state = await frame.evaluate(() => ({
-      said: document.querySelector(".view-empty")?.textContent || "",
-      sheetShown: document.querySelector(".view-paged").getClientRects().length > 0,
-      nextDisabled: document.getElementById("reader-next").disabled,
-    }));
-    assert(/damaged/.test(state.said), "a damaged page must say so in its place", state);
-    assert(!state.sheetShown && !state.nextDisabled, "the page before it is gone and Next stays", state);
-    await frame.fill("#reader-page", "3");
-    await frame.press("#reader-page", "Enter");
-    await frame.waitForFunction(
-      () => document.querySelector(".page-sheet")?.naturalWidth === 7,
-      undefined,
-      { timeout: 15000 },
-    );
-    state = await frame.evaluate(() => ({
-      position: document.getElementById("reader-position").textContent,
-      sheetShown: document.querySelector(".view-paged").getClientRects().length > 0,
-      said: document.querySelectorAll(".view-empty").length,
-    }));
-    assert(state.position === "Page 3 of 3" && state.sheetShown && state.said === 0, "the page after it is shown", state);
+    // --- a comic with a damaged page, or one that is no picture: only that page is missing
+    for (const [mint, says] of [["4a", /damaged/], ["4b", /could not be displayed/]]) {
+      frame = await openCase(page, mint.repeat(32), port);
+      await frame.click("#reader-next");
+      await frame.waitForFunction(
+        () => document.getElementById("reader-position").textContent === "Page 2 of 3",
+      );
+      state = await frame.evaluate(() => ({
+        said: document.querySelector("#reader-stage .view-empty")?.textContent || "",
+        sheetShown: document.querySelector(".view-paged").getClientRects().length > 0,
+        nextDisabled: document.getElementById("reader-next").disabled,
+      }));
+      assert(says.test(state.said), "a damaged page must say so in its place", state);
+      assert(!state.sheetShown && !state.nextDisabled, "the page before it is gone and Next stays", state);
+      await frame.fill("#reader-page", "3");
+      await frame.press("#reader-page", "Enter");
+      await frame.waitForFunction(
+        () => document.querySelector(".page-sheet")?.naturalWidth === 7,
+        undefined,
+        { timeout: 15000 },
+      );
+      state = await frame.evaluate(() => ({
+        position: document.getElementById("reader-position").textContent,
+        sheetShown: document.querySelector(".view-paged").getClientRects().length > 0,
+        said: document.querySelectorAll("#reader-stage .view-empty").length,
+      }));
+      assert(state.position === "Page 3 of 3" && state.sheetShown && state.said === 0, "the page after it is shown", state);
+    }
     const desktop = page.viewportSize();
     await page.setViewportSize({ width: 360, height: 740 });
     state = await frame.evaluate(() => ["reader-previous", "reader-page", "reader-next"].map((id) => {
@@ -851,7 +863,7 @@ async function run() {
     frame = await openCase(page, "66".repeat(32), port);
     state = await frame.evaluate(() => ({
       kind: document.getElementById("reader-kind").textContent,
-      lines: Array.from(document.querySelectorAll(".view-empty p")).map((line) => line.textContent),
+      lines: Array.from(document.querySelectorAll("#reader-stage .view-empty p")).map((line) => line.textContent),
       controlsHidden: document.getElementById("reader-controls").hidden,
     }));
     assert(state.kind === "File", "a file with no renderer is named plainly", state);
@@ -867,7 +879,7 @@ async function run() {
     frame = await openCase(page, "77".repeat(32), port);
     state = await frame.evaluate(() => ({
       status: document.getElementById("reader-status").textContent,
-      lines: Array.from(document.querySelectorAll(".view-empty p")).map((line) => line.textContent),
+      lines: Array.from(document.querySelectorAll("#reader-stage .view-empty p")).map((line) => line.textContent),
     }));
     assert(
       state.status === "This file plays in Elacity Player." &&

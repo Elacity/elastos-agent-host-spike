@@ -80,7 +80,14 @@ async fn exchange_once<B: peer_route::CarrierPeerRoute>(
             timeout_secs: reply_wait.as_secs(),
         })
     };
-    let result = read_provider_reply(recv, reply_bound, reply_wait, timed_out).await?;
+    let result = read_provider_reply(
+        recv,
+        (&invocation.target, &invocation.op),
+        reply_bound,
+        reply_wait,
+        timed_out,
+    )
+    .await?;
     if let Some(relay) = request_used_relay {
         tracing::debug!(
             target: "elastos_carrier_path",
@@ -390,6 +397,7 @@ fn content_line(value: &serde_json::Value, overflow: impl FnOnce() -> String) ->
 
 async fn read_provider_reply<R: tokio::io::AsyncRead + Unpin>(
     recv: R,
+    asked: (&str, &str),
     reply_bound: Option<u64>,
     reply_wait: Duration,
     timed_out: impl FnOnce(anyhow::Error) -> anyhow::Error,
@@ -429,7 +437,7 @@ async fn read_provider_reply<R: tokio::io::AsyncRead + Unpin>(
         )));
     }
     let response: serde_json::Value = serde_json::from_str(line.trim())?;
-    carrier_provider_invoke_result(response)
+    carrier_provider_invoke_result(asked.0, asked.1, response)
 }
 
 #[cfg(test)]
@@ -506,7 +514,7 @@ mod tests {
             &tests::raw_bytes_cid(b"shared"),
             "",
             None,
-            None,
+            super::super::ContentAsk::Plain,
         )
         .await
         .unwrap();
@@ -730,9 +738,15 @@ mod tests {
     async fn legacy_read_limit_plus_one() {
         let limit = CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES;
         let line = vec![b'x'; limit as usize + 1];
-        let err = read_provider_reply(&line[..], Some(limit), Duration::from_secs(1), |e| e)
-            .await
-            .unwrap_err();
+        let err = read_provider_reply(
+            &line[..],
+            ("content", "fetch"),
+            Some(limit),
+            Duration::from_secs(1),
+            |e| e,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.to_string(), "The reply exceeds 131072 bytes.");
     }
 
@@ -803,9 +817,15 @@ mod tests {
     async fn incomplete_provider_reply_is_a_transport_failure() {
         for bound in [None, Some(128)] {
             for bytes in [b"".as_slice(), b"{", b"{\"ok\":true,\"result\":{}}"] {
-                let error = read_provider_reply(bytes, bound, Duration::from_secs(1), |err| err)
-                    .await
-                    .unwrap_err();
+                let error = read_provider_reply(
+                    bytes,
+                    ("content", "fetch"),
+                    bound,
+                    Duration::from_secs(1),
+                    |err| err,
+                )
+                .await
+                .unwrap_err();
                 assert!(
                     error.downcast_ref::<CarrierTransportFailure>().is_some(),
                     "bound={bound:?}, bytes={bytes:?}: {error:?}"
@@ -823,6 +843,7 @@ mod tests {
         for bound in [None, Some(128)] {
             let response = read_provider_reply(
                 b"{\"ok\":true,\"result\":{\"status\":\"ok\"}}\n".as_slice(),
+                ("content", "fetch"),
                 bound,
                 Duration::from_secs(1),
                 |err| err,
@@ -833,6 +854,7 @@ mod tests {
         }
         let error = read_provider_reply(
             b"xxxxxxxxx".as_slice(),
+            ("content", "fetch"),
             Some(8),
             Duration::from_secs(1),
             |err| err,

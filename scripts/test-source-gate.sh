@@ -20,6 +20,12 @@ product_data() {
   bash scripts/vendor-ui-tokens.sh --check
   python3 scripts/check-carrier-vendor.py
   python3 scripts/check-carrier-vendor-test.py
+  python3 scripts/check-runtime-custody-boundary.py
+  python3 scripts/check-runtime-custody-boundary-test.py
+  python3 scripts/check-rust-file-size-ratchet.py
+  python3 scripts/check-rust-file-size-ratchet-test.py
+  python3 scripts/check-store-undo-safety.py
+  python3 scripts/check-store-undo-safety-test.py
   python3 scripts/check-shell-pipe-readers.py
   python3 scripts/check-shell-pipe-readers-test.py
   node scripts/check-product-data.mjs
@@ -68,6 +74,7 @@ redteam() {
 product_ui() {
   node --version
   node scripts/check-system-esp-projections.mjs
+  node scripts/run-node-tests.mjs capsules/system/browser/*.test.mjs
   node scripts/marketplace-product-behavior-smoke.mjs
   bash scripts/browser-source-home-config-smoke.sh
   node scripts/check-chat-ui-artifacts.mjs check
@@ -75,6 +82,7 @@ product_ui() {
   node scripts/home-shell-bridge-smoke.mjs
   node scripts/home-shell-recovery-smoke.mjs
   node scripts/home-shell-auth-gate-smoke.mjs
+  node scripts/home-fresh-passkey-authority-smoke.mjs
   node scripts/home-agent-shell-smoke.mjs
   node scripts/run-node-tests.mjs scripts/home-people-frame.test.mjs
   node scripts/run-node-tests.mjs scripts/walletconnect-capsule.test.mjs
@@ -153,6 +161,7 @@ release() {
   python3 scripts/ci-cc2-macos-paths-test.py
   python3 scripts/ci-installed-two-home-test.py
   python3 scripts/perf-gate-test.py
+  python3 scripts/wci-quorum-evidence-test.py
   python3 -I scripts/installed-engine-box-test.py
   python3 scripts/ci-download-cache-test.py
   python3 -I scripts/run-python-tests.py scripts/ci-download-repeat-test.py
@@ -160,6 +169,7 @@ release() {
   tests scripts/publish-platform-artifacts-test.py
   python3 scripts/fixture-git-env-test.py
   python3 scripts/release-platform-input-test.py
+  python3 scripts/test-release-test.py
   tests scripts/prepare-release-platform-test.py
   python3 scripts/browser-vm-linux-network.test.py
   python3 scripts/browser-root-helper.test.py

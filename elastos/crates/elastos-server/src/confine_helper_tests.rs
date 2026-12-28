@@ -744,6 +744,71 @@ async fn a_link_leads_no_helper_out_of_the_place_a_request_names() {
     bridge.shutdown().await.unwrap();
 }
 
+/// The helper gives a file its new name while Home itself saves an upload under
+/// that name. Each time one of them is told, and both photos are there.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn a_rename_and_an_upload_under_one_name_keep_both_files() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let (hold, data) = helper_data_root();
+    let principal = "person:local:ada";
+    let root_uri = crate::auth::store_test_human_principal(&data, principal).localhost_root;
+    let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
+    let helper = provider_binary("object-provider");
+    let object = spawn_object(&heavy, &hold, &helper, &data, &did).await;
+    let bridge = object.bridge().clone();
+    let home = crate::library::installed_object_provider(bridge.clone(), &data);
+    let upload = |uri: String, bytes: Vec<u8>| {
+        let data = data.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::library::handle_library_upload_bytes(&data, principal, &uri, None, None, &bytes)
+        })
+    };
+    // Large enough that saving takes a moment.
+    let photo = |first: &[u8]| [first, &vec![7; 256 * 1024]].concat();
+    for round in 0..40 {
+        let place = |name: &str| format!("{root_uri}/Documents/{round}/{name}");
+        upload(place("old.jpg"), photo(b"old"))
+            .await
+            .unwrap()
+            .unwrap();
+        let rename = serde_json::json!({
+            "op": "rename", "principal_id": principal, "uri": place("old.jpg"), "name": "new.jpg",
+        });
+        let (renamed, uploaded) = tokio::join!(
+            home.send_raw(&rename),
+            upload(place("new.jpg"), photo(b"new")),
+        );
+        let (renamed, uploaded) = (renamed.unwrap(), uploaded.unwrap());
+        let folder = place("");
+        let folder = elastos_common::localhost::rooted_localhost_fs_path(&data, &folder).unwrap();
+        let holds = |name: &str| std::fs::read(folder.join(name)).ok();
+        if renamed["status"] == "ok" {
+            assert!(
+                uploaded.is_err(),
+                "round {round}: both were told that they saved"
+            );
+            assert_eq!(holds("new.jpg"), Some(photo(b"old")), "round {round}");
+            assert_eq!(holds("old.jpg"), None, "round {round}");
+        } else {
+            assert_eq!(renamed["code"], "name_taken", "round {round}: {renamed}");
+            uploaded.unwrap();
+            assert_eq!(holds("new.jpg"), Some(photo(b"new")), "round {round}");
+            assert_eq!(holds("old.jpg"), Some(photo(b"old")), "round {round}");
+        }
+    }
+    bridge.shutdown().await.unwrap();
+}
+
 /// An old data directory has no helper capsule.json. The helpers still start
 /// from the manifest in the binary, and a file that was already there stays
 /// readable with the same mode and owner.

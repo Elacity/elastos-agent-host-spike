@@ -18,6 +18,11 @@ use web_sys::{
 };
 
 mod direct;
+mod drafts;
+mod read_marks;
+mod taken;
+
+use drafts::*;
 
 use direct::{
     apply_direct_messages, encode_path_segment, pending_delivery_note, pending_direct_request_id,
@@ -28,6 +33,7 @@ use direct::{
     DirectSendResponse, DirectUiState, PendingDirectSend, RequestedConversationDecision,
     DIRECT_API_BASE,
 };
+use read_marks::*;
 
 const BROWSER_SESSION_API_BASE: &str = "/api/browser/session";
 const BROWSER_SESSION_REQUEST_STORAGE_KEY: &str = "elastos.browser_session.request_id";
@@ -177,11 +183,10 @@ struct AppState {
     /// request ID, so Runtime treats it as the same message.
     held_direct_sends: BTreeMap<String, PendingDirectSend>,
     community_unread: bool,
-    /// A Community poll ran while Chat could not mark it read (hidden, or
-    /// another conversation open), so rows it holds may be unread. Runtime
-    /// counts only rows returned by a marking poll as read, so the next
-    /// visible Community poll asks again from the start.
-    community_read_catchup: bool,
+    /// The last Community row that the answer to a marking poll brought. Later
+    /// rows came while Chat could not mark them read (hidden, or another
+    /// conversation open), so the next poll that can asks for them again.
+    community_read_through: u64,
     /// This person's Community presence state from Runtime: `requested`,
     /// `deferred`, `refused`, `hidden`, `always` or `while_open`. Runtime owns
     /// the decision (Inbox, System); Chat only reflects it and re-asks.
@@ -232,6 +237,7 @@ struct App {
     current_home_token: RefCell<Option<String>>,
     home_parent_origin: Option<String>,
     shell_visible: Cell<bool>,
+    told_drafts: RefCell<String>,
     picker_document_nonce: String,
     picker_request: RefCell<Option<LibraryPickerRequest>>,
     /// Counts card openings, so a late action response only updates the card
@@ -1039,6 +1045,7 @@ pub fn start() -> Result<(), JsValue> {
         config,
         home_parent_origin: extract_query_param(&window.location().href()?, "home_origin"),
         shell_visible: Cell::new(false),
+        told_drafts: RefCell::default(),
         picker_document_nonce: new_chat_message_request_id()
             .map_err(|error| JsValue::from_str(&error))?,
         picker_request: RefCell::new(None),
@@ -1145,6 +1152,27 @@ impl App {
         if let Some(sync) = sync {
             let _ = sync.call0(&JsValue::UNDEFINED);
         }
+    }
+
+    /// Tells Home what is written and not sent, so that it outlives this window.
+    fn tell_drafts(&self) {
+        if !self.is_shell_mode() {
+            return;
+        }
+        let drafts = unsent_drafts(&self.state.borrow(), &self.message_input.value());
+        let Ok(drafts) = serde_json::to_string(&drafts) else {
+            return;
+        };
+        if *self.told_drafts.borrow() == drafts {
+            return;
+        }
+        let tell = web_sys::window()
+            .and_then(|window| Reflect::get(&window, &JsValue::from_str("elastosChatDrafts")).ok())
+            .and_then(|value| value.dyn_into::<Function>().ok());
+        if let Some(tell) = tell {
+            let _ = tell.call1(&JsValue::UNDEFINED, &JsValue::from_str(&drafts));
+        }
+        *self.told_drafts.borrow_mut() = drafts;
     }
 
     fn is_shell_mode(&self) -> bool {
@@ -1552,6 +1580,7 @@ impl App {
         }
         let conversation_id = guard.selected_conversation_id.clone().ok_or(403u16)?;
         let request_token = self.home_token();
+        let taken = self.state.borrow().direct.taken;
         let (url, with_last_lines) = self.direct_conversations_url();
         let conversations_result: Result<DirectConversationList, u16> =
             direct_get_json(&url, &self.home_token_headers()).await;
@@ -1585,7 +1614,10 @@ impl App {
             &message_headers,
         )
         .await;
-        if self.home_token() != request_token || !self.selection_guard_is_current(guard) {
+        if self.home_token() != request_token
+            || !self.selection_guard_is_current(guard)
+            || self.state.borrow().direct.taken != taken
+        {
             return Ok(false);
         }
         let response = messages_result.inspect_err(|&status| {
@@ -1869,8 +1901,9 @@ impl App {
         let edit_app = Rc::clone(self);
         let message_edit = Closure::<dyn FnMut(Event)>::wrap(Box::new(move |_event: Event| {
             let body = edit_app.message_input.value().trim().to_string();
+            note_composer_edit(&mut edit_app.state.borrow_mut());
+            edit_app.tell_drafts();
             let mut state = edit_app.state.borrow_mut();
-            note_composer_edit(&mut state);
             if let Some(conversation_id) = state.direct.selected_conversation_id.clone() {
                 if state.direct.pending_send.as_ref().is_some_and(|pending| {
                     pending.conversation_id != conversation_id || pending.text != body
@@ -2170,6 +2203,7 @@ impl App {
                 };
                 emoji_app.set_composer_text(&next);
                 note_composer_edit(&mut emoji_app.state.borrow_mut());
+                emoji_app.tell_drafts();
                 let _ = emoji_app.message_input.focus();
             }));
             button
@@ -2537,6 +2571,29 @@ impl App {
                     open_conversation.as_ref().unchecked_ref(),
                 )?;
             open_conversation.forget();
+
+            // What an earlier window left unsent, from Home (chat-view.js).
+            let drafts_app = Rc::clone(self);
+            let drafts_left = Closure::<dyn FnMut(Event)>::wrap(Box::new(move |event: Event| {
+                let kept = Reflect::get(&event, &JsValue::from_str("detail"))
+                    .ok()
+                    .and_then(|detail| detail.as_string())
+                    .and_then(|kept| serde_json::from_str(&kept).ok());
+                let Some(kept) = kept else { return };
+                let composer = drafts_app.message_input.value();
+                let text = take_left_drafts(&mut drafts_app.state.borrow_mut(), &composer, kept);
+                if let Some(text) = text {
+                    drafts_app.set_composer_text(&text);
+                }
+                let _ = drafts_app.render();
+            }));
+            window()
+                .ok_or_else(|| JsValue::from_str("window unavailable"))?
+                .add_event_listener_with_callback(
+                    "elastos-chat-drafts",
+                    drafts_left.as_ref().unchecked_ref(),
+                )?;
+            drafts_left.forget();
         }
 
         let close_lifecycle_app = Rc::clone(self);
@@ -2638,9 +2695,8 @@ impl App {
             let headers = app.room_request_headers();
             let poll_guard = begin_poll_request(&mut app.state.borrow_mut());
             let mark_read = app.can_mark_read(None);
-            let (since, mark_read) =
-                community_poll_cursor(&mut app.state.borrow_mut(), 0, mark_read);
-            let result = api_post_session_json(
+            let (since, mark_read) = community_poll_cursor(&app.state.borrow(), 0, mark_read);
+            let result: Result<RoomPollView, String> = api_post_session_json(
                 &app.room_api_url("/poll"),
                 &RoomPollInput { since, mark_read },
                 &headers,
@@ -2654,7 +2710,12 @@ impl App {
             }
             match result {
                 Ok(poll) => {
-                    community_poll_answered(&mut app.state.borrow_mut(), since, mark_read);
+                    community_poll_answered(
+                        &mut app.state.borrow_mut(),
+                        since,
+                        mark_read,
+                        poll.latest_seq,
+                    );
                     if app.apply_active_poll(&poll_guard, poll).is_none() {
                         return;
                     }
@@ -2749,6 +2810,7 @@ impl App {
         state.force_message_follow = true;
         state.display_name.clear();
         state.latest_seq = 0;
+        state.community_read_through = 0;
         state.history = None;
         state.objects.clear();
         state.participants.clear();
@@ -2874,18 +2936,13 @@ impl App {
     }
 
     /// Chat's first start did not get an answer. As after a lost session it
-    /// shows Reconnect and keeps trying; `requested` opens when it is back.
-    fn first_start_failed(
-        self: &Rc<Self>,
-        failure: ShellSessionBootstrapFailure,
-        requested: Option<String>,
-    ) {
+    /// shows Reconnect and keeps trying; the chat asked for opens when it is back.
+    fn first_start_failed(self: &Rc<Self>, failure: ShellSessionBootstrapFailure) {
         if failure == ShellSessionBootstrapFailure::Unauthorized {
             self.set_error(Some(failure.detail().to_string()));
             return;
         }
         self.handle_session_loss(failure.detail());
-        self.state.borrow_mut().pending_direct_launch = requested;
         self.start_poll_loop();
     }
 
@@ -2906,16 +2963,9 @@ impl App {
             let bootstrap_generation = app.state.borrow().selection_generation;
             let direct_result = app.refresh_direct_conversations().await;
             let direct_loaded = direct_result.is_ok();
-            if app.state.borrow().reconnect_needed {
-                if matches!(direct_result, Err(401))
-                    && app.state.borrow().selection_generation
-                        == bootstrap_generation.wrapping_add(1)
-                {
-                    app.state.borrow_mut().pending_direct_launch = requested_direct;
-                }
-                return;
-            }
-            if app.state.borrow().selection_generation != bootstrap_generation {
+            if app.state.borrow().reconnect_needed
+                || app.state.borrow().selection_generation != bootstrap_generation
+            {
                 return;
             }
             if matches!(direct_result, Err(status) if status != 401) {
@@ -2923,7 +2973,6 @@ impl App {
                     "Direct conversations are temporarily unavailable.".to_string(),
                 ));
             }
-            let waiting_direct = requested_direct.clone().filter(|_| !direct_loaded);
             if let Some(conversation_id) = requested_direct {
                 let decision = requested_conversation_decision(
                     direct_loaded,
@@ -2991,10 +3040,9 @@ impl App {
                 Ok(summary) => summary,
                 Err(error) => {
                     if app.is_shell_mode() {
-                        app.first_start_failed(
-                            ShellSessionBootstrapFailure::from_request_error(&error),
-                            waiting_direct,
-                        );
+                        app.first_start_failed(ShellSessionBootstrapFailure::from_request_error(
+                            &error,
+                        ));
                         let _ = app.render();
                     }
                     return;
@@ -3008,11 +3056,13 @@ impl App {
                     .map(|_| ());
                 if let Err(err) = bootstrap {
                     if app.selection_guard_is_current(&shared_guard) {
-                        app.first_start_failed(err, waiting_direct);
+                        app.first_start_failed(err);
                     }
                 } else if app.selection_guard_is_current(&shared_guard)
                     && app.state.borrow().session_active
                 {
+                    // Community is open now, so a later Reconnect stays in it.
+                    app.state.borrow_mut().pending_direct_launch = None;
                     app.start_poll_loop();
                 }
             }
@@ -3171,8 +3221,7 @@ impl App {
         let changed = {
             let mut state = self.state.borrow_mut();
             state.room_expires_at = start.expires_at;
-            let Some(changed) = apply_active_poll_if_current(&mut state, &poll_guard, start.poll)
-            else {
+            let Some(changed) = apply_session_start(&mut state, &poll_guard, start.poll) else {
                 return Ok(false);
             };
             changed
@@ -3498,11 +3547,8 @@ impl App {
         if clear {
             self.set_composer_text("");
         }
-        if self.selection_guard_is_current(&selection_guard) {
-            let _ = self
-                .refresh_direct_messages_for_guard(&selection_guard)
-                .await;
-        }
+        self.show_taken_message(&request_id, &conversation_id, &text, response.status)
+            .await;
         Ok(())
     }
 
@@ -3602,23 +3648,21 @@ impl App {
         }
         match result {
             Ok((status, response)) if valid_direct_send_response(status, response.status) => {
-                if send_again {
-                    self.state
-                        .borrow_mut()
-                        .direct_send_again
-                        .remove(original_request_id);
-                }
                 {
                     let mut state = self.state.borrow_mut();
                     state.direct_retry_terminal.remove(original_request_id);
-                    if !send_again {
+                    if send_again {
+                        state.direct_send_again.remove(original_request_id);
+                    } else {
                         state.direct_retried_at.insert(
                             original_request_id.to_string(),
                             (js_sys::Date::now() / 1000.0) as u64,
                         );
                     }
                 }
-                let _ = self.refresh_direct_messages_for_guard(&guard).await;
+                let (request_id, place) = (&intent.request_id, &intent.conversation_id);
+                self.show_taken_message(request_id, place, &intent.text, response.status)
+                    .await;
                 Ok(())
             }
             Err(error) if error.status == 401 => {
@@ -4564,11 +4608,10 @@ impl App {
             let poll_guard = begin_poll_request(&mut self.state.borrow_mut());
             let mark_read = self.can_mark_read(None);
             let (since, mark_read) = {
-                let mut state = self.state.borrow_mut();
-                let latest_seq = state.latest_seq;
-                community_poll_cursor(&mut state, latest_seq, mark_read)
+                let state = self.state.borrow();
+                community_poll_cursor(&state, state.latest_seq, mark_read)
             };
-            let response = api_post_session_json(
+            let response: Result<RoomPollView, String> = api_post_session_json(
                 &self.room_api_url("/poll"),
                 &RoomPollInput { since, mark_read },
                 &headers,
@@ -4580,9 +4623,14 @@ impl App {
             {
                 return Ok(false);
             }
-            let poll: RoomPollView = match response {
+            let poll = match response {
                 Ok(poll) => {
-                    community_poll_answered(&mut self.state.borrow_mut(), since, mark_read);
+                    community_poll_answered(
+                        &mut self.state.borrow_mut(),
+                        since,
+                        mark_read,
+                        poll.latest_seq,
+                    );
                     poll
                 }
                 Err(err) if is_session_error(&err) => {
@@ -4860,6 +4908,7 @@ impl App {
         set_hidden(&self.chat_card, !show_chat_surface)?;
         set_hidden(&self.conversation_selector, !self.is_shell_mode())?;
         self.render_conversation_selector(
+            direct_opening_line(&state),
             &state.direct,
             state.history.as_ref(),
             state.community_unread,
@@ -5000,11 +5049,13 @@ impl App {
             restore_scroll_position(&self.message_list, previous_message_scroll_top);
         }
         self.refresh_open_participant_card();
+        self.tell_drafts();
         Ok(())
     }
 
     fn render_conversation_selector(
         &self,
+        opening: Option<&'static str>,
         direct: &DirectUiState,
         history: Option<&RoomHistoryView>,
         community_unread: bool,
@@ -5049,19 +5100,16 @@ impl App {
         }
 
         // The room of everybody comes last, below the people.
+        let community_open = opening.is_none() && direct.selected_conversation_id.is_none();
         let shared = self.document.create_element("button")?;
         shared.set_attribute("type", "button")?;
         shared.set_attribute("data-conversation-choice", "shared")?;
         shared.set_attribute("title", "Community")?;
         shared.set_attribute(
             "aria-current",
-            if direct.selected_conversation_id.is_none() {
-                "true"
-            } else {
-                "false"
-            },
+            if community_open { "true" } else { "false" },
         )?;
-        shared.set_class_name(if direct.selected_conversation_id.is_none() {
+        shared.set_class_name(if community_open {
             "conversation-choice active"
         } else {
             "conversation-choice"
@@ -5074,7 +5122,7 @@ impl App {
             community_line(community_state),
         )?;
         if community_unread {
-            shared.set_class_name(if direct.selected_conversation_id.is_none() {
+            shared.set_class_name(if community_open {
                 "conversation-choice active unread"
             } else {
                 "conversation-choice unread"
@@ -5091,11 +5139,14 @@ impl App {
             .as_deref()
             .and_then(|id| selected_conversation(&direct.conversations, id));
         let (avatar, title, detail) = selected.map_or(
-            (
-                "#".to_string(),
-                "Community".to_string(),
-                community_line(community_state),
-            ),
+            match opening {
+                Some(line) => (String::new(), "Chat".to_string(), line),
+                None => (
+                    "#".to_string(),
+                    "Community".to_string(),
+                    community_line(community_state),
+                ),
+            },
             |conversation| {
                 (
                     conversation_initial(&conversation.display_name),
@@ -5910,67 +5961,6 @@ fn bump_selection_generation(state: &mut AppState) {
     }
 }
 
-/// Gives the composer's new content a revision no earlier content had.
-fn note_composer_edit(state: &mut AppState) {
-    state.composer_edits += 1;
-    state.composer_revision = state.composer_edits;
-}
-
-/// Keeps unsent text with its conversation. When the selection has moved, the
-/// composer's text is saved under the conversation it belonged to, and the
-/// draft of the newly selected conversation is returned for the composer.
-fn switch_composer_draft(state: &mut AppState, composer: &str) -> Option<String> {
-    let selected = state.direct.selected_conversation_id.clone();
-    if state.composer_conversation == selected {
-        return None;
-    }
-    let leaving = std::mem::replace(&mut state.composer_conversation, selected.clone());
-    if composer.trim().is_empty() {
-        state.drafts.remove(&leaving);
-    } else {
-        state
-            .drafts
-            .insert(leaving, (composer.to_string(), state.composer_revision));
-    }
-    match state.drafts.remove(&selected) {
-        Some((draft, revision)) => {
-            state.composer_revision = revision;
-            Some(draft)
-        }
-        None => {
-            note_composer_edit(state);
-            Some(String::new())
-        }
-    }
-}
-
-/// After a send is accepted, the composer is cleared only while it still
-/// shows that conversation at the revision that was sent; newer typing, even
-/// the same words, stays, and a second response for the same send finds the
-/// cleared revision gone. A saved draft still at the sent revision is
-/// dropped, so the message does not come back after A -> B -> A.
-fn settle_sent_draft(
-    state: &mut AppState,
-    sent_conversation: &Option<String>,
-    sent_revision: u64,
-) -> bool {
-    if state.composer_conversation == *sent_conversation {
-        if state.composer_revision != sent_revision {
-            return false;
-        }
-        note_composer_edit(state);
-        return true;
-    }
-    if state
-        .drafts
-        .get(sent_conversation)
-        .is_some_and(|(_, revision)| *revision == sent_revision)
-    {
-        state.drafts.remove(sent_conversation);
-    }
-    false
-}
-
 fn current_selection_guard(state: &AppState) -> SelectionGuard {
     SelectionGuard {
         generation: state.selection_generation,
@@ -6604,6 +6594,7 @@ fn apply_session_loss(state: &mut AppState, shell_mode: bool, detail: &str) {
     state.force_message_follow = true;
     if !shell_mode {
         state.latest_seq = 0;
+        state.community_read_through = 0;
         state.history = None;
         state.objects.clear();
         state.participants.clear();
@@ -6849,28 +6840,6 @@ fn mark_read_decision(state: &AppState, visible: bool, conversation_id: Option<&
         && (conversation_id.is_some() || state.community_presence.as_deref() != Some("requested"))
 }
 
-/// The cursor and read flag for one Community poll. A poll that cannot mark
-/// read leaves a catch-up owed; the next poll that can mark read asks from
-/// the start, so the rows Chat already holds are counted as read.
-fn community_poll_cursor(state: &mut AppState, since: u64, mark_read: bool) -> (u64, bool) {
-    if !mark_read {
-        state.community_read_catchup = true;
-        (since, false)
-    } else if state.community_read_catchup {
-        (0, true)
-    } else {
-        (since, true)
-    }
-}
-
-/// Runtime answered a Community poll: a marking poll from the start pays the
-/// catch-up.
-fn community_poll_answered(state: &mut AppState, since: u64, mark_read: bool) {
-    if mark_read && since == 0 {
-        state.community_read_catchup = false;
-    }
-}
-
 /// The conversation list is fetched before the messages request that marks
 /// the open conversation read, so it still carries that conversation's unread
 /// flag; once the messages request has marked it read, the flag is cleared
@@ -7068,13 +7037,13 @@ fn load_state(session_storage: Option<&Storage>, config: &AppConfig) -> AppState
         recovery_attempts: 0,
         recovery_after_ms: 0.0,
         recovery_terminal: false,
-        pending_direct_launch: None,
+        pending_direct_launch: config.initial_direct_conversation_id.clone(),
         drafts: BTreeMap::new(),
         composer_revision: 0,
         composer_edits: 0,
         held_direct_sends: BTreeMap::new(),
         community_unread: false,
-        community_read_catchup: false,
+        community_read_through: 0,
         community_presence: None,
         direct_in_flight: BTreeMap::new(),
         direct_retry_terminal: BTreeMap::new(),
@@ -7194,10 +7163,11 @@ mod tests {
         participant_detail, participant_shown_name, pending_chat_request_id, render_projection,
         resolve_conversation_choice, room_send_error_text, selection_guard_matches,
         settle_sent_draft, shell_summary_allows_session, split_text_links, switch_composer_draft,
-        AccessMode, AppConfig, AppState, AttachmentView, CommunityState, ConversationObjectKind,
-        ConversationObjectView, ExternalLinkRequest, MessageTextNode, ParticipantView,
-        PendingChatSend, RenderProjection, RoomPollView, RoomTransportView,
-        ShellSessionBootstrapFailure, ShellSessionStartOutput, SummaryView, TextSegment,
+        take_left_drafts, unsent_drafts, AccessMode, AppConfig, AppState, AttachmentView,
+        CommunityState, ConversationObjectKind, ConversationObjectView, ExternalLinkRequest,
+        MessageTextNode, ParticipantView, PendingChatSend, RenderProjection, RoomPollView,
+        RoomTransportView, ShellSessionBootstrapFailure, ShellSessionStartOutput, SummaryView,
+        TextSegment,
     };
 
     fn two_direct_conversations() -> AppState {
@@ -7493,6 +7463,55 @@ mod tests {
     }
 
     #[test]
+    fn a_private_chat_that_is_opening_is_not_called_community() {
+        use super::direct_opening_line as line;
+        let config = AppConfig {
+            access_mode: AccessMode::Shell,
+            home_token: Some("test-token".into()),
+            initial_direct_conversation_id: Some("direct:sha256:a".into()),
+            browser_session_request_storage_key: "test-key".into(),
+        };
+        let mut state = super::load_state(None, &config);
+        assert_eq!(line(&state), Some("Opening"));
+        // The first look failed: Chat says why, and the chat is still wanted.
+        super::apply_session_loss(&mut state, true, "Reconnect through Home.");
+        assert_eq!(line(&state), Some(""));
+        assert_eq!(
+            state.pending_direct_launch.as_deref(),
+            Some("direct:sha256:a")
+        );
+        let started = state.clone();
+        // Also when Home had said by then what Community is.
+        state.room_mode_known = true;
+        assert_eq!(line(&state), Some(""));
+        state.direct.conversations = two_direct_conversations().direct.conversations;
+        assert!(commit_direct_selection(&mut state, "direct:sha256:a").is_some());
+        assert_eq!(line(&state), None, "the chat has its own name");
+        // Community opens instead, by the person's choice or because the list did not come.
+        let mut chosen = started.clone();
+        commit_shared_selection(&mut chosen);
+        assert_eq!(line(&chosen), None);
+        for community in [
+            AppState {
+                room_mode_known: true,
+                reconnect_needed: false,
+                ..started.clone()
+            },
+            AppState {
+                session_active: true,
+                ..started
+            },
+        ] {
+            assert_eq!(line(&community), None);
+        }
+        let plain = AppConfig {
+            initial_direct_conversation_id: None,
+            ..config
+        };
+        assert_eq!(line(&super::load_state(None, &plain)), None);
+    }
+
+    #[test]
     fn presence_heartbeat_runs_only_while_a_granted_community_view_is_visible() {
         use super::presence_heartbeat_due as due;
         assert!(due(true, Some("while_open"), true));
@@ -7531,43 +7550,79 @@ mod tests {
     #[test]
     fn rows_polled_while_hidden_are_marked_read_by_the_next_visible_poll() {
         let mut state = super::AppState::default();
+        let cursor = super::community_poll_cursor;
         // Visible from the start: ordinary incremental marking polls.
+        assert_eq!(cursor(&state, 0, true), (0, true));
+        super::community_poll_answered(&mut state, 0, true, 24);
+        assert_eq!(cursor(&state, 24, true), (24, true));
+        // Polls while hidden bring rows and cannot mark them read.
+        assert_eq!(cursor(&state, 24, false), (24, false));
+        super::community_poll_answered(&mut state, 24, false, 25);
+        assert_eq!(cursor(&state, 25, false), (25, false));
+        super::community_poll_answered(&mut state, 25, false, 26);
+        // Visible again: a marking poll asks for those rows once more. One
+        // without an answer is asked again.
+        assert_eq!(cursor(&state, 26, true), (24, true));
+        assert_eq!(cursor(&state, 26, true), (24, true));
+        super::community_poll_answered(&mut state, 24, true, 26);
+        assert_eq!(cursor(&state, 26, true), (26, true));
+        // An answer from before a new session says nothing about its rows.
+        state.community_read_through = 0;
+        super::community_poll_answered(&mut state, 26, true, 27);
+        assert_eq!(cursor(&state, 27, true), (0, true));
+    }
+
+    #[test]
+    fn a_row_that_only_a_covered_poll_brought_is_asked_for_again_in_every_order() {
+        // Two polls overlap. The covered one brings row 25, and the visible one
+        // was answered before that row came. Either can begin and answer first.
+        for covered_begins_first in [false, true] {
+            for covered_answers_first in [false, true] {
+                let mut state = super::AppState::default();
+                let case = (covered_begins_first, covered_answers_first);
+                let mut asked = [(0, false); 2];
+                for visible in [!covered_begins_first, covered_begins_first] {
+                    asked[usize::from(visible)] = super::community_poll_cursor(&state, 24, visible);
+                }
+                assert_eq!(asked, [(24, false), (0, true)], "{case:?}");
+                for visible in [!covered_answers_first, covered_answers_first] {
+                    let (since, mark_read) = asked[usize::from(visible)];
+                    let latest_seq = if visible { 24 } else { 25 };
+                    super::community_poll_answered(&mut state, since, mark_read, latest_seq);
+                }
+                let next = super::community_poll_cursor(&state, 25, true);
+                assert_eq!(next, (24, true), "row 25 is read only now, {case:?}");
+                super::community_poll_answered(&mut state, 24, true, 25);
+                let next = super::community_poll_cursor(&state, 25, true);
+                assert_eq!(next, (25, true), "{case:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_that_came_with_the_session_are_marked_read_by_the_first_visible_poll() {
+        // Community is on screen while the session starts, and nobody looks away.
+        // What an earlier person read is not read by this one.
+        let mut state = super::AppState {
+            community_read_through: 40,
+            ..Default::default()
+        };
+        let guard = super::begin_poll_request(&mut state);
+        let poll = serde_json::json!({
+            "room_slug": "community", "display_name": "Community", "latest_seq": 24
+        });
+        let poll = serde_json::from_value(poll).unwrap();
+        super::apply_session_start(&mut state, &guard, poll).unwrap();
+        let latest_seq = state.latest_seq;
+        assert_eq!(latest_seq, 24);
         assert_eq!(
-            super::community_poll_cursor(&mut state, 24, true),
+            super::community_poll_cursor(&state, latest_seq, true),
+            (0, true)
+        );
+        super::community_poll_answered(&mut state, 0, true, latest_seq);
+        assert_eq!(
+            super::community_poll_cursor(&state, latest_seq, true),
             (24, true)
-        );
-        // A poll while hidden cannot mark read and leaves a catch-up owed.
-        assert_eq!(
-            super::community_poll_cursor(&mut state, 24, false),
-            (24, false)
-        );
-        // Still hidden: nothing marked, nothing re-asked.
-        assert_eq!(
-            super::community_poll_cursor(&mut state, 24, false),
-            (24, false)
-        );
-        // Visible again: one marking poll from the start, then incremental.
-        assert_eq!(
-            super::community_poll_cursor(&mut state, 24, true),
-            (0, true)
-        );
-        super::community_poll_answered(&mut state, 0, true);
-        assert_eq!(
-            super::community_poll_cursor(&mut state, 24, true),
-            (24, true)
-        );
-        // A failed catch-up poll (no answer) is asked again.
-        assert_eq!(
-            super::community_poll_cursor(&mut state, 24, false),
-            (24, false)
-        );
-        assert_eq!(
-            super::community_poll_cursor(&mut state, 24, true),
-            (0, true)
-        );
-        assert_eq!(
-            super::community_poll_cursor(&mut state, 24, true),
-            (0, true)
         );
     }
 
@@ -9377,6 +9432,46 @@ mod tests {
     }
 
     #[test]
+    fn what_a_closed_window_left_unsent_is_there_in_the_next_one() {
+        let a = Some("direct:sha256:a".to_string());
+        let b = Some("direct:sha256:b".to_string());
+        let mut state = two_direct_conversations();
+        switch_composer_draft(&mut state, "");
+        commit_direct_selection(&mut state, "direct:sha256:a").unwrap();
+        switch_composer_draft(&mut state, "to everybody");
+        commit_direct_selection(&mut state, "direct:sha256:b").unwrap();
+        switch_composer_draft(&mut state, "for A");
+        assert_eq!(unsent_drafts(&state, "  ").len(), 2);
+        let left = unsent_drafts(&state, "for B");
+        let expected = [
+            (None, "to everybody"),
+            (a.clone(), "for A"),
+            (b.clone(), "for B"),
+        ];
+        let expected = expected.map(|(conversation, text)| (conversation, text.to_string()));
+        assert_eq!(left, expected);
+
+        // The next window stands in Community, and its composer is empty.
+        let mut state = two_direct_conversations();
+        let text = take_left_drafts(&mut state, "", left.clone());
+        assert_eq!(text.as_deref(), Some("to everybody"));
+        assert_eq!(unsent_drafts(&state, "to everybody").len(), 3);
+        commit_direct_selection(&mut state, "direct:sha256:a").unwrap();
+        assert_eq!(
+            switch_composer_draft(&mut state, "to everybody").as_deref(),
+            Some("for A")
+        );
+
+        // The same once more changes nothing. Something else stays beside it.
+        assert_eq!(take_left_drafts(&mut state, "for A", left), None);
+        assert_eq!(state.drafts[&None].0, "to everybody");
+        let more = vec![(a, "older".to_string()), (b.clone(), "older".to_string())];
+        let text = take_left_drafts(&mut state, "typed meanwhile", more);
+        assert_eq!(text.as_deref(), Some("older\ntyped meanwhile"));
+        assert_eq!(state.drafts[&b].0, "older\nfor B");
+    }
+
+    #[test]
     fn resending_a_restored_draft_reuses_its_request_id() {
         let mut state = two_direct_conversations();
         commit_direct_selection(&mut state, "direct:sha256:a").unwrap();
@@ -10604,6 +10699,16 @@ fn community_presence_view(community_open: bool, presence: Option<&str>) -> (boo
         Some("refused" | "hidden") => (false, true),
         _ => (false, false),
     }
+}
+
+/// The line of the head while Chat opens the private chat it was started for:
+/// it is not known yet, and Community is not open. An error has its own place.
+fn direct_opening_line(state: &AppState) -> Option<&'static str> {
+    (state.pending_direct_launch.is_some()
+        && state.direct.selected_conversation_id.is_none()
+        && (!state.room_mode_known || state.reconnect_needed)
+        && !state.session_active)
+        .then(|| state.error_text.as_ref().map_or("Opening", |_| ""))
 }
 
 /// What Community is, or what is in its way.

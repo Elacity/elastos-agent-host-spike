@@ -3379,6 +3379,94 @@ async fn setup_replaces_a_capsule_whose_installed_bytes_changed() {
         .unwrap();
 }
 
+/// A download can bring every part of a release: the signed lists and the archives,
+/// each under its digest. Setup then needs no release source. A list that is not the
+/// signed one is no copy: the source is asked, and here it does not answer.
+#[tokio::test]
+async fn setup_needs_no_source_when_the_download_brought_every_part() {
+    use sha2::Digest as _;
+    let part = |name: &str, needs: &[&str]| {
+        let manifest = closure_manifest(name, needs);
+        (
+            name.to_string(),
+            pack_manifest(&manifest, &[("payload.bin", name.as_bytes())]),
+        )
+    };
+    let (home, _, served) = signed_closure_with_paths(
+        &[part("root", &["dep"]), part("dep", &[])],
+        &[],
+        &["root", "dep"],
+        None,
+        &[],
+        &[],
+        ClosureExtras::default(),
+    );
+    let release = home.data.join("installation/release.json");
+    let sources = home.data.join("sources.json");
+    let signed = fs::read(home.data.join("components.json")).unwrap();
+    let name = |bytes: &[u8]| hex::encode(sha2::Sha256::digest(bytes));
+    let offline = || HashMap::from([("offline".to_string(), Vec::new())]);
+    let setup = || {
+        run_with_data_dir(
+            home.data.clone(),
+            Some("fixture".into()),
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+            None,
+        )
+    };
+    let parts = home.data.join("capsules/.archives");
+    fs::create_dir_all(&parts).unwrap();
+    for bytes in served.values().chain([&signed]) {
+        fs::write(parts.join(name(bytes)), bytes).unwrap();
+    }
+
+    // What the installer asks before it replaces a Home of another release: the
+    // list lies beside the release that it brings, and not in the Home yet.
+    fs::write(home.data.join("components.json"), b"{}").unwrap();
+    let brought = tempfile::tempdir().unwrap();
+    fs::copy(&release, brought.path().join("release.json")).unwrap();
+    let release = brought.path().join("release.json");
+    let ask = || ask_source_before_replacing(&home.data, &sources, &release);
+    let asked = transport::FILES.scope(offline(), ask()).await;
+    // A source that answers is no matter of the connection, whatever it sends.
+    let said = asked.expect_err("a list in the Home is not what this installer brings");
+    let said = format!("{said:#}");
+    assert!(
+        said.contains("this installation was not changed") && said.contains("offline fetch"),
+        "{said}"
+    );
+    assert!(!said.contains("hotspot"), "{said}");
+    let beside = brought.path().join("capsules/.archives");
+    fs::create_dir_all(&beside).unwrap();
+    let list = parts.join(name(&signed));
+    let mut other = signed.clone();
+    *other.last_mut().unwrap() ^= 1;
+    for (bytes, whole) in [(&other, false), (&signed, true)] {
+        fs::write(&list, bytes).unwrap();
+        fs::write(beside.join(name(&signed)), bytes).unwrap();
+        let asked = transport::FILES.scope(offline(), ask()).await;
+        assert_eq!(asked.is_ok(), whole, "{asked:?}");
+        let ended = transport::FILES.scope(offline(), setup()).await;
+        assert_eq!(ended.is_ok(), whole, "{ended:?}");
+        if !whole {
+            let error = format!("{:#}", ended.unwrap_err());
+            assert!(error.contains("offline fetch"), "{error}");
+        }
+        assert_eq!(home.data.join("capsules/root").exists(), whole);
+    }
+    assert_eq!(fs::read(home.data.join("components.json")).unwrap(), signed);
+    for name in ["root", "dep"] {
+        let payload = home.data.join("capsules").join(name).join("payload.bin");
+        assert_eq!(fs::read(payload).unwrap(), name.as_bytes());
+    }
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+}
+
 /// Setup selects only the root. Its dependency is installed, and its payload
 /// changes. The root is not called installed while its closure fails the
 /// kept-closure check: setup installs it again, and that publishes the

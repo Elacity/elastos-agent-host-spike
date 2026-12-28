@@ -2747,11 +2747,14 @@ impl ProviderBridge {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn settle_confined_model_run(&self, run_id: &str, accepted: bool) {
+    /// `sent`: this attempt reached the provider. One that did not takes
+    /// nothing from another attempt at the same run.
+    fn settle_confined_model_run(&self, run_id: &str, accepted: bool, sent: bool) {
         if let Ok(mut runs) = self.hosted_run_bindings.lock() {
             if let Some(run) = runs.get_mut(run_id) {
                 run.pending = run.pending.saturating_sub(1);
                 run.accepted |= accepted;
+                run.dispatched &= accepted || !sent;
                 if run.pending == 0 && (!run.accepted || run.terminal) {
                     runs.remove(run_id);
                 }
@@ -2800,7 +2803,7 @@ impl ProviderBridge {
                 runs.get(run_id).is_some_and(|run| {
                     run.offer_id == offer_id
                         && run.request_id == request_id
-                        && run.dispatched
+                        && (run.dispatched || run.accepted)
                         && !run.terminal
                         && run.expires_at > std::time::Instant::now()
                 })
@@ -3281,9 +3284,18 @@ impl ProviderBridge {
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, BridgeError> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let recorded_run = self.record_confined_model_run(request)?;
+        let mut recorded_run =
+            self.record_confined_model_run(request)?
+                .map(|run_id| RunSettlement {
+                    bridge: self,
+                    run_id,
+                    sent: Default::default(),
+                    accepted: false,
+                });
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let dispatch_run = recorded_run.clone();
+        let dispatch_run = recorded_run
+            .as_ref()
+            .map(|run| (run.run_id.clone(), run.sent.clone()));
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let dispatch_run = None;
         // A raw chain Init (the Runtime's refresh) holds the resolver's Init
@@ -3291,13 +3303,7 @@ impl ProviderBridge {
         let recorder = (request["op"] == "init")
             .then(|| self.chain_resolver())
             .flatten();
-        let failed = |_: &BridgeError| {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if let Some(run_id) = &recorded_run {
-                self.settle_confined_model_run(run_id, false);
-            }
-        };
-        let hop = self.prepare_chain_dispatch().await.inspect_err(failed)?;
+        let hop = self.prepare_chain_dispatch().await?;
         let _order = match &recorder {
             Some(resolver) => Some(resolver.init_order().lock().await),
             None => None,
@@ -3314,13 +3320,12 @@ impl ProviderBridge {
             }
         };
         let observed = hop.observed;
-        let line = self.finish_chain_dispatch(hop, line).inspect_err(failed)?;
-        let response: serde_json::Value = serde_json::from_str(line.trim())
-            .map_err(BridgeError::Serde)
-            .inspect_err(failed)?;
+        let line = self.finish_chain_dispatch(hop, line)?;
+        let response: serde_json::Value =
+            serde_json::from_str(line.trim()).map_err(BridgeError::Serde)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(run_id) = recorded_run {
-            self.settle_confined_model_run(&run_id, response["status"] != "error");
+        if let Some(mut run) = recorded_run.take() {
+            run.accepted = confined_run_accepted(&response, &run.run_id);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.retire_terminal_model_run(&response);
@@ -3424,7 +3429,7 @@ impl ProviderBridge {
     async fn send_json_line<T>(
         &self,
         request: T,
-        dispatch_run: Option<String>,
+        dispatch_run: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
         fence: Option<super::dispatch::DispatchFence>,
     ) -> Result<String, BridgeError>
     where
@@ -3547,8 +3552,9 @@ impl ProviderBridge {
                 io.writer.flush().await.map_err(BridgeError::Io)?;
                 drop(dispatch_guard);
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if let Some(run_id) = &dispatch_run {
+                if let Some((run_id, sent)) = &dispatch_run {
                     if let Ok(mut runs) = bindings.lock() {
+                        sent.store(true, std::sync::atomic::Ordering::Release);
                         if let Some(run) = runs.get_mut(run_id) {
                             run.dispatched = true;
                         }
@@ -3744,39 +3750,13 @@ impl ProviderBridge {
             // Never had a child process: the transport is the only handle on
             // the provider, so the protocol shutdown must still be delivered
             // for an attached provider to stop cleanly.
-            let result = tokio::time::timeout(
-                self.shutdown_timeout,
-                self.request_raw(ProviderRequest::Shutdown),
-            )
-            .await
-            .map_err(|_| BridgeError::Timeout)
-            .and_then(|result| result)
-            .and_then(|response| match response {
-                ProviderResponse::Ok { .. } => Ok(()),
-                ProviderResponse::Error { code, message } => {
-                    Err(BridgeError::Provider { code, message })
-                }
-            });
+            let result = self.protocol_shutdown().await;
             self.shutdown_completed
                 .store(true, std::sync::atomic::Ordering::Release);
             return result;
         };
 
-        let shutdown_result = tokio::time::timeout(
-            self.shutdown_timeout,
-            self.request_raw(ProviderRequest::Shutdown),
-        )
-        .await
-        .map_err(|_| BridgeError::Timeout)
-        .and_then(|result| result)
-        .and_then(|response| match response {
-            ProviderResponse::Ok { .. } => Ok(()),
-            ProviderResponse::Error { code, message } => {
-                Err(BridgeError::Provider { code, message })
-            }
-        });
-
-        let protocol_error = shutdown_result.err();
+        let protocol_error = self.protocol_shutdown().await.err();
         let result = match tokio::time::timeout(self.shutdown_timeout, child.wait()).await {
             Ok(Ok(status)) => {
                 child_guard.take();
@@ -3824,12 +3804,48 @@ impl ProviderBridge {
         self._local_provider_pid.store(0, Ordering::Release);
         self._local_provider_birth.store(0, Ordering::Release);
         let mut brokers = self._local_brokers.lock().await;
-        for task in brokers.0.drain(..) {
+        for task in &brokers.0 {
             task.abort();
+        }
+        // One that has not ended stays in the list, so a later call waits for it.
+        while let Some(task) = brokers.0.last_mut() {
             let _ = task.await;
+            brokers.0.pop();
         }
         self._local_ipc_dir.lock().await.take();
     }
+}
+
+/// Settles a recorded run however its request ends: by an answer, an error, or
+/// a caller that went away, whose run then has no authority left.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct RunSettlement<'a> {
+    bridge: &'a ProviderBridge,
+    run_id: String,
+    sent: Arc<std::sync::atomic::AtomicBool>,
+    accepted: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for RunSettlement<'_> {
+    fn drop(&mut self) {
+        let sent = self.sent.load(std::sync::atomic::Ordering::Acquire);
+        self.bridge
+            .settle_confined_model_run(&self.run_id, self.accepted, sent);
+    }
+}
+
+/// A bare `{"status":"ok"}` is a yes. With `data`, it is the yes to this run.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn confined_run_accepted(response: &serde_json::Value, run_id: &str) -> bool {
+    let data = &response["data"];
+    let active = || {
+        matches!(
+            data["status"].as_str(),
+            Some("prepared" | "running" | "reconciling")
+        )
+    };
+    response["status"] == "ok" && (data.is_null() || (data["run_id"] == run_id && active()))
 }
 
 // === CapsuleProvider (implements Provider trait) ===
@@ -7655,7 +7671,7 @@ exit 1
         assert_eq!(reply.unwrap()["status"], "error");
         assert!(!matches());
         assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
-        bridge.settle_confined_model_run(&run_id, true);
+        bridge.settle_confined_model_run(&run_id, true, false);
         assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
         assert!(!bridge.confined_model_effect_matches(
             &binding.offer_id,
@@ -7793,9 +7809,9 @@ exit 1
             b""
         ));
         assert_eq!(bridge.hosted_run_bindings.lock().unwrap()[&id_b].pending, 1);
-        bridge.settle_confined_model_run(&id_b, true);
+        bridge.settle_confined_model_run(&id_b, true, false);
         assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
-        bridge.settle_confined_model_run(&id_b, true);
+        bridge.settle_confined_model_run(&id_b, true, false);
         assert!(!matches(&b));
         assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
     }
@@ -7969,9 +7985,9 @@ exit 1
             bridge.record_confined_model_run(&request).unwrap(),
             Some(run_id.clone())
         );
-        bridge.settle_confined_model_run(&run_id, false);
+        bridge.settle_confined_model_run(&run_id, false, false);
         assert!(bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
-        bridge.settle_confined_model_run(&run_id, true);
+        bridge.settle_confined_model_run(&run_id, true, false);
         assert!(bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
         assert!(!bridge.confined_model_run_matches(hosted, &run_id, "other"));
         assert!(!bridge.confined_model_run_matches("other", &run_id, "request:fixture"));
@@ -11032,7 +11048,7 @@ int main(void) {
         request.as_object_mut().unwrap().remove("runtime_binding");
         assert!(matches!(bridge.record_confined_model_run(&request),
             Err(BridgeError::Provider { code, .. }) if code == "context_rejected"));
-        bridge.settle_confined_model_run(&run_id, false);
+        bridge.settle_confined_model_run(&run_id, false, false);
         bridge.shutdown().await.unwrap();
         assert_eq!(bridge.confined_model_identity(), None);
         assert_eq!(bridge._local_provider_pid.load(Ordering::Acquire), 0);
@@ -12441,6 +12457,213 @@ int main(void) {
         // As CapsuleProvider carries it.
         let carried = ProviderError::Provider(error.to_string());
         assert!(!is_bridge_transport_failure(&carried), "{carried}");
+    }
+
+    /// A caller that goes away before its answer leaves no authority behind,
+    /// whether its request still waits for the pipe or was sent already.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn cancelled_send_raw_settles_confined_run_immediately() {
+        let (bridge, mut provider) = hosted_bridge();
+        let bindings = || bridge.hosted_run_bindings.lock().unwrap().len();
+        let matches = |binding: &RuntimeCreateBinding| {
+            bridge.confined_model_run_matches(
+                &binding.offer_id,
+                &model_run_id(binding),
+                &binding.request_id,
+            )
+        };
+        let mut line = String::new();
+
+        // Cancelled while it waits for the pipe.
+        let (request, queued) = hosted_create("request:cancelled-queued");
+        let io = bridge.io.lock().await;
+        {
+            let mut call = std::pin::pin!(bridge.send_raw(&request));
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    std::future::Future::poll(call.as_mut(), cx).is_pending()
+                ))
+                .await
+            );
+            assert_eq!(bindings(), 1);
+        }
+        assert_eq!(bindings(), 0, "the drop itself settles the run");
+        drop(io);
+        // The detached write still drains its answer and revives nothing.
+        provider.read_line(&mut line).await.unwrap();
+        assert!(!matches(&queued));
+        provider
+            .get_mut()
+            .write_all(b"{\"status\":\"ok\"}\n")
+            .await
+            .unwrap();
+
+        // Cancelled after it was sent, while the provider still thinks.
+        let (request, sent) = hosted_create("request:cancelled-inflight");
+        {
+            let mut call = std::pin::pin!(bridge.send_raw(&request));
+            line.clear();
+            tokio::select! {
+                read = provider.read_line(&mut line) => assert!(read.unwrap() > 0),
+                reply = &mut call => panic!("the provider has not answered: {reply:?}"),
+            }
+            while !matches(&sent) {
+                assert!(
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(
+                        std::future::Future::poll(call.as_mut(), cx).is_pending()
+                    ))
+                    .await
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(bindings(), 0, "the drop itself settles the run");
+        assert!(!matches(&sent));
+        provider
+            .get_mut()
+            .write_all(b"{\"status\":\"ok\"}\n")
+            .await
+            .unwrap();
+
+        // An answer that is no yes to this run gives it nothing.
+        let (request, bogus) = hosted_create("request:protocol-invalid");
+        let answer = async {
+            line.clear();
+            provider.read_line(&mut line).await.unwrap();
+            provider.get_mut().write_all(b"{}\n").await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(bridge.send_raw(&request), answer);
+        assert_eq!(reply.unwrap(), serde_json::json!({}));
+        assert_eq!(bindings(), 0);
+        let run_id = model_run_id(&bogus);
+        for (answer, yes) in [
+            (serde_json::json!({"status":"ok"}), true),
+            (serde_json::json!({"status":"unknown"}), false),
+            (serde_json::json!({"status":"ok","data":{}}), false),
+            (
+                serde_json::json!({"status":"ok","data":{"run_id":"wrong","status":"running"}}),
+                false,
+            ),
+            (
+                serde_json::json!({"status":"ok","data":{"run_id":run_id,"status":"completed"}}),
+                false,
+            ),
+            (
+                serde_json::json!({"status":"ok","data":{"run_id":run_id,"status":"running"}}),
+                true,
+            ),
+        ] {
+            assert_eq!(confined_run_accepted(&answer, &run_id), yes, "{answer}");
+        }
+
+        // Two callers with the same run: the one that was sent goes away, and
+        // the one that still waits holds no authority yet.
+        let (request, twice) = hosted_create("request:duplicate-attempt");
+        let run_id = model_run_id(&twice);
+        for _ in 0..2 {
+            let recorded = bridge.record_confined_model_run(&request).unwrap();
+            assert_eq!(recorded.as_ref(), Some(&run_id));
+        }
+        let mut runs = bridge.hosted_run_bindings.lock().unwrap();
+        runs.get_mut(&run_id).unwrap().dispatched = true;
+        drop(runs);
+        assert!(matches(&twice));
+        bridge.settle_confined_model_run(&run_id, false, true);
+        assert!(!matches(&twice));
+        assert_eq!(bindings(), 1);
+        bridge.settle_confined_model_run(&run_id, true, true);
+        assert!(matches(&twice), "an accepted run may act");
+        bridge.retire_terminal_model_run(&serde_json::json!({
+            "status":"ok", "data":{"run_id":run_id,"status":"completed"}
+        }));
+        assert_eq!(bindings(), 0);
+    }
+
+    #[cfg(unix)]
+    struct DropCount(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(unix)]
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// A bridge whose provider answers every line with a yes once `answers`
+    /// is there, and two brokers that end only when they are stopped.
+    #[cfg(unix)]
+    async fn bridge_with_brokers(
+        answers: Arc<tokio::sync::Notify>,
+    ) -> (ProviderBridge, Arc<std::sync::atomic::AtomicUsize>) {
+        let (client_read, mut server_write) = tokio::io::duplex(4096);
+        let (server_read, client_write) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(client_read), client_write);
+        tokio::spawn(async move {
+            answers.notified().await;
+            let mut reader = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.is_ok_and(|read| read > 0) {
+                let _ = server_write.write_all(b"{\"status\":\"ok\"}\n").await;
+                line.clear();
+            }
+        });
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..2 {
+            let mark = DropCount(dropped.clone());
+            bridge
+                ._local_brokers
+                .lock()
+                .await
+                .0
+                .push(tokio::spawn(async move {
+                    let _mark = mark;
+                    std::future::pending::<()>().await;
+                }));
+        }
+        (bridge, dropped)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_bridge_shutdown_stays_shutting_down_and_stops_brokers_before_shut_down() {
+        let answers = Arc::new(tokio::sync::Notify::new());
+        let (bridge, dropped) = bridge_with_brokers(answers.clone()).await;
+        let done = || bridge.shutdown_completed.load(Ordering::Acquire);
+
+        let wait = std::time::Duration::from_millis(15);
+        assert!(tokio::time::timeout(wait, bridge.shutdown()).await.is_err());
+        assert!(!done(), "a cancelled shutdown is not a finished one");
+
+        answers.notify_one();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(dropped.load(Ordering::Acquire), 2);
+        assert!(done());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_broker_stop_retains_remaining_brokers_and_recovers_on_retry() {
+        let answers = Arc::new(tokio::sync::Notify::new());
+        answers.notify_one();
+        let (bridge, dropped) = bridge_with_brokers(answers).await;
+        {
+            let mut stop = std::pin::pin!(bridge.stop_local_brokers());
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    std::future::Future::poll(stop.as_mut(), cx).is_pending()
+                ))
+                .await
+            );
+        }
+        assert_eq!(
+            bridge._local_brokers.lock().await.0.len(),
+            2,
+            "a cancelled stop keeps the brokers that have not ended"
+        );
+        bridge.shutdown().await.unwrap();
+        assert_eq!(dropped.load(Ordering::Acquire), 2);
+        assert!(bridge._local_brokers.lock().await.0.is_empty());
     }
 }
 

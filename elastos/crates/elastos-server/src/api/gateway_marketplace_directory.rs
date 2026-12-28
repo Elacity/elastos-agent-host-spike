@@ -14,6 +14,8 @@
 //! draw.
 
 use super::*;
+use elastos_runtime::provider::dispatch::DispatchFence;
+use tokio::time::Instant;
 
 static MARKET_CHANNELS_CACHE: OnceLock<tokio::sync::Mutex<Option<MarketChannelsCache>>> =
     OnceLock::new();
@@ -23,8 +25,7 @@ struct MarketChannelsCache {
     channels: Vec<MarketChannelEntry>,
 }
 
-/// The Marketplace's directory. Its own request, policy and audit stream: the
-/// Creator's approval does not answer for it, nor it for the Creator's.
+/// The Marketplace's view of the shared read-only public directory grant.
 pub(in crate::api::gateway) const MARKET_DIRECTORY: OnchainDirectory = OnchainDirectory {
     capsule_id: MARKETPLACE_CAPSULE_ID,
     subject: "market directory",
@@ -34,9 +35,21 @@ pub(in crate::api::gateway) const MARKET_DIRECTORY: OnchainDirectory = OnchainDi
     deny_action_suffix: "onchain-graphql",
     source_env: MARKETPLACE_DIRECTORY_SOURCE_ENV,
     approved_env: MARKETPLACE_DIRECTORY_HTTP_APPROVED_ENV,
-    policy_schema: MARKETPLACE_DIRECTORY_POLICY_SCHEMA,
-    policy_root: MARKETPLACE_DIRECTORY_POLICY_ROOT,
-    policy_file: MARKETPLACE_DIRECTORY_POLICY_FILE,
+    policy_schema: PUBLIC_DIRECTORY_POLICY_SCHEMA,
+    policy_root: PUBLIC_DIRECTORY_POLICY_ROOT,
+    policy_file: PUBLIC_DIRECTORY_POLICY_FILE,
+    legacy_policies: &[
+        LegacyOnchainDirectoryPolicy {
+            schema: MARKETPLACE_DIRECTORY_LEGACY_POLICY_SCHEMA,
+            root: MARKETPLACE_DIRECTORY_LEGACY_POLICY_ROOT,
+            file: MARKETPLACE_DIRECTORY_LEGACY_POLICY_FILE,
+        },
+        LegacyOnchainDirectoryPolicy {
+            schema: CREATOR_CHANNELS_LEGACY_POLICY_SCHEMA,
+            root: CREATOR_CHANNELS_LEGACY_POLICY_ROOT,
+            file: CREATOR_CHANNELS_LEGACY_POLICY_FILE,
+        },
+    ],
     audit_prefix: "marketplace.market_directory",
     request_title: "Marketplace requests the channel list",
     request_body: "Marketplace asks to fetch the list of channels that publish protected items. Buying, opening and listing all work without it.",
@@ -171,6 +184,9 @@ pub(in crate::api::gateway) async fn marketplace_channel_access(
     headers: HeaderMap,
     Json(request): Json<MarketChannelAccessRequest>,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
     if let Err(err) = require_home_launch_token_for_any_context(
         &state.data_dir,
         &headers,
@@ -247,6 +263,9 @@ pub(in crate::api::gateway) async fn marketplace_pay_tokens(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
     if let Err(err) = require_home_launch_token_for_any_context(
         &state.data_dir,
         &headers,
@@ -269,6 +288,125 @@ pub(in crate::api::gateway) async fn marketplace_pay_tokens(
     }
 }
 
+/// The purchase check gets its own fresh read, independent of the Buy sheet.
+pub(in crate::api::gateway) async fn read_market_pay_token_balance(
+    state: &GatewayState,
+    network: &str,
+    pay_token: &str,
+    address: &str,
+) -> Result<String, (StatusCode, String)> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    market_pay_token_balance_until(state, network, pay_token, address, deadline).await
+}
+
+/// Native coin for the zero address, otherwise ERC-20 `balanceOf`, in base
+/// units as a canonical hex quantity. The chain decides every payment.
+async fn market_pay_token_balance_until(
+    state: &GatewayState,
+    network: &str,
+    pay_token: &str,
+    address: &str,
+    deadline: Instant,
+) -> Result<String, (StatusCode, String)> {
+    let (request, field) = if pay_token.eq_ignore_ascii_case(RUNTIME_CUSTODY_NATIVE_PAY_TOKEN) {
+        let request = serde_json::json!({
+            "op": "balance", "network": network, "address": address, "block": "latest",
+        });
+        (request, "balance_hex")
+    } else {
+        let holder = address.trim_start_matches("0x").to_ascii_lowercase();
+        let request = serde_json::json!({
+            "op": "contract_call", "network": network, "to": pay_token,
+            "data": format!("0x70a08231{holder:0>64}"), "block": "latest",
+        });
+        (request, "result")
+    };
+    // Stop queued provider writes as well as the wait for a reply.
+    let fence = DispatchFence::current()
+        .unwrap_or_else(|| DispatchFence::new(|| Ok(())))
+        .with_deadline(deadline);
+    let read = fence.scope(wallet_chain_provider_data(state, request));
+    let data = tokio::time::timeout_at(deadline, read)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "balance read timed out".to_string(),
+            )
+        })??;
+    data.get(field)
+        .and_then(serde_json::Value::as_str)
+        .and_then(market_hex_quantity_digits)
+        .map(|digits| format!("0x{}", if digits.is_empty() { "0" } else { &digits }))
+        .ok_or_else(|| {
+            let message = format!("chain provider balance answer has no {field}");
+            (StatusCode::SERVICE_UNAVAILABLE, message)
+        })
+}
+
+/// The buyer's holding of each distinct pay token `pay_tokens` names, for the
+/// Buy sheet; the account itself never leaves Runtime. A token whose balance
+/// cannot be read is left out, and the sheet then shows nothing for it.
+pub(in crate::api::gateway) async fn market_buyer_pay_token_balances<'a>(
+    state: &GatewayState,
+    network: &str,
+    address: &str,
+    pay_tokens: impl Iterator<Item = &'a str>,
+    listing_deadline: Instant,
+) -> Vec<serde_json::Value> {
+    use futures_util::StreamExt;
+
+    // Leave room for the listing response even if every balance read stalls.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    if deadline + Duration::from_millis(100) > listing_deadline {
+        return Vec::new();
+    }
+    let mut tokens: Vec<String> = pay_tokens.map(str::to_ascii_lowercase).collect();
+    tokens.sort();
+    tokens.dedup();
+    let mut reads = futures_util::stream::iter(tokens)
+        .take_while(|_| std::future::ready(Instant::now() < deadline))
+        .map(|token| async move {
+            let read =
+                market_pay_token_balance_until(state, network, &token, address, deadline).await;
+            (token, read)
+        })
+        .buffer_unordered(4);
+    let mut balances = BTreeMap::new();
+    while let Some((token, read)) = reads.next().await {
+        match read {
+            Ok(balance) => {
+                balances.insert(token, balance);
+            }
+            Err(error) => {
+                tracing::debug!(?error, %token, "market listing: buyer balance unread");
+            }
+        }
+    }
+    balances
+        .into_iter()
+        .map(|(token, balance)| serde_json::json!({ "pay_token": token, "balance": balance }))
+        .collect()
+}
+
+/// `held < price`, both hex quantities; `None` when either is not one.
+pub(in crate::api::gateway) fn market_balance_below_price(held: &str, price: &str) -> Option<bool> {
+    let (held, price) = (
+        market_hex_quantity_digits(held)?,
+        market_hex_quantity_digits(price)?,
+    );
+    Some((held.len(), held.as_str()) < (price.len(), price.as_str()))
+}
+
+/// The significant hex digits of a `0x` quantity, lowercase ("" for zero).
+fn market_hex_quantity_digits(value: &str) -> Option<String> {
+    let digits = value.strip_prefix("0x")?;
+    if digits.is_empty() || digits.len() > 64 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(digits.trim_start_matches('0').to_ascii_lowercase())
+}
+
 /// `GET /api/apps/marketplace/items` -- what anyone has minted.
 ///
 /// Explore shows the market rather than this Home's own shelf, so the items
@@ -279,6 +417,9 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
     let context = match require_home_launch_token_for_any_context(
         &state.data_dir,
         &headers,
@@ -328,13 +469,7 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
                 "completed",
                 "Marketplace completed approved external HTTP catalog fetch",
             );
-            Json(serde_json::json!({
-                "asOf": now,
-                "unavailable": false,
-                "needsApproval": false,
-                "items": items,
-            }))
-            .into_response()
+            Json(market_catalog_items_answer(now, &items)).into_response()
         }
         Err(error) => {
             let note = error.to_string();
@@ -408,13 +543,14 @@ pub(in crate::api::gateway) fn mark_held_market_catalog_items(
             item.content_kind = held_listing_content_kind(data_dir, &local.mint_id);
             item.access_state = local.access_state.clone();
         }
-        if item.access_state == "available"
-            && bought.iter().any(|record| {
-                record.item.chain_namespace == chain_namespace
-                    && record.item.ledger.eq_ignore_ascii_case(&item.ledger)
-                    && record.item.token_id.eq_ignore_ascii_case(&item.token_id)
-            })
-        {
+        if matches!(
+            item.access_state.as_str(),
+            "available" | "price_unavailable"
+        ) && bought.iter().any(|record| {
+            record.item.chain_namespace == chain_namespace
+                && record.item.ledger.eq_ignore_ascii_case(&item.ledger)
+                && record.item.token_id.eq_ignore_ascii_case(&item.token_id)
+        }) {
             item.access_state = "purchased".to_string();
         }
     }
@@ -480,6 +616,23 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
     market_catalog_from_payload(&payload, pay_tokens)
 }
 
+/// The catalog's answer when the index was read.
+///
+/// Both catalog answers carry `finalityLagSecs` for wire compatibility (0 now
+/// that reads corroborate `latest` rather than waiting for L1 finality).
+pub(in crate::api::gateway) fn market_catalog_items_answer(
+    now: u64,
+    items: &[MarketCatalogItem],
+) -> serde_json::Value {
+    serde_json::json!({
+        "asOf": now,
+        "unavailable": false,
+        "needsApproval": false,
+        "items": items,
+        "finalityLagSecs": 0,
+    })
+}
+
 /// The catalog's answer when the index could not be read: no items and the
 /// reason, never an error that stops the app.
 pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
@@ -493,6 +646,7 @@ pub(in crate::api::gateway) fn market_catalog_unavailable_answer(
         "needsApproval": needs_approval,
         "items": [],
         "note": note,
+        "finalityLagSecs": 0,
     })
 }
 
@@ -601,7 +755,12 @@ fn market_catalog_item(
                 .get("price")
                 .and_then(|value| base_units(value, decimals))
         })
-        .unwrap_or_else(|| "0".to_string());
+        .unwrap_or_default();
+    let access_state = if price.is_empty() {
+        "price_unavailable"
+    } else {
+        "available"
+    };
     Some(MarketCatalogItem {
         ledger,
         token_id,
@@ -652,7 +811,7 @@ fn market_catalog_item(
         // holds nothing for is one to buy.
         mint_id: String::new(),
         content_kind: String::new(),
-        access_state: "available".to_string(),
+        access_state: access_state.to_string(),
     })
 }
 
@@ -865,8 +1024,8 @@ pub(in crate::api::gateway) struct MarketCatalogItem {
     /// copy is on no shelf, so this row is the page's only record of it.
     #[serde(rename = "contentKind", skip_serializing_if = "String::is_empty")]
     pub content_kind: String,
-    /// What this person may do with it: `creator`, `purchased`, or
-    /// `available` when this Home holds no listing for it at all.
+    /// `creator` and `purchased` identify this person's holdings. Other items
+    /// are `available` with a known price or `price_unavailable` without one.
     #[serde(rename = "accessState")]
     pub access_state: String,
 }

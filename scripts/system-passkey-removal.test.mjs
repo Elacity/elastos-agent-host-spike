@@ -217,6 +217,9 @@ test("every allowed removal asks first and returns focus after Cancel or Escape"
       assert.equal(writes.length, before);
       await dialog.getByRole("button", { name: "Remove passkey", exact: true }).click();
       await frame.waitForFunction(() => document.querySelector('[data-field="passkey-status"]').textContent === "Removed. Open Home to sign in.");
+      assert.equal(await frame.locator('[data-field="passkey-status"]').isVisible(), true);
+      assert.equal((await frame.getByText("No accounts yet").count()), 0, "an account that was not looked up is not gone");
+      assert.equal(await frame.locator(".account-row").count(), 0);
       assert.equal(writes.length, before + 1);
     }
   });
@@ -402,15 +405,16 @@ test("Remove account says what a person cannot open again without a Recovery Kit
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 900 });
       for (const [keys, options, next] of [
-        [[{ ...guest, current: true }], { role: "guest" }, button => `Cancel and save one first: System > Security > ${button}.`],
-        [[owner, guest], {}, () => "They can save one first: System > Security > Recovery Kit."],
+        [[{ ...guest, current: true }], { role: "guest" }, "Cancel and save one first: System > Security > Recovery Kit."],
+        [[owner, guest], {}, "They can save one first: System > Security > Recovery Kit."],
       ]) {
         const frame = await open(keys, options);
+        assert.match(await frame.locator("#recovery-title").locator("xpath=..").innerText(), /Recovery Kit/, "that is where it stands");
+        // The button names what the last try could not save. That is not what this person needs.
+        await frame.locator("#recovery-download").evaluate(node => { node.textContent = "Save kit without Wallet keys"; });
         const dialog = frame.getByRole("dialog", { name: "Remove account?" });
         await frame.locator(".account-block").last().getByRole("button", { name: "Remove account", exact: true }).click();
-        const button = await frame.locator("#recovery-download").textContent();
-        assert.match(button, /Recovery Kit$/);
-        const sentence = dialog.getByText(`${cannot} ${next(button)}`, { exact: true });
+        const sentence = dialog.getByText(`${cannot} ${next}`, { exact: true });
         await sentence.waitFor();
         // A screen reader reads it with the question.
         assert.equal(await sentence.evaluate(node => node.closest("dialog").querySelector("#passkey-remove-details").contains(node)), true);

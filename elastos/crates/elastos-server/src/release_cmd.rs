@@ -57,6 +57,10 @@ pub async fn run_update_command(
     .await
 }
 
+const NO_WAY_BACK: &str =
+    "Home cannot go back to an older version by itself. This Home was not changed. \
+    Ask the people you got it from for the install command of the older version.";
+
 #[allow(clippy::too_many_arguments)]
 async fn run_update_command_for_data_dir(
     data_dir: &std::path::Path,
@@ -67,6 +71,9 @@ async fn run_update_command_for_data_dir(
     force: bool,
     current_version: &'static str,
 ) -> anyhow::Result<()> {
+    if !check {
+        elastos_server::update_controller::refuse_beside_system_update(data_dir)?;
+    }
     if !check && rollback_to.is_none() {
         update::recover_pending_installation(data_dir)?;
     }
@@ -79,6 +86,11 @@ async fn run_update_command_for_data_dir(
     if !force {
         update::installed_release_version(&source_config.installed_version)?;
     }
+    // The words about a new version would send somebody who wants the older one forward again.
+    anyhow::ensure!(
+        rollback_to.is_none() || source_config.no_server_to_ask().is_none(),
+        NO_WAY_BACK
+    );
     let carrier = Arc::new(SourceCarrier {
         source: source_config,
         client: tokio::sync::Mutex::new(None),
@@ -152,16 +164,22 @@ impl SourceCarrier {
     }
 
     async fn dial(&self) -> anyhow::Result<Arc<elastos_server::carrier::CarrierClient>> {
+        if let Some(message) = self.source.no_server_to_ask() {
+            anyhow::bail!(message);
+        }
         match elastos_server::carrier::CarrierClient::connect_trusted_source(&self.source, 10).await
         {
             Ok(client) => Ok(Arc::new(client)),
             // Only an unreachable source is marked unavailable, so discovery dials
             // once more; a refused source configuration or identity is final.
-            Err(error) if elastos_server::carrier::is_trusted_source_unreachable(&error) => {
-                Err(anyhow::Error::new(update::UpdateSourceUnavailable)
-                    .context(format!("Carrier connection failed: {error:#}")))
-            }
-            Err(error) => Err(anyhow::anyhow!("Carrier connection failed: {error:#}")),
+            Err(error) if elastos_server::carrier::is_trusted_source_unreachable(&error) => Err(
+                anyhow::Error::new(update::UpdateSourceUnavailable).context(format!(
+                    "The connection to the release source failed: {error}"
+                )),
+            ),
+            Err(error) => Err(anyhow::anyhow!(
+                "The connection to the release source failed: {error:#}"
+            )),
         }
     }
 
@@ -267,6 +285,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_command_names_the_install_command_when_the_source_has_no_server() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source: TrustedSource = serde_json::from_value(serde_json::json!({
+            "name": "fixture", "publisher_dids": ["did:key:fixture"], "channel": "elacity-test",
+            "installed_version": "3.0.0-alpha.1", "gateways": ["https://files.example/latest"]
+        }))
+        .unwrap();
+        let said = source.no_server_to_ask().unwrap();
+        assert!(said.ends_with("curl -fsSL 'https://files.example/latest/install.sh' | bash"));
+        let mut sources = TrustedSourcesConfig::empty();
+        sources.upsert_source(source);
+        save_trusted_sources(fixture.path(), &sources).unwrap();
+        for check in [true, false] {
+            let error = run_update_command_for_data_dir(
+                fixture.path(),
+                check,
+                None,
+                true,
+                None,
+                false,
+                "3.0.0-alpha.1",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(format!("{error:#}"), said);
+        }
+        let error = run_update_command_for_data_dir(
+            fixture.path(),
+            false,
+            None,
+            true,
+            Some("QmOlder".to_string()),
+            false,
+            "3.0.0-alpha.1",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), NO_WAY_BACK);
+    }
+
+    #[tokio::test]
     async fn update_command_does_not_retry_a_refused_carrier_identity() {
         let configured = iroh::SecretKey::from_bytes(&[1; 32]).public();
         let other = iroh::EndpointAddr::from(iroh::SecretKey::from_bytes(&[2; 32]).public())
@@ -293,7 +352,7 @@ mod tests {
         assert!(!error.is::<update::UpdateSourceUnavailable>(), "{error:#}");
         assert!(
             format!("{error:#}").contains(
-                "Carrier connection failed: trusted source ticket routes do not match the configured Carrier identity"
+                "The connection to the release source failed: trusted source ticket routes do not match its configured key"
             ),
             "{error:#}"
         );
@@ -634,7 +693,7 @@ mod tests {
         let error = run_update_command_for_data_dir(&data, false, None, true, None, false, "0.7.0")
             .await
             .unwrap_err();
-        assert!(format!("{error:#}").contains("Carrier connection failed"));
+        assert!(format!("{error:#}").contains("The connection to the release source failed"));
         for (_, destination, old) in destinations {
             assert_eq!(std::fs::read(destination).unwrap(), old);
         }

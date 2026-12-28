@@ -213,7 +213,7 @@ for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'un
           await f.top.waitForFunction(() => __walletReplay.requests.length === 1);
           await f.top.clock.runFor(Math.min(60001, Math.ceil(f.peerElapsed)));
           await f.top.evaluate(person => { __walletReplay.person(person); return __walletReplay.advance(200000); }, person);
-          await f.state(f.peerElapsed > 60000 ? 'extension-timeout' : 'link-declined');
+          await f.state(f.peerElapsed > 60000 ? 'extension-timeout' : 'connection-declined');
           assert.equal(await f.top.evaluate(() => testState.receipts.length), 0);
         } finally { await f.close(); }
       }
@@ -233,7 +233,8 @@ test('both extension packages carry one presenter and existing v1 actions only',
   const mm = await readFile('capsules/wallet-metamask/browser/extension-window.mjs', 'utf8');
   assert.equal(mm, await readFile('capsules/wallet-unisat/browser/extension-window.mjs', 'utf8'));
   assert.match(mm, /postMessage\(\{type:'home:open-target',target:'wallet',homeToken:frameHomeToken\},homeOrigin\)/);
-  assert.equal((mm.match(/home:open-target/g)||[]).length,1,'one fixed Wallet recovery message');
+  assert.match(mm, /postMessage\(\{ type: 'home:open-target', target: 'wallet-walletconnect', requestId: phoneWalletRequest, homeToken: frameHomeToken \}, homeOrigin\)/);
+  assert.equal((mm.match(/'home:open-target'/g)||[]).length,2,'one fixed Wallet recovery message, and one for a wallet on a phone');
   assert.match(mm, /mountConnection\(mount, view, presentation\)/);
   assert.doesNotMatch(mm, /localStorage|sessionStorage|eth_requestAccounts|eth_sendTransaction|wallet-connector\/.*\/v2/);
 });
@@ -720,4 +721,225 @@ for(const engine of ['chromium','webkit']) for(const kind of ['metamask','unisat
       assert.equal(await invalid.top.evaluate(()=>testState.effects.length),0);
     }finally{await invalid.close();}
   }finally{await browser.close();}
+});
+
+// What becomes of a yes that comes when nobody waits for it any more.
+const ENDS = {
+  'the window was closed': async f => { await f.top.evaluate(() => document.querySelector('iframe').remove()); },
+  'the person pressed Cancel': async f => { await f.action('stop-waiting').click(); await f.state('extension-cancelled'); },
+  'the time to connect ran out': async f => { await f.top.clock.runFor(61000); await f.state('extension-timeout'); },
+};
+for (const engine of ['chromium', 'webkit']) for (const kind of ['metamask', 'unisat']) {
+  for (const [end, doIt] of Object.entries(ENDS)) for (const question of ['which address', 'the signature']) {
+    test(`${engine} ${kind}: a yes to ${question} connects nothing after ${end}`, { timeout: 30000, skip: engineSkip(engine) }, async () => {
+      const browser = await playwright[engine].launch({ headless: true });
+      const asksFor = kind === 'metamask' ? { 'which address': 'eth_requestAccounts', 'the signature': 'personal_sign' }[question]
+        : { 'which address': 'requestAccounts', 'the signature': 'signMessage' }[question];
+      try {
+        const f = await fixture(browser, kind);
+        try {
+          await f.top.evaluate(method => Object.defineProperty(testState, 'mode', { configurable: true,
+            get() { return testState.calls.at(-1)?.method === method ? 'pending' : 'approve'; } }), asksFor);
+          await f.action('connect').click(); await f.state('extension-wait');
+          await f.top.waitForFunction(method => testState.pending.some(p => p.method === method), asksFor);
+          const gone = end === 'the window was closed';
+          await doIt(f);
+          if (!gone) {
+            const words = await f.frame.locator('body').innerText();
+            assert.match(words, /Nothing was connected\. If (your wallet|UniSat) still asks, a yes there changes nothing until you try again here\./);
+            await f.assertShared();
+            assert.equal(await f.action('close-window').count(), 1);
+          }
+          const calls = await f.top.evaluate(() => testState.calls.length);
+          await f.top.evaluate(() => { const p = testState.pending.shift(); p.resolve(p.result); });
+          await f.top.waitForFunction(() => !homeWorks());
+          await f.top.evaluate(() => new Promise(resolve => { const c = new MessageChannel(); let turns = 20; c.port1.onmessage = () => --turns ? c.port2.postMessage(0) : resolve(); c.port2.postMessage(0); }));
+          const after = await f.top.evaluate(() => ({ linked: testState.linked, receipts: testState.receipts.length, saved: testState.saved || 0,
+            signed: testState.calls.filter(call => ['personal_sign', 'signMessage'].includes(call.method)).length }));
+          assert.deepEqual(after, { linked: false, receipts: 0, saved: 0, signed: question === 'the signature' ? 1 : 0 }, 'nothing is saved, and no further question is asked');
+          assert.ok(await f.top.evaluate(() => testState.calls.length) - calls <= 1);
+          if (gone) return;
+          assert.equal(await f.frame.locator('main').getAttribute('data-state'), end.includes('Cancel') ? 'extension-cancelled' : 'extension-timeout');
+          // The same window can try again.
+          await f.top.evaluate(() => Object.defineProperty(testState, 'mode', { configurable: true, writable: true, value: 'approve' }));
+          await f.action('connect').click(); await f.state('linked');
+          assert.deepEqual(await f.top.evaluate(() => [testState.receipts.length, testState.saved]), [1, 1]);
+        } finally { await f.close(); }
+      } finally { await browser.close(); }
+    });
+  }
+
+  test(`${engine} ${kind}: who tries again answers the question that the wallet still shows`, { timeout: 30000, skip: engineSkip(engine) }, async () => {
+    const browser = await playwright[engine].launch({ headless: true });
+    try {
+      const f = await fixture(browser, kind);
+      try {
+        const method = kind === 'metamask' ? 'eth_requestAccounts' : 'requestAccounts';
+        await f.top.evaluate(() => { testState.mode = 'pending'; });
+        await f.action('connect').click(); await f.state('extension-wait');
+        await f.top.waitForFunction(() => testState.pending.length === 1);
+        await f.action('stop-waiting').click(); await f.state('extension-cancelled');
+        await f.action('connect').click(); await f.state('extension-wait');
+        assert.equal(await f.top.evaluate(method => testState.calls.filter(call => call.method === method).length, method), 1, 'a wallet refuses a second question beside the first');
+        await f.top.evaluate(() => { testState.mode = 'approve'; const p = testState.pending.shift(); p.resolve(p.result); });
+        await f.state('linked');
+        assert.equal(await f.top.evaluate(() => testState.receipts.length), 1);
+      } finally { await f.close(); }
+    } finally { await browser.close(); }
+  });
+
+  for (const next of kind === 'metamask' ? ['tries again', 'opens the window anew to connect'] : ['tries again']) {
+    test(`${engine} ${kind}: who cancels "Add address" and ${next} answers the question that the wallet still shows`, { timeout: 30000, skip: engineSkip(engine) }, async () => {
+      const browser = await playwright[engine].launch({ headless: true }), other = kind === 'metamask' ? B : V;
+      try {
+        const f = await fixture(browser, kind, { saved: true });
+        try {
+          await f.state('linked');
+          await f.top.evaluate(() => { testState.mode = 'pending'; });
+          await f.action('add-account').click(); await f.state('extension-wait');
+          await f.top.waitForFunction(() => testState.pending.length === 1);
+          await f.action('stop-waiting').click(); await f.state('extension-cancelled');
+          if (next !== 'tries again') {
+            await f.top.evaluate(() => { testState.linked = false; });
+            await f.frame.evaluate(() => location.reload()); await f.state('ready');
+          }
+          await f.action('connect').click(); await f.state('extension-wait');
+          await f.top.waitForFunction(() => homeWorks());
+          const questions = await f.top.evaluate(() => testState.calls.map(call => call.method).filter(method => ['wallet_requestPermissions', 'eth_requestAccounts', 'requestAccounts'].includes(method)));
+          assert.deepEqual(questions, [kind === 'metamask' ? 'wallet_requestPermissions' : 'requestAccounts'], 'a wallet refuses a second question beside the first');
+          await f.top.evaluate(value => {
+            testState.mode = 'approve';
+            if (window.unisat) testState.address = value; else testState.permitted = [testState.address, value];
+            const p = testState.pending.shift(); p.resolve(window.unisat ? [value] : p.result);
+          }, other);
+          await f.state('linked');
+          const added = await f.top.evaluate(() => [testState.receipts.length, testState.runtimeCalls.filter(call => call.url.includes('/link/challenge')).map(call => call.body.address)]);
+          assert.deepEqual(added, [1, [next === 'tries again' ? other : A]]);
+          // The question is over: the next "Add address" asks the wallet again.
+          await f.action('add-account').click();
+          await f.top.waitForFunction(kind => testState.calls.filter(call => call.method === (kind === 'metamask' ? 'wallet_requestPermissions' : 'requestAccounts')).length === 2, kind);
+        } finally { await f.close(); }
+      } finally { await browser.close(); }
+    });
+  }
+
+  test(`${engine} ${kind}: an address that Home was saving when the person pressed Cancel is shown as connected`, { timeout: 30000, skip: engineSkip(engine) }, async () => {
+    const browser = await playwright[engine].launch({ headless: true });
+    try {
+      const f = await fixture(browser, kind);
+      try {
+        await f.top.evaluate(() => {
+          const home = window.runtimeFetch;
+          window.runtimeFetch = async (url, init) => {
+            if (url.includes('/link/verify')) await new Promise(resolve => { testState.letHomeSave = resolve; });
+            return home(url, init);
+          };
+        });
+        await f.action('connect').click();
+        await f.top.waitForFunction(() => testState.letHomeSave);
+        await f.top.evaluate(() => { testState.mode = 'pending'; }); // Home works on; the window is what is looked at.
+        await f.action('stop-waiting').click();
+        await f.top.waitForFunction(() => testState.stops?.length === 1);
+        await f.top.evaluate(() => { testState.mode = 'approve'; testState.letHomeSave(); });
+        await f.state('linked');
+        assert.deepEqual(await f.top.evaluate(() => [testState.receipts.length, testState.saved]), [1, 1]);
+      } finally { await f.close(); }
+      // The window can be gone by then. An open Wallet is told all the same.
+      const g = await fixture(browser, kind);
+      try {
+        await g.top.evaluate(() => {
+          const home = window.runtimeFetch;
+          window.runtimeFetch = async (url, init) => { const answer = await home(url, init); if (url.includes('/link/verify')) document.querySelector('iframe').remove(); return answer; };
+        });
+        await g.action('connect').click();
+        await g.top.waitForFunction(() => testState.saved === 1);
+        assert.equal(await g.top.evaluate(() => testState.receipts.length), 1);
+      } finally { await g.close(); }
+    } finally { await browser.close(); }
+  });
+
+  test(`${engine} ${kind}: a second address is added from the window that shows the first`, { timeout: 30000, skip: engineSkip(engine) }, async () => {
+    const browser = await playwright[engine].launch({ headless: true }), other = kind === 'metamask' ? B : V;
+    try {
+      const f = await fixture(browser, kind, { saved: true });
+      try {
+        await f.state('linked');
+        assert.deepEqual(await f.frame.locator('.connection-actions button').allInnerTexts(), ['Close window', 'Add address']);
+        // The wallet still has the first address selected: no signature is asked for, and the window says what to do.
+        await f.action('add-account').click();
+        await f.frame.getByText(/^This address is already in Wallet\. Choose another account in (your wallet|UniSat), then select Add address again\.$/).waitFor();
+        await f.assertShared();
+        assert.deepEqual(await f.top.evaluate(() => [testState.receipts.length, testState.calls.filter(call => ['personal_sign', 'signMessage'].includes(call.method)).length]), [0, 0]);
+        await f.top.evaluate(value => {
+          // MetaMask keeps the first one selected and lists the new one after it.
+          if (window.unisat) testState.address = value;
+          else testState.permitted = [testState.address, value];
+          emitWallet('accountsChanged', testState.permitted ?? [value]);
+        }, other);
+        assert.equal(await f.frame.locator('main').getAttribute('data-state'), 'linked');
+        await f.action('add-account').click();
+        await f.top.waitForFunction(() => testState.receipts.length === 1);
+        await f.state('linked');
+        const { calls, challenge } = await f.top.evaluate(() => ({ calls: testState.calls, challenge: testState.runtimeCalls.find(call => call.url.includes('/link/challenge')).body.address }));
+        assert.equal(challenge, other);
+        if (kind === 'metamask') {
+          assert.equal(calls.filter(call => call.method === 'wallet_requestPermissions').length, 2);
+          assert.equal(calls.find(call => call.method === 'personal_sign').params[1], other, 'the new address signs, not the selected one');
+        }
+        assert.doesNotMatch(await f.frame.locator('body').innerText(), /already in Wallet/);
+      } finally { await f.close(); }
+    } finally { await browser.close(); }
+  });
+}
+
+test('a browser without a wallet leads to the wallet on the phone', { timeout: 30000 }, async () => {
+  const browser = await playwright.chromium.launch({ headless: true });
+  try {
+    for (const phoneWallet of [true, false]) {
+      const f = await fixture(browser, 'metamask', { wallets: [] });
+      try {
+        await f.top.evaluate(value => { testState.phoneWallet = value; }, phoneWallet);
+        await f.action('connect').click(); await f.state('extension-missing');
+        assert.deepEqual(await f.frame.locator('.connection-actions button').allInnerTexts(), ['Check again', 'Use a wallet on your phone', 'Close window']);
+        await f.action('use-walletconnect').click();
+        await f.top.waitForFunction(() => testState.opened?.length === 1);
+        const { requestId, ...asked } = await f.top.evaluate(() => testState.opened[0]);
+        assert.match(requestId, /^[A-Za-z0-9-]{1,64}$/);
+        assert.deepEqual(asked, { type: 'home:open-target', target: 'wallet-walletconnect', homeToken: 'fixture-token' });
+        if (phoneWallet) await f.top.waitForFunction(() => testState.closed);
+        else {
+          await f.frame.getByText('Wallets on a phone are not available in this Home. Open Home in a browser where your wallet is available.', { exact: true }).waitFor();
+          assert.equal(await f.top.evaluate(() => Boolean(testState.closed)), false);
+          await f.assertShared();
+        }
+      } finally { await f.close(); }
+    }
+    // A Home that cannot connect such a wallet does not lead there.
+    const none = await fixture(browser, 'metamask', { wallets: [], phoneWallets: false });
+    try {
+      await none.action('connect').click(); await none.state('extension-missing');
+      assert.deepEqual(await none.frame.locator('.connection-actions button').allInnerTexts(), ['Check again', 'Close window']);
+    } finally { await none.close(); }
+    // Who presses before Home has said what it has is led there only when Home can do it. The press itself stays.
+    for (const phoneWallets of [true, false]) {
+      let say; const reading = new Promise(done => { say = done; });
+      const early = await fixture(browser, 'metamask', { wallets: [], phoneWallets, reading });
+      try {
+        // Pressed without a change of focus: Home is looked at once.
+        await early.action('connect').evaluate(button => button.click()); await early.state('extension-missing');
+        const buttons = early.frame.locator('.connection-actions button');
+        assert.deepEqual(await buttons.allInnerTexts(), ['Check again', 'Close window']);
+        say(); await early.frame.waitForFunction(() => window.__windowReadsFinished > 0);
+        await early.state('extension-missing');
+        assert.deepEqual(await buttons.allInnerTexts(), phoneWallets ? ['Check again', 'Use a wallet on your phone', 'Close window'] : ['Check again', 'Close window']);
+      } finally { say(); await early.close(); }
+    }
+    // A payment that MetaMask has to make is no work for another wallet.
+    const g = await fixture(browser, 'metamask', { saved: true, requests: true, wallets: [] });
+    try {
+      await g.state('request-waiting'); await g.action('send-request').click();
+      await g.top.waitForFunction(() => !homeWorks());
+      assert.equal(await g.action('use-walletconnect').count(), 0);
+    } finally { await g.close(); }
+  } finally { await browser.close(); }
 });

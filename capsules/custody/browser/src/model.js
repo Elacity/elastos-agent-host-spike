@@ -9,6 +9,7 @@ const TERM_LABELS = Object.freeze({
   182: "6 months",
   365: "1 year",
   730: "2 years",
+  65535: "No expiry (evergreen)",
 });
 export const DEFAULT_TERM_DAYS = 365;
 const MAX_LABEL_BYTES = 64;
@@ -26,7 +27,10 @@ export const SLOT_UNAVAILABLE_LINE = "Custody is temporarily unavailable. Try ag
 export const HOLDS_CUSTODY_LINE = "This Home already holds a custody state, so it cannot offer custody.";
 export const OFFER_UNREAD_LINE = "This Home could not read its custody offer. Try again.";
 // #388 A1: only a WCI-operated host takes custody, pool or seal roles.
-export const HOST_TRUST_REQUIRED_LINE = "This Home is not set up as a WCI-operated host.";
+export const HOST_TRUST_REQUIRED_LINE =
+  "This Home is not set up as a WCI-operated host. Run elastos custody host init, restart Home, then try again.";
+export const STORAGE_MAX_UNSET_LINE =
+  "This Home has no storage maximum for hosted content. Set a maximum with elastos custody host init, restart Home, then try again.";
 const MESSAGES_OFF_REFUSED_LINE = "Custody messages are off on this Home. Enable custody messages, then try again.";
 const NO_PROFILE_LINE = "Save your Profile before you enable custody messages.";
 const PASSKEY_FAILED_LINE = "Passkey verification failed.";
@@ -38,12 +42,12 @@ export const KNOWN_POOL_ADD_OPERATION = "custody.known_pool.add";
 export const SERVED_POOL_REMOVE_OPERATION = "custody.served_pool.remove";
 // Plan B T2.3 (S2-A3): Confirm publisher for a served pool or this Home's own.
 export const SERVED_POOL_CONFIRM_PUBLISHER_OPERATION = "custody.served_pool.confirm_publisher";
-export const PUBLISHER_NOTE = "Sealed items for this pool are published under your profile.";
+export const PUBLISHER_NOTE = "Confirm your admin profile so this Home can publish sealed items for this pool.";
 export const PUBLISHER_CONFIRMED_LINE = "Sealed items for this pool are now published under your profile.";
-export const HOSTING_POOLS_LINE = "This Home keeps shares for the pools below. A pool owner asks this Home to join; you approve in Inbox.";
-export const SERVING_ATTENTION_LINE = "A pool this Home served before this version needs attention: its consent is missing. Nothing was changed.";
-export const KNOWN_POOLS_LINE = "Add a pool to mint into it, and to buy and play items that its nodes keep.";
-export const NEEDS_UPDATE_LINE = "Needs an update: this contact's Home cannot receive custody requests yet.";
+export const HOSTING_POOLS_LINE = "This Home stores encrypted copies and key shares for the pools below. Approve requests in Inbox.";
+export const SERVING_ATTENTION_LINE = "A hosting pool this Home served before this version needs attention: its consent is missing. Nothing was changed.";
+export const KNOWN_POOLS_LINE = "Add a hosting pool to mint into it, and to buy and play items that its custody Homes keep.";
+export const NEEDS_UPDATE_LINE = "This contact's Home cannot receive custody requests yet. They need Custody messages or a newer ElastOS.";
 export const TERM_CHANGED_LINE = "A node agreed to a different term. Ask it again for this term.";
 export const FIND_BUSY_LINE = "Asking your contacts…";
 export const NO_OFFERS_LINE = "None of your contacts offers custody yet.";
@@ -71,7 +75,7 @@ const NODE_DECLINE_LINES = Object.freeze({
   declined: "The node's admin declined.",
   expired: "The request expired before the node answered.",
 });
-const REQUEST_STATES = ["waiting", "approved", "declined", "expired"];
+const REQUEST_STATES = ["waiting", "approved", "declined", "expired", "dismissed"];
 const FOUND_STATUSES = ["offering", "not_offering", "unreachable", "needs_update"];
 // A request the node may still act on binds its Home and its term.
 const LIVE_REQUEST_STATES = ["waiting", "approved"];
@@ -242,7 +246,7 @@ export function checkLine(result, threshold) {
   }
 }
 
-export const COPIES_LINE = "Your Home serves the protected copy. Nodes keep key shares only.";
+export const COPIES_LINE = "Custody Homes keep encrypted copies and key shares for your protected items.";
 
 export function termEnd(startMs, termDays) {
   return startMs + termDays * DAY_MS;
@@ -318,7 +322,9 @@ export function installSlots(slots) {
 export function errorView(error) {
   const code = readText(error?.code);
   const detail = readText(error?.detail);
-  const reason = detail ? `Reason: ${detail}` : "";
+  const fix = readText(error?.fix);
+  const fixReason = fix ? `Fix: ${fix}` : "";
+  const reason = [detail ? `Reason: ${detail}` : "", fixReason].filter(Boolean).join(" ");
   switch (code) {
     case "already_installed":
       return { line: "This Home already has a pool. Nothing changed.", reason: "" };
@@ -344,7 +350,11 @@ export function errorView(error) {
     case "already_holds_custody":
       return { line: HOLDS_CUSTODY_LINE, reason: "" };
     case "host_trust_required":
-      return { line: HOST_TRUST_REQUIRED_LINE, reason: "" };
+      return { line: HOST_TRUST_REQUIRED_LINE, reason };
+    case "storage_max_unset":
+      return { line: STORAGE_MAX_UNSET_LINE, reason };
+    case "too_many_pools":
+      return { line: "This Home already uses as many pools as it can.", reason };
     case "messages_not_enabled":
       return { line: MESSAGES_OFF_REFUSED_LINE, reason: "" };
     case "no_profile":
@@ -506,7 +516,7 @@ export function activeBanner({
     return { tone: "pending", line: `${unregistered} is not registered on this Home yet. Releases cannot reach it.` };
   }
   if (termDaysLeft !== null) {
-    return { tone: "pending", line: `Pool term ends in ${termDaysLeft} days. Renewing comes in a later version.` };
+    return { tone: "pending", line: `Pool term ends in ${termDaysLeft} days.` };
   }
   if (!health) {
     if (failed) {
@@ -597,7 +607,12 @@ const SERVED_POOL_STATUSES = Object.freeze({
   serving: { tone: "ok", word: "Serving" },
   needs_restart: { tone: "pending", word: "Restart this Home to serve this pool." },
   consent_ending: { tone: "pending", word: "Consent ends in under 7 days" },
+  consent_ended: { tone: "danger", word: "Term ended" },
 });
+
+function handoffCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
 
 // Plan B T2.3: the served pools from `custody/pools/served`, one per pool. An
 // item without a pool key or a known status is dropped.
@@ -611,6 +626,12 @@ export function readServedPools(answer) {
       status: item.status,
       termEnd: Number.isInteger(item.term_end) && item.term_end > 0 ? item.term_end * 1000 : 0,
       sharesHeld: Number.isInteger(item.shares_held) && item.shares_held >= 0 ? item.shares_held : null,
+      pendingMintHandoffs: handoffCount(item.pending_mint_handoffs),
+      recoveryMintHandoffs: arrayValue(item.recovery_mint_handoffs)
+        .filter((entry) => POOL_FINGERPRINT_HEX.test(readText(entry?.operation)))
+        .map((entry) => ({ operation: entry.operation, listingCid: readText(entry.listing_cid) })),
+      deliveredMintHandoffs: handoffCount(item.delivered_mint_handoffs),
+      handoffStatusUnavailable: Object.hasOwn(item, "pending_mint_handoffs") && handoffCount(item.pending_mint_handoffs) === null,
       publisherConfirmed: item.publisher_confirmed === true,
     }));
 }
@@ -763,7 +784,7 @@ export function notifyOnce(post) {
 
 export function servingStatus({ running, needsRestart, stopping = false }) {
   if (stopping) {
-    return { tone: "pending", word: "Stopping. Stop serving again to finish." };
+    return { tone: "pending", word: "Stopping. Leave hosted pool again to finish." };
   }
   if (!running) {
     return { tone: "pending", word: "Node not running. Restart this Home." };

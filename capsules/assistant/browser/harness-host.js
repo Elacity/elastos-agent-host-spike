@@ -54,7 +54,7 @@ export async function fetchJson(url, init) {
 
 /* The harness reads Home's summary only to list Desktop objects for the
    attach menu. A capsule does not see Home's desktop; until a typed Library
-   operation exists the list is empty and the menu's own empty state shows. */
+   operation exists the list is empty, and the menu does not speak of it. */
 export const shellState = { currentSummary: null, restoringSession: false };
 
 export function desktopObjects() {

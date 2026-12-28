@@ -1071,6 +1071,24 @@ assert(
     shellSurface.maybeShowInboxRequestToast(after, after);
     assert(toast.hidden === true, `Home raised its notification again for the same ${kind}`, { kind });
   }
+  // A wallet request says who and what, in Home's words for the facts that Home names. What is not known stays general.
+  for (const [asks, source_app, words] of [
+    ["address", "browser", ["A site in Browser asks", "To see your wallet address. It waits for your answer in Inbox."]],
+    ["message", "browser", ["A site in Browser asks", "To sign a message. It waits for your answer in Inbox."]],
+    ["payment", "marketplace", ["Marketplace asks", "To send a payment. It waits for your answer in Inbox."]],
+    ["instruction", "browser", ["A site in Browser asks", "To send an instruction to a contract. It waits for your answer in Inbox."]],
+    ["transaction", "marketplace", ["Marketplace asks", "To confirm a transaction. Your wallet shows if it pays or allows a payment. It waits for your answer in Inbox."]],
+    ["message", "constructor", ["Wallet approval request", fixedBody]],
+    ["Pay now", "browser", ["Wallet approval request", fixedBody]],
+    ["message", "Morgan's app", ["Wallet approval request", fixedBody]],
+  ]) {
+    toast.hidden = true;
+    shellSurface.maybeShowInboxRequestToast(before, withEntries([request("wallet_approval_request", `wallet-approval-request:${asks}`,
+      "wallet-review-request:2", { asks, source_app, requesting_origin: "https://morgan.example" })]));
+    assert(toast.hidden === false && title.textContent === words[0] && body.textContent === words[1],
+      "Home's notice does not say who asks and for what", { asks, source_app, title: title.textContent, body: body.textContent });
+    shellSurface.maybeShowInboxRequestToast(withEntries([request("wallet_approval_request", `wallet-approval-request:${asks}`, "wallet-review-request:2")]), before);
+  }
   // Nothing new, an already read entry, a message or the first summary stay quiet, and so does what an app asks in
   // its own window.
   const quiet = [
@@ -2578,6 +2596,37 @@ assert(chatToken && JSON.stringify(chatPosted.map((post) => post.message)) === J
 }]), "Chat conversation Open did not ask the open window to show it");
 await openHybrid("chat-room", { query: { conversation_id: "direct:sha256:fixture" }, newWindow: true });
 assert(shellCore.shellState.windows.size === 2, "Chat New Window was reused for a conversation");
+{
+  // The open window may be on another Desktop or minimised. Who asks for it is taken there.
+  const stages = await import(`../capsules/home-gui/browser/shell-stages.js?v=${moduleVersion}`);
+  stages.restoreExtraDesktops(["desk-two"]);
+  globalThis.requestAnimationFrame = (draw) => setTimeout(draw, 0);
+  for (const [target, query] of [
+    ["chat-room", { conversation_id: "direct:sha256:fixture" }],
+    ["browser", { url: "https://example.invalid/from-chat" }],
+  ]) {
+    for (const minimised of [false, true]) {
+      shellCore.shellState.windows.clear();
+      shellCore.shellState.activeWindowId = null;
+      stages.setActiveStage(stages.desktopStageId(), { animate: false });
+      await openHybrid(target);
+      const [open] = shellCore.shellState.windows.values();
+      const posted = [];
+      open.node.querySelector(".window-frame").contentWindow = { postMessage: (message) => posted.push(message) };
+      if (minimised) shellWindows.minimizeWindow(open.id);
+      stages.setActiveStage("desk-two", { animate: false });
+      await openHybrid(target, { query });
+      assert(shellCore.shellState.windows.size === 1 && posted.some(({ type }) => type.endsWith(".navigate/v1")),
+        `${target}: the open window did not get the request`);
+      assert(stages.getActiveStageId() === open.desktopSpaceId && shellCore.shellState.activeWindowId === open.id
+        && !open.node.classList.contains("hidden") && stages.windowVisibleOnActiveSpace(open),
+      `${target}: the request went to a window that cannot be seen`, { minimised, stage: stages.getActiveStageId() });
+    }
+  }
+  stages.setActiveStage(stages.desktopStageId(), { animate: false });
+  stages.restoreExtraDesktops([]);
+}
+console.log("[home-shell-regression] an open window on another Desktop: PASS");
 // A Library picker alone is never the destination for ordinary browse Open.
 shellCore.shellState.windows.clear();
 shellCore.shellState.activeWindowId = null;
@@ -2868,7 +2917,7 @@ guiFrameWindow.postMessage = (message, origin) => {
   guiNavigation.handleGuiCommand(message);
 };
 const navigationHost = vm.createContext({ window: hostWindow, URL, URLSearchParams,
-  OPAQUE_CAPSULE_ORIGIN: "null", OPAQUE_FRAME_TARGET: "*", WALLET_CONNECTOR_EFFECT_TYPE: "fixture-wallet",
+  OPAQUE_CAPSULE_ORIGIN: "null", OPAQUE_FRAME_TARGET: "*", WALLET_CONNECTOR_EFFECT_TYPE: "fixture-wallet", WALLET_CONNECTOR_STOP_TYPE: "fixture-wallet-stop",
   shellState: { activeShellRootRoute: "/apps/home-gui/#home_token=gui-token" },
   activeShellRoot: { dataset: { target: "home-gui" } },
   activeShellFrame: { dataset: { route: "/apps/home-gui/#home_token=gui-token" }, contentWindow: guiFrameWindow },

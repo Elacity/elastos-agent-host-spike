@@ -298,7 +298,9 @@ impl Workers {
     ) -> Completion {
         let start_by = Instant::now() + EXCHANGE;
         let name = digest_of(&app);
-        let made = match self.find(&name, &worker.1, None) {
+        let found = self.find(&name, &worker.1, None);
+        let made_now = found.is_none();
+        let made = match found {
             Some(made) => made,
             None => {
                 let manifest = resident.manifest.clone();
@@ -334,7 +336,10 @@ impl Workers {
         let work = Work::Run(Box::new(resident));
         let begun = begun.map(|begun| (begun, worker.1.as_str()));
         let end = spawn_in(begun, &self.home, &worker.0, program, work).await;
-        if end.as_ref().is_err_and(|err| !err.is::<StartFailure>()) {
+        // On a slow computer making it can take nearly all the time. It stays then,
+        // so that the next press has the whole time to open it.
+        let cut_short = made_now && Instant::now() >= start_by;
+        if !cut_short && end.as_ref().is_err_and(|err| !err.is::<StartFailure>()) {
             // It may be the program's fault. The next press compiles again.
             let mut kept = self.kept.lock().expect("prepared apps");
             kept.retain(|(_, made)| made.digest != digest);

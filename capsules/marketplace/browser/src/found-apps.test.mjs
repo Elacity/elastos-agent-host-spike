@@ -75,6 +75,9 @@ test("a Home that has just started says that it is still looking", async () => {
   const found = await read({ capsules: [row], looking: false });
   assert.deepEqual([found.apps.length, found.looking], [1, false]);
   assert.equal((await read({ capsules: [] })).looking, false);
+  // Nothing comes to a Home that has no way to other Homes.
+  assert.equal((await read({ capsules: [], looking: true, other_homes: true })).looking, true);
+  assert.equal((await read({ capsules: [], looking: true, other_homes: false })).looking, false);
 });
 
 test("every answer has a plain sentence, and a refusal never looks like success", async () => {
@@ -113,8 +116,10 @@ test("an owner who signed in with a wallet reads to use the passkey, not that so
   const wallet = answer(403, { code: "passkey_sign_in", message });
   assert.deepEqual(await installFoundApp({ fetch: wallet, token: "t", app }), { failed: true, message });
   assert.deepEqual(await removeInstalledApp({ fetch: wallet, token: "t", app: {} }), { failed: true, message });
+  assert.deepEqual(await askForPublisher({ fetch: wallet, token: "t", app: {} }), { failed: true, message });
   // A guest still reads who can do it, whatever else the refusal says.
   const guest = answer(403, { code: "guest_save_refused", message: "Guests cannot save on this Home." });
   assert.match((await installFoundApp({ fetch: guest, token: "t", app })).message, /^Only the owner/);
   assert.match((await removeInstalledApp({ fetch: guest, token: "t", app: {} })).message, /^Only the owner/);
+  assert.match((await askForPublisher({ fetch: guest, token: "t", app: {} })).message, /^Only the owner/);
 });

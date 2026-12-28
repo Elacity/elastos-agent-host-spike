@@ -1121,6 +1121,7 @@ async fn serve_on_an_including_home_uses_a_pools_root() {
 
     let own_issuer = crate::protected_content_config::runtime_issuer_hex(&node.data_dir).unwrap();
     node.installs_provider_for(&own_issuer, 0x44);
+    crate::host_trust::seed_wci_host_for_test(&node.data_dir);
     crate::custody_pool_setup::include_local_node(
         &lock_custody_writes().await,
         &node.data_dir,
@@ -1648,6 +1649,7 @@ async fn include_on_a_serving_home_uses_a_pools_root() {
     node.installs_provider_for(&own_issuer, 0x4d);
     // Plan B T2.2 (S2-Q5): Include takes a `pools/<hex>` root named by this
     // Home's own pool key; the served root is never provisioned over.
+    crate::host_trust::seed_wci_host_for_test(&node.data_dir);
     crate::custody_pool_setup::include_local_node(
         &lock_custody_writes().await,
         &node.data_dir,
@@ -1685,6 +1687,7 @@ async fn include_on_a_serving_home_uses_a_pools_root() {
     }
     let bare_issuer = crate::protected_content_config::runtime_issuer_hex(&bare.data_dir).unwrap();
     bare.installs_provider_for(&bare_issuer, 0x62);
+    crate::host_trust::seed_wci_host_for_test(&bare.data_dir);
     crate::custody_pool_setup::include_local_node(
         &lock_custody_writes().await,
         &bare.data_dir,
@@ -2313,9 +2316,14 @@ async fn a_pool_notice_from_the_served_owner_is_kept_and_shown_once() {
     assert_eq!(node.served_pool_bytes(), stored);
     assert_eq!(node.pool_entries(&admin).len(), 1);
     // Dismissed, it stays gone for this pool.
-    assert!(
-        crate::notifications::dismiss(&node.data_dir, Some(&admin), true, &entries[0].id).unwrap()
-    );
+    assert!(crate::notifications::dismiss(
+        &node.data_dir,
+        Some(&admin),
+        true,
+        &entries[0].id,
+        None
+    )
+    .unwrap());
     assert_eq!(node.tell(&olivia, &notice, now + 10), Ok(()));
     assert!(node.pool_entries(&admin).is_empty());
 }
@@ -2728,7 +2736,8 @@ fn each_admin_told_about_a_pool_gets_its_own_inbox_entry() {
             &data_dir,
             Some(admin),
             true,
-            &summary.entries[0].id
+            &summary.entries[0].id,
+            None
         )
         .unwrap());
     }
@@ -3472,6 +3481,7 @@ async fn remove_on_a_serving_home_keeps_the_served_pools() {
     let node = serving(&olivia, now, 0x81).await;
     let own_issuer = crate::protected_content_config::runtime_issuer_hex(&node.data_dir).unwrap();
     node.installs_provider_for(&own_issuer, 0x88);
+    crate::host_trust::seed_wci_host_for_test(&node.data_dir);
     let write = lock_custody_writes().await;
     crate::custody_pool_setup::include_local_node(&write, &node.data_dir, None, "Home", "Paris")
         .await
@@ -3858,9 +3868,25 @@ struct ListedItem {
     listing: Folder,
     content: Folder,
     metadata: Folder,
+    /// The cover its metadata names, as Creator publishes it: a plain IPFS
+    /// file (its CID, then its bytes), not an object folder.
+    cover: Option<(String, Vec<u8>)>,
     /// A pool-minted item's real custody envelope, whose node shares a
     /// member's share store can accept.
     envelope: Option<elastos_protected_content_contracts::CustodyEnvelopeV1>,
+}
+
+/// The CIDv0 Kubo's default add gives a one-block file of `bytes`, as the
+/// fixture Kubo answers it.
+fn plain_file_cid(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    // One raw block, as Kubo names a small file: the reader checks the bytes.
+    cid::Cid::new_v1(
+        0x55,
+        cid::multihash::Multihash::<64>::wrap(0x12, sha2::Sha256::digest(bytes).as_slice())
+            .unwrap(),
+    )
+    .to_string()
 }
 
 /// When the copy fixtures' custody pool was signed.
@@ -3897,10 +3923,23 @@ impl ListedItem {
         Self::in_pool(label, &served_custody_pool())
     }
 
+    /// An item of the served pool whose metadata names `cover` as its image.
+    fn with_cover(label: &str, cover: &[u8]) -> Self {
+        Self::in_pool_with_cover(label, &served_custody_pool(), Some(cover))
+    }
+
     /// An item whose key envelope names the custody pool of `bundle`.
     fn in_pool(
         label: &str,
         bundle: &elastos_protected_content_contracts::PoolEpochBundleV1,
+    ) -> Self {
+        Self::in_pool_with_cover(label, bundle, None)
+    }
+
+    fn in_pool_with_cover(
+        label: &str,
+        bundle: &elastos_protected_content_contracts::PoolEpochBundleV1,
+        cover: Option<&[u8]>,
     ) -> Self {
         use elastos_protected_content_contracts::CanonicalContract as _;
         let content = Folder::new(
@@ -3911,13 +3950,15 @@ impl ListedItem {
             None,
             None,
         );
+        let cover = cover.map(|bytes| (plain_file_cid(bytes), bytes.to_vec()));
+        let mut document = serde_json::json!({ "name": label });
+        if let Some((cid, _)) = &cover {
+            document["image"] = serde_json::json!(format!("ipfs://{cid}"));
+        }
         let metadata = Folder::new(
             &format!("{label} metadata"),
             "protected-content-metadata",
-            vec![(
-                "metadata.json",
-                format!("{{\"name\":\"{label}\"}}").into_bytes(),
-            )],
+            vec![("metadata.json", serde_json::to_vec(&document).unwrap())],
             serde_json::json!([]),
             None,
             None,
@@ -3963,6 +4004,7 @@ impl ListedItem {
             listing,
             content,
             metadata,
+            cover,
             envelope: None,
         }
     }
@@ -3977,7 +4019,11 @@ impl ListedItem {
         pool: elastos_protected_content_contracts::PoolDidV1,
         kid: Option<elastos_protected_content_contracts::ContentAccessIdV1>,
     ) -> Self {
-        use elastos_protected_content_contracts::CanonicalContract as _;
+        use elastos_protected_content_contracts::{
+            CanonicalContract as _, EvmContractAddressV1, EvmFunctionSelectorV1,
+            EvmRightsMethodAbiV1, RightsActionV1, RightsObservationFinalityV1, RightsPolicyBodyV1,
+            RightsSubjectSourceV1,
+        };
         let mut item = Self::new(label);
         let mut package: crate::protected_content_runtime::RuntimePortableListingPackage =
             serde_json::from_slice(&item.listing.files[0].1).unwrap();
@@ -4026,8 +4072,40 @@ impl ListedItem {
                 .unwrap(),
         )
         .unwrap();
+        // A V2 share binds its origin to the listing's sealed policy. Keep
+        // the listing's own KID even when a test signs a different one.
+        let minted = elastos_protected_content_runtime::RuntimeMintedItemV1::from_parts(
+            &package.chain_namespace,
+            &package.ledger,
+            &package.token_id,
+            &package.seller_address,
+        )
+        .unwrap();
+        let operative = hex::decode(package.operative.trim_start_matches("0x"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let policy = RightsPolicyBodyV1::new(
+            envelope.encrypted_content().clone(),
+            own_kid,
+            RightsActionV1::View,
+            RightsSubjectSourceV1::WalletAddress,
+            minted.chain_id(),
+            EvmContractAddressV1::new(operative).unwrap(),
+            EvmFunctionSelectorV1::new([0x12, 0x34, 0x56, 0x78]).unwrap(),
+            EvmRightsMethodAbiV1::HasAccessByContentIdAddressBytes16,
+            RightsObservationFinalityV1::finalized(),
+        )
+        .unwrap();
+        let sealed = policy.sealed_for_item(minted.expected_item()).unwrap();
+        package.schema = "elastos.protected-content.portable-listing/v2".to_owned();
+        package.rights_policy_identity_base64 = base64::engine::general_purpose::STANDARD
+            .encode(policy.policy_identity().unwrap().canonical_bytes().unwrap());
+        package.sealed_rights_policy_base64 = Some(
+            base64::engine::general_purpose::STANDARD.encode(sealed.canonical_bytes().unwrap()),
+        );
         let (minter_key, _) = elastos_identity::derive_did(&[minter_seed; 32]);
-        let statement = elastos_protected_content_contracts::PoolMintShareStatementV1::new(
+        let statement = elastos_protected_content_contracts::PoolMintShareStatementV2::new(
             pool,
             elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1::new(
                 minter_key.verifying_key().to_bytes(),
@@ -4035,6 +4113,8 @@ impl ListedItem {
             .unwrap(),
             envelope,
             kid.unwrap_or(own_kid),
+            minted.chain_id(),
+            operative,
         )
         .unwrap();
         use ed25519_dalek::Signer as _;
@@ -4044,7 +4124,7 @@ impl ListedItem {
             .to_vec();
         package.pool_mint_share_b64 = Some(
             base64::engine::general_purpose::STANDARD.encode(
-                elastos_protected_content_contracts::SignedPoolMintShareV1::new(
+                elastos_protected_content_contracts::SignedPoolMintShareV2::new(
                     statement, signature,
                 )
                 .unwrap()
@@ -4069,11 +4149,11 @@ impl ListedItem {
 
     /// The minting Home's signed share statement this item's listing carries.
     #[cfg(feature = "product-bundle")]
-    fn mint_share(&self) -> elastos_protected_content_contracts::SignedPoolMintShareV1 {
+    fn mint_share(&self) -> elastos_protected_content_contracts::SignedPoolMintShareAnyV1 {
         use elastos_protected_content_contracts::CanonicalContract as _;
         let package: crate::protected_content_runtime::RuntimePortableListingPackage =
             serde_json::from_slice(&self.listing.files[0].1).unwrap();
-        elastos_protected_content_contracts::SignedPoolMintShareV1::from_canonical_bytes(
+        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::from_canonical_bytes(
             &base64::engine::general_purpose::STANDARD
                 .decode(package.pool_mint_share_b64.unwrap())
                 .unwrap(),
@@ -4245,6 +4325,14 @@ impl OwnerFolders {
     fn reads(&self) -> usize {
         self.reads.lock().unwrap().len()
     }
+
+    /// Serves `bytes` as the plain file `cid`: a whole read, with no path.
+    fn serve_file(&self, cid: &str, bytes: &[u8]) {
+        self.files
+            .lock()
+            .unwrap()
+            .insert((cid.to_string(), String::new()), bytes.to_vec());
+    }
 }
 
 #[async_trait::async_trait]
@@ -4412,6 +4500,21 @@ impl elastos_runtime::provider::Provider for MemberIpfs {
                 self.unpinned.lock().unwrap().push(cid);
                 serde_json::json!({"status": "ok", "data": {}})
             }
+            Some("add_bytes") => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(request["data"].as_str().unwrap_or_default())
+                    .unwrap();
+                let cid = plain_file_cid(&bytes);
+                self.local_files
+                    .lock()
+                    .unwrap()
+                    .insert((cid.clone(), String::new()), bytes);
+                self.imported.lock().unwrap().insert(cid.clone());
+                if request["pin"] == true {
+                    self.pinned.lock().unwrap().insert(cid.clone());
+                }
+                serde_json::json!({"status": "ok", "data": {"cid": cid}})
+            }
             Some("runtime_add_local_object") => {
                 let root = std::path::Path::new(request["object"]["root"].as_str().unwrap());
                 let manifest =
@@ -4468,6 +4571,10 @@ impl CopyFixture {
                 folders.serve_as(&folder.cid, folder);
                 owner_home.publish(&folder.cid);
                 ipfs.knows(folder);
+            }
+            if let Some((cid, bytes)) = &item.cover {
+                folders.serve_file(cid, bytes);
+                owner_home.publish(cid);
             }
         }
         let member = serving(&owner, now, seed.wrapping_add(1)).await;
@@ -5733,6 +5840,7 @@ async fn guard_a_copy_whose_record_cannot_be_written_pins_nothing() {
             pool_fingerprint: "sha256:filler".to_string(),
             bytes: 0,
             borrowed: false,
+            prelisting: false,
         }));
         Ok(())
     })
@@ -5769,6 +5877,7 @@ async fn a_copy_two_pools_keep_is_charged_once_and_unpinned_only_when_neither_ke
                 pool_fingerprint: pool.to_string(),
                 bytes: 100,
                 borrowed: false,
+                prelisting: false,
             },
         )
         .unwrap());
@@ -5899,8 +6008,8 @@ async fn guard_a_listing_whose_statement_differs_from_the_accepted_one_gets_no_c
         "same minter and KID"
     );
     assert_ne!(
-        accepted.mint_share().statement().key_envelope(),
-        other.mint_share().statement().key_envelope()
+        accepted.mint_share().key_envelope(),
+        other.mint_share().key_envelope()
     );
     serve_items(&fixture, &[&accepted, &other]);
     let minter = fixture.minter_home(0xe5, &[&accepted, &other]).await;
@@ -6444,17 +6553,39 @@ fn served_pool_mint_draft() -> (
         crate::protected_content_runtime::tests::MEDIA_CODECS_V1,
         kid,
         envelope.key_envelope_identity().unwrap(),
-        elastos_protected_content_contracts::RightsPolicyIdentityV1::new(
-            elastos_protected_content_contracts::Digest32::new([0x44; 32]),
-            384,
-        )
-        .unwrap(),
+        served_pool_mint_policy(&envelope)
+            .policy_identity()
+            .unwrap(),
         envelope.manifest().content_key_commitment(),
         envelope.manifest().threshold(),
         bindings.clone(),
     )
     .unwrap();
     (draft, envelope, bindings)
+}
+
+/// The rights of that mint: the chain says who may view it.
+#[cfg(feature = "product-bundle")]
+fn served_pool_mint_policy(
+    envelope: &elastos_protected_content_contracts::CustodyEnvelopeV1,
+) -> elastos_protected_content_contracts::RightsPolicyBodyV1 {
+    use elastos_protected_content_contracts as contracts;
+    contracts::RightsPolicyBodyV1::new(
+        envelope
+            .key_envelope_identity()
+            .unwrap()
+            .encrypted_content()
+            .clone(),
+        contracts::ContentAccessIdV1::new([0x5e; 16]).unwrap(),
+        contracts::RightsActionV1::View,
+        contracts::RightsSubjectSourceV1::WalletAddress,
+        8453,
+        contracts::EvmContractAddressV1::new([0x11; 20]).unwrap(),
+        contracts::EvmFunctionSelectorV1::new([0x12, 0x34, 0x56, 0x78]).unwrap(),
+        contracts::EvmRightsMethodAbiV1::HasAccessByContentIdAddressBytes16,
+        contracts::RightsObservationFinalityV1::finalized(),
+    )
+    .unwrap()
 }
 
 /// A Home that used all of its Custody: it keeps shares for the pools of two
@@ -6478,9 +6609,11 @@ pub(crate) async fn home_that_used_custody() -> (impl Sized, std::path::PathBuf)
     let root = crate::protected_content_runtime::custody_root_dir(&home, &pool_root_of(&second));
     store_minted_share_in(&root, 0xe9, &theirs, &theirs);
     crate::custody_owner_requests::tests::plant_approved(&home, "card", 365);
+    let (draft, envelope, _) = served_pool_mint_draft();
     crate::protected_content_runtime::pool_mint_tests::record_mint_into_a_used_pool(
         &home,
-        &served_pool_mint_draft().0,
+        &draft,
+        &served_pool_mint_policy(&envelope),
         &fixture.served_descriptor(),
     );
     (fixture, home)
@@ -6547,6 +6680,16 @@ async fn a_pool_mint_completes_while_a_member_cannot_record_the_minters_admissio
         .create(&journal_owner)
         .unwrap();
     let journal_root = journal_owner.join("runtime-mint");
+    let mint_share = elastos_protected_content_runtime::sign_pool_mint_share(
+        &descriptor,
+        draft.key_envelope(),
+        kid,
+        8453,
+        [0x11; 20],
+        minter,
+        &|bytes| minter_key.sign(bytes).to_bytes(),
+    )
+    .unwrap();
     let coordinator = RuntimeMintCoordinator::new(
         RuntimeMintJournal::new(journal_root.clone()),
         minter,
@@ -6554,7 +6697,7 @@ async fn a_pool_mint_completes_while_a_member_cannot_record_the_minters_admissio
         selected,
     )
     .unwrap()
-    .with_pool_provisioning(RuntimeMintPoolProvisioning::new(descriptor, kid));
+    .with_pool_provisioning(RuntimeMintPoolProvisioning::new(descriptor, mint_share));
 
     // The member cannot record the admission.
     let blocked =
@@ -6823,6 +6966,7 @@ async fn a_shared_pin_withdrawn_before_a_commit_is_repinned_owned_and_charged() 
             pool_fingerprint: "sha256:pool-a".to_string(),
             bytes: item.content.bytes(),
             borrowed: false,
+            prelisting: false,
         },
     )
     .unwrap());
@@ -7323,6 +7467,34 @@ mod audit_j4_member_copies;
 #[cfg(feature = "product-bundle")]
 mod audit_j1_j5_custody;
 
+#[cfg(feature = "product-bundle")]
+#[tokio::test]
+async fn mint_replica_stays_private_until_the_verified_listing_arrives() {
+    let item = ListedItem::new("film");
+    let fixture = CopyFixture::new(0xda, &[&item], AMPLE).await;
+    let dir = &fixture.member.data_dir;
+    let cid = &item.content.cid;
+    fixture.ipfs.pinned.lock().unwrap().insert(cid.clone());
+    let reserved = MemberCopyV1 {
+        cid: cid.clone(),
+        owner_did: fixture.owner.did(),
+        pool_fingerprint: fixture.owner.pool_fingerprint(),
+        bytes: 42,
+        borrowed: false,
+        prelisting: true,
+    };
+    assert!(record_member_copy(dir, reserved.clone()).unwrap());
+    assert!(served_member_copy(dir, cid).is_none());
+    assert!(member_copy(dir, cid).unwrap().is_some());
+    assert_eq!(
+        fixture.keep(&item.listing.cid).await.unwrap(),
+        crate::carrier::MemberCopyOutcome::Kept
+    );
+    assert!(!served_member_copy(dir, cid).unwrap().prelisting);
+    assert!(!record_member_copy(dir, reserved).unwrap());
+    assert!(served_member_copy(dir, cid).is_some());
+}
+
 #[cfg(not(feature = "product-bundle"))]
 #[tokio::test]
 async fn feature_off_offer_on_empty_home() {
@@ -7426,4 +7598,181 @@ fn feature_off_delivery_pass_preserves_minter_copy_admissions() {
         .lock()
         .unwrap()
         .contains_key(&data_dir));
+}
+
+/// B-1: the cover a listing's metadata names is a plain IPFS file. The member
+/// reads it whole, as any reader does, keeps it once its bytes import as its
+/// CID, and then keeps the listing.
+#[tokio::test]
+async fn member_keeps_a_plain_file_cover_then_the_listing() {
+    let item = ListedItem::with_cover("film", &[0xc0; 1500]);
+    let (cover, _) = item.cover.clone().unwrap();
+    let fixture = CopyFixture::new(0xb1, &[&item], AMPLE).await;
+
+    assert_eq!(
+        fixture.keep(&item.listing.cid).await.unwrap(),
+        crate::carrier::MemberCopyOutcome::Kept
+    );
+    let recorded = fixture.recorded();
+    assert!(recorded.contains(&cover), "{recorded:?}");
+    assert!(recorded.contains(&item.listing.cid), "{recorded:?}");
+    assert!(fixture.ipfs.pinned().contains(&cover));
+    let reads = fixture.folders.reads.lock().unwrap().clone();
+    assert!(reads.contains(&(cover.clone(), String::new())), "{reads:?}");
+    assert!(
+        !reads.contains(&(
+            cover.clone(),
+            crate::content::CONTENT_OBJECT_MANIFEST_PATH.to_string()
+        )),
+        "a plain file has no object manifest to ask for: {reads:?}"
+    );
+    // Kept and pinned, the copy is served like the rest of the set.
+    assert_eq!(fixture.peer_reads(&stranger(), &cover).await, Ok(()));
+}
+
+/// B-1: bytes that do not import as the cover's CID are never kept, and the
+/// listing, kept last, is not kept either.
+#[tokio::test]
+async fn a_cover_whose_bytes_are_not_its_cid_is_not_kept() {
+    let item = ListedItem::with_cover("film", &[0xc0; 1500]);
+    let (cover, _) = item.cover.clone().unwrap();
+    let fixture = CopyFixture::new(0xb2, &[&item], AMPLE).await;
+    fixture.folders.serve_file(&cover, b"another picture");
+
+    let kept = fixture.keep(&item.listing.cid).await;
+    assert!(
+        !matches!(kept, Ok(crate::carrier::MemberCopyOutcome::Kept)),
+        "{kept:?}"
+    );
+    let recorded = fixture.recorded();
+    assert!(!recorded.contains(&cover), "{recorded:?}");
+    assert!(!recorded.contains(&item.listing.cid), "{recorded:?}");
+    assert!(!fixture.ipfs.pinned().contains(&cover));
+    assert!(!fixture
+        .ipfs
+        .pinned()
+        .contains(&plain_file_cid(b"another picture")));
+}
+
+/// B-1: a cover larger than any cover Creator publishes is refused before
+/// it is imported.
+#[tokio::test]
+async fn an_oversized_cover_is_refused_before_import() {
+    let item = ListedItem::with_cover("film", &[0xc0; 1500]);
+    let (cover, _) = item.cover.clone().unwrap();
+    let fixture = CopyFixture::new(0xb3, &[&item], AMPLE).await;
+    fixture
+        .folders
+        .serve_file(&cover, &vec![0xc0; 2 * 1024 * 1024 + 1]);
+
+    let kept = fixture.keep(&item.listing.cid).await;
+    assert!(
+        !matches!(kept, Ok(crate::carrier::MemberCopyOutcome::Kept)),
+        "{kept:?}"
+    );
+    assert!(!fixture.recorded().contains(&cover));
+    assert!(!fixture
+        .ipfs
+        .ops
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(op, _)| op == "add_bytes"));
+}
+
+#[tokio::test]
+async fn a_failed_approval_leaves_no_root_and_can_be_repeated() {
+    use crate::protected_content_config::tests::install_verified_custody_provider;
+
+    let now = crate::auth::now_ts();
+    // Case 1: provisioning fails with NoRoot (no root dir created) -> deletes entry
+    // and reverts Approving -> Pending, reclaiming the slot for retry.
+    let olivia = Owner::new("Olivia", now);
+    let node_a = node(now);
+    node_a.offer(true).await.unwrap();
+    assert_eq!(node_a.receive(&olivia, 1, now), Ok(()));
+    install_verified_custody_provider(&node_a.data_dir, b"#!/bin/sh\nexit 1\n");
+    assert!(node_a.approve(1, now).await.is_err());
+    assert_eq!(node_a.record(1).state, RequestState::Pending);
+    assert!(!served_pools(&node_a.data_dir)
+        .unwrap()
+        .entries
+        .contains_key(&olivia.pool_fingerprint()));
+    node_a.installs_provider_for(&olivia.issuer(), 0xe1);
+    node_a.approve(1, now).await.unwrap();
+    assert_eq!(node_a.record(1).state, RequestState::Approved);
+
+    // Case 2: provisioning fails after creating a root dir. The provider works in a
+    // folder of its own and Home moves only a whole root, so nothing of it stays
+    // either: the request waits again, and a provider that works sets it up. What
+    // Home does with a partial root that is there is told in
+    // `an_approval_stopped_part_way_is_refused_honestly_and_can_be_declined`.
+    let oscar = Owner::new("Oscar", now);
+    let node_b = node(now);
+    node_b.offer(true).await.unwrap();
+    assert_eq!(node_b.receive(&oscar, 2, now), Ok(()));
+    install_verified_custody_provider(
+        &node_b.data_dir,
+        b"#!/bin/sh\nset -eu\nmkdir -p \"$3\"\nchmod 700 \"$3\"\nexit 1\n",
+    );
+    assert!(node_b.approve(2, now).await.is_err());
+    assert_eq!(node_b.record(2).state, RequestState::Pending);
+    assert!(!served_pools(&node_b.data_dir)
+        .unwrap()
+        .entries
+        .contains_key(&oscar.pool_fingerprint()));
+    let roots = node_b.data_dir.join("protected-content/custody-provider");
+    let names = |folder: &Path| -> Vec<_> {
+        let entries = std::fs::read_dir(folder).unwrap();
+        entries.map(|entry| entry.unwrap().file_name()).collect()
+    };
+    assert_eq!(names(&roots), ["pools"]);
+    assert!(names(&roots.join("pools")).is_empty());
+    node_b.installs_provider_for(&oscar.issuer(), 0xe9);
+    node_b.approve(2, now).await.unwrap();
+    assert_eq!(node_b.record(2).state, RequestState::Approved);
+}
+
+#[tokio::test]
+async fn approve_crash_after_provision_propagates_remember_consent_error_before_approved() {
+    let now = crate::auth::now_ts();
+    let olivia = Owner::new("Olivia", now);
+    let node = node(now);
+    node.offer(true).await.unwrap();
+    assert_eq!(node.receive(&olivia, 1, now), Ok(()));
+    node.installs_provider_for(&olivia.issuer(), 0xe2);
+    node.approve(1, now).await.unwrap();
+
+    // Simulate crash after provisioning when a renewed request was Approving:
+    // drop consent entry while leaving the trusted root on disk and Approving state.
+    let record = node.record(1);
+    let root = "inactive".to_string();
+    assert_eq!(
+        custody_root_trust_at(&node.data_dir, &root).unwrap(),
+        RootTrust::Trusts(olivia.did())
+    );
+    with_requests(&node.data_dir, now, |records| {
+        records[0].state = RequestState::Approving;
+        Ok(())
+    })
+    .unwrap();
+    update_served_pools(&node.data_dir, |pools| {
+        pools.entries.remove(&olivia.pool_fingerprint());
+        Ok(())
+    })
+    .unwrap();
+
+    // If served_pools write fails during remember_served_consent, error propagates.
+    let mut bad_dir = node.data_dir.clone();
+    bad_dir.push("nonexistent-dir-does-not-exist");
+    assert!(remember_served_consent(&bad_dir, &record, &root).is_err());
+    assert_eq!(node.record(1).state, RequestState::Approving);
+
+    // On a healthy node dir, FinishServed records consent and commits Approved.
+    node.approve(1, now + 1).await.unwrap();
+    assert_eq!(node.record(1).state, RequestState::Approved);
+    assert!(served_pools(&node.data_dir)
+        .unwrap()
+        .consent(&olivia.did(), &olivia.pool_fingerprint())
+        .is_some());
 }

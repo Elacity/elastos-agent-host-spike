@@ -117,12 +117,14 @@ impl People {
         };
         // Without a Profile there is nothing to do with contacts yet. Whoever
         // opens People without a contact sees the invite, until there is one.
+        // A Home that reaches no other Home has no invite.
+        let invite = summary.public.configured;
         let first = self.state.summary.is_none();
         let somebody = summary.contacts.all > 0;
         if !self.moved {
             match self.state.view {
                 View::Contacts if profile.state != "ready" => self.state.view = View::Profile,
-                View::Contacts if first && !somebody && summary.requests == 0 => {
+                View::Contacts if invite && first && !somebody && summary.requests == 0 => {
                     self.state.view = View::Add;
                 }
                 View::Add if somebody => self.state.view = View::Contacts,

@@ -123,7 +123,6 @@ export function createLibraryRenderer({
       return {
         title: "This space is empty",
         body: "Everybody on this Home sees what is in a Space. It is not encrypted.",
-        body: "Add files or folders to this space.",
         canAdd: !currentFolderReadOnly(),
       };
     }

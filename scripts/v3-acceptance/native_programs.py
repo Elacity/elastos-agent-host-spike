@@ -214,7 +214,7 @@ def prove(home, add_app, changed_file, person_start_refused, refusal, tool_refus
         put_back, since = changed_file(imported / name), Since(home)
         try:
             home.start()
-            assert home.until(lambda: re.search(f"Skipping media-provider: .*{name} was refused: {tool_refusal}",
+            assert home.until(lambda: re.search(f"Could not prepare media-provider: .*{name} was refused: {tool_refusal}",
                                                 since.words()), 120), \
                 f"Home does not say that it refused the changed {name}: {said(since.words())}"
             assert "media-provider" not in names(False), f"Home started the media helper with a changed {name}"

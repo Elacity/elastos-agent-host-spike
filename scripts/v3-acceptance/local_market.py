@@ -176,6 +176,8 @@ def market(five, item, price, chain_id=8453):
             first = params[0] if params else None
             if method == "eth_chainId":
                 return hex(chain_id)
+            if method == "eth_blockNumber":
+                return self.block["number"]
             if method == "eth_getBlockByNumber" and first in ("latest", "finalized", self.block["number"]):
                 return self.block
             if method == "eth_call":

@@ -501,6 +501,12 @@ where
             "background_checks": gateway_update_notice::preference(data_dir),
         }));
     }
+    if let Some(message) = source.no_server_to_ask() {
+        return Some(serde_json::json!({
+            "configured":true, "checking":false, "available":false, "can_apply":false,
+            "current_version":source.installed_version, "message":message,
+        }));
+    }
     let worker_key = key.clone();
     let worker_source = source.clone();
     let mut cache = cache.lock().await;
@@ -590,10 +596,7 @@ pub(super) fn update_account_view(
         && check.is_some_and(|check| check.head_cid.is_some() && check.release_cid.is_some())
         && controller.host_pid.is_some()
         && crate::update_controller::has_queued_update(data_dir).is_ok_and(|pending| !pending)
-        && matches!(
-            controller.phase.as_str(),
-            "ready" | "updated" | "restored" | "failed"
-        )
+        && controller.allows_update()
         && !crate::install_transaction::InstallTransaction::has_pending_recovery(
             std::path::Path::new(&source.install_path),
         );

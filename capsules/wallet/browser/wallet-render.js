@@ -1,4 +1,5 @@
 import {
+  HIDDEN_AMOUNT,
   accountDisplayBalance,
   assetColor,
   formatAmount,
@@ -20,7 +21,8 @@ const METHOD_ICON_SRC = Object.freeze({
 export function createWalletRender({ statusNode }) {
   let statusClearTimer = 0;
 
-  function showStatus(message, tone = "muted") {
+  /** `told`: a sheet in front of the person says the same. */
+  function showStatus(message, tone = "muted", { safe = false, told = false } = {}) {
     if (!statusNode) {
       return;
     }
@@ -35,10 +37,11 @@ export function createWalletRender({ statusNode }) {
       delete statusNode.dataset.tone;
       return;
     }
-    const text = publicWalletText(raw);
+    const text = safe ? raw : publicWalletText(raw);
     statusNode.hidden = text.length === 0;
     statusNode.textContent = text;
     statusNode.dataset.tone = tone || "muted";
+    statusNode.classList?.toggle("is-away", !told && placeIsOutOfSight());
     if (!text) {
       return;
     }
@@ -53,23 +56,76 @@ export function createWalletRender({ statusNode }) {
     }, dismissMs);
   }
 
+  // The line's own place is at the top of the page. A person who has scrolled
+  // down, or reads a sheet that covers it, gets the sentence where they are.
+  function placeIsOutOfSight() {
+    const place = statusNode.parentElement?.getBoundingClientRect?.();
+    return Boolean(place) && (place.top < 0 || place.bottom > window.innerHeight
+      || Boolean(document.querySelector("#wallet-modal-backdrop:not([hidden]), #wallet-drawer-backdrop:not([hidden])")));
+  }
+
   return {
     showStatus,
     setBusy,
   };
 }
 
-// Home refuses with a whole sentence that names the cause. It is for the person;
-// the status in front of it is not. Other words are for the developer.
-const HOME_REFUSAL = /^request failed: \d{3} (\p{Lu}[^<>{}]*[.!?])$/u;
+// Words of a helper, a chain source or a program. Wallet's own words have none.
+const NOT_FOR_PEOPLE = /\b(schema|projection|provider|adapter|capability|affordance|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d|upstream|bad gateway|https?|json.?rpc|stack trace|internal error)\b|engine_[a-z_]+/i;
+
+/** What Home answers to a payment that it refuses, word for word. */
+export const SAFE_RUNTIME_WALLET_HTTP_ERRORS = new Set([
+  "Not enough funds to cover this amount and its fee.",
+  "Home could not work out the fee. Try a smaller amount or try again.",
+  "A pending transaction is already in progress. Wait a moment and try again.",
+  "Wallet send currently supports EVM accounts on ESC and Base.",
+  "Enter a valid destination address.",
+  "Amount is too large.",
+  "Amount supports at most 18 decimal places.",
+  "Enter a valid amount greater than zero.",
+  "Selected wallet address is not linked on this Home.",
+  "This address requires passkey signing on this device.",
+  "Home cannot reach the chain right now. Try again in a moment.",
+  "Wallet action could not be completed.",
+]);
 
 export function publicWalletText(value, fallback = "Wallet action could not be completed.") {
-  const raw = String(value || "").trim();
-  const message = raw.match(HOME_REFUSAL)?.[1] || raw;
-  if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)) {
+  const input = String(value || "").trim();
+  const httpMatch = input.match(/^request failed:\s*\d{3}(?:\s+([\s\S]*))?$/i);
+  const raw = httpMatch ? String(httpMatch[1] || "").trim() : input;
+  if (!raw) {
     return fallback;
   }
-  return message;
+  if (SAFE_RUNTIME_WALLET_HTTP_ERRORS.has(raw)) {
+    return raw;
+  }
+  if (/\b(?:out ?of ?funds|insufficient funds|insufficient balance|exceeds balance)\b/i.test(raw)) {
+    return "Not enough funds to cover this amount and its fee.";
+  }
+  if (/\bamount is too large\b/i.test(raw)) {
+    return "Amount is too large.";
+  }
+  if (/\b(?:amount must be greater than zero|amount must be a positive decimal|invalid decimal|invalid native amount|too many decimal|amount supports at most)\b/i.test(raw)) {
+    return "Enter a valid amount greater than zero.";
+  }
+  if (/\b(?:address must start with 0x|20-byte EVM address)\b/i.test(raw)) {
+    return "Enter a valid destination address.";
+  }
+  if (/\b(?:gas required exceeds allowance|transaction underpriced|replacement transaction underpriced|max fee per gas less than block base fee)\b/i.test(raw)) {
+    return "Home could not work out the fee. Try a smaller amount or try again.";
+  }
+  if (/\b(?:nonce too low|replacement underpriced|already known)\b/i.test(raw)) {
+    return "A pending transaction is already in progress. Wait a moment and try again.";
+  }
+  if (/\bpasskey verification timed out\b/i.test(raw)) {
+    return "Passkey verification timed out.";
+  }
+  // What Home did before the cancelled passkey stays, when the sentence begins with it.
+  if (/\b(?:user rejected|user denied|notallowederror)\b/i.test(raw) || /^[^.]*\bpasskey\b[^.]*\b(?:cancelled|canceled)\b/i.test(raw)) {
+    return "Passkey confirmation was cancelled.";
+  }
+  // After a status only the sentences above are for the person.
+  return httpMatch || NOT_FOR_PEOPLE.test(raw) ? fallback : raw;
 }
 
 export function textNode(tag, text, className = "") {
@@ -109,9 +165,6 @@ export function accountCard(account, displayedAccountId = "", { privacyMode, pri
     name.dir = "auto";
     title.append(name);
   }
-  if (account.connector_id === "wallet-walletconnect" && display.name !== "Your wallet") {
-    title.append(textNode("span", "Name reported by wallet", "wallet-card-address"));
-  }
   const mark = isPasskeyManagedAccount(account)
     ? methodMark(account.method, account.monogram, false, account.chain_namespace)
     : walletDisplayMark(display.mark);
@@ -122,7 +175,7 @@ export function accountCard(account, displayedAccountId = "", { privacyMode, pri
 
   const balance = document.createElement("div");
   balance.className = "wallet-card-balance";
-  balance.textContent = privacyMode ? "••••••" : accountDisplayBalance(account, prices, displayCurrency);
+  balance.textContent = privacyMode ? HIDDEN_AMOUNT : accountDisplayBalance(account, prices, displayCurrency);
 
   const more = document.createElement("button");
   more.className = "wallet-more-button";
@@ -141,15 +194,14 @@ export function accountCard(account, displayedAccountId = "", { privacyMode, pri
   const meta = document.createElement("div");
   meta.className = "wallet-account-meta";
   for (const asset of assets) {
-    meta.append(assetChip(asset));
+    meta.append(assetChip(asset, privacyMode));
   }
   card.append(top, meta);
   return card;
 }
 
-/// Give `node` the content of `next` without replacing the elements both have.
-/// A browser drops the click when the pressed button leaves the page before
-/// the release, so a refresh must not take a button away under a finger.
+/// Give `node` the content of `next` and keep the elements both have: a button
+/// that leaves the page under a finger gets no click.
 export function updateInPlace(node, next) {
   if (node.isEqualNode(next)) {
     return;
@@ -228,10 +280,10 @@ export function emptyHero() {
   return empty;
 }
 
-export function assetChip(asset) {
+export function assetChip(asset, privacyMode = false) {
   const chip = document.createElement("span");
   chip.className = "wallet-chip";
-  chip.append(assetGlyph(asset.symbol), document.createTextNode(`${formatAmount(asset.amount)} ${asset.symbol}`));
+  chip.append(assetGlyph(asset.symbol), document.createTextNode(`${privacyMode ? HIDDEN_AMOUNT : formatAmount(asset.amount)} ${asset.symbol}`));
   return chip;
 }
 

@@ -3,9 +3,7 @@ import { textNode } from "./wallet-render.js?v=wallet-20261225a";
 import { coinAmount, coinOf, exactAmount, feeName } from "./transaction-text.js?v=transaction-text-1";
 
 // Characters that show nothing, look like a plain space, or turn the reading
-// direction: controls, format and unassigned characters, and the few letters
-// and marks that are drawn empty. The opening mark itself is written out too,
-// so two different texts never look the same.
+// direction. The opening mark is written out too, so no two texts look the same.
 const HIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}⠀⟦]|(?! )\p{Zs}/gu;
 
 /**
@@ -75,6 +73,11 @@ export const paymentAmount = ({ transaction }) => coinAmount(BigInt(transaction.
 // Base charges a part on top, so only another chain's fee is never more.
 const mostFee = chain => feeName(chain) === "Highest fee" ? "Fee, never more than" : feeName(chain);
 
+// Send asks Base for that part. `extra` is null when Base did not say, and
+// undefined where nobody asked: then the name of the fee says that it is missing.
+const extraName = "Base's extra charge";
+const extraUnknown = "Not known. Home could not look it up, so this payment can cost more than the fee above.";
+
 // What a person has to know stands first: who, how much, and the highest fee.
 // Everything else follows on the same page and nothing is folded.
 function payment(review, request, worth) {
@@ -91,15 +94,19 @@ function payment(review, request, worth) {
       "wallet-signing-warning"),
   ] : [textNode("h3", "Payment")];
   const amountAbout = about(BigInt(transaction.value));
-  const feeAbout = about(fee);
+  const extra = typeof review.extra_fee === "string" ? BigInt(review.extra_fee) : review.extra_fee;
+  const whole = typeof extra === "bigint" ? fee + extra : fee;
+  const feeAbout = about(whole);
   nodes.push(rows([
     ["To", transaction.to],
     [instruction ? "Sent with it" : "Amount", paymentAmount(review)],
     ...(amountAbout ? [["Worth", amountAbout]] : []),
-    [mostFee(chain), `${coinAmount(fee, chain)}${feeAbout ? `, ${feeAbout}` : ""}`],
+    [typeof extra === "bigint" ? "Highest fee, with Base's extra charge" : mostFee(chain), `${coinAmount(whole, chain)}${feeAbout ? `, ${feeAbout}` : ""}`],
+    ...(extra === null ? [[extraName, extraUnknown]] : []),
   ], "wallet-review-first"), textNode("h4", "All details"), rows([
     ["Chain", chainLabel(chain)],
     [feeName(chain), `${coinAmount(fee, chain)} (${BigInt(transaction.gas_limit)} units at ${BigInt(transaction.gas_price)} wei)`],
+    ...(typeof extra === "bigint" ? [[extraName, `${coinAmount(extra, chain)} (twice of what Base asks now, because it changes)`]] : []),
     ["From", readText(request.address)],
     [instruction ? "Transaction number" : "Payment number", `${BigInt(transaction.nonce)} (counted by Home for this address)`],
   ], "wallet-review-rest"));
@@ -138,11 +145,7 @@ function typedData(review) {
   return nodes;
 }
 
-/**
- * Whether what would be signed could take something away and Wallet cannot say
- * what it does: an instruction to a contract, data for one, or a text that
- * cannot be read. A purchase that Home made itself is explained.
- */
+/** Whether what would be signed could take something away and Wallet cannot say what it does. */
 export function couldTakeMoney({ review }) {
   if (review?.kind === "payment") return review.transaction?.data !== "0x" && !review.purchase;
   if (review?.kind === "message") return typeof review.text !== "string" && !/^0x$/i.test(review.hex);

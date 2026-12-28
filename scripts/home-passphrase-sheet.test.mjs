@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after, before, describe } from "node:test";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { DESK, NEVER, PHONE, PHRASE, brightness, fits, hasTheFile, openDoor, words } from "./lib/home-door-fixture.mjs";
+
+// Each case has this limit for itself. One limit for all of them together ended whichever case a busy machine had reached.
+const CASE = { timeout: 120_000 };
 
 // The sheet on which a new Home gets its passphrase, straight after the first page.
 const goOn = (sheet) => sheet.getByRole("button", { name: "Save the kit and open Home", exact: true });
@@ -15,12 +18,13 @@ async function signUp(page) {
   return sheet;
 }
 
-test("Keep your Home safe", { timeout: 120_000 }, async (t) => {
-  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
-  t.after(() => browser.close());
+describe("Keep your Home safe", () => {
+  let browser;
+  before(async () => { browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() }); }, CASE);
+  after(() => browser?.close());
 
   for (const [size, options] of [["computer", DESK], ["phone", PHONE]]) {
-    await t.test(`${size}: an own passphrase in one field, and no app before it`, async (t) => {
+    test(`${size}: an own passphrase in one field, and no app before it`, CASE, async (t) => {
       const { home, page, desktop, errors } = await openDoor(t, browser, {}, options);
       // Every state of the page between the first page and the sheet.
       await page.getByRole("textbox", { name: "What should your friends call you?" }).waitFor();
@@ -46,7 +50,9 @@ test("Keep your Home safe", { timeout: 120_000 }, async (t) => {
       await field.press("Enter");
       await field.fill(PHRASE);
       await sheet.getByText("Long enough").waitFor();
+      // A press that fails first is the one to report. No wait in this file ends its case by itself before that.
       const loaded = page.waitForEvent("domcontentloaded");
+      loaded.catch(() => {});
       await field.press("Enter");
       await hasTheFile(page);
       await loaded;
@@ -58,7 +64,7 @@ test("Keep your Home safe", { timeout: 120_000 }, async (t) => {
   }
 
   for (const [size, options] of [["computer", DESK], ["phone", PHONE], ["small phone", { ...PHONE, viewport: { width: 320, height: 568 } }]]) {
-    await t.test(`${size}: Home offers a strong passphrase, and one word from the paper shows that it was written down`, async (t) => {
+    test(`${size}: Home offers a strong passphrase, and one word from the paper shows that it was written down`, CASE, async (t) => {
       const { home, page, desktop, errors } = await openDoor(t, browser, {}, options);
       const sheet = await signUp(page), ready = sheet.locator("#keys-ready"), button = goOn(sheet);
       const proof = sheet.getByRole("textbox", { name: "Written down? Type the last word", exact: true });
@@ -88,6 +94,7 @@ test("Keep your Home safe", { timeout: 120_000 }, async (t) => {
       await proof.fill(word[0].toUpperCase() + word.slice(1));
       await sheet.getByText("Right", { exact: true }).waitFor();
       const loaded = page.waitForEvent("domcontentloaded");
+      loaded.catch(() => {});
       await proof.press("Enter");
       await hasTheFile(page);
       await loaded;
@@ -98,7 +105,7 @@ test("Keep your Home safe", { timeout: 120_000 }, async (t) => {
     });
   }
 
-  await t.test("the offered words come evenly from the browser's random source", async (t) => {
+  test("the offered words come evenly from the browser's random source", CASE, async (t) => {
     const { page } = await openDoor(t, browser);
     const drawn = await page.evaluate(async () => {
       const { readyPassphrase } = await import("./home-passphrase-words.js");
@@ -117,7 +124,7 @@ test("Keep your Home safe", { timeout: 120_000 }, async (t) => {
     assert.notEqual(drawn.two[0], drawn.two[1]);
   });
 
-  await t.test("without the words the owner writes their own", async (t) => {
+  test("without the words the owner writes their own", CASE, async (t) => {
     const { page, home } = await openDoor(t, browser);
     await page.route("**/home-passphrase-words.js", (route) => route.abort());
     const sheet = await signUp(page), field = sheet.getByRole("textbox", { name: "Home passphrase", exact: true });
@@ -125,13 +132,14 @@ test("Keep your Home safe", { timeout: 120_000 }, async (t) => {
     assert.equal(await sheet.getByRole("button", { name: /ready one|my own/ }).isVisible(), false);
     await field.fill(PHRASE);
     const loaded = page.waitForEvent("domcontentloaded");
+    loaded.catch(() => {});
     await field.press("Enter");
     await hasTheFile(page);
     await loaded;
     assert.deepEqual(home.asked.slice(1, 3), [["wrap-keys", PHRASE], ["unlock", PHRASE]]);
   });
 
-  await t.test("when Home cannot take it, the owner reads why, can leave, and is asked again next time", async (t) => {
+  test("when Home cannot take it, the owner reads why, can leave, and is asked again next time", CASE, async (t) => {
     const { home, page, desktop } = await openDoor(t, browser, { refuse: { "POST /api/auth/home/wrap-keys": [409, "The wallet did not answer."] } });
     const sheet = await signUp(page);
     await sheet.getByRole("button", { name: "Write my own" }).click();

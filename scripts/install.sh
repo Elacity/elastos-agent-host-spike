@@ -118,7 +118,7 @@ show_help() {
     echo "  ./scripts/install.sh [options]"
     echo ""
     echo -e "${BOLD}Options:${NC}"
-    echo "  --maintainer-did DID Override maintainer DID trust anchor"
+    echo "  --maintainer-did KEY Trust this maintainer key instead of the built-in one"
     echo "  --publisher-gateway URL  Bootstrap publisher URL (stamped for normal installs)"
     echo "  --install-dir PATH    Binary install directory (default: ~/.local/bin)"
     echo "  --install-only        Install Runtime without setup or opening Home"
@@ -129,10 +129,10 @@ show_help() {
     echo ""
     echo -e "${BOLD}What gets installed:${NC}"
     echo "  ~/.local/bin/elastos                     Runtime binary"
-    echo "  Verified release metadata and the trusted Carrier source in the Runtime data directory"
+    echo "  Verified release metadata and the trusted release source in the Runtime data directory"
     echo ""
     echo -e "${BOLD}After installation:${NC}"
-    echo "  Runtime setup fetches signed metadata and Home components over Carrier."
+    echo "  Runtime setup fetches signed metadata and Home components from that source."
     echo "  Setup then opens Home in your browser."
     echo "  Keep the terminal open while using Home; Ctrl+C stops it."
     echo "  Without an interactive terminal, the installer prints the launch command."
@@ -140,7 +140,7 @@ show_help() {
     echo -e "${BOLD}Trust model:${NC}"
     echo "  All artifacts signed with Ed25519. install.sh is the explicit"
     echo "  web bootstrap. After install, first-party setup/update use the"
-    echo "  trusted source over Carrier by default."
+    echo "  trusted release source by default."
     echo "  Fails closed if signatures can't be verified."
     echo ""
     echo -e "${BOLD}Release channels:${NC}"
@@ -340,7 +340,7 @@ detect_platform() {
     esac
 }
 
-# Home's helpers start only on Linux 6.2 or newer (Landlock version 3).
+# Home's helpers start only on Linux 6.2 or newer (Landlock version 3) with Landlock on.
 require_linux_version() {
     [[ "$OS" == linux ]] || return 0
     local version
@@ -349,6 +349,11 @@ require_linux_version() {
     if (( 10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]} < 6002 )); then
         die "ElastOS needs Linux 6.2 or newer, and this computer has Linux ${BASH_REMATCH[0]}. Nothing was changed. Update Linux on this computer, then run the installer again."
     fi
+    # The parts that this Linux started with. A list that cannot be read says nothing.
+    local parts
+    parts="$(cat /sys/kernel/security/lsm 2>/dev/null)" || return 0
+    [[ -z "$parts" || ",${parts}," == *,landlock,* ]] ||
+        die "ElastOS needs Landlock, and Linux on this computer started without it. Nothing was changed. Add landlock to the lsm= list in the start options of Linux and restart this computer, then run the installer again."
 }
 
 validate_explicit_source_bootstrap_pair() {
@@ -408,7 +413,7 @@ installer_repair_existing_permissions() {
     bin_root="$(installer_physical_root "$INSTALL_DIR")" || return 1
     # Resolve storage roots only. The managed elastos entries remain literal,
     # so descriptor traversal still refuses links inside the installation.
-    installer_repair_permissions "$home_root" "${data_root%/}/elastos" "${bin_root%/}/elastos"
+    installer_repair_permissions "$home_root" "${data_root%/}/elastos" "${bin_root%/}/elastos" "$DATA_DIR"
 }
 
 installer_repair_permissions() {
@@ -420,8 +425,9 @@ import stat
 import sys
 
 
-def repair_permissions(home, data, binary):
+def repair_permissions(home, data, binary, logical_data=None):
     home, data, binary = map(os.path.abspath, (home, data, binary))
+    logical_data = data if logical_data is None else os.path.abspath(logical_data)
     targets = [(os.path.dirname(binary), True, 0), (data, True, 0),
                (binary, False, 0o022),
                (os.path.join(os.path.dirname(binary), ".elastos.install.lock"), False, 0o077),
@@ -443,6 +449,9 @@ def repair_permissions(home, data, binary):
 
     def open_path(path, directory):
         if path in descriptors:
+            expected = stat.S_ISDIR if directory else stat.S_ISREG
+            if not expected(os.fstat(descriptors[path]).st_mode):
+                raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
             return descriptors[path]
         parent, name = os.path.split(path)
         parent_fd = open_path(parent, True)
@@ -473,10 +482,67 @@ def repair_permissions(home, data, binary):
         component_root = os.path.join(data, "bin")
         component_fd = open_path(component_root, True)
         if component_fd is not None:
+            bundle_roots = (os.path.join(data, "libexec"),
+                            os.path.join(data, "browser-vm", "image-set"))
+            logical_ok = logical_data != data and os.path.realpath(logical_data) == data
+            bundle_prefixes = []
+            for root in bundle_roots:
+                bundle_prefixes.append((root + "/", root))
+                if logical_ok:
+                    bundle_prefixes.append((os.path.join(logical_data, os.path.relpath(root, data)) + "/", root))
+
+            def bundle_target(raw):
+                if "\0" in raw or not os.path.isabs(raw):
+                    return None
+                if any(part in ("", ".", "..") for part in raw.split("/")[1:]):
+                    return None
+                for prefix, root in bundle_prefixes:
+                    if raw.startswith(prefix):
+                        rel = raw[len(prefix):]
+                        if rel:
+                            expected = os.path.join(root, rel)
+                            if os.path.commonpath((root, expected)) == root:
+                                return expected
+                return None
+
             for name in sorted(os.listdir(component_fd)):
                 path = os.path.join(component_root, name)
-                targets.append((path, False, 0o022))
-                target_paths.add(path)
+                before = os.stat(name, dir_fd=component_fd, follow_symlinks=False)
+                if stat.S_ISLNK(before.st_mode):
+                    if (before.st_uid == 0 and os.geteuid() != 0
+                            and os.path.commonpath((home, path)) == home):
+                        # Root owns this link under Home. Recover the data root
+                        # and do not accept the link.
+                        root_owned.add(data)
+                        continue
+                    if before.st_uid != os.geteuid():
+                        raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
+                    raw = os.readlink(name, dir_fd=component_fd)
+                    expected = bundle_target(raw)
+                    if expected is None:
+                        raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
+                    bindings.append((component_fd, name, before, path, raw))
+                    # Register every bundle directory before the descriptor walk
+                    # so each owner and mode receives the normal target checks.
+                    directory = data
+                    for part in os.path.relpath(os.path.dirname(expected), data).split("/"):
+                        directory = os.path.join(directory, part)
+                        if directory not in target_paths:
+                            targets.append((directory, True, 0o022))
+                            target_paths.add(directory)
+                    if expected not in target_paths:
+                        targets.append((expected, False, 0o022))
+                        target_paths.add(expected)
+                    if open_path(expected, False) is None:
+                        if data in root_owned:
+                            # Keep the existing Home ownership recovery message.
+                            # The root_owned report stops all permission repairs.
+                            continue
+                        raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
+                    continue
+                if path not in target_paths:
+                    targets.append((path, False, 0o022))
+                    target_paths.add(path)
         for path, directory, refused in targets:
             if not os.path.lexists(path):
                 continue
@@ -498,8 +564,13 @@ def repair_permissions(home, data, binary):
             raise ValueError("Restore ownership of this Home, then run the installer again: " + command)
         # Validate the complete set before the first change. Keep every parent
         # open, compare device and inode, and apply modes through descriptors.
-        for parent, name, before, path in bindings:
+        # Symlink entries also repeat the readlink text stored at validation.
+        for entry in bindings:
+            parent, name, before, path = entry[:4]
+            raw = entry[4] if len(entry) == 5 else None
             if identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity(before):
+                raise ValueError("Installation path changed: " + shlex.quote(path))
+            if raw is not None and os.readlink(name, dir_fd=parent) != raw:
                 raise ValueError("Installation path changed: " + shlex.quote(path))
         for descriptor, mode, path in repairs:
             os.fchmod(descriptor, mode)
@@ -1315,7 +1386,7 @@ finish_install() {
     if (( status != 0 )); then
         # The Runtime is installed; only setup needs to run again.
         warn "Home setup did not finish. ElastOS is installed, so you do not need to run the whole install again."
-        warn "If the reason above is a network that blocks UDP port 4433 (some office, school and hotel networks do), connect to another network, such as a phone hotspot."
+        warn "If the reason above is a place that blocks UDP port 4433 (some offices, schools and hotels do), use another connection, such as a phone hotspot."
         warn "Then run: $(runtime_command "$runtime_bin") ${setup_args[*]}"
         return "$status"
     fi
@@ -1342,6 +1413,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import sys
 
 # What a release installs in the data directory: the Runtime writer's
@@ -1401,46 +1473,122 @@ def release_entries(data_dir):
     return entries
 
 
-def uninstall(home, mode, install_dir, data_dir, remove_data):
+def prepare_engine_removal(data_dir):
+    # The engine has sealed directories. Grant write access only to directories
+    # opened below the real libexec root. Files and link targets keep their modes.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    def raise_error(error):
+        raise error
+    data_fd = os.open(data_dir, flags)
+    try:
+        try:
+            libexec = os.open("libexec", flags, dir_fd=data_fd)
+        except FileNotFoundError:
+            return
+        try:
+            for _, _, _, directory in os.fwalk("llama.cpp", dir_fd=libexec,
+                                               follow_symlinks=False, onerror=raise_error):
+                metadata = os.fstat(directory)
+                if metadata.st_uid == os.geteuid() and not metadata.st_mode & stat.S_IWUSR:
+                    os.fchmod(directory, stat.S_IMODE(metadata.st_mode) | stat.S_IWUSR)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(libexec)
+    finally:
+        os.close(data_fd)
+
+
+def remove_tree_keeping_lock(path, lock):
+    # A custom binary directory can be inside a release tree. Keep the one
+    # inode shared with future installers and remove its other contents.
+    canonical = Path(os.path.realpath(path))
+    if canonical not in lock.parents:
+        shutil.rmtree(path)
+        return
+    if not stat.S_ISDIR(os.lstat(path).st_mode):
+        raise OSError(f"{path} changed during uninstall")
+    for child in path.iterdir():
+        if canonical / child.name == lock:
+            continue
+        if stat.S_ISDIR(os.lstat(child).st_mode):
+            remove_tree_keeping_lock(child, lock)
+        else:
+            child.unlink()
+
+
+def uninstall(home, install_dir, data_dir, remove_data):
     binary = install_dir / "elastos"
     metadata = lstat(binary)
     if metadata is not None and stat.S_ISDIR(metadata.st_mode):
         raise OSError(f"{binary} is a directory, not the Runtime")
     has_data = data_root(home, data_dir)
-    entries = release_entries(data_dir) if has_data else []
-    if mode == "check":
-        return
+    if has_data:
+        release_entries(data_dir)
+    # An orphaned data root still shares its writer with a future installation.
+    # Pin the real parent and keep the lock inode for the next writer.
+    install_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    install_dir = install_dir.resolve(strict=True)
     lock = install_dir / ".elastos.install.lock"
-    if install_dir.is_dir():
-        # The same lock as the Runtime's installation writer.
-        descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    parent = os.open(install_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory = os.fstat(parent)
+        if directory.st_uid != os.geteuid() or directory.st_mode & stat.S_IWOTH:
+            raise OSError(f"{install_dir} must be a directory you own with world write disabled")
+        descriptor = os.open(".elastos.install.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                             0o600, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        owner = os.fstat(descriptor)
+        if (not stat.S_ISREG(owner.st_mode) or owner.st_uid != os.geteuid()
+                or owner.st_nlink != 1 or owner.st_mode & 0o022):
+            raise OSError("unsafe installation lock")
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise OSError("an install or update is running; retry after it finishes")
         if lstat(install_dir / ".elastos.update-journal.json") is not None:
             raise OSError("an install or update was interrupted; run install.sh again to restore it")
-    binary.unlink(missing_ok=True)
-    # rmtree removes links inside a tree without following them.
-    if has_data and remove_data:
-        shutil.rmtree(data_dir)
-        entries = []
-    kept = data_dir / KEPT_APPS
-    for path, is_dir in entries:
-        removed = [(path, is_dir)]
-        if is_dir and path == kept.parent and lstat(kept) is not None:
-            removed = [(item, stat.S_ISDIR(os.lstat(item).st_mode)) for item in path.iterdir() if item != kept]
-        for item, item_is_dir in removed:
-            if item_is_dir:
-                shutil.rmtree(item)
-            else:
-                item.unlink()
-    lock.unlink(missing_ok=True)
+        has_data = data_root(home, data_dir)
+        entries = release_entries(data_dir) if has_data else []
+        print("Stopping this installation's verified Runtime processes...", flush=True)
+        stop = subprocess.run(
+            ["bash", "-c", 'installer_runtime_control "$1" "$2" true', "uninstall-stop", str(data_dir), str(binary)],
+            close_fds=True,
+            check=False,
+        )
+        if stop.returncode == 3:
+            # The Home of the record is gone. The line before this one says what helps.
+            raise OSError("nothing was removed")
+        if stop.returncode != 0:
+            raise OSError("Close this installation's Runtime and retry; nothing was removed")
+        if has_data:
+            prepare_engine_removal(data_dir)
+        if has_data and remove_data:
+            print(f"Warning: Deleting {data_dir}: your identity, wallets, recovery material and files", file=sys.stderr, flush=True)
+            print("Warning: A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one. It does not contain your files, nor the publisher key if you publish apps.", file=sys.stderr, flush=True)
+            remove_tree_keeping_lock(data_dir, lock)
+            entries = []
+        (install_dir / "elastos").unlink(missing_ok=True)
+        # rmtree removes links inside a tree without following them.
+        kept = data_dir / KEPT_APPS
+        for path, is_dir in entries:
+            removed = [(path, is_dir)]
+            if is_dir and path == kept.parent and lstat(kept) is not None:
+                removed = [(item, stat.S_ISDIR(os.lstat(item).st_mode)) for item in path.iterdir() if item != kept]
+            for item, item_is_dir in removed:
+                if item_is_dir:
+                    remove_tree_keeping_lock(item, lock)
+                elif os.path.realpath(item) != str(lock):
+                    item.unlink()
+    finally:
+        os.close(descriptor)
 
 
 if __name__ == "__main__":
     try:
-        uninstall(sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5] == "true")
+        uninstall(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4] == "true")
     except OSError as error:
         print("Uninstall stopped: " + str(error), file=sys.stderr)
         sys.exit(1)
@@ -1464,21 +1612,17 @@ uninstall_installation() {
         info "If you turned Browser on, close Browser and remove its host access before uninstalling:"
         printf '  sudo /usr/bin/python3 -I /usr/local/lib/elastos/browser-vm-linux-network.py remove --user %q\n' "$(id -un)"
     fi
-    uninstall_files check "$install_dir" "$data_dir" "$remove_data" \
-        || die "Nothing was stopped or removed"
-    info "Stopping this installation's verified Runtime processes..."
-    installer_runtime_control "$data_dir" "$binary" true \
-        || die_runtime_not_stopped "$?" "nothing was removed"
-    if [[ "$remove_data" == true ]]; then
-        warn "Deleting $(display_path "$data_dir"): your identity, wallets, recovery material and files"
-        warn "A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one. It does not contain your files, nor the publisher key if you publish apps."
-    fi
-    uninstall_files remove "$install_dir" "$data_dir" "$remove_data" \
-        || die "Uninstall did not finish; run it again after fixing the reason above"
+    export -f installer_runtime_control
+    uninstall_files "$install_dir" "$data_dir" "$remove_data" \
+        || die "Fix the reported problem, then run uninstall again"
     ok "Removed the Runtime and its components"
     show_login_profile_lines "$install_dir"
     if [[ "$remove_data" == true ]]; then
-        ok "Deleted the data directory"
+        if [[ -d "$data_dir" ]]; then
+            ok "Deleted the installation data and kept the writer lock in $(display_path "$install_dir")"
+        else
+            ok "Deleted the data directory"
+        fi
     else
         ok "Kept your data in $(display_path "$data_dir")"
         info "Installing again continues with the same identity. To delete the data too, run the uninstall again with --remove-data."
@@ -1533,6 +1677,9 @@ if [[ "$UNINSTALL" == true ]]; then
 fi
 
 if [[ "$INSTALL_ONLY" == true || "$INSTALL_ONLY" == 1 ]]; then
+    # Setup joins Community unless it is told not to, and this run ends before setup.
+    [[ "$ISOLATED" != true ]] ||
+        die "--install-only stops before setup, so --isolated would be forgotten. Nothing was changed. Run the installer with --install-only alone, then: elastos setup --isolated"
     INSTALLER_STEPS=4
 fi
 
@@ -1658,7 +1805,7 @@ installer_repair_existing_permissions || exit 1
 # ── Fetch + verify release head ──────────────────────────────────────
 
 step 2 "Verify the release"
-info "Maintainer DID: ${MAINTAINER_DID}"
+info "Maintainer key: ${MAINTAINER_DID}"
 
 INSTALL_SCRATCH=$(mktemp -d)
 trap 'rm -rf "$INSTALL_SCRATCH"' EXIT
@@ -1749,7 +1896,11 @@ sha256_check "${INSTALL_SCRATCH}/elastos" "$BINARY_SHA256"
 (umask 022; mkdir -p "$INSTALL_DIR")
 
 # New Runtime data is private; preserve the mode of an existing installation.
+# A folder without any file is new too. Setup refuses one that others can read.
 (umask 077; mkdir -p "$DATA_DIR")
+if [[ -z "$(find "$DATA_DIR/" ! -type d -print -quit || echo unreadable)" ]]; then
+    chmod 700 "$DATA_DIR"
+fi
 
 require_install_space "$INSTALL_DIR" "$BINARY_SIZE"
 TMP_INSTALL_BIN="$(mktemp "${INSTALL_DIR}/.elastos.install.XXXXXX")"

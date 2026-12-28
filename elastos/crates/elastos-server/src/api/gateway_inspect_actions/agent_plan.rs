@@ -211,7 +211,7 @@ pub(super) fn agent_plan_request_binding(
     }
     if let Some(model) = &record.model {
         body["model"] = json!({"id": model.offer_id, "title": model.title, "outside": model.outside,
-                "tokens": model.most_tokens});
+                "tokens": model.most_tokens, "revision": model.revision});
     }
     Some(inspect_action_request_binding(
         &record.request_id,

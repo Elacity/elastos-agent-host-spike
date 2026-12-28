@@ -33,6 +33,10 @@ def worker(directory, spawn_only=False, provider=False, inherited=False, node=No
             path.write_text(text)
             path.chmod(0o700)
 
+    # A shell starts its background jobs with SIGINT ignored. A Runtime hears it; behind
+    # browser-helper-owner.py (inherited) the owner has to see to that.
+    if not inherited and signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     directory = Path(directory)
     if provider or inherited:
         reader = int(os.environ["ELASTOS_UPDATE_PARENT_PIPE"].split(":")[0])
@@ -177,13 +181,15 @@ class BrowserHelperLifetime(unittest.TestCase):
         self.check_parent_loss(spawn_only=True, wrapped=True)
 
     def check_parent_loss(self, spawn_only, wrapped=False):
-        for stop_signal in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL):
-            with self.subTest(signal=stop_signal), tempfile.TemporaryDirectory(prefix="browser-owner-", dir="/tmp") as directory:
+        for stop_signal, started_with in ((signal.SIGTERM, signal.SIG_DFL), (signal.SIGINT, signal.SIG_DFL),
+                                          (signal.SIGINT, signal.SIG_IGN), (signal.SIGKILL, signal.SIG_DFL)):
+            with self.subTest(signal=stop_signal, started_with=started_with), tempfile.TemporaryDirectory(prefix="browser-owner-", dir="/tmp") as directory:
                 command = [sys.executable, __file__, "--spawn-worker" if spawn_only else "--worker", directory]
                 if wrapped:
                     command = [sys.executable, str(ROOT / "scripts/browser-helper-owner.py"),
                                sys.executable, __file__, "--owned-worker", directory]
-                parent = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                parent = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                          preexec_fn=lambda: signal.signal(signal.SIGINT, started_with))
                 helper = None
                 try:
                     ready = Path(directory) / "ready.json"

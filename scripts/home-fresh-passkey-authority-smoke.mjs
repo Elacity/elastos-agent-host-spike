@@ -75,6 +75,7 @@ const freshOperations = [
     ['"auth.account.guest-registration"','header'],
     ['"community.presence.grant"','header'],
     ['operation','header'], // auth.account.promote/demote/remove, auth.passkey.remove
+    ['"auth.full-recovery-bundle.local-remove"','body'],
     ['"auth.full-recovery-bundle.export"','body'],
     ['"system.source.switch-channel"','body'],
     ['"system.update.apply"','pending-body'],
@@ -111,4 +112,4 @@ for (const [path, operations] of freshOperations) {
 }
 const system = source('capsules/system/browser/system.js');
 for(const operation of ['auth.account.promote','auth.account.demote','auth.account.remove','auth.passkey.remove'])assert(system.includes(`"${operation}"`),operation);
-console.log('[home-passkey-step-up] PASS (all 7 System and 10 Inbox calls enumerated)');
+console.log(`[home-passkey-step-up] PASS (all ${freshOperations.reduce((sum, [, operations]) => sum + operations.length, 0)} calls enumerated)`);

@@ -36,8 +36,14 @@
   box-sizing: border-box;
 }
 
-[hidden] {
+[hidden],
+[data-left-out] {
   display: none !important;
+}
+
+/* Until Home has said what it has, such a part keeps its place and is not seen. */
+[data-part]:not([data-known]) {
+  visibility: hidden;
 }
 
 html,
@@ -937,14 +943,12 @@ input[type="file"].visually-hidden {
 #agent-allow, #agent-retry { margin-top: 8px; }
 
 .account-list,
-.network-table-card,
-.inspect-grid {
+.network-table-card {
   margin-top: 10px;
 }
 
 .account-empty,
-.network-row-empty,
-.inspect-empty {
+.network-row-empty {
   padding: 10px 12px;
   border: 1px solid var(--el-hairline);
   border-radius: 8px;
@@ -1168,6 +1172,42 @@ input[type="file"].visually-hidden {
   margin-top: 10px;
 }
 
+.recovery-local-archives {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.recovery-local-archives-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--el-muted);
+}
+
+.recovery-local-archive-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.recovery-local-archive-info {
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.recovery-local-archive-path {
+  font-family: var(--el-font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.recovery-local-archive-row .pc2-btn {
+  min-height: 44px;
+  padding: 8px 12px;
+}
+
 [data-field="recovery-status"] {
   flex-shrink: 0;
   max-width: 40%;
@@ -1209,122 +1249,6 @@ input[type="file"].visually-hidden {
   flex-wrap: wrap;
   gap: 5px;
   justify-content: flex-end;
-}
-
-.inspect-grid {
-  display: grid;
-  grid-template-columns: minmax(12rem, 0.42fr) minmax(0, 1fr);
-  gap: 10px;
-}
-
-.inspect-list,
-.inspect-detail {
-  min-width: 0;
-  max-height: min(26rem, 48vh);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-.inspect-list,
-.inspect-detail,
-.inspect-preview,
-.inspect-affordances {
-  display: grid;
-  gap: 6px;
-}
-
-.inspect-row {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  width: 100%;
-  gap: 8px;
-  padding: 9px 10px;
-  border: 1px solid var(--el-hairline);
-  border-radius: 8px;
-  background: var(--el-inset);
-  color: var(--el-text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.inspect-marker {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: var(--el-inset);
-  color: var(--el-text);
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.inspect-main,
-.inspect-detail-header,
-.inspect-fact {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.inspect-main strong,
-.inspect-detail-header strong {
-  color: var(--el-text);
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.inspect-main small,
-.inspect-detail-header small,
-.inspect-state,
-.inspect-fact span {
-  color: var(--el-muted);
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
-
-.inspect-detail {
-  padding: 10px;
-  border: 1px solid var(--el-hairline);
-  border-radius: 8px;
-  background: var(--el-inset);
-}
-
-.inspect-facts {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.inspect-fact {
-  padding: 7px 8px;
-  border: 1px solid var(--el-hairline);
-  border-radius: 8px;
-  background: var(--el-inset);
-}
-
-.inspect-fact b,
-.inspect-preview-title {
-  color: var(--el-text);
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0;
-}
-
-.inspect-preview {
-  padding-top: 4px;
-}
-
-.inspect-preview-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
 }
 
 .device-identity-row {
@@ -1616,7 +1540,7 @@ input[type="file"].visually-hidden {
 
 .network-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.5fr) auto;
   align-items: center;
   width: 100%;
   gap: 10px;

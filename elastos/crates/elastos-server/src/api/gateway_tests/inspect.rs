@@ -1481,6 +1481,111 @@ async fn inspect_action_requests_are_principal_scoped_in_inbox_and_approval() {
     assert!(home_entries_of_kind(&requester_home, "inspect_action_request").is_empty());
 }
 
+/// Inspector that takes its time to say what an action may do.
+struct SlowInspect {
+    plan: serde_json::Value,
+    asked: tokio::sync::Notify,
+    go_on: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Provider for SlowInspect {
+    async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("only raw requests".to_string()))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["inspect"]
+    }
+
+    fn name(&self) -> &'static str {
+        "slow-inspect"
+    }
+
+    async fn send_raw(
+        &self,
+        _request: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProviderError> {
+        self.asked.notify_one();
+        self.go_on.notified().await;
+        Ok(json!({"status": "ok", "data": self.plan}))
+    }
+}
+
+/// While one window approves, another cannot answer. That is not the end of the
+/// question: the passkey fails, and the same question waits again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_question_that_is_being_approved_is_not_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, calls) = inspect_act_test_state(dir.path()).await;
+    let registry = state.provider_registry.clone().unwrap();
+    let app = gateway_router(state);
+    let post = async |uri: &str, token: String, body: serde_json::Value| {
+        let request = test_browser_request("localhost:61180", "null")
+            .method("POST")
+            .uri(uri)
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        (status, body)
+    };
+    let system = issue_home_launch_token(dir.path(), SYSTEM_CAPSULE_ID).unwrap();
+    let action =
+        json!({"id": "capsule:exit-provider", "operation": "status", "request": {"probe": true}});
+    let (status, body) = post("/api/provider/inspect/request_act", system, action).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let asked: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = asked["request_id"].as_str().unwrap();
+    let slow = Arc::new(SlowInspect {
+        plan: asked["plan"].clone(),
+        asked: Default::default(),
+        go_on: Default::default(),
+    });
+    crate::provider_claims::replace_builtin(&registry, "test", slow.clone())
+        .await
+        .expect("test provider claim");
+    registry.unregister_sub_provider("inspect").await.unwrap();
+    registry
+        .register_sub_provider("inspect", slow.clone())
+        .await
+        .unwrap();
+
+    let inbox = issue_home_launch_token(dir.path(), INBOX_CAPSULE_ID).unwrap();
+    let answer = async |what: &str| {
+        let action = json!({"action_id": format!("inspect-{what}-request:{id}"),
+            "step_up_token": "no passkey"});
+        post("/api/apps/inbox/actions", inbox.clone(), action).await
+    };
+    let other_window = async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), slow.asked.notified())
+            .await
+            .expect("the approval did not reach Inspector");
+        let said = [answer("deny").await, answer("approve").await];
+        slow.go_on.notify_one();
+        said
+    };
+    let (first, others) = tokio::join!(answer("approve"), other_window);
+    for (status, said) in others {
+        assert_eq!(
+            said,
+            "This question cannot be answered right now. Look at Inbox again."
+        );
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    assert!(!first.0.is_success(), "{}", first.1);
+    // It waits again, and now a no counts. After that it is over.
+    let (status, said) = answer("deny").await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(answer("deny").await.1, "This question is over.");
+    assert!(calls.lock().await.is_empty());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn inspect_action_can_be_denied_without_dispatch() {

@@ -3,7 +3,8 @@
 // app in Marketplace with its price, is told that she needs its pass, buys it in Wallet, and opens the app. On the way she
 // has no money, refuses the payment once, and closes Marketplace while she buys. The chain is one that only the test has.
 // Path 22 of scripts/v3-acceptance runs this, and counts on that chain what really left her wallet.
-import { WAIT, ask, assert, journey, until } from "./lib/journey.mjs";
+import { pressTopPageControl } from "./lib/home-top-page-press.mjs";
+import { WAIT, ask, assert, journey } from "./lib/journey.mjs";
 
 const [screens, base, about] = process.argv.slice(2);
 assert(screens && base && about, "usage: journey-paid-app.mjs <folder for pictures> <Home URL> <{name,key,seller}>");
@@ -39,10 +40,8 @@ await journey(screens, async ({ person, step }) => {
     await maya.arrive();
     await maya.signUp();
     await maya.later();
+    // Home made her address when she set her passphrase.
     const wallet = await maya.open("wallet");
-    await wallet.locator("#wallet-create-cta").click(WAIT);
-    await wallet.getByRole("button", { name: /^EVM/ }).click(WAIT);
-    await wallet.getByRole("button", { name: "Create", exact: true }).last().click(WAIT);
     await wallet.locator("#wallet-receive:enabled").click(WAIT);
     const address = await wallet.locator(".wallet-qr-address").first().innerText(WAIT);
     await ask("wallet", { address });
@@ -76,7 +75,7 @@ await journey(screens, async ({ person, step }) => {
     const card = maya.page.locator("#home-publisher-trust-prompt");
     await card.waitFor({ state: "visible", ...WAIT });
     assert((await card.innerText()).includes(key), "Home's card shows another key than Marketplace");
-    await card.getByRole("button", { name: "Trust publisher" }).click(WAIT);
+    await pressTopPageControl(card.getByRole("button", { name: "Trust publisher" }), WAIT);
     await market.getByText(NEEDED).first().waitFor(WAIT);
     if (await card.isVisible()) await card.getByRole("button", { name: /Close|Not now|Dismiss|Done/ }).first().click();
     await maya.look("2-no-pass", market);
@@ -92,8 +91,10 @@ await journey(screens, async ({ person, step }) => {
     await buy().click(WAIT);
     const card = await request();
     await card.getByRole("button", { name: "Reject" }).click(WAIT);
+    // Home brings Marketplace to the front by itself. A press on its icon that comes after that would put it away.
+    await (await maya.desktop()).locator('section.window.window-active[data-target="marketplace"]').waitFor(WAIT);
     await offer();
-    await price().getByText("You refused the payment in Wallet. Nothing was paid.").waitFor(WAIT);
+    await price().getByText("You declined this in your wallet. Nothing was paid.").waitFor(WAIT);
     await maya.look("3-refused", market);
     await ask("payments", { sent: 0, confirmed: 0 });
   });
@@ -120,15 +121,15 @@ await journey(screens, async ({ person, step }) => {
     await wallet.getByText("Request signed.").first().waitFor(WAIT);
     await maya.close("wallet");
     await offer();
-    await price().getByText(`You started to buy this pass for ${PRICE}. Home never pays for it twice.`).waitFor(WAIT);
+    await price().getByText(`You started to buy this pass for ${PRICE}. Home starts no second purchase.`).waitFor(WAIT);
     await price().getByRole("button", { name: "Continue" }).click(WAIT);
-    await price().getByText("Your payment is sent. The chain has not confirmed it yet.").waitFor(WAIT);
+    await price().getByText("Home handed your request to the chain, and the chain has not confirmed it yet.").waitFor(WAIT);
     await maya.look("5-sent", market);
     await ask("payments", { sent: 1, confirmed: 0 });
     // Again: the payment is out, and nobody knows its end yet.
     await maya.close("marketplace");
     await offer();
-    await price().getByText("Your payment is sent. The chain has not confirmed it yet.").waitFor(WAIT);
+    await price().getByText(`You started to buy this pass for ${PRICE}. Home starts no second purchase.`).waitFor(WAIT);
     assert.equal(await price().getByRole("button", { name: /^Buy/ }).count(), 0, "a second purchase is offered");
     await price().getByRole("button", { name: "Continue" }).click(WAIT);
     await price().getByText("You can close this page.").waitFor(WAIT);
@@ -150,10 +151,9 @@ await journey(screens, async ({ person, step }) => {
     await app.getByText(/^Locked:/).waitFor(WAIT);
     assert.equal(await app.getByText("paid-content-unlocked").count(), 0, "the app shows what it sells without the pass");
     await ask("pass", { held: true });
-    await until("the app to open again", async () => {
-      await app.getByRole("button", { name: "Check again" }).click(WAIT);
-      return app.getByText("paid-content-unlocked").isVisible();
-    });
+    // One press. Home takes it before the app has its next screen, so whoever looks at once sees the old one.
+    await app.getByRole("button", { name: "Check again" }).click(WAIT);
+    await app.getByText("paid-content-unlocked").waitFor(WAIT);
     const waiting = await maya.open("wallet");
     await waiting.locator("#wallet-receive:enabled").waitFor(WAIT);
     assert.equal(await waiting.locator(".wallet-request").getByRole("button", { name: "Approve" }).count(), 0, "Wallet asks for more money");

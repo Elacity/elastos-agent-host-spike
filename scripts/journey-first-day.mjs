@@ -3,6 +3,7 @@
 // makes a wallet, finds her own ID and opens every app. Path 21 of scripts/v3-acceptance runs this.
 import { readFileSync } from "node:fs";
 import { WAIT, ask, assert, installedHomePassphrase, journey, until } from "./lib/journey.mjs";
+import { pressTopPageControl } from "./lib/home-top-page-press.mjs";
 import { installTestWallet, testWallet } from "./lib/test-wallet.mjs";
 import { BROWSER_MACHINES } from "./lib/update-hop-kept.mjs";
 
@@ -92,10 +93,14 @@ await journey(screens, async ({ person, step }) => {
 
   await step("a wallet is made without leaving Home", async () => {
     const wallet = await maya.open("wallet");
-    await wallet.locator("#wallet-create-cta").click(WAIT);
+    // Home made her first address when she set her passphrase. She makes a second one herself.
+    const addresses = wallet.locator("#wallet-accounts .wallet-account");
+    const shown = async (many) => (await addresses.allInnerTexts()).filter((text) => /0x/.test(text)).length === many;
+    await until("the address that Home made", () => shown(1));
+    await wallet.locator('[data-wallet-create-account][aria-label="Create address"]').click(WAIT);
     await wallet.getByRole("button", { name: /^EVM/ }).click(WAIT);
     await wallet.getByRole("button", { name: "Create", exact: true }).last().click(WAIT);
-    await until("the new address", async () => /0x/.test(await wallet.locator("#wallet-accounts").innerText()));
+    await until("the new address", () => shown(2));
     await maya.look("4-wallet", wallet);
     await maya.close("wallet");
   });
@@ -152,7 +157,8 @@ await journey(screens, async ({ person, step }) => {
     await system.locator("#wallet-signin-add:not([aria-busy])").click(WAIT);
     const dialog = maya.page.locator(".signin-dialog");
     const hers = dialog.locator(".connection-option", { hasText: "MetaMask" });
-    await hers.click(WAIT);
+    // Home draws this over System's own frame, which would take a press that comes before it.
+    await pressTopPageControl(hers, WAIT);
     await dialog.getByRole("button", { name: "Sign message", exact: true }).click(WAIT);
     await dialog.getByRole("button", { name: "Approve with passkey", exact: true }).click(WAIT);
     await dialog.waitFor({ state: "detached", ...WAIT });
@@ -160,7 +166,7 @@ await journey(screens, async ({ person, step }) => {
     await maya.signOut();
     // The next day. Nobody was signed in, so Home closed its keys: after the wallet it asks for the passphrase.
     await maya.page.locator("#home-unlock-person").click(WAIT);
-    await hers.click(WAIT);
+    await pressTopPageControl(hers, WAIT);
     // The question for the passphrase stands behind the wallet's window already. What is typed before that has gone is lost.
     await dialog.waitFor({ state: "detached", ...WAIT });
     const desktop = await maya.unlock();

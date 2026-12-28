@@ -31,7 +31,11 @@ const quiet = `<!doctype html><title>App</title><body style="margin:0;background
 
 const fresh = () => ({ name: "", registered: false, session: "", signIns: 0, kek: "none", locked: false, phrase: "",
   kit: false, kitPassword: null, layout: null, windows: { browser_context_id: "", root_shell: "home-gui", windows: [] },
-  targets: TARGETS, asked: [], launched: [], refuse: {}, hold: {}, guests: false });
+  targets: TARGETS, asked: [], launched: [], refuse: {}, hold: {}, guests: false,
+  // Who signs in next, and whether another owner is signed in elsewhere, so that a sign-out here does not lock Home.
+  person: PERSON, role: "admin", ownerElsewhere: false,
+  // The page in every app window, if the quiet one is not enough.
+  window: "" });
 // A Home that somebody set up: signed out, with a passphrase, and locked after its computer started again.
 export const RESTARTED = { name: "Maya", registered: true, kek: "passphrase-argon2id", locked: true, phrase: PHRASE, kit: true };
 
@@ -44,8 +48,8 @@ function summary(home) {
       recovery_readiness: { schema: "elastos.recovery.readiness/v1", status: home.kit ? "ready" : "setup_required",
         ...(home.kit ? {} : { reason: "recovery_kit_missing" }) } },
     authority: home.session
-      ? { signed_in: true, principal_id: PERSON, session_id: home.session, proof_binding_id: "proof:one" } : { signed_in: false },
-    browser_state: { schema: "elastos.home.browser-state/v1", principal_id: PERSON, localhost_root: ROOT,
+      ? { signed_in: true, principal_id: home.person, session_id: home.session, proof_binding_id: "proof:one" } : { signed_in: false },
+    browser_state: { schema: "elastos.home.browser-state/v1", principal_id: home.person, localhost_root: ROOT,
       layout: home.layout, recent_targets: [], session: home.windows },
     active_shell: { schema: "elastos.home.active-shell/v1", active: "home-gui", candidates: [{ name: "home-gui", title: "Desktop",
       description: "Desktop", route: "/apps/home-gui/", role: "shell", trust_state: "trusted", launchable: true }] },
@@ -59,6 +63,7 @@ function summary(home) {
     capsule_catalog: { schema: "elastos.capsules.catalog/v1", capsules: [], counts: {}, policy: {} },
     capsule_interfaces: { schema: "elastos.capsules.interfaces/v1", interfaces: [], counts: {}, policy: {} },
     targets: home.targets,
+    ...home.summary,
   };
 }
 
@@ -67,7 +72,7 @@ function answersOf(home) {
     ...(!home.locked && home.walletClosed ? { wallet_closed: home.walletClosed } : {}) });
   const signedIn = (schema) => {
     home.session = `auth:${home.signIns += 1}`;
-    return { schema, principal_id: PERSON, session_id: home.session, proof_binding_id: "proof:one", home_token: `home-${home.signIns}`,
+    return { schema, principal_id: home.person, session_id: home.session, proof_binding_id: "proof:one", home_token: `home-${home.signIns}`, role: home.role,
       profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } };
   };
   const keys = (action, body) => {
@@ -79,7 +84,8 @@ function answersOf(home) {
     return status();
   };
   return {
-    "GET /api/auth/passkey/status": () => ({ registered: home.registered, guest_registration_enabled: home.guests }),
+    "GET /api/auth/passkey/status": () => ({ registered: home.registered, setup_completed: home.registered,
+      guest_registration_enabled: home.guests, ...home.status }),
     "POST /api/auth/passkey/register/begin": (body) => {
       home.asked.push(["register", body.intent]);
       home.name = body.intent.public_name || home.name;
@@ -92,12 +98,22 @@ function answersOf(home) {
     "POST /api/auth/passkey/authenticate/begin": () => ({ ceremony_id: "sign-in", options: { publicKey: { challenge: "AAAA" } } }),
     "POST /api/auth/passkey/authenticate/complete": () => { home.asked.push(["sign-in"]); return signedIn("elastos.auth.passkey.verify/v2"); },
     "POST /api/auth/sessions/refresh": () => home.session
-      ? { principal_id: PERSON, session_id: home.session, proof_binding_id: "proof:one", home_token: `home-${home.signIns}` } : [401, ""],
-    "POST /api/auth/sessions/sign-out": () => { home.session = ""; home.locked = home.kek === "passphrase-argon2id"; return { status: "signed_out" }; },
-    "GET /api/auth/passkeys": () => home.session ? { passkeys: [{ current: true, role: "admin" }] } : [401, ""],
+      ? { principal_id: home.person, session_id: home.session, proof_binding_id: "proof:one", home_token: `home-${home.signIns}`, role: home.role,
+          expires_at: Math.floor(Date.now() / 1000) + 12 * 3600 } : [401, ""],
+    "POST /api/auth/sessions/sign-out": () => { home.session = ""; home.locked = home.kek === "passphrase-argon2id" && !home.ownerElsewhere; return { status: "signed_out" }; },
+    "GET /api/auth/passkeys": () => home.session ? { passkeys: [{ current: true, role: home.role }] } : [401, ""],
     "GET /api/auth/home/lock-status": status,
     "POST /api/auth/home/wrap-keys": (body) => keys("wrap-keys", body),
     "POST /api/auth/home/unlock": (body) => keys("unlock", body),
+    // Home looks at the confirmation first, and uses it up only with a change.
+    "POST /api/auth/home/change-passphrase": (body) => {
+      home.asked.push(["change", body]);
+      if (home.guest) return [403, ""];
+      if (body.step_up_token !== "one-time") return [428, "Home needs your fingerprint, face or PIN again. Press the button once more."];
+      if (body.passphrase !== home.phrase) return [401, "That is not the passphrase you have now. Nothing was changed."];
+      home.phrase = body.new_passphrase;
+      return { note: home.note || null };
+    },
     "GET /api/auth/recovery/status": () => ({ principal_id: PERSON, localhost_root: ROOT }),
     "POST /api/auth/passkey-step-up/begin": (body) => {
       home.asked.push(["finger", body.operation, body.request]);
@@ -123,7 +139,8 @@ function answersOf(home) {
       home.afterKit?.();
       return { saved: true };
     },
-    "GET /api/apps/home/summary": () => summary(home),
+    // Home has no summary for a browser that nobody is signed in to.
+    "GET /api/apps/home/summary": () => home.session ? summary(home) : [403, ""],
     "POST /api/apps/home/runtime/ensure": () => ({ running: true }),
     "POST /api/apps/home/state": (body) => {
       if (!home.session) return [401, ""];
@@ -138,7 +155,7 @@ function answersOf(home) {
       return { target, title: home.targets.find((one) => one.target === target)?.title || target, attach_kind: "iframe", launch_status: "launched",
         expires_at: Math.floor(Date.now() / 1000) + 3600, route: `${route}#home_token=${target}-${home.launches = (home.launches || 0) + 1}` };
     },
-    "POST /api/home/cli-mint/waiting": () => ({ schema: "elastos.home.cli-mint.waiting.result/v1", requests: [] }),
+    "POST /api/home/cli-mint/waiting": () => ({ schema: "elastos.home.cli-mint.waiting.result/v1", requests: home.terminals || [] }),
     "POST /api/home/publisher-trust/waiting": () => ({ requests: [], trusted_publishers: [] }),
     "GET /api/apps/home/events": () => ({ schema: "elastos.home.events/v1", cursor: "one", events: [], retry_after_ms: 60_000 }),
   };
@@ -165,7 +182,7 @@ export async function serveHome(t, state = {}) {
         : response.writeHead(200, { ...open, "content-type": "application/json" }).end(JSON.stringify(answer));
     }
     await home.hold[`GET ${pathname}`];
-    if (pathname === "/apps/quiet/") return response.writeHead(200, { ...open, "content-type": "text/html" }).end(quiet);
+    if (pathname === "/apps/quiet/") return response.writeHead(200, { ...open, "content-type": "text/html" }).end(home.window || quiet);
     try {
       const [, name, path] = pathname.match(/^\/apps\/([a-z-]+)\/([\w./-]*)$/);
       const icon = /^icons\/icon-\d+\.png$/.test(path);
@@ -262,6 +279,6 @@ export async function brightness(page) {
 
 /** The owner looks for the file that the browser saved, and says that it is there. */
 export async function hasTheFile(page) {
-  await page.getByRole("status").getByText(/^Your browser is saving Home Recovery Kit .+\. Do you have the file\?$/).waitFor();
+  await page.getByRole("status").getByText(/^Home asked your browser to save Home Recovery Kit .+\. Do you have the file\?$/).waitFor();
   await page.getByRole("button", { name: "I have the file", exact: true }).click();
 }

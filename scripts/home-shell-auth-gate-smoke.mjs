@@ -27,6 +27,7 @@ let nextEventPollTimerId = 10_000;
 let signedSummary = false;
 let credentialGetCount = 0;
 const credentialRequests = [];
+let sessionRole = "";
 let sessionResponseMode = "success";
 let resolveSessionRefresh = null;
 let eventsResponseMode = "success";
@@ -408,7 +409,7 @@ globalThis.fetch = async (url, init = {}) => {
         init.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true });
       });
     }
-    return jsonResponse({ home_token: "trusted-home-host-token" });
+    return jsonResponse({ home_token: "trusted-home-host-token", ...(sessionRole && { role: sessionRole, principal_id: "person:local:one" }) });
   }
   if (url === "/api/apps/home/launch" && reconnectSummary) {
     const target = JSON.parse(init.body).target;
@@ -632,18 +633,29 @@ assert(
 const { profileReadinessActionTarget } = await import(
   `../capsules/home/browser/shell-auth.js?v=${moduleVersion}`
 );
-const { showHomeUnlock } = await import(
+const { rememberPerson, refreshHomeSession: renewSession, showHomeUnlock } = await import(
   `../capsules/home/browser/shell-auth.js?v=${moduleVersion}`
 );
-await showHomeUnlock(() => {}, {
-  presentation: "prompt",
-  personName: "Verified Person",
-});
-assert(
-  elementForSelector("#home-unlock-person-name").textContent === "Verified Person",
-  "lock face did not render an explicit signed-session profile label",
-  elementForSelector("#home-unlock-person-name").textContent,
-);
+// The lock face greets the owner who was signed in here, and no guest.
+const remembered = new Map(), storage = window.localStorage;
+window.localStorage = {
+  getItem: (key) => remembered.get(key) ?? null,
+  setItem: (key, value) => { remembered.set(key, value); },
+  removeItem: (key) => { remembered.delete(key); },
+};
+for (const [role, shown] of [["guest", ""], ["admin", "Verified Person"]]) {
+  sessionRole = role;
+  const { principal_id } = await renewSession({ fresh: true });
+  rememberPerson("Verified Person", principal_id);
+  await showHomeUnlock(() => {}, { presentation: "prompt" });
+  assert(
+    elementForSelector("#home-unlock-person-name").textContent === shown,
+    `lock face of a signed-in ${role} has the wrong name`,
+    elementForSelector("#home-unlock-person-name").textContent,
+  );
+}
+window.localStorage = storage;
+sessionRole = "";
 assert(profileReadinessActionTarget({
   profile_readiness: {
     schema: "elastos.profile.readiness/v1",

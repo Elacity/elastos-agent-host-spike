@@ -13,7 +13,7 @@ const homeToken = "fixture-home-token";
 const types = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript",
   ".json": "application/json", ".png": "image/png", ".svg": "image/svg+xml", ".webp": "image/webp", ".woff2": "font/woff2" };
 const APPS = [["library", "Library"], ["people", "People"], ["system", "System"], ["marketplace", "Marketplace"],
-  ["inbox", "Inbox"], ["wallet", "Wallet"], ["assistant", "Assistant"]];
+  ["inbox", "Inbox"], ["wallet", "Wallet"], ["assistant", "Assistant"], ["chat-room", "Chat"]];
 
 /** A saved desktop: the Dock's apps, and the icons that lie on the desktop. */
 export function savedLayout(desktop = {}) {
@@ -75,6 +75,8 @@ export async function startHome(t, { layout = savedLayout(), launch = async () =
       if (request.method === "POST") home.saved.push(await readJson(request));
       json(response, 200, { saved: true });
     },
+    // What an app that Home draws itself shows in Home's panel.
+    "/api/apps/home/frame": (request, response) => json(response, 200, home.panel || { revision: 0, nodes: [] }),
     "/api/apps/home/launch": async (request, response) => {
       const { target, query = {} } = await readJson(request);
       const [status, body] = await home.launch(target) || [200, { target, attach_kind: "iframe",

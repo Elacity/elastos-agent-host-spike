@@ -18,9 +18,6 @@ pub(super) async fn capsules(
             return *refusal;
         }
     }
-    let Some(ep) = &s.carrier_endpoint else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
     let result: anyhow::Result<_> = async {
         if uri.path().ends_with("/remove") {
             let app: Value = serde_json::from_slice(&body)?;
@@ -49,6 +46,10 @@ pub(super) async fn capsules(
             gateway_home_publisher_trust::ask_owner(home, did, name)?;
             return Ok((StatusCode::OK, json!({"asked": name})));
         }
+        // Only what follows asks other computers.
+        let Some(ep) = &s.carrier_endpoint else {
+            return Ok((StatusCode::SERVICE_UNAVAILABLE, json!({})));
+        };
         // Read before the approved publishers are, so an approval in between
         // never looks like a refusal.
         let asked = gateway_home_publisher_trust::waiting_publishers(home)?;
@@ -103,7 +104,7 @@ pub(super) async fn capsules(
                 view
             })
             .collect();
-        Ok((StatusCode::OK, json!({"capsules":listings, "looking":looking})))
+        Ok((StatusCode::OK, json!({"capsules":listings, "looking":looking, "other_homes":s.collaboration_discovery_service.is_some()})))
     }.await;
     match result {
         Ok((status, v)) => (status, Json(v)).into_response(),

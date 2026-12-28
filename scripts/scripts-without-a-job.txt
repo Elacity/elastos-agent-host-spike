@@ -119,7 +119,6 @@ scripts/gba-projection-smoke.mjs
 scripts/home-browser-context-opaque-frame-smoke.sh
 scripts/home-camofox-smoke.mjs
 scripts/home-camofox-smoke.sh
-scripts/home-fresh-passkey-authority-smoke.mjs
 scripts/home-gui-sign-out-opaque-frame-smoke.sh
 scripts/home-gui-sign-out-smoke.mjs
 scripts/home-live-smoke.sh
@@ -182,4 +181,5 @@ scripts/system/elastos-browser-selkies.sh
 scripts/wallet-product-safety-smoke.sh
 scripts/wallet-round2-real-smoke.mjs
 scripts/walletconnect-connector-config-smoke.sh
+scripts/wci-quorum-installed-journey.py
 scripts/website-truth-check.mjs

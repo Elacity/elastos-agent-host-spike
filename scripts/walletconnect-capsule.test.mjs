@@ -98,6 +98,19 @@ for (const scope of ['signature','transaction','link','proposal']) for (const co
   assert.equal(declined.length,['signature','transaction'].includes(scope)?1:0);
   if(declined.length){assert.equal(r.status,'rejected');const body=JSON.parse(declined[0].input.body);assert.equal(body.signature,undefined);assert.equal(body.transaction_hash,undefined);}
 });
+test('a phone that was not asked is told as not asked, and one that did not answer is told as nothing',async()=>{
+  const told=r=>r.routes.filter(c=>c.path.endsWith('/complete')).map(c=>JSON.parse(c.input.body));
+  // The handover took the request, and it ran out before the phone could be asked.
+  const early=await exerciseWalletConnect('expired');
+  assert.equal(early.error,messages.consumed);assert.equal(sent(early).length,0);
+  assert.equal(early.routes.filter(c=>c.path.endsWith('/approve')).length,1);
+  assert.deepEqual(told(early).map(({declined,not_asked})=>({declined,not_asked})),[{declined:true,not_asked:true}]);
+  assert.equal(early.status,'rejected');
+  for(const ending of ['transaction-phone-expired','transaction-phone-error:-32000','transaction-phone-error:5100']){
+    const asked=await exerciseWalletConnect(ending);
+    assert.equal(sent(asked).length,1,ending);assert.deepEqual(told(asked),[],ending);assert.equal(asked.status,'approved',ending);
+  }
+});
 for (const scope of ['signature','transaction','link','proposal']) for (const [ending,key] of [['expired','Timeout'],['error:-32000','Error'],['error:5100','Error']]) test(`${scope} phone ${ending} gives a working next step`,async()=>{
   const r=await exerciseWalletConnect(`${scope}-phone-${ending}`);
   assert.equal(r.error,scope==='proposal'&&ending==='expired'?'The QR code expired. Select Connect wallet for a new one.':messages[`${['link','proposal'].includes(scope)?'link':scope}${key}`]);

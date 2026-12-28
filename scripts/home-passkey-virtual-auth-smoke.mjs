@@ -4872,9 +4872,9 @@ async function checkSystemUpdate(page, passkey) {
   };
   // A signed release whose Home never becomes ready. The owner approves it and then does nothing:
   // Home comes back on the release before, and System says so. A Home with a passphrase comes back
-  // locked, as after any start; its owner unlocks it and opens System.
-  const neverReady = async (name, current) => {
-    const sentence = process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY;
+  // locked, as after any start; its owner unlocks it and opens System. Each release has its own sentence for it.
+  const [olderSays, says = olderSays] = (process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY || "").split("\n");
+  const neverReady = async (name, current, sentence) => {
     if (!sentence) return;
     await reach(name + "-offer", offered("never-ready", current, SYSTEM_UPDATE_NEXT),
       "System did not offer the release that never becomes ready", 420);
@@ -4924,7 +4924,7 @@ async function checkSystemUpdate(page, passkey) {
           "Home did not offer the same upgrade after " + name);
       }
     }
-    await neverReady("never-ready-first", SYSTEM_UPDATE_CURRENT);
+    await neverReady("never-ready-first", SYSTEM_UPDATE_CURRENT, olderSays);
     if (process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY) {
       await reach("never-ready-first-again", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
         "Home did not offer the good update after the broken one", 240);
@@ -5013,7 +5013,7 @@ async function checkSystemUpdate(page, passkey) {
   await seen.photo("undo", ["desk"], true);
   const undone = { theme: after.body.appearance.theme, revision: after.body.appearance.revision, same_account: true };
   record("undone", undone);
-  await neverReady("never-ready", SYSTEM_UPDATE_NEW);
+  await neverReady("never-ready", SYSTEM_UPDATE_NEW, says);
   if (process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1") {
     await reach("crash-offer", offered("next", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
       "System did not offer the next release after Undo", 420);

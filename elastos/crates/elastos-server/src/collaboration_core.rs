@@ -1,6 +1,6 @@
 //! Durable provider-neutral state for one verified open default conversation.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -37,6 +37,9 @@ use crate::collaboration_rate_limit::{
 };
 use crate::esp_binding::{esp_request_binding, EspRequestBinding, ESP_REQUEST_BINDING_SCHEMA};
 use crate::host_lock::FileLock;
+
+mod signed_bytes_cache;
+use signed_bytes_cache::SignedBytesCache;
 
 const CORE_STATE_SCHEMA: &str = "elastos.collaboration.default-conversation-state/v1";
 const CORE_STATE_DIR: &str = "collaboration/default-conversation";
@@ -422,64 +425,6 @@ struct IncomingTombstone {
 struct Mutation<T> {
     value: T,
     changed: bool,
-}
-
-/// Success-only verification reuse within one immutable Core authority. Keys
-/// retain exact bytes; the digest only indexes them. FIFO eviction bounds both
-/// signed-byte storage and the number of entries independently of file state.
-struct SignedBytesCache<T> {
-    entries: HashMap<[u8; 32], (Vec<u8>, T)>,
-    order: VecDeque<[u8; 32]>,
-    bytes: usize,
-}
-
-impl<T: Clone> SignedBytesCache<T> {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            bytes: 0,
-        }
-    }
-
-    fn get(&self, bytes: &[u8]) -> Option<T> {
-        let key: [u8; 32] = Sha256::digest(bytes).into();
-        self.entries
-            .get(&key)
-            .filter(|(exact, _)| exact == bytes)
-            .map(|(_, value)| value.clone())
-    }
-
-    fn insert(&mut self, bytes: &[u8], value: T) {
-        if bytes.len() > MAX_CORE_STATE_BYTES {
-            return;
-        }
-        let key: [u8; 32] = Sha256::digest(bytes).into();
-        if self
-            .entries
-            .get(&key)
-            .is_some_and(|(exact, _)| exact == bytes)
-        {
-            return;
-        }
-        if let Some((previous, _)) = self.entries.remove(&key) {
-            self.bytes -= previous.len();
-            self.order.retain(|old| *old != key);
-        }
-        while self.bytes.saturating_add(bytes.len()) > MAX_CORE_STATE_BYTES
-            || self.entries.len() >= MAX_VERIFICATION_CACHE_ENTRIES
-        {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some((previous, _)) = self.entries.remove(&oldest) {
-                self.bytes -= previous.len();
-            }
-        }
-        self.bytes += bytes.len();
-        self.order.push_back(key);
-        self.entries.insert(key, (bytes.to_vec(), value));
-    }
 }
 
 #[cfg(test)]

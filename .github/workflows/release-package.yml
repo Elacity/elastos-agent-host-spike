@@ -36,7 +36,11 @@ on:
         type: string
         default: ''
       seed_package:
-        description: Build the Linux seed package (release-publish.sh prepare and seed-upgrade need its receipt)
+        description: Build the Linux seed package and its receipt (every release needs it)
+        type: boolean
+        default: true
+      build_only:
+        description: Test builds only (disable seed_package, cannot prepare a release)
         type: boolean
         default: true
 
@@ -109,14 +113,41 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_commit }}
+          path: source
           persist-credentials: false
       # A pull request only warns when the Mac half of CC-2 is older than the build code.
       - name: require a macOS build receipt made with this source's build code
+        working-directory: source
         run: scripts/cc2-cross-os-cid-check.sh require-current-receipt
       # System shows these words before the update. prepare needs them, hours later.
       - name: require this version's words for people in the changelog
+        working-directory: source
         run: python3 scripts/release-platform-input.py changes "$INSTALL_VERSION"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          path: builder
+          persist-credentials: false
+      - name: check release inputs before builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TREE: ${{ steps.admit.outputs.source_tree }}
+          SEED_PACKAGE: ${{ inputs.seed_package }}
+          BUILD_ONLY: ${{ inputs.build_only }}
+        run: |
+          set -euo pipefail
+          head="$RUNNER_TEMP/release-head.json"
+          if [[ "$BUILD_ONLY" != true ]]; then
+            curl -qfsS --max-time 20 --max-filesize 262144 \
+              https://elastos.elacitylabs.com/release-head.json -o "$head" \
+              --connect-timeout 10 --retry 5 --retry-all-errors --retry-delay 5
+          fi
+          python3 -I -S -B builder/scripts/release-platform-input.py preflight \
+            --source source --source-commit "$SOURCE_COMMIT" --source-tree "$SOURCE_TREE" \
+            --install-version "$INSTALL_VERSION" --update-version "$UPDATE_VERSION" \
+            --seed-package "$SEED_PACKAGE" --build-only "$BUILD_ONLY" --head "$head"
       - name: admit the common immutable image selector
+        working-directory: source
         run: |
           set -euo pipefail
           python3 -I -S scripts/browser-image-cid-input.py "$BROWSER_IMAGE_CID" "$BROWSER_IMAGE_SHA256" "$BROWSER_IMAGE_SIZE"
@@ -725,8 +756,8 @@ jobs:
 
   attest-platform:
     name: attest inert ${{ matrix.platform }} receipts
-    if: github.repository == 'elastos/elastos-runtime'
     needs: [admit, mac, linux]
+    if: github.repository == 'elastos/elastos-runtime' && !inputs.build_only
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:

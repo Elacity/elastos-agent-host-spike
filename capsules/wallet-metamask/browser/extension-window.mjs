@@ -15,7 +15,7 @@ export function startExtensionWindow(kind, homeClipboard) {
   let hostEffectInFlight = false, hostRequestSequence = 0;
   let picked = false, linkObserved = false;
   let stage = 'ready', accounts = [], requests = [], selected = null;
-  let uncertain = false, fixedOutcome = false;
+  let uncertain = false, fixedOutcome = false, notAsked = false;
   let operation = null, revision = 0, refreshing = null, readAgain = null, disposed = false;
   let accountEvent = null, networkEvent = null, disconnected = false;
   let preflightFailure = null, refusal = null;
@@ -24,9 +24,18 @@ export function startExtensionWindow(kind, homeClipboard) {
   let walletChoicesFromHome = [];
   let operationWallet = null;
   let walletEventAddress = null;
+  // The addresses Wallet had when "Add address" was pressed, and whether the
+  // wallet then offered none but these.
+  let known = null, alreadyConnected = false;
+  // This Home could not open the window for a wallet on a phone.
+  let noPhoneWallet = false, phoneWalletRequest = null;
+  // The press on "Connect" in Wallet that still waits for Home's lists.
+  let waitingStart = null;
   const requestNetworks = new Map();
   let presentation = null;
   const mount = document.querySelector('#connection-root');
+  // False where this Home cannot connect a wallet on a phone.
+  let phoneWallets = false;
 
   function validAddress(value) {
     return typeof value === 'string' && (kind === 'metamask' ? /^0x[0-9a-fA-F]{40}$/ : /^(?:bc1|[13])[A-Za-z0-9]{20,100}$/).test(value);
@@ -43,7 +52,7 @@ export function startExtensionWindow(kind, homeClipboard) {
     const networks = chain => {
       if (selected && requestNetworks.has(selected.id)) return [networkName(requestNetworks.get(selected.id))];
       if (networkEvent !== null) {
-        if (kind === 'unisat') return [networkEvent === 'livenet' ? 'Bitcoin' : networkEvent === 'testnet' ? 'Bitcoin test network (unsupported)' : 'Unknown network'];
+        if (kind === 'unisat') return [networkEvent === 'livenet' ? 'Bitcoin' : networkEvent === 'testnet' ? 'Bitcoin test network (unsupported)' : 'Unknown chain'];
         const number = BigInt(networkEvent).toString();
         return [networkName(`eip155:${number}`)];
       }
@@ -57,7 +66,7 @@ export function startExtensionWindow(kind, homeClipboard) {
 
   function networkName(chain) {
     return ({ 'eip155:1': 'Ethereum', 'eip155:20': 'Elastos Smart Chain', 'eip155:8453': 'Base',
-      'bip122:000000000019d6689c085ae165831e93': 'Bitcoin' })[chain] || String(chain?.startsWith('eip155:') ? `Network ${chain.slice(7)}` : chain || 'Unknown network').slice(0, 80);
+      'bip122:000000000019d6689c085ae165831e93': 'Bitcoin' })[chain] || String(chain?.startsWith('eip155:') ? `Chain ${chain.slice(7)}` : chain || 'Unknown chain').slice(0, 80);
   }
 
   function signable(request) {
@@ -108,7 +117,7 @@ export function startExtensionWindow(kind, homeClipboard) {
 
   // Home owns every effect. These are the intents this v1 window can perform.
   const supported = ['connect', 'restore-access', 'send-message', 'send-request',
-    'stop-waiting', 'close-window', 'open-wallet', 'copy-address', 'select-request', 'select-wallet', 'view-requests', 'refresh-status'];
+    'stop-waiting', 'close-window', 'open-wallet', 'copy-address', 'select-request', 'select-wallet', 'view-requests', 'refresh-status', 'add-account', 'use-walletconnect'];
 
   function boundedWalletLabel(value) {
     const name = readText(value);
@@ -124,18 +133,21 @@ export function startExtensionWindow(kind, homeClipboard) {
     return { rdns: readText(raw.rdns).toLowerCase(), name, icon: raw.icon ?? null, address:validAddress(raw.address) ? raw.address : null };
   }
 
+  // An attempt to connect asks for an address and a proof. However it ended, no wallet got a payment from it.
+  const nothingSent = () => preflightFailure === 'link-error' || ['extension-missing', 'link-error', 'connection-declined'].includes(stage) && !selected;
+
   function buildProviderSnapshot() {
     if (operationWallet) {
       return {
         providerId: operationWallet.rdns || null, displayName: operationWallet.name, alternatives: [], availability: providerAvailability === 'unknown' ? 'found' : providerAvailability,
         firstAccount: null, requiredAccountAvailable: null, network: null, networkIssue: null, access: 'unknown',
-        busy: false, paymentPending: preflightFailure === 'link-error' ? false : null,
+        busy: false, paymentPending: nothingSent() ? false : null,
       };
     }
     return {
       providerId: kind === 'unisat' ? 'unisat' : null, displayName: null, alternatives: [], availability: providerAvailability,
       firstAccount: null, requiredAccountAvailable: null, network: null, networkIssue: null, access: 'unknown',
-      busy: false, paymentPending: preflightFailure === 'link-error' ? false : null,
+      busy: false, paymentPending: nothingSent() ? false : null,
     };
   }
 
@@ -145,8 +157,8 @@ export function startExtensionWindow(kind, homeClipboard) {
   }
 
   function effectAction(action) {
-    if (action.kind !== 'link' || !chosenWalletChoiceId) return action;
-    return { ...action, walletChoiceId: chosenWalletChoiceId };
+    if (action.kind !== 'link') return action;
+    return { ...action, ...(chosenWalletChoiceId ? { walletChoiceId: chosenWalletChoiceId } : {}), ...(known ? { known } : {}) };
   }
 
   function draw() {
@@ -159,7 +171,7 @@ export function startExtensionWindow(kind, homeClipboard) {
       previousFocus: !document.hasFocus() ? {window:kind,stage:viewStage,requestId:selected?.id || null,action:null,key:null} : undefined,
       account: changedDuringRequest && !refusal && (operation || uncertain || fixedOutcome || selected.status === 'completed') ? null : accountView(), summary: selected,
       otherRequests: requests.map(r => reduceSummary(r, { connector: CONNECTOR_ID })).filter(r => r && r.id !== selected?.id),
-      waitSeconds: remaining(), homeOrigin, alternativeAllowed: false,
+      waitSeconds: remaining(), homeOrigin, alternativeAllowed: phoneWallets && stage === 'extension-missing' && !selected,
       supportedActions: frameHomeToken && homeOrigin && window.top !== window ? supported : supported.filter(a => a !== 'close-window') });
     presentation = mountConnection(mount, view, presentation);
     const root = presentation.root;
@@ -180,6 +192,11 @@ export function startExtensionWindow(kind, homeClipboard) {
       feedbackText(root.querySelector('.connection-status'), ['Review and confirm in Wallet first']);
     } else if (stage === 'network-changed' && preflightFailure === stage && networkEvent !== 'testnet') {
       root.querySelector('.connection-status')?.replaceChildren();
+    } else if (notAsked && ['request-wallet-error', 'transaction-wallet-error'].includes(stage)) {
+      // Home stopped before it asked the wallet, and told Runtime so. The same can be asked for again.
+      root.dataset.extensionFeedback = 'not-asked';
+      feedbackText(root.querySelector('.connection-status'), [`${selected.transaction ? 'Nothing was sent.' : 'Nothing was signed.'} Home could not ask ${kind === 'metamask' ? 'your wallet' : 'UniSat'}.`]);
+      feedbackText(root.querySelector('.connection-notice'), ['Go back to the app and start a new request.']);
     } else if (['request-wallet-error', 'transaction-wallet-error'].includes(stage)) {
       root.dataset.extensionFeedback = 'unknown-error';
       feedbackText(root.querySelector('.connection-status'), [selected.transaction ? 'Home could not confirm the result. The transaction may have been sent.' : 'Home could not confirm the result.']);
@@ -188,7 +205,24 @@ export function startExtensionWindow(kind, homeClipboard) {
     // v1 keeps the admitted Home operation alive after local Stop/timeout.
     // R5's filtered Check action assumes a terminal wait, which v1 cannot claim.
     const notice = root.querySelector('.connection-notice');
-    if (notice && ['extension-timeout','extension-cancelled','link-timeout','link-cancelled','request-timeout'].includes(stage)) {
+    if (notice && ['extension-timeout','extension-cancelled'].includes(stage)) {
+      root.dataset.extensionFeedback = 'link-ended';
+      const wallet = kind === 'metamask' ? 'your wallet' : 'UniSat';
+      feedbackText(notice, [`Nothing was connected. If ${wallet} still asks, a yes there changes nothing until you try again here.`]);
+      const actions = root.querySelector('.connection-actions'), close = actions?.querySelector('[data-action="close-window"]');
+      if (actions && !actions.querySelector('[data-action="connect"]')) {
+        const again = renderConnection(document, connectionView({ window: kind, stage: 'connection-declined', provider, supportedActions: ['connect'] })).querySelector('[data-action="connect"]');
+        close?.classList.replace('el-button-primary', 'connection-quiet');
+        actions.prepend(again);
+      }
+    } else if (stage === 'linked' && alreadyConnected) {
+      root.dataset.extensionFeedback = 'already-connected';
+      const wallet = kind === 'metamask' ? 'your wallet' : 'UniSat';
+      feedbackText(root.querySelector('.connection-status'), [`This address is already in Wallet. Choose another account in ${wallet}, then select Add address again.`]);
+    } else if (stage === 'extension-missing' && noPhoneWallet) {
+      root.dataset.extensionFeedback = 'no-phone-wallet';
+      feedbackText(notice, ['Wallets on a phone are not available in this Home. Open Home in a browser where your wallet is available.']);
+    } else if (notice && stage === 'request-timeout') {
       root.dataset.extensionFeedback = 'local-wait';
       feedbackText(notice, [kind === 'metamask' ? 'Check your wallet before making another request; it may still be in progress.' : 'Check UniSat before making another request; it may still be in progress.']);
     }
@@ -200,16 +234,20 @@ export function startExtensionWindow(kind, homeClipboard) {
     }
   }
 
+  // True once this read is on the page, false when it failed, and null when something newer came before it.
   async function refresh() {
-    if (disposed) return;
+    if (disposed) return false;
     // Asked while a read is under way, it reads once more: what came since then is not in that answer.
     if (refreshing) return readAgain ||= refreshing.then(() => { readAgain = null; return refresh(); });
-    if (!frameHomeToken || !homeOrigin || window.top === window) { fixedOutcome = true; stage = 'window-expired'; draw(); return; }
+    if (!frameHomeToken || !homeOrigin || window.top === window) { fixedOutcome = true; stage = 'window-expired'; draw(); return false; }
     const observedRevision = revision;
     refreshing = (async () => {
       try {
         const [a, r] = await Promise.all(['accounts', 'approvals'].map(suffix => fetchJson(`/api/apps/${CONNECTOR_ID}/wallet/${suffix}`, { headers: { 'x-elastos-home-token': frameHomeToken } })));
-        if (disposed || observedRevision !== revision) return;
+        if (disposed) return null;
+        // What this Home has does not depend on what was pressed meanwhile.
+        if (a?.available !== false && Array.isArray(a?.accounts) && phoneWallets !== (a.phone_wallets !== false)) { phoneWallets = !phoneWallets; if (stage === 'extension-missing') draw(); }
+        if (observedRevision !== revision) return null;
         if (a?.available === false || !Array.isArray(a?.accounts)) throw new Error('Home accounts are unavailable.');
         const approvals = approvalList(r);
         accounts = a.accounts;
@@ -231,10 +269,12 @@ export function startExtensionWindow(kind, homeClipboard) {
             if (next?.id !== selected?.id) preflightFailure = null;
             selected = next;
             stage = chooseStage();
+            if (stage !== 'extension-choose-wallet') known = null;
           }
         }
         if (fixedOutcome && selected?.status === 'completed' && !selected.transaction) stage = requests.length ? 'request-next' : 'request-done';
         draw();
+        return true;
       } catch (error) {
         if (refusal) { draw(); return; }
         if (!operation && !uncertain && !fixedOutcome && observedRevision === revision) {
@@ -242,6 +282,7 @@ export function startExtensionWindow(kind, homeClipboard) {
           if (stage === 'window-expired') fixedOutcome = true;
           draw();
         }
+        return observedRevision === revision ? false : null;
       }
       finally { refreshing = null; }
     })();
@@ -253,7 +294,7 @@ export function startExtensionWindow(kind, homeClipboard) {
     revision += 1;
     preflightFailure = null;
     const pending = { action, deadline: now() + HOST_EFFECT_TIMEOUT_MS / 1000 };
-    operation = pending;
+    operation = pending; alreadyConnected = false; noPhoneWallet = false; notAsked = false;
     if (['approve','check-access'].includes(action.kind)) clearActionWallet();
     if (action.kind === 'link') { linkObserved = false; if (!chosenWalletChoiceId) operationWallet = null; accountEvent = null; networkEvent = null; disconnected = false; fixedOutcome = false; selected = null; picked = false; walletChoicesFromHome = []; }
     stage = action.kind === 'check-access' ? chooseStage() : action.kind === 'link' ? 'extension-wait' : selected?.transaction ? 'transaction-extension' : 'request-extension';
@@ -278,8 +319,12 @@ export function startExtensionWindow(kind, homeClipboard) {
       linkObserved = true;
       notifyHomeSummaryChanged();
       if (action.kind === 'link') {
-        selected = null;
+        selected = null; known = null;
         await refresh();
+        // An event of the wallet drops this read, and the next one tells.
+        while (readAgain || refreshing) await (readAgain || refreshing);
+        // Wallet behind it shows the address. What waits for an answer keeps the window.
+        if (stage === 'linked' && !requests.length) closeWindow();
       } else {
         fixedOutcome = true;
         requests = requests.filter(r => r.request_id !== selected.id);
@@ -290,8 +335,15 @@ export function startExtensionWindow(kind, homeClipboard) {
     } catch (error) {
       if (disposed) return;
       revision += 1; operation = null;
+      chosenWalletChoiceId = null; // Home takes a choice once; the next attempt offers the wallets again.
       // Earlier Home replies use the retired relation term; current copy is connected.
       const message = error.message.replace(/\blinked (Bitcoin )?account\b/g,'connected $1account');
+      // Home ended this attempt, so no later yes can connect an address.
+      if (pending.ended && message === 'Connection cancelled.') { stage = pending.ended; fixedOutcome = true; draw(); return; }
+      if (known && message === 'This address is already connected.') {
+        known = null; chosenWalletChoiceId = null; walletChoicesFromHome = []; accountEvent = null; alreadyConnected = true;
+        stage = chooseStage(); draw(); return;
+      }
       if (kind === 'metamask' && action.kind === 'approve' && selected?.transaction && /^(?:request failed: [45][0-9]{2} .* )?Confirm in Home first$/.test(message)) {
         fixedOutcome = false; stage = preflightFailure = 'home-wallet-required'; draw(); return;
       }
@@ -325,6 +377,7 @@ export function startExtensionWindow(kind, homeClipboard) {
         return;
       }
       if (action.kind === 'approve') fixedOutcome = true;
+      notAsked = action.kind === 'approve' && message === 'Your wallet was not asked.';
       const prefix = action.kind === 'link' ? 'extension' : selected?.transaction ? 'transaction' : 'request';
       if (message === 'Wallet request timed out.') { uncertain = true; stage = `${prefix}-timeout`; }
       else if (action.kind === 'link' && message === 'Choose a browser wallet in the connection window.') {
@@ -334,6 +387,7 @@ export function startExtensionWindow(kind, homeClipboard) {
         operation = null;
       }
       else if (/could not find a browser wallet|was not found in this browser profile/.test(message)) { operationWallet = null; linkObserved = false; providerAvailability = 'absent'; stage = 'extension-missing'; }
+      else if (message === 'Your wallet declined to connect.') stage = 'connection-declined';
       else if (message === 'Your wallet declined the request.') stage = action.kind==='link'?'link-declined':`${prefix}-declined`;
       else if (kind==='unisat' && action.kind==='link' && message === 'Unlock UniSat, then select Try again.') {preflightFailure='wallet-locked';stage=preflightFailure;}
       else if (action.kind === 'link') stage = 'link-error';
@@ -342,22 +396,71 @@ export function startExtensionWindow(kind, homeClipboard) {
     }
   }
 
+  // Home answers at once: the attempt is over, or its address was saved just
+  // before. Until then the window says neither.
+  function stopConnecting(ended) {
+    operation.ended = ended;
+    window.top.postMessage({ type: 'home:wallet-connector-stop', requestId: operation.requestId, connectorId: CONNECTOR_ID, connectorToken: frameHomeToken }, homeOrigin);
+  }
+
+  function knownAddresses() {
+    return accounts.filter(a => a?.connector_id === CONNECTOR_ID && validAddress(a.address)).map(a => a.address).slice(0, 100);
+  }
+
+  // No wallet is in this browser, and the one on the phone may be the only one there is.
+  function onOpenResult(event) {
+    const data = event.data;
+    if (event.source !== window.top || event.origin !== homeOrigin || data?.type !== 'home:open-target-result'
+      || !phoneWalletRequest || data.requestId !== phoneWalletRequest) return;
+    phoneWalletRequest = null;
+    if (data.ok === true) { closeWindow(); return; }
+    noPhoneWallet = true;
+    draw();
+  }
+
   function approvalList(response) {
     if (response?.available === false || !Array.isArray(response?.approval_requests)) throw new Error('Home requests are unavailable.');
     return response.approval_requests;
   }
 
 
+  // "Connect" and "Add address" in Wallet were the press for it. What this window
+  // would not offer now, such as a new address beside a waiting request, stays.
+  // A press in this window meanwhile is newer and counts instead. Without Home's lists
+  // nothing begins. An attempt that ended before hides neither that nor a request that came.
+  async function startFromWallet() {
+    const start = waitingStart = {};
+    let read;
+    do {
+      read = await refresh();
+      if (start !== waitingStart || disposed) return;
+      if ((read === false || requests.length) && fixedOutcome && !selected && !uncertain && stage !== 'window-expired') { fixedOutcome = false; read = null; }
+    } while (read === null);
+    waitingStart = null;
+    if (read && !operation) mount.querySelector('[data-action="connect"]:not(:disabled), [data-action="add-account"]:not(:disabled)')?.click();
+  }
+
+  function closeWindow() {
+    window.top.postMessage({ type: 'home:close-self', homeToken: frameHomeToken }, homeOrigin);
+  }
+
   function onClick(event) {
     const button = event.target.closest('[data-action]');
     if (!button || button.disabled) return;
+    waitingStart = null;
     const action = button.dataset.action;
     if (action === 'open-wallet') window.top.postMessage({type:'home:open-target',target:'wallet',homeToken:frameHomeToken},homeOrigin);
-    else if (action === 'close-window') window.top.postMessage({ type: 'home:close-self', homeToken: frameHomeToken }, homeOrigin);
+    else if (action === 'close-window') closeWindow();
+    else if (action === 'stop-waiting' && operation?.action.kind === 'link') stopConnecting('extension-cancelled');
     else if (action === 'stop-waiting' && operation) {
-      stage = operation.action.kind === 'link' ? 'extension-cancelled' : selected?.transaction ? 'transaction-cancelled' : 'request-cancelled';
+      stage = selected?.transaction ? 'transaction-cancelled' : 'request-cancelled';
       draw();
     } else if (operation && action !== 'copy-address') return;
+    else if (action === 'add-account') { known = knownAddresses(); void perform({ kind: 'link' }); }
+    else if (action === 'use-walletconnect') {
+      phoneWalletRequest = nextHostRequestId().replace(/[^A-Za-z0-9-]/g, '-');
+      window.top.postMessage({ type: 'home:open-target', target: 'wallet-walletconnect', requestId: phoneWalletRequest, homeToken: frameHomeToken }, homeOrigin);
+    }
     else if (action === 'refresh-status') {
       if (kind === 'metamask' && selected && ['link-error','request-unsendable'].includes(preflightFailure)) { void perform({kind:'check-access',linkedAddress:selected.address}); }
       else if (kind === 'metamask' && !selected && ['extension-missing','extension-choose-wallet','link-error'].includes(stage)) { chosenWalletChoiceId = null; void perform({kind:'link'}); }
@@ -393,6 +496,7 @@ export function startExtensionWindow(kind, homeClipboard) {
     const data = event.data;
     if (event.source !== window.top || event.origin !== homeOrigin || data?.type !== 'home:wallet-connector-event'
       || !hasExactKeys(data, ['type', 'connectorId', 'event', 'value']) || data.connectorId !== CONNECTOR_ID) return;
+    if (data.event === 'start') return void startFromWallet();
     if (kind === 'metamask' && data.event === 'select-request') {
       if (disposed || operation || uncertain) return;
       fixedOutcome = false; refusal = null;
@@ -411,6 +515,8 @@ export function startExtensionWindow(kind, homeClipboard) {
       if (!fixedOutcome && isRequestExpired()) { stage = 'request-expired'; fixedOutcome = true; draw(); }
       return;
     }
+    // The next press on "Add address" asks for the account that is chosen now.
+    if (alreadyConnected && data.event === 'accountsChanged') return;
     if (data.event === 'accountsChanged') {
       const pattern = kind === 'metamask' ? /^0x[0-9a-fA-F]{40}$/ : /^(?:bc1|[13])[A-Za-z0-9]{20,100}$/;
       if (!Array.isArray(data.value) || data.value.length > 8 || data.value.some(a => typeof a !== 'string' || !pattern.test(a))) return;
@@ -432,6 +538,7 @@ export function startExtensionWindow(kind, homeClipboard) {
 
   mount.addEventListener('click', onClick);
   window.addEventListener('message', onWalletEvent);
+  window.addEventListener('message', onOpenResult);
   window.addEventListener('focus', refresh);
   const tick = window.setInterval(() => {
     if (!operation && !uncertain && !fixedOutcome && isRequestExpired()) { stage = 'request-expired'; fixedOutcome = true; }
@@ -439,7 +546,7 @@ export function startExtensionWindow(kind, homeClipboard) {
   }, 1000);
   window.addEventListener('pagehide', () => {
     disposed = true; presentation?.dispose(); window.clearInterval(tick); homeClipboard.teardown();
-    window.removeEventListener('message', onWalletEvent); window.removeEventListener('focus', refresh);
+    window.removeEventListener('message', onWalletEvent); window.removeEventListener('message', onOpenResult); window.removeEventListener('focus', refresh);
   }, { once: true });
   draw(); void refresh();
 
@@ -461,7 +568,10 @@ function requestHomeWalletEffect(action) {
   const requestId = nextHostRequestId();
   hostEffectInFlight = true;
   return new Promise((resolve, reject) => {
+    if (operation) operation.requestId = requestId;
     const timeout = window.setTimeout(() => {
+      // Home ends an attempt to connect, and its answer comes back here.
+      if (action.kind === 'link') { stopConnecting('extension-timeout'); return; }
       finish();
       reject(new Error("Wallet request timed out."));
     }, HOST_EFFECT_TIMEOUT_MS);

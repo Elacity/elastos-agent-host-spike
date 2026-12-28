@@ -731,6 +731,20 @@ async function waitFor(check, timeoutMs, label) {
   throw new Error(`timed out waiting for ${label}: ${JSON.stringify({ pageErrors, serverErrors: state.errors })}`);
 }
 
+// The early-press probe must record a press inside the open guard. Wait until
+// the sheet is visible and the probe observer stamped shownAt, then press with
+// no extra visible wait that can expire the guard under load.
+async function waitForExternalLinkEarlyPressReady(page, label) {
+  await waitFor(
+    () => page.evaluate(() => {
+      const root = document.querySelector("#home-link-prompt");
+      return Boolean(root && !root.hidden && window.__earlyPress?.shownAt !== null);
+    }),
+    BOOT_TIMEOUT_MS,
+    label,
+  );
+}
+
 function homeGuiFrame(page) {
   return page.frames().find((frame) => frame.url().includes("/apps/home-gui/")) || null;
 }
@@ -4192,6 +4206,9 @@ function shellFailures(run) {
     // The window of a typed-frame app is Home's own page, not an iframe.
     const capsule = FRAME_APPS[surface.target] ? surface : surface.capsule;
     const capsuleSmall = capsule?.smallTargets.length ?? 0;
+    if (capsuleLimit !== undefined && capsule?.overflow) {
+      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule horizontal overflow`);
+    }
     if (capsuleLimit !== undefined && capsuleSmall > capsuleLimit) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: ${capsuleSmall} capsule targets < ${MIN_TARGET_PX}px (baseline ${capsuleLimit})`);
     }

@@ -147,10 +147,14 @@ function publishLiveState(next) {
   window.dispatchEvent(new CustomEvent("assistant:live-models"));
 }
 
+/** False when this Home's release leaves out the models that run on it, and until Home has said what it has.
+    A look that fails keeps what is known. */
+let localModels = false, onlineOnly = false, homeHasSaid = false;
+
 /** `live` is asked anew each time. A kept answer stayed "no" for a model chosen
    while the list was being read, and the message sent to it was dropped. */
 export function getLiveInferenceState() {
-  return { ...liveState, live: Boolean(selectedLiveOffer()), models: liveState.models.slice() };
+  return { ...liveState, localModels, live: Boolean(selectedLiveOffer()), models: liveState.models.slice() };
 }
 
 /** Chat offers → model-menu rows. An offer exists only when its backend is
@@ -221,6 +225,7 @@ export const KEEPING_MODEL_STATUS = "Keeping this model on this Home…";
 export const KEEP_FAILED_STATUS = "Could not keep this model on this Home. Select it again to retry.";
 export const CHECKING_MODELS_STATUS = "Checking models on this Home…";
 export const MODELS_UNREAD_STATUS = "Could not read the models. Try again.";
+export const MODEL_ACTIVATING_STATUS = "Getting the model ready…";
 export const MODEL_NOT_READY_STATUS = "The model is not ready yet. Try again.";
 let keep = { epoch: -1, word: "" };
 /** How the last wish to keep a model stands; "" once there is a newer choice. */
@@ -233,11 +238,15 @@ export function modelUnknownWord() {
   if (keepingModel()) return KEEPING_MODEL_STATUS;
   if (!liveState.endpointState) return CHECKING_MODELS_STATUS;
   if (liveState.endpointState === "unreachable") return MODELS_UNREAD_STATUS;
+  // It is on this Home already, and Assistant looks again by itself.
+  if (liveState.catalogModels.some(model => model.activating && (model.cid === selectedContentCid || !liveState.models.length))) {
+    return MODEL_ACTIVATING_STATUS;
+  }
   const pending = liveCatalogPending();
   // After its last look by itself, Assistant checks no more.
   const looking = liveState.checking || liveRefreshTimer !== null || catalogJoinRetries < CATALOG_JOIN_RETRIES
     ? CHECKING_MODELS_STATUS : MODEL_NOT_READY_STATUS;
-  if (!liveState.models.length) return pending ? looking : "";
+  if (!liveState.models.length) return pending ? looking : homeHasSaid ? "" : MODELS_UNREAD_STATUS;
   if (!liveState.catalogRead && (selectedContentCid != null || pending)) return MODELS_UNREAD_STATUS;
   return pending && !liveMenuOffers().length && !liveContentModels().length ? looking : "";
 }
@@ -314,9 +323,13 @@ export function liveDownloadingModel() {
   return downloadingModel(liveState.catalogModels || []);
 }
 function currentChoice(models, content) {
+  const offers = models.map(m => ({ ...m, id: m.offerId }));
+  // Without a CID, an admitted model waits for its ready catalog row, as in the menu.
+  const joined = selectedContentCid != null ? offers : offers.filter(m => !ADMITTED_OFFER_ID.test(m.id)
+    || readyModelChoices(content || [], offers).some(row => row.offerId === m.id));
   // An empty workspace may use the first model on this Home; saved CID and service intent stay exact.
-  const id = selectedLiveOfferId || (selectedContentCid == null ? models.find(m => m.routeKind === "local")?.offerId : "");
-  return selectedModelOffer(models.map(m => ({ ...m, id: m.offerId })), id, selectedContentCid, content || []);
+  const id = selectedLiveOfferId || (selectedContentCid == null ? joined.find(m => m.routeKind === "local")?.id : "");
+  return selectedModelOffer(joined, id, selectedContentCid, content || []);
 }
 function choiceLabel(models, content) {
   return currentChoice(models, content)?.label ||
@@ -386,6 +399,12 @@ export async function probeLiveInference({ force = false } = {}) {
           headers: { "x-elastos-home-token": getHomeGuiLaunchToken() },
         }).then(async response => {
           const catalog = response.ok ? await response.json() : null;
+          // Only Home's own answer says that it offers no models that run on it.
+          if (catalog) {
+            homeHasSaid = true;
+            onlineOnly = catalog.model_catalog_state === "unconfigured";
+            localModels = !catalog.policy?.left_out?.includes("models");
+          }
           return catalog?.model_catalog_state === "unavailable" ? null : catalogModels(catalog);
         }).catch(() => null),
       ]);
@@ -397,6 +416,7 @@ export async function probeLiveInference({ force = false } = {}) {
           model: "",
           endpointState: "no-model-offers",
           reason: "no-model-offers",
+          onlineOnly,
           checkedAt: Date.now(),
           models: [],
           catalogModels: content || [],
@@ -527,6 +547,7 @@ export function abortLiveChatStream() {
   const run = activeRun;
   if (!run) return Promise.resolve();
   run.cancelRequested = true;
+  run.onStop?.();
   if (run.endPause) {
     run.endPause();
     return Promise.resolve();
@@ -652,6 +673,7 @@ export async function streamChatViaContract(
     onAccepted,
     onState,
     onWaiting,
+    onStop,
     maxTokens = DEFAULT_LIVE_MAX_TOKENS,
     requestedEffort = "medium",
     contextManifest = null,
@@ -692,7 +714,7 @@ export async function streamChatViaContract(
     onState?.(next);
     return next;
   };
-  const run = { id: null, patch, cancelRequested: false, cancelPromise: null, endPause: null };
+  const run = { id: null, patch, cancelRequested: false, cancelPromise: null, endPause: null, onStop };
   activeRun = run;
   if (turn.createRequestId && !turn.providerRunId) {
     activeRun = null;
@@ -722,7 +744,9 @@ export async function streamChatViaContract(
     if (!resuming) {
       backendReportRunId = "";
       forgetBackendReport(offer?.offerId);
-      patch({ createRequestId, providerRunId: null, state: TurnState.SUBMITTED, completedAt: null, error: null });
+      // The turn keeps which model answers it: after a reload the list may come later than the answer.
+      patch({ createRequestId, providerRunId: null, state: TurnState.SUBMITTED, completedAt: null, error: null,
+        model: offer.label, onThisHome: offer.routeKind === "local" });
     }
     try {
       created = resuming
@@ -771,6 +795,8 @@ export async function streamChatViaContract(
     ? Number(created.sequence_cursor)
     : 0;
   run.id = runId;
+  // The menu may show another model by now; Home says which one a run it kept was given to.
+  const runOfferId = resuming ? created.offer_id : offer.offerId;
   named?.(runId);
   backendReportRunId = runId;
   patch({
@@ -792,7 +818,6 @@ export async function streamChatViaContract(
       usage: null,
       latencyMs: Date.now() - startedAt,
       aborted: false,
-      stopRequested: run.cancelRequested,
       seq,
       reasoning,
       contextHash: manifest.semanticContextHash || manifest.contextHash,
@@ -831,7 +856,7 @@ export async function streamChatViaContract(
     );
   };
   const createdTerminal = created.terminal && typeof created.terminal === "object" ? created.terminal : null;
-  rememberBackendReport(offer?.offerId, createdTerminal?.backend_report, runId);
+  rememberBackendReport(runOfferId, createdTerminal?.backend_report, runId);
   if (createdTerminal && created.output_retained === false) {
     createdTerminal.outputRetained = false;
   }
@@ -861,7 +886,7 @@ export async function streamChatViaContract(
         return finish({ detached: true });
       }
       const applied = applyRunEventsPage(page, afterSequence);
-      rememberBackendReport(offer?.offerId, applied.backendReport, runId);
+      rememberBackendReport(runOfferId, applied.backendReport, runId);
       if (applied.waiting !== undefined) onWaiting?.(applied.waiting);
       afterSequence = applied.nextCursor;
       let eventsInSlice = 0;

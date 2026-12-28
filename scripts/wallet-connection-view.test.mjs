@@ -272,3 +272,14 @@ test('canonical waiting screens have at most two instruction sentences',async()=
   assert((text.match(/[.!?](?:\s|$)/g)||[]).length<=2,window+'/'+stage+': '+text);
  }
 });
+
+test("a connection window repeats none of Home's own words about a site's request", () => {
+  const row = { request_id: 'request:site', capsule_id: 'browser', requesting_origin: 'https://shop.example', connector_id: 'wallet-metamask',
+    intent: 'transaction_intent', status: 'pending', address: `0x${'1'.repeat(40)}`, expires_at: 1800000000 };
+  const detail = reason => reduceSummary({ ...row, reason }, { connector: 'wallet-metamask' }).detail;
+  for (const what of ['a payment', 'a transaction without an amount', 'an instruction to a contract']) {
+    assert.equal(detail(`Browser asks you to send ${what} on Base.`), '', what);
+  }
+  const others = 'Browser asks you to send a payment. It is a gift on Base.';
+  assert.equal(detail(others), others);
+});

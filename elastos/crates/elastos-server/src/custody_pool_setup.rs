@@ -19,10 +19,12 @@ use crate::custody_node_card::{
     fingerprint, node_card_from_answer, parse_node_card, Fingerprint, LocalNodeCard, NodeCard,
 };
 use crate::operator_control::{
-    last_accepted_request_at, load_operator_control, request_remote_custody_node_card,
-    request_remote_custody_node_card_within, upsert_peer, OperatorAnswer, OperatorPeer,
-    OperatorPeerIpfs, CUSTODY_NODE_HAS_NO_CARD, OPERATOR_PROVIDES_IPFS,
+    last_accepted_request_at, load_operator_control, request_remote_custody_node_card, upsert_peer,
+    OperatorAnswer, OperatorPeer, OperatorPeerIpfs, CUSTODY_NODE_HAS_NO_CARD,
+    OPERATOR_PROVIDES_IPFS,
 };
+
+mod health;
 use crate::protected_content_config::{
     create_policy_authority_key, custody_node_descriptor_path, distinct_custody_node_descriptors,
     ensure_owner_only_dir, install_custody_composition, policy_authority_public_key,
@@ -38,6 +40,10 @@ use crate::protected_content_runtime::{
     RuntimeCustodyCompositionConfigFile, RuntimeCustodyRouteTransportConfig, CUSTODY_PROVIDER_ID,
     PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET,
 };
+pub(crate) use health::pool_health;
+use health::HEALTH_PROBE_WAIT;
+#[cfg(test)]
+use health::{pool_status, validated_live_ticket, MemberState, PoolHealth, PoolHealthView};
 
 const POLICY_AUTHORITY_KEY_FILE: &str = "policy-authority.key";
 const LOCAL_NODE_FILE: &str = "custody-local-node.descriptor.json";
@@ -53,10 +59,11 @@ const REQUIRED_ROLES: [&str; 2] = [CUSTODY_ROLE, CHAIN_ROLE];
 const SECONDS_PER_DAY: u64 = 86_400;
 /// The terms a pool owner can sign for: six months, one year and two years.
 pub(crate) const POOL_TERM_DAYS: [u16; 3] = [182, 365, 730];
-/// A stopped member must not hold the health check: its dial gives up soon,
-/// and the whole probe within a few seconds.
-const HEALTH_PROBE_CONNECT_TIMEOUT_SECS: u64 = 3;
-const HEALTH_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Contract-compatible evergreen horizon for WCI-operated default pools.
+/// Rollover renews the epoch inside this term; custom pools keep the explicit
+/// finite presets above. `u16::MAX` is about 179 years and remains encodable by
+/// the existing Stage 0 composition contract.
+pub(crate) const EVERGREEN_POOL_TERM_DAYS: u16 = u16::MAX;
 
 /// A refusal the Custody app shows by its stable `code`. `detail` carries the
 /// Runtime's own reason, for display and logs only.
@@ -64,17 +71,31 @@ const HEALTH_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(5)
 pub(crate) struct CustodyRefusal {
     code: &'static str,
     detail: Option<String>,
+    fix: Option<String>,
 }
 
 impl CustodyRefusal {
     pub(crate) fn new(code: &'static str) -> Self {
-        Self { code, detail: None }
+        Self {
+            code,
+            detail: None,
+            fix: None,
+        }
     }
 
     pub(crate) fn with_detail(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
             detail: Some(detail.into()),
+            fix: None,
+        }
+    }
+
+    pub(crate) fn with_fix(code: &'static str, fix: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: None,
+            fix: Some(fix.into()),
         }
     }
 
@@ -90,18 +111,274 @@ impl CustodyRefusal {
     pub(crate) fn detail(&self) -> Option<&str> {
         self.detail.as_deref()
     }
+
+    pub(crate) fn fix(&self) -> Option<&str> {
+        self.fix.as_deref()
+    }
 }
 
 impl std::fmt::Display for CustodyRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.detail {
-            Some(detail) => write!(formatter, "{}: {detail}", self.code),
-            None => formatter.write_str(self.code),
+        match (self.detail(), self.fix()) {
+            (Some(detail), Some(fix)) => write!(formatter, "{}: {detail}; fix: {fix}", self.code),
+            (Some(detail), None) => write!(formatter, "{}: {detail}", self.code),
+            (None, Some(fix)) => write!(formatter, "{}; fix: {fix}", self.code),
+            (None, None) => formatter.write_str(self.code),
         }
     }
 }
 
 impl std::error::Error for CustodyRefusal {}
+
+pub(crate) const HOST_INIT_FIX: &str =
+    "custody host init --wci-operated --max-storage-bytes <BYTES>";
+pub(crate) const CUSTODY_PROVIDER_FIX: &str = "setup --with custody-provider";
+pub(crate) const DECRYPT_PROVIDER_FIX: &str = "setup --with protected-content-decrypt-provider";
+pub(crate) const CONTENT_STORAGE_FIX: &str = "setup --with kubo,ipfs-provider";
+pub(crate) const SERVED_POOLS_FIX: &str =
+    "Open Inbox on this Home and approve the pool hosting request.";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PreflightCheck {
+    pub(crate) id: &'static str,
+    pub(crate) passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct CustodyPreflight {
+    pub(crate) ready: bool,
+    pub(crate) checks: Vec<PreflightCheck>,
+}
+
+impl CustodyPreflight {
+    pub(crate) fn first_refusal(&self) -> Option<CustodyRefusal> {
+        self.checks.iter().find(|check| !check.passed).map(|check| {
+            let mut refusal = CustodyRefusal::new(check.code.unwrap_or("preflight_failed"));
+            refusal.detail.clone_from(&check.detail);
+            refusal.fix.clone_from(&check.fix);
+            refusal
+        })
+    }
+}
+
+fn passed(id: &'static str) -> PreflightCheck {
+    PreflightCheck {
+        id,
+        passed: true,
+        code: None,
+        detail: None,
+        fix: None,
+    }
+}
+
+fn refused(
+    id: &'static str,
+    code: &'static str,
+    detail: Option<String>,
+    fix: impl Into<String>,
+) -> PreflightCheck {
+    PreflightCheck {
+        id,
+        passed: false,
+        code: Some(code),
+        detail,
+        fix: Some(fix.into()),
+    }
+}
+
+fn local_fix(data_dir: &Path, command: &str) -> String {
+    if data_dir == crate::sources::default_data_dir() {
+        format!("elastos {command}")
+    } else {
+        let path = crate::install_transaction::shell_quote_path(data_dir);
+        format!("elastos --data-dir {path} {command}")
+    }
+}
+
+fn verified_component(data_dir: &Path, name: &str) -> (bool, Option<String>) {
+    match crate::binaries::resolve_verified_native_provider_binary_with_data_dir(data_dir, name) {
+        Ok(Some(_)) => (true, None),
+        Ok(None) => (false, None),
+        Err(error) => (false, Some(format!("{error:#}"))),
+    }
+}
+
+fn verified_kubo(data_dir: &Path) -> (bool, Option<String>) {
+    let path = data_dir.join("bin/kubo");
+    if !path.is_file() {
+        return (false, None);
+    }
+    match crate::setup::verify_installed_component(data_dir, "kubo", &path) {
+        Ok(()) => (true, None),
+        Err(error) => (false, Some(format!("{error:#}"))),
+    }
+}
+
+/// One ordered view of this host's WCI custody prerequisites. The CLI and
+/// every local custody activation use these stable codes and fixes.
+fn host_configuration_preflight(data_dir: &Path) -> CustodyPreflight {
+    let mut checks = Vec::new();
+    checks.push(
+        if crate::host_trust::read_host_trust(data_dir)
+            == crate::host_trust::HostTrustReadV1::WciOperated
+        {
+            passed("host_trust")
+        } else {
+            refused(
+                "host_trust",
+                crate::host_trust::HOST_TRUST_REQUIRED,
+                None,
+                local_fix(data_dir, HOST_INIT_FIX),
+            )
+        },
+    );
+    checks.push(
+        if crate::host_trust::host_storage_max_bytes(data_dir).is_some_and(|max| max > 0) {
+            passed("storage_max")
+        } else {
+            refused(
+                "storage_max",
+                crate::host_trust::HOST_STORAGE_MAX_UNSET,
+                None,
+                local_fix(data_dir, HOST_INIT_FIX),
+            )
+        },
+    );
+
+    CustodyPreflight {
+        ready: checks.iter().all(|check| check.passed),
+        checks,
+    }
+}
+
+pub(crate) fn ensure_host_configuration(data_dir: &Path) -> anyhow::Result<()> {
+    // Include and Install check WCI trust + non-zero storage quota so minimal
+    // test fixtures stay decoupled from host binaries; full operator readiness
+    // (custody-provider, decrypt-provider, Kubo/IPFS, and post-join served_pools)
+    // is surfaced via `local_preflight`.
+    if !crate::host_trust::host_trusted(data_dir) {
+        return Err(CustodyRefusal::with_fix(
+            crate::host_trust::HOST_TRUST_REQUIRED,
+            local_fix(data_dir, HOST_INIT_FIX),
+        )
+        .into());
+    }
+    if let Some(refusal) = host_configuration_preflight(data_dir).first_refusal() {
+        return Err(refusal.into());
+    }
+    Ok(())
+}
+
+/// One ordered view of this host's complete WCI custody prerequisites.
+pub(crate) fn local_preflight(data_dir: &Path) -> CustodyPreflight {
+    let mut checks = host_configuration_preflight(data_dir).checks;
+    let (custody_ready, custody_detail) = verified_component(data_dir, "custody-provider");
+    checks.push(if custody_ready {
+        passed("custody_provider")
+    } else {
+        refused(
+            "custody_provider",
+            "custody_provider_missing",
+            custody_detail,
+            local_fix(data_dir, CUSTODY_PROVIDER_FIX),
+        )
+    });
+    let (decrypt_ready, decrypt_detail) =
+        verified_component(data_dir, "protected-content-decrypt-provider");
+    checks.push(if decrypt_ready {
+        passed("decrypt_provider")
+    } else {
+        refused(
+            "decrypt_provider",
+            "decrypt_provider_missing",
+            decrypt_detail,
+            local_fix(data_dir, DECRYPT_PROVIDER_FIX),
+        )
+    });
+
+    let (kubo_ready, kubo_detail) = verified_kubo(data_dir);
+    let (ipfs_ready, ipfs_detail) = verified_component(data_dir, "ipfs-provider");
+    checks.push(if kubo_ready && ipfs_ready {
+        passed("content_storage")
+    } else {
+        refused(
+            "content_storage",
+            "content_storage_missing",
+            kubo_detail.or(ipfs_detail),
+            local_fix(data_dir, CONTENT_STORAGE_FIX),
+        )
+    });
+
+    let served = crate::custody_consent::served_pools(data_dir);
+    checks.push(match served {
+        Ok(pools)
+            if !pools.entries.is_empty()
+                && pools.entries.values().all(|entry| {
+                    crate::custody_consent::pool_join_complete(data_dir, &entry.root_path)
+                }) =>
+        {
+            passed("served_pools")
+        }
+        Ok(pools) if pools.entries.is_empty() => refused(
+            "served_pools",
+            "served_pools_missing",
+            None,
+            SERVED_POOLS_FIX,
+        ),
+        Ok(_) => refused(
+            "served_pools",
+            "served_pools_missing",
+            Some("a served pool is missing its content.replica grant".to_string()),
+            SERVED_POOLS_FIX,
+        ),
+        Err(error) => refused(
+            "served_pools",
+            "served_pools_missing",
+            Some(format!("{error:#}")),
+            SERVED_POOLS_FIX,
+        ),
+    });
+
+    CustodyPreflight {
+        ready: checks.iter().all(|check| check.passed),
+        checks,
+    }
+}
+
+/// The local facts a peer record can prove without claiming remote host state.
+pub(crate) fn peer_preflight(peer: &OperatorPeer) -> CustodyPreflight {
+    let has = |target: &str| peer.provides.iter().any(|provided| provided == target);
+    let mut checks = vec![if has(CUSTODY_ROLE) && has(CHAIN_ROLE) {
+        passed("custody_provider")
+    } else {
+        refused(
+            "custody_provider",
+            "custody_provider_missing",
+            None,
+            "Ask this peer's operator to advertise both the custody and chain roles on its node card.",
+        )
+    }];
+    checks.push(if has("ipfs") {
+        passed("content_storage")
+    } else {
+        refused(
+            "content_storage",
+            "content_storage_missing",
+            None,
+            "Ask this peer's operator to advertise the ipfs role on its node card.",
+        )
+    });
+    CustodyPreflight {
+        ready: checks.iter().all(|check| check.passed),
+        checks,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct ThresholdView {
@@ -112,8 +389,11 @@ pub(crate) struct ThresholdView {
 #[derive(Debug, Serialize)]
 pub(crate) struct CustodySummary {
     pub(crate) threshold: ThresholdView,
-    /// The terms Install accepts, so the app offers exactly these.
+    /// The explicit custom terms Install accepts.
     pub(crate) term_presets_days: &'static [u16],
+    /// The WCI default-pool term. Everyday/custom pool owners receive none and
+    /// continue to select one of `term_presets_days`.
+    pub(crate) evergreen_term_days: Option<u16>,
     pub(crate) runtime_issuer: Option<String>,
     pub(crate) signing_key: SigningKeyView,
     pub(crate) chain: ChainView,
@@ -277,9 +557,7 @@ pub(crate) fn prepare_rollover(
     operation_id: [u8; 16],
     now: u64,
 ) -> anyhow::Result<crate::custody_pool_descriptor::RolloverPreparedV1> {
-    if !POOL_TERM_DAYS.contains(&term_days) {
-        return Err(CustodyRefusal::new("bad_term").into());
-    }
+    validate_pool_term(data_dir, term_days)?;
     let input = serde_json::to_vec(&(cards, term_days))?;
     crate::custody_pool_descriptor::stage_owner_rollover(
         write,
@@ -296,12 +574,8 @@ pub(crate) fn prepare_rollover(
             {
                 return Err(CustodyRefusal::new("checks_failed").into());
             }
-            let descriptors = distinct_custody_node_descriptors(
-                members
-                    .into_iter()
-                    .map(|member| member.descriptor)
-                    .collect(),
-            )?;
+            let (records, raw_descriptors) = slot_records_and_descriptors(members);
+            let descriptors = distinct_custody_node_descriptors(raw_descriptors)?;
             let authority = crate::protected_content_config::read_policy_authority_key(
                 &policy_authority_key_path(data_dir),
             )?;
@@ -316,7 +590,19 @@ pub(crate) fn prepare_rollover(
                 now,
             )?;
             let bytes = serde_json::to_vec(&serde_json::to_value(&config)?)?;
-            crate::protected_content_runtime::validate_generated_custody_composition(bytes)
+            let validated =
+                crate::protected_content_runtime::validate_generated_custody_composition(bytes)?;
+            let config_sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&validated)));
+            let staged_members = serde_json::to_vec(&PoolMembersRecordV1 {
+                schema: POOL_MEMBERS_SCHEMA_V1.to_string(),
+                config_sha256,
+                members: records.into_values().collect(),
+            })?;
+            crate::protected_content_runtime::write_owner_only_bytes(
+                &staged_rollover_members_path(data_dir),
+                &staged_members,
+            )?;
+            Ok(validated)
         },
     )
 }
@@ -395,42 +681,6 @@ pub(crate) struct TermView {
     pub(crate) start: u64,
     pub(crate) end: u64,
     pub(crate) days: u64,
-}
-
-/// The pool's health from how many members are online, against its threshold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PoolHealth {
-    Healthy,
-    AtRisk,
-    Down,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum MemberState {
-    Online,
-    DifferentNode,
-    NotAnswering,
-    Refused,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct PoolHealthView {
-    pub(crate) status: PoolHealth,
-    pub(crate) online: u8,
-    pub(crate) required: u8,
-    pub(crate) total: u8,
-    pub(crate) checked_at: u64,
-    pub(crate) members: Vec<MemberHealthView>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct MemberHealthView {
-    pub(crate) share: u8,
-    pub(crate) state: MemberState,
-    /// The node's signed refusal, or why the probe got no usable answer.
-    pub(crate) detail: Option<String>,
 }
 
 /// What the owner's cards said about each member, kept beside the pool so the
@@ -611,6 +861,9 @@ pub(crate) async fn summary(
     CustodySummary {
         threshold: runtime_threshold(),
         term_presets_days: &POOL_TERM_DAYS,
+        evergreen_term_days: (crate::host_trust::read_host_trust(data_dir)
+            == crate::host_trust::HostTrustReadV1::WciOperated)
+            .then_some(EVERGREEN_POOL_TERM_DAYS),
         runtime_issuer: runtime_issuer_hex(data_dir)
             .inspect_err(|error| tracing::debug!(%error, "custody summary has no Runtime issuer"))
             .ok(),
@@ -726,10 +979,10 @@ pub(crate) async fn include_local_node(
     run_by: &str,
     location: &str,
 ) -> anyhow::Result<LocalNodeView> {
-    // #388 A1: only a WCI-operated host includes itself as a node.
-    if !crate::host_trust::host_trusted(data_dir) {
-        return Err(CustodyRefusal::new(crate::host_trust::HOST_TRUST_REQUIRED).into());
-    }
+    // #388 A1: only a WCI-operated host includes itself as a node. The captured
+    // value keeps a setting change restart-bound; the report then checks the
+    // durable mode and quota that the next start will use.
+    ensure_host_configuration(data_dir)?;
     // A removal's tombstone holds no custody state; this only frees its space.
     if let Err(error) = finish_local_node_removal(write, data_dir) {
         tracing::warn!(error = %format!("{error:#}"), "a removed custody root is still on disk");
@@ -1290,6 +1543,12 @@ pub(crate) async fn install(
     cards: &[CardInput],
     term_days: u16,
 ) -> anyhow::Result<InstallResult> {
+    validate_pool_term(data_dir, term_days)?;
+    // A pool that includes this Home activates local WCI custody duties. A
+    // remote-only owner does not take custody of another party's key share.
+    if cards.iter().any(|card| matches!(card, CardInput::ThisHome)) {
+        ensure_host_configuration(data_dir)?;
+    }
     ensure_installable(data_dir)?;
     let key_path = policy_authority_key_path(data_dir);
     let (members, mut results) = resolve_slots(data_dir, cards);
@@ -1303,26 +1562,7 @@ pub(crate) async fn install(
         return Err(CustodyRefusal::with_detail("checks_failed", failed.join(",")).into());
     }
 
-    let mut records = BTreeMap::new();
-    let mut descriptors = Vec::with_capacity(members.len());
-    for member in members {
-        let key_hex = node_public_key_hex(&member.descriptor);
-        records.insert(
-            key_hex.clone(),
-            PoolMemberRecordV1 {
-                share: 0,
-                node_public_key_hex: key_hex,
-                run_by: member.run_by(),
-                location: member.descriptor.failure_domain.clone(),
-                home_id: member.peer_did(),
-                provides: member.provides,
-                ipfs_peer_id: member.ipfs_peer_id,
-                fingerprint: member.fingerprint,
-                card: member.card,
-            },
-        );
-        descriptors.push(member.descriptor);
-    }
+    let (mut records, descriptors) = slot_records_and_descriptors(members);
     // The committee rules stay the authority. The checks above only name who
     // breaks them, so a refusal here means the two disagree.
     let descriptors = distinct_custody_node_descriptors(descriptors).map_err(|error| {
@@ -1371,6 +1611,18 @@ pub(crate) async fn install(
         verified: true,
         registered,
     })
+}
+
+fn validate_pool_term(data_dir: &Path, term_days: u16) -> anyhow::Result<()> {
+    let finite_custom_term = POOL_TERM_DAYS.contains(&term_days);
+    let wci_evergreen = term_days == EVERGREEN_POOL_TERM_DAYS
+        && crate::host_trust::read_host_trust(data_dir)
+            == crate::host_trust::HostTrustReadV1::WciOperated;
+    if finite_custom_term || wci_evergreen {
+        Ok(())
+    } else {
+        Err(CustodyRefusal::new("bad_term").into())
+    }
 }
 
 /// Install's read-only refusals: a pool is already installed, or there is no
@@ -1480,87 +1732,6 @@ pub(crate) fn read_pool(data_dir: &Path) -> anyhow::Result<Option<PoolView>> {
     }))
 }
 
-/// Ask every member of the installed pool whether it is serving, and weigh
-/// the answers against the pool's threshold. A remote member is online when
-/// its Home answers the owner's card read with the node key the pool names;
-/// this Home's member is online when its custody provider is serving.
-pub(crate) async fn pool_health(
-    data_dir: &Path,
-    registry: Option<&Arc<ProviderRegistry>>,
-) -> anyhow::Result<Option<PoolHealthView>> {
-    let Some(pool) = installed_pool(data_dir)
-        .map_err(|error| CustodyRefusal::from_error("verify_failed", &error))?
-    else {
-        return Ok(None);
-    };
-    let record = read_members_record(data_dir, &pool.config_sha256);
-    let peers = operator_peers_or_warn(data_dir);
-    let mut members = Vec::with_capacity(pool.nodes.len());
-    // One probe per member, all at once, so a stopped node costs one timeout.
-    let mut probes = tokio::task::JoinSet::new();
-    for node in &pool.nodes {
-        let unhealthy = |state, detail: &str| MemberHealthView {
-            share: node.share,
-            state,
-            detail: Some(detail.to_string()),
-        };
-        let Some(did) = node.peer_did.clone() else {
-            let local = read_local_node_or_warn(data_dir);
-            members.push(if local_node_running(local.as_ref(), registry).await {
-                MemberHealthView {
-                    share: node.share,
-                    state: MemberState::Online,
-                    detail: None,
-                }
-            } else {
-                unhealthy(MemberState::NotAnswering, "not_running")
-            });
-            continue;
-        };
-        let Some(connect_ticket) = member_ticket(record.as_ref(), &peers, node) else {
-            members.push(unhealthy(MemberState::NotAnswering, "no_address"));
-            continue;
-        };
-        probes.spawn(probe_member(
-            data_dir.to_path_buf(),
-            node.share,
-            OperatorPeer {
-                did,
-                connect_ticket,
-                ..OperatorPeer::default()
-            },
-            node.node_public_key_hex.clone(),
-        ));
-    }
-    while let Some(probed) = probes.join_next().await {
-        members.push(probed.context("custody pool member probe failed")?);
-    }
-    members.sort_by_key(|member| member.share);
-    let online = members
-        .iter()
-        .filter(|member| member.state == MemberState::Online)
-        .count();
-    let online = u8::try_from(online).context("custody pool has too many members")?;
-    Ok(Some(PoolHealthView {
-        status: pool_status(online, pool.threshold),
-        online,
-        required: pool.threshold.required,
-        total: pool.threshold.total,
-        checked_at: crate::auth::now_ts(),
-        members,
-    }))
-}
-
-fn pool_status(online: u8, threshold: ThresholdView) -> PoolHealth {
-    if online >= threshold.total {
-        PoolHealth::Healthy
-    } else if online >= threshold.required {
-        PoolHealth::AtRisk
-    } else {
-        PoolHealth::Down
-    }
-}
-
 /// Where to dial a remote member: the ticket on its peer entry, which Carrier
 /// dials and an operator updates, else the one on its kept card.
 fn member_ticket(
@@ -1585,51 +1756,6 @@ fn member_ticket(
             .and_then(|card| parse_node_card(card).ok())
             .map(|card| card.ticket)
     })
-}
-
-/// One member's state from its Home's answer to the owner's card read.
-async fn probe_member(
-    data_dir: PathBuf,
-    share: u8,
-    peer: OperatorPeer,
-    node_public_key_hex: String,
-) -> MemberHealthView {
-    let answer = request_remote_custody_node_card_within(
-        &data_dir,
-        &peer,
-        HEALTH_PROBE_CONNECT_TIMEOUT_SECS,
-        HEALTH_PROBE_WAIT,
-    )
-    .await;
-    let (state, detail) = match answer {
-        Ok(OperatorAnswer::Accepted(answer)) => {
-            answered_state(&answer, &peer.connect_ticket, &node_public_key_hex)
-        }
-        Ok(OperatorAnswer::Refused(reason)) => (MemberState::Refused, Some(reason)),
-        Err(error) => (MemberState::NotAnswering, Some(format!("{error:#}"))),
-    };
-    tracing::debug!(share, ?state, ?detail, "custody pool member probed");
-    MemberHealthView {
-        share,
-        state,
-        detail,
-    }
-}
-
-/// Only the answered node key counts: everything else in the answer is the
-/// node's own word about itself.
-fn answered_state(
-    answer: &serde_json::Value,
-    ticket: &str,
-    expected_key_hex: &str,
-) -> (MemberState, Option<String>) {
-    match node_card_from_answer(answer, ticket).and_then(|text| parse_node_card(&text)) {
-        Ok(card) if node_public_key_hex(&card.descriptor) == expected_key_hex => {
-            (MemberState::Online, None)
-        }
-        Ok(_) => (MemberState::DifferentNode, None),
-        Err(refusal) => (MemberState::NotAnswering, Some(refusal.code().to_string())),
-    }
 }
 
 fn runtime_threshold() -> ThresholdView {
@@ -1823,12 +1949,14 @@ pub(crate) async fn register_local_custody_provider(
     }
 }
 
-/// This Home's node is serving in the running Runtime.
-async fn local_node_running(
-    node: Option<&LocalNode>,
-    registry: Option<&Arc<ProviderRegistry>>,
-) -> bool {
-    node.is_some() && custody_provider_ready(registry).await
+/// Ask the provider which node keys are loaded. A saved node card survives a stopped share.
+pub(crate) async fn local_share_online(data_dir: &Path, node_key: &str) -> bool {
+    if !crate::host_trust::host_trusted(data_dir) {
+        return false;
+    }
+    let status = crate::protected_content_runtime::custody_provider_root_statuses(data_dir);
+    matches!(tokio::time::timeout(HEALTH_PROBE_WAIT, status).await, Ok(Some(roots))
+        if roots.iter().any(|root| root.configured && root.node_public_key.as_deref() == Some(node_key)))
 }
 
 /// This Home's custody provider is serving in the running Runtime.
@@ -1900,6 +2028,9 @@ pub(crate) struct ServedPoolItem {
     pub(crate) term_end: Option<u64>,
     /// The shares this pool's root holds, from the running provider.
     pub(crate) shares_held: Option<u64>,
+    pub(crate) pending_mint_handoffs: Option<usize>,
+    pub(crate) recovery_mint_handoffs: Option<Vec<crate::carrier::MintHandoffRecovery>>,
+    pub(crate) delivered_mint_handoffs: Option<usize>,
     /// An admin profile is kept for this pool's sealed publication (S2-A3).
     pub(crate) publisher_confirmed: bool,
     /// Filled by later tasks (S2-Q7).
@@ -1919,13 +2050,15 @@ pub(crate) enum ServedPoolStatus {
     NeedsRestart,
     /// Less than seven days of the consented pool are left (lead 17:55).
     ConsentEnding,
+    /// The consented pool term has ended.
+    ConsentEnded,
 }
 
 /// Below this many seconds of the pool's term, its status is `consent_ending`.
 pub(crate) const CONSENT_ENDING_SECS: u64 = 7 * SECONDS_PER_DAY;
 
 /// Every served pool, for Hosting. `name_of` gives an owner DID's People
-/// name. A root not loaded comes first: it is the one to act on.
+/// name. An ended term takes precedence over the provider's restart state.
 pub(crate) async fn served_pool_items(
     data_dir: &Path,
     registry: Option<&Arc<ProviderRegistry>>,
@@ -1933,6 +2066,9 @@ pub(crate) async fn served_pool_items(
     now: u64,
 ) -> anyhow::Result<Vec<ServedPoolItem>> {
     let pools = crate::custody_consent::served_pools(data_dir)?;
+    let handoffs = crate::carrier::mint_handoff_counts_by_pool(data_dir, now)
+        .inspect_err(|error| tracing::warn!(%error, "custody handoff status is unavailable"))
+        .ok();
     let running = custody_provider_ready(registry).await;
     let roots = crate::protected_content_runtime::custody_provider_root_statuses(data_dir)
         .await
@@ -1951,6 +2087,7 @@ pub(crate) async fn served_pool_items(
             .flatten()
             .map(|card| card.provides)
             .unwrap_or_default();
+        let counts = handoffs.as_ref().map(|pools| pools.get(&pool_key));
         items.push(ServedPoolItem {
             pool_fingerprint: pool_key.trim_start_matches("sha256:").to_string(),
             owner_name: name_of(&entry.owner_home).unwrap_or_else(|| entry.owner_home.clone()),
@@ -1958,6 +2095,10 @@ pub(crate) async fn served_pool_items(
             status,
             term_end,
             shares_held: root.and_then(|root| root.shares_held),
+            pending_mint_handoffs: counts.map(|item| item.map_or(0, |item| item.pending)),
+            recovery_mint_handoffs: counts
+                .map(|item| item.map(|item| item.recovery.clone()).unwrap_or_default()),
+            delivered_mint_handoffs: counts.map(|item| item.map_or(0, |item| item.delivered)),
             publisher_confirmed: entry.admin_profile_did.is_some(),
             sessions_24h: None,
             seals_24h: None,
@@ -1966,15 +2107,15 @@ pub(crate) async fn served_pool_items(
     Ok(items)
 }
 
-/// A served pool's status: a root not loaded needs a restart; an approved
-/// pool its owner has not confirmed waits; under seven days left, the
-/// consent is ending.
+/// A finished term has ended. For a current term, a root on disk needs a
+/// restart until loaded. An unconfirmed pool waits for its owner.
 pub(crate) fn served_pool_status(
     loaded: bool,
     term_end: Option<u64>,
     now: u64,
 ) -> ServedPoolStatus {
     match term_end {
+        Some(end) if end <= now => ServedPoolStatus::ConsentEnded,
         _ if !loaded => ServedPoolStatus::NeedsRestart,
         None => ServedPoolStatus::WaitingForPool,
         Some(end) if end.saturating_sub(now) < CONSENT_ENDING_SECS => {
@@ -2134,6 +2275,9 @@ pub(crate) async fn stop_serving_pool(
     // last root. Before the entry goes, so a refused withdrawal is retried
     // by asking again.
     crate::custody_consent::withdraw_member_copies(write, data_dir, registry, &pool_key)
+        .await
+        .map_err(failed)?;
+    crate::carrier::withdraw_mint_handoffs(write, data_dir, &pool_key)
         .await
         .map_err(failed)?;
     crate::custody_consent::withdraw_minter_copy_admissions(write, data_dir, &pool_key)
@@ -2532,7 +2676,7 @@ fn rule_results(members: &[SlotMember]) -> Vec<CheckResult> {
 
     let same_run_by = sharing(members, |member| Some(member.run_by()));
     let shared_run_by = same_run_by.first().map(|member| member.run_by());
-    results.push(named_failure(
+    results.push(named_advice(
         "run_by",
         &same_run_by,
         |member| member.descriptor.failure_domain.clone(),
@@ -2545,7 +2689,7 @@ fn rule_results(members: &[SlotMember]) -> Vec<CheckResult> {
     let shared_location = same_location
         .first()
         .map(|member| member.descriptor.failure_domain.clone());
-    results.push(named_failure(
+    results.push(named_advice(
         "location",
         &same_location,
         SlotMember::run_by,
@@ -2648,6 +2792,25 @@ fn named_failure(
     }
 }
 
+/// Passes when nobody shares the label, else advises without blocking setup.
+fn named_advice(
+    id: &'static str,
+    sharing: &[&SlotMember],
+    name: impl Fn(&SlotMember) -> String,
+    detail: Option<String>,
+) -> CheckResult {
+    CheckResult {
+        id,
+        result: if sharing.is_empty() {
+            CheckOutcome::Pass
+        } else {
+            CheckOutcome::Advice
+        },
+        names: sharing.iter().map(|member| name(member)).collect(),
+        detail: if sharing.is_empty() { None } else { detail },
+    }
+}
+
 /// Add a remote member's node to this Home's peers, from its card.
 fn register_record(data_dir: &Path, member: &PoolMemberRecordV1) -> anyhow::Result<()> {
     let Some(text) = &member.card else {
@@ -2692,6 +2855,106 @@ fn write_members_record(data_dir: &Path, config_sha256: &str, members: &[PoolMem
     if let Err(error) = written {
         tracing::warn!(error = %format!("{error:#}"), "custody pool members were not recorded");
     }
+}
+
+fn slot_records_and_descriptors(
+    members: Vec<SlotMember>,
+) -> (
+    BTreeMap<String, PoolMemberRecordV1>,
+    Vec<ValidatedCustodyNodeDescriptor>,
+) {
+    let mut records = BTreeMap::new();
+    let mut descriptors = Vec::with_capacity(members.len());
+    for member in members {
+        let key_hex = node_public_key_hex(&member.descriptor);
+        records.insert(
+            key_hex.clone(),
+            PoolMemberRecordV1 {
+                share: 0,
+                node_public_key_hex: key_hex,
+                run_by: member.run_by(),
+                location: member.descriptor.failure_domain.clone(),
+                home_id: member.peer_did(),
+                provides: member.provides,
+                ipfs_peer_id: member.ipfs_peer_id,
+                fingerprint: member.fingerprint,
+                card: member.card,
+            },
+        );
+        descriptors.push(member.descriptor);
+    }
+    (records, descriptors)
+}
+
+pub(crate) fn staged_rollover_members_path(data_dir: &Path) -> PathBuf {
+    protected_content_root(data_dir).join("staged-rollover-members.json")
+}
+
+/// Updates and reconciles `PoolMembersRecordV1` (`config_sha256` and full
+/// member cards/labels when staged successor metadata exists, or kept
+/// member shares/routes otherwise) against the newly activated composition.
+pub(crate) fn sync_members_record_config_sha256(
+    data_dir: &Path,
+    new_config_sha256: &str,
+) -> anyhow::Result<()> {
+    let Some(pool) = installed_pool(data_dir)? else {
+        return Ok(());
+    };
+    if pool.config_sha256 != new_config_sha256 {
+        return Ok(());
+    }
+    let staged = load_members_record_at(&staged_rollover_members_path(data_dir))?.filter(|rec| {
+        rec.schema == POOL_MEMBERS_SCHEMA_V1 && rec.config_sha256 == new_config_sha256
+    });
+    let existing = load_members_record(data_dir)?;
+    if staged.is_none() && existing.is_none() {
+        return Ok(());
+    }
+    let existing_members = existing
+        .as_ref()
+        .filter(|rec| rec.schema == POOL_MEMBERS_SCHEMA_V1)
+        .map(|rec| rec.members.as_slice())
+        .unwrap_or(&[]);
+    let staged_members = staged
+        .as_ref()
+        .map(|rec| rec.members.as_slice())
+        .unwrap_or(&[]);
+    let mut reconciled = Vec::with_capacity(pool.nodes.len());
+    for node in &pool.nodes {
+        if let Some(mut next) = staged_members
+            .iter()
+            .chain(existing_members.iter())
+            .find(|member| member.node_public_key_hex == node.node_public_key_hex)
+            .cloned()
+        {
+            next.share = node.share;
+            next.home_id = node.peer_did.clone();
+            reconciled.push(next);
+        }
+    }
+    reconciled.sort_by_key(|member| member.share);
+    if existing.is_none() && reconciled.is_empty() {
+        return Ok(());
+    }
+    let unchanged = existing.as_ref().is_some_and(|rec| {
+        rec.config_sha256 == new_config_sha256
+            && rec.members.len() == reconciled.len()
+            && rec.members.iter().zip(&reconciled).all(|(old, new)| {
+                old.share == new.share
+                    && old.node_public_key_hex == new.node_public_key_hex
+                    && old.home_id == new.home_id
+                    && old.card == new.card
+            })
+    });
+    if unchanged {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&PoolMembersRecordV1 {
+        schema: POOL_MEMBERS_SCHEMA_V1.to_string(),
+        config_sha256: new_config_sha256.to_string(),
+        members: reconciled,
+    })?;
+    crate::protected_content_runtime::write_owner_only_bytes(&pool_members_path(data_dir), &bytes)
 }
 
 /// The members record for this pool file, if one was kept for it.
@@ -2751,13 +3014,16 @@ fn remove_stale_members_record(data_dir: &Path) -> anyhow::Result<()> {
     }
 }
 
-fn load_members_record(data_dir: &Path) -> anyhow::Result<Option<PoolMembersRecordV1>> {
-    let path = pool_members_path(data_dir);
-    if !path_present(&path)? {
+fn load_members_record_at(path: &Path) -> anyhow::Result<Option<PoolMembersRecordV1>> {
+    if !path_present(path)? {
         return Ok(None);
     }
-    let bytes = read_owner_only_file(&path, MAX_POOL_MEMBERS_FILE_BYTES, "custody pool members")?;
+    let bytes = read_owner_only_file(path, MAX_POOL_MEMBERS_FILE_BYTES, "custody pool members")?;
     Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn load_members_record(data_dir: &Path) -> anyhow::Result<Option<PoolMembersRecordV1>> {
+    load_members_record_at(&pool_members_path(data_dir))
 }
 
 /// The pool the Runtime loader accepts, with the facts the Active view shows.
@@ -2914,6 +3180,12 @@ pub(crate) mod tests {
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
         // #388 A1: these Homes host custody, so they are WCI-operated.
+        crate::host_trust::write_host_trust(
+            &data_dir,
+            crate::host_trust::HostTrustModeV1::WciOperated,
+            Some(1 << 40),
+        )
+        .unwrap();
         crate::host_trust::seed_for_test(&data_dir, true);
         data_dir
     }
@@ -2926,6 +3198,30 @@ pub(crate) mod tests {
 
     fn ids(results: &[CheckResult]) -> Vec<&'static str> {
         results.iter().map(|result| result.id).collect()
+    }
+
+    #[test]
+    fn evergreen_term_is_reserved_for_wci_operated_default_pools() {
+        let dir = safe_ancestor_tempdir();
+        let data_dir = data_dir(&dir);
+        assert!(validate_pool_term(&data_dir, EVERGREEN_POOL_TERM_DAYS).is_ok());
+        assert!(POOL_TERM_DAYS
+            .iter()
+            .all(|days| validate_pool_term(&data_dir, *days).is_ok()));
+
+        crate::host_trust::write_host_trust(
+            &data_dir,
+            crate::host_trust::HostTrustModeV1::Everyday,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            refusal(&validate_pool_term(&data_dir, EVERGREEN_POOL_TERM_DAYS).unwrap_err()).code(),
+            "bad_term"
+        );
+        assert!(POOL_TERM_DAYS
+            .iter()
+            .all(|days| validate_pool_term(&data_dir, *days).is_ok()));
     }
 
     fn result<'a>(results: &'a [CheckResult], id: &str) -> &'a CheckResult {
@@ -3055,7 +3351,7 @@ pub(crate) mod tests {
         assert_eq!(ids(&results), RULE_IDS);
 
         let location = result(&results, "location");
-        assert_eq!(location.result, CheckOutcome::Fail);
+        assert_eq!(location.result, CheckOutcome::Advice);
         assert_eq!(location.names, ["Alice", "Bob"]);
         assert_eq!(location.detail.as_deref(), Some("Lisbon"));
 
@@ -3074,9 +3370,9 @@ pub(crate) mod tests {
         assert_eq!(copies.result, CheckOutcome::Pass);
         assert_eq!(copies.names, ["Alice", "Bob"]);
 
-        // Live checks start from two slots: too few members fail. The
-        // creator's Home holds the one required copy, so no remote copy is
-        // needed.
+        // Live checks start from two slots: too few members fail. With a
+        // 3-copy mint target (local publisher + two remote copies), one
+        // remote keeper receives advisory guidance rather than Pass.
         let results = check(
             dir.path(),
             &[
@@ -3088,11 +3384,11 @@ pub(crate) mod tests {
         assert_eq!(members.result, CheckOutcome::Fail);
         assert_eq!(members.names.len(), 2);
         let run_by = result(&results, "run_by");
-        assert_eq!(run_by.result, CheckOutcome::Fail);
+        assert_eq!(run_by.result, CheckOutcome::Advice);
         assert_eq!(run_by.names, ["Lisbon", "Oslo"]);
         assert_eq!(run_by.detail.as_deref(), Some("Alice"));
         let copies = result(&results, "copies");
-        assert_eq!(copies.result, CheckOutcome::Pass);
+        assert_eq!(copies.result, CheckOutcome::Advice);
         assert_eq!(copies.names, ["Alice"]);
     }
 
@@ -3298,24 +3594,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn install_refuses_failed_checks_and_writes_nothing() {
+    async fn install_allows_shared_advisory_labels_and_preserves_them() {
         let dir = safe_ancestor_tempdir();
         let data_dir = data_dir(&dir);
         let cards = [
-            remote(&labelled_card("Alice", "Lisbon", STORAGE)),
-            remote(&labelled_card("Bob", "Lisbon", STORAGE)),
-            remote(&labelled_card("Carol", "Kyiv", STORAGE)),
+            remote(&labelled_card("Anders", "Panama", STORAGE)),
+            remote(&labelled_card("Anders", "Panama", STORAGE)),
+            remote(&labelled_card("Anders", "Panama", STORAGE)),
         ];
         let error = install(&data_dir, &cards, 365).await.unwrap_err();
         assert_eq!(refusal(&error).code(), "no_signing_key");
 
         create_signing_key(&data_dir).unwrap();
-        let error = install(&data_dir, &cards, 365).await.unwrap_err();
-        let refused = refusal(&error);
-        assert_eq!(refused.code(), "checks_failed");
-        assert_eq!(refused.detail(), Some("location"));
-        assert!(!runtime_custody_composition_config_path(&data_dir).exists());
-        assert!(!crate::operator_control::operator_control_path(&data_dir).exists());
+        install(&data_dir, &cards, 365).await.unwrap();
+        assert!(runtime_custody_composition_config_path(&data_dir).exists());
+        let record = load_members_record(&data_dir).unwrap().unwrap();
+        assert!(record
+            .members
+            .iter()
+            .all(|member| member.run_by == "Anders" && member.location == "Panama"));
     }
 
     #[tokio::test]
@@ -3346,19 +3643,13 @@ pub(crate) mod tests {
         assert_eq!(refusal(&error).code(), "install_failed");
         nothing_written(&data_dir);
 
-        // Signing and the committee rules accept a term that ends now. The
-        // Runtime loader refuses it as expired before the file is published.
+        // The setup policy rejects a term that ends now before signing or
+        // publishing any pool state.
         std::fs::remove_file(policy_authority_key_path(&data_dir)).unwrap();
         create_signing_key(&data_dir).unwrap();
         let error = install(&data_dir, &cards, 0).await.unwrap_err();
         let refused = refusal(&error);
-        assert_eq!(refused.code(), "install_failed");
-        assert!(
-            refused
-                .detail()
-                .is_some_and(|detail| detail.contains("loader validation")),
-            "{error:#}"
-        );
+        assert_eq!(refused.code(), "bad_term");
         nothing_written(&data_dir);
     }
 
@@ -3547,6 +3838,153 @@ pub(crate) mod tests {
         assert!(!include_marker_path(&data_dir).exists());
     }
 
+    #[tokio::test]
+    async fn wci_home_without_storage_cap_refuses_before_provisioning() {
+        let dir = safe_ancestor_tempdir();
+        let data_dir = data_dir(&dir);
+        elastos_identity::load_or_create_device_key(&data_dir).unwrap();
+        crate::host_trust::write_host_trust(
+            &data_dir,
+            crate::host_trust::HostTrustModeV1::WciOperated,
+            None,
+        )
+        .unwrap();
+        let issuer = runtime_issuer_hex(&data_dir).unwrap();
+        install_successful_provision_script(&data_dir, &issuer, 0x60);
+
+        let write = crate::custody_consent::lock_custody_writes().await;
+        let error = include_local_node(&write, &data_dir, None, "Home", "Paris")
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(&error).code(), "storage_max_unset");
+        assert!(!local_node_path(&data_dir).exists());
+        assert!(!include_marker_path(&data_dir).exists());
+    }
+
+    #[tokio::test]
+    async fn pool_creation_with_this_home_refuses_without_storage_cap() {
+        let dir = safe_ancestor_tempdir();
+        let data_dir = data_dir(&dir);
+        crate::host_trust::write_host_trust(
+            &data_dir,
+            crate::host_trust::HostTrustModeV1::WciOperated,
+            None,
+        )
+        .unwrap();
+        create_signing_key(&data_dir).unwrap();
+        write_included_node(&data_dir, "Home", "Paris");
+        let cards = [
+            CardInput::ThisHome,
+            remote(&labelled_card("Alice", "Lisbon", STORAGE)),
+            remote(&labelled_card("Bob", "Oslo", STORAGE)),
+        ];
+
+        let error = install(&data_dir, &cards, 365).await.unwrap_err();
+        assert_eq!(refusal(&error).code(), "storage_max_unset");
+        assert!(!runtime_custody_composition_config_path(&data_dir).exists());
+    }
+
+    #[test]
+    fn local_preflight_orders_structured_refusals_and_fix_hints() {
+        let dir = safe_ancestor_tempdir();
+        let data_dir = dir.path().join("operator's home");
+        owner_only_dir(&data_dir);
+
+        let prefix = format!(
+            "elastos --data-dir '{}/operator'\\''s home' ",
+            dir.path().display()
+        );
+        let host = format!("{prefix}custody host init --wci-operated --max-storage-bytes <BYTES>");
+        let custody = format!("{prefix}setup --with custody-provider");
+        let decrypt = format!("{prefix}setup --with protected-content-decrypt-provider");
+        let storage = format!("{prefix}setup --with kubo,ipfs-provider");
+        let report = local_preflight(&data_dir);
+        assert!(!report.ready);
+        assert_eq!(
+            report
+                .checks
+                .iter()
+                .map(|check| (check.id, check.code, check.fix.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "host_trust",
+                    Some("host_trust_required"),
+                    Some(host.as_str())
+                ),
+                (
+                    "storage_max",
+                    Some("storage_max_unset"),
+                    Some(host.as_str())
+                ),
+                (
+                    "custody_provider",
+                    Some("custody_provider_missing"),
+                    Some(custody.as_str())
+                ),
+                (
+                    "decrypt_provider",
+                    Some("decrypt_provider_missing"),
+                    Some(decrypt.as_str())
+                ),
+                (
+                    "content_storage",
+                    Some("content_storage_missing"),
+                    Some(storage.as_str())
+                ),
+                (
+                    "served_pools",
+                    Some("served_pools_missing"),
+                    Some(SERVED_POOLS_FIX)
+                ),
+            ]
+        );
+        let refusal = report.first_refusal().unwrap();
+        assert_eq!(refusal.code(), "host_trust_required");
+        assert_eq!(refusal.fix(), Some(host.as_str()));
+    }
+
+    #[test]
+    fn peer_preflight_distinguishes_custody_only_from_complete_record() {
+        let custody_only = OperatorPeer {
+            did: "did:key:node".to_string(),
+            provides: vec!["chain".to_string(), "custody".to_string()],
+            allow: Vec::new(),
+            ..OperatorPeer::default()
+        };
+        let report = peer_preflight(&custody_only);
+        assert_eq!(report.checks.len(), 2);
+        assert_eq!(report.checks[0], passed("custody_provider"));
+        assert_eq!(report.checks[1].code, Some("content_storage_missing"));
+        assert!(report.checks[1]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("ipfs role"));
+        let missing_chain = OperatorPeer {
+            provides: vec!["custody".into(), "ipfs".into()],
+            ..custody_only.clone()
+        };
+        assert!(peer_preflight(&missing_chain).checks[0]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("chain roles"));
+        assert!(!report.ready);
+
+        // Registered node cards from register_record always have allow: Vec::new().
+        let complete = OperatorPeer {
+            provides: vec![
+                "chain".to_string(),
+                "custody".to_string(),
+                "ipfs".to_string(),
+            ],
+            allow: Vec::new(),
+            ..custody_only
+        };
+        assert!(peer_preflight(&complete).ready);
+    }
+
     /// A388-I1: the setting is captured at startup, not at the first Include
     /// or Offer. An everyday Home that boots with no custody roots (so no
     /// custody provider registers) and then has its file switched to
@@ -3556,6 +3994,12 @@ pub(crate) mod tests {
         let dir = safe_ancestor_tempdir();
         let data_dir = data_dir(&dir);
         elastos_identity::load_or_create_device_key(&data_dir).unwrap();
+        crate::host_trust::write_host_trust(
+            &data_dir,
+            crate::host_trust::HostTrustModeV1::Everyday,
+            None,
+        )
+        .unwrap();
         crate::host_trust::restart_for_test(&data_dir);
         crate::host_trust::capture_at_startup(&data_dir);
         crate::host_trust::write_host_trust(
@@ -4296,6 +4740,7 @@ pub(crate) mod tests {
         let shown = summary(&data_dir, None, None, None).await;
         assert!(!shown.signing_key.present);
         assert_eq!(shown.term_presets_days, POOL_TERM_DAYS);
+        assert_eq!(shown.evergreen_term_days, Some(EVERGREEN_POOL_TERM_DAYS));
 
         let fingerprint = create_signing_key(&data_dir).unwrap();
         let key = std::fs::read(policy_authority_key_path(&data_dir)).unwrap();
@@ -4817,6 +5262,13 @@ pub(crate) mod tests {
         let home =
             crate::operator_control::tests::start_custody_test_node(87, &own_sk.verifying_key())
                 .await;
+        crate::host_trust::write_host_trust(
+            &home.data_dir,
+            crate::host_trust::HostTrustModeV1::WciOperated,
+            Some(1 << 40),
+        )
+        .unwrap();
+        crate::host_trust::seed_for_test(&home.data_dir, true);
         write_included_node(&home.data_dir, "Home", "Paris");
         create_signing_key(&home.data_dir).unwrap();
         let cards = [
@@ -4947,10 +5399,10 @@ pub(crate) mod tests {
 
         let started = std::time::Instant::now();
         let health = pool_health(&data_dir, None).await.unwrap().unwrap();
-        // A stopped member costs the short probe timeout, within about five
-        // seconds, not the operator default.
+        // A stopped member costs the single probe wait, even across members
+        // probed in parallel.
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(6),
+            started.elapsed() < std::time::Duration::from_secs(16),
             "{:?}",
             started.elapsed()
         );
@@ -5164,10 +5616,28 @@ pub(crate) mod tests {
         assert_eq!((health.online, health.status), (1, PoolHealth::Down));
 
         let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_runtime_provider_target(CUSTODY_PROVIDER_ID, Arc::new(ReadyCustodyProvider))
+        let key = node_public_key_hex(&read_local_node(&data_dir).unwrap().unwrap().descriptor);
+        // The box lets a program write beside itself only in the temporary folder.
+        let scripts = tempfile::tempdir().unwrap();
+        let (binary, _, _) =
+            crate::protected_content_runtime::tests::write_mock_custody_provider_with_status(
+                scripts.path(),
+                &crate::protected_content_runtime::tests::custody_status_with_roots(&key),
+            );
+        register_custody_provider(&registry, &binary, &data_dir)
             .await
             .unwrap();
+        let control = crate::api::gateway_local_control::start_gateway_local_control(
+            &data_dir,
+            registry.clone(),
+        )
+        .await
+        .unwrap();
+        let cli = pool_health(&data_dir, None).await.unwrap().unwrap();
+        assert_eq!(member_health(&cli, home_share), (MemberState::Online, None));
+        assert!(
+            !crate::operator_control::probe_local_custody_share(&data_dir, &"00".repeat(32)).await
+        );
         let health = pool_health(&data_dir, Some(&registry))
             .await
             .unwrap()
@@ -5184,6 +5654,12 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((health.online, health.status), (3, PoolHealth::Healthy));
+        registry
+            .unregister_runtime_provider_target(CUSTODY_PROVIDER_ID)
+            .await
+            .unwrap();
+        assert!(!crate::operator_control::probe_local_custody_share(&data_dir, &key).await);
+        control.shutdown().await.unwrap();
     }
 
     /// Plan B T2.3: an approved pool with no pool-active yet waits; the
@@ -5212,6 +5688,18 @@ pub(crate) mod tests {
             ServedPoolStatus::ConsentEnding
         );
         assert_eq!(
+            served_pool_status(true, Some(now), now),
+            ServedPoolStatus::ConsentEnded
+        );
+        assert_eq!(
+            served_pool_status(false, Some(now), now),
+            ServedPoolStatus::ConsentEnded
+        );
+        assert_eq!(
+            served_pool_status(true, Some(now - 1), now),
+            ServedPoolStatus::ConsentEnded
+        );
+        assert_eq!(
             serde_json::to_value(ServedPoolStatus::WaitingForPool).unwrap(),
             serde_json::json!("waiting_for_pool")
         );
@@ -5219,5 +5707,200 @@ pub(crate) mod tests {
             serde_json::to_value(ServedPoolStatus::ConsentEnding).unwrap(),
             serde_json::json!("consent_ending")
         );
+        assert_eq!(
+            serde_json::to_value(ServedPoolStatus::ConsentEnded).unwrap(),
+            serde_json::json!("consent_ended")
+        );
+    }
+
+    /// `verified_kubo` uses archive-aware verification when `extract_path` is set.
+    #[cfg(unix)]
+    #[test]
+    fn verified_kubo_checks_archive_extracted_kubo_without_plain_binary_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("home");
+        std::fs::create_dir_all(data_dir.join("bin")).unwrap();
+        let binary = data_dir.join("bin/kubo");
+        std::fs::write(&binary, b"extracted ipfs").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let platform = crate::setup::detect_platform();
+        let checksum = format!("sha256:{}", "a".repeat(64));
+        std::fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1",
+                "external": {"kubo": {
+                    "platforms": {platform: {
+                        "release_path": "kubo.tar.gz",
+                        "extract_path": "kubo/ipfs",
+                        "install_path": "bin/kubo",
+                        "checksum": checksum
+                    }}
+                }},
+                "capsules": {},
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (ready, detail) = verified_kubo(&data_dir);
+        assert!(!ready);
+        let detail = detail.expect("archive kubo without receipts should fail");
+        assert!(
+            !detail.contains("not a signed binary"),
+            "must use archive-aware verification, got: {detail}"
+        );
+        assert!(
+            detail.contains("metadata") || detail.contains("receipt") || detail.contains("archive"),
+            "{detail}"
+        );
+        let report = local_preflight(&data_dir);
+        let storage = report
+            .checks
+            .iter()
+            .find(|check| check.id == "content_storage")
+            .expect("content_storage check");
+        assert!(!storage.passed);
+        assert!(storage.detail.as_ref().is_some_and(|line| !line.is_empty()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pool_health_refreshes_stale_peer_ticket_and_refuses_mismatch() {
+        use crate::custody_node_card::tests::{carrier_descriptor_bytes, ticket_at};
+        use crate::operator_control::tests::{
+            start_custody_test_node, write_custody_node_descriptor,
+        };
+
+        let dir = safe_ancestor_tempdir();
+        let data_dir = data_dir(&dir);
+        let owner = owner_key(&data_dir);
+        create_signing_key(&data_dir).unwrap();
+        let alice = start_custody_test_node(68, &owner).await;
+        let descriptor = carrier_descriptor_bytes(&alice.device, "Alice", "Lisbon");
+        write_custody_node_descriptor(&alice.data_dir, &descriptor);
+        let cards = [
+            remote(&fetched_card(&data_dir, &alice.peer.connect_ticket).await),
+            remote(&labelled_card("Bob", "Oslo", STORAGE)),
+            remote(&labelled_card("Carol", "Kyiv", CUSTODY_ONLY)),
+        ];
+        install(&data_dir, &cards, 365).await.unwrap();
+        let alice_share = share_of(&data_dir, Some(&alice.peer.did));
+
+        // Build a stale multi-endpoint ticket [dead_ip, live_ip] distinct from alice.peer.connect_ticket.
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let gone_addr = gone.local_addr().unwrap().to_string();
+        drop(gone);
+        let dead = decode_ticket_endpoints(&ticket_at(&alice.device, &gone_addr)).remove(0);
+        let live = decode_ticket_endpoints(&alice.peer.connect_ticket).remove(0);
+        let stale_ticket_json = serde_json::json!({ "topic": null, "endpoints": [dead, live] });
+        let stale_ticket = data_encoding::BASE32_NOPAD
+            .encode(&serde_json::to_vec(&stale_ticket_json).unwrap())
+            .to_ascii_lowercase();
+        assert_ne!(stale_ticket, alice.peer.connect_ticket);
+
+        let ipfs_meta = OperatorPeerIpfs {
+            id: "12D3KooWGzBkSQVQ8yGgCcPRrMRwKcq5WmFjvYzR9qGpJn3cPWNx".to_string(),
+            addrs: vec!["/ip4/127.0.0.1/tcp/4001".to_string()],
+        };
+        upsert_peer(
+            &data_dir,
+            OperatorPeer {
+                did: alice.peer.did.clone(),
+                label: "Alice-ops".to_string(),
+                connect_ticket: stale_ticket.clone(),
+                allow: vec![crate::operator_control::OPERATOR_ACTION_STATUS_READ.to_string()],
+                provides: vec!["chain".into(), "custody".into(), "ipfs".into()],
+                ipfs_peer: Some(ipfs_meta.clone()),
+            },
+        )
+        .unwrap();
+
+        let health = pool_health(&data_dir, None).await.unwrap().unwrap();
+        assert_eq!(
+            member_health(&health, alice_share),
+            (MemberState::Online, None)
+        );
+        let alice_view = health
+            .members
+            .iter()
+            .find(|m| m.share == alice_share)
+            .unwrap();
+        assert_eq!(alice_view.route.as_deref(), Some("direct"));
+
+        let stored = load_operator_control(&data_dir)
+            .unwrap()
+            .peers
+            .into_iter()
+            .find(|p| p.did == alice.peer.did)
+            .unwrap();
+        assert_ne!(stored.connect_ticket, stale_ticket);
+        let refreshed = decode_ticket_endpoints(&stored.connect_ticket);
+        assert_eq!(refreshed.len(), 1);
+        assert!(crate::carrier::carrier_endpoint_matches_peer(
+            &refreshed[0],
+            &alice.peer.did
+        ));
+        let dead_addr = iroh::TransportAddr::Ip(gone_addr.parse().unwrap());
+        assert!(
+            !refreshed[0].addrs.contains(&dead_addr),
+            "refreshed ticket must drop stale dead endpoint"
+        );
+        assert!(
+            live.addrs
+                .iter()
+                .all(|addr| refreshed[0].addrs.contains(addr)),
+            "refreshed ticket must retain live endpoint addresses: live={live:?} refreshed={refreshed:?}"
+        );
+        assert_eq!(stored.label, "Alice-ops");
+        assert_eq!(
+            stored.allow,
+            vec![crate::operator_control::OPERATOR_ACTION_STATUS_READ.to_string()]
+        );
+        assert_eq!(stored.provides, vec!["chain", "custody", "ipfs"]);
+        assert_eq!(stored.ipfs_peer, Some(ipfs_meta));
+
+        // Swapping to a different node key must yield DifferentNode and MUST NOT refresh the peer entry.
+        let descriptor_path =
+            crate::protected_content_config::custody_node_descriptor_path(&alice.data_dir);
+        std::fs::remove_file(&descriptor_path).unwrap();
+        write_custody_node_descriptor(
+            &alice.data_dir,
+            &carrier_descriptor_bytes(&alice.device, "Alice", "Lisbon"),
+        );
+        upsert_peer(
+            &data_dir,
+            OperatorPeer {
+                did: alice.peer.did.clone(),
+                connect_ticket: stale_ticket.clone(),
+                ..OperatorPeer::default()
+            },
+        )
+        .unwrap();
+        let mismatch_health = pool_health(&data_dir, None).await.unwrap().unwrap();
+        assert_eq!(
+            member_health(&mismatch_health, alice_share).0,
+            MemberState::DifferentNode
+        );
+        let stored_after_mismatch = load_operator_control(&data_dir)
+            .unwrap()
+            .peers
+            .into_iter()
+            .find(|p| p.did == alice.peer.did)
+            .unwrap();
+        assert_eq!(stored_after_mismatch.connect_ticket, stale_ticket);
+
+        // `validated_live_ticket` rejects oversized tickets and wrong-DID tickets.
+        let oversized = serde_json::json!({
+            "connect_ticket": "a".repeat(crate::collaboration_network::MAX_CONNECT_TICKET_BYTES + 1)
+        });
+        assert!(validated_live_ticket(&oversized, &alice.peer.did).is_none());
+        let (_, other_did) = elastos_identity::derive_did(&[99; 32]);
+        let wrong_did = serde_json::json!({ "connect_ticket": alice.peer.connect_ticket });
+        assert!(validated_live_ticket(&wrong_did, &other_did).is_none());
+
+        alice.node.shutdown().await;
     }
 }

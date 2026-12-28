@@ -196,6 +196,75 @@ async fn test_inbox_sends_wallet_requests_to_wallet_and_signs_nothing() {
         .await;
 }
 
+/// Home's notice says what kind of question waits, also of a payment that only
+/// Wallet may show. Nothing of the payment itself comes along.
+#[cfg(unix)]
+#[tokio::test]
+async fn home_names_the_kind_of_a_payment_request_and_shows_nothing_of_it() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let token =
+        projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let to = "0x2222222222222222222222222222222222222222";
+    let approval = |id: &str, value: &str, data: &str| {
+        let payload = json!({"transaction_type": "eip155_legacy", "chain_id": 20,
+            "from": "0x1111111111111111111111111111111111111111", "to": to, "value": value,
+            "data": data, "nonce": "0x7", "gas_limit": "0x5208", "gas_price": "0x3b9aca00"});
+        let hash = Sha256::digest(serde_json::to_vec(&payload).unwrap());
+        json!({"request_id": id, "status": "pending", "intent": "transaction_intent",
+            "capsule_id": "browser", "resource": "elastos://wallet/sign", "reason": "Pay",
+            "account_id": "wallet:eip155:20:0x1111111111111111111111111111111111111111",
+            "address": payload["from"], "chain_namespace": "eip155:20",
+            "proof_type": "managed_evm", "payload_hash": format!("0x{hash:x}"),
+            "payload": payload, "principal_id": authority.principal_id,
+            "session_id": authority.session_id, "created_at": 10, "expires_at": 20})
+    };
+    let provider = MockWalletProvider {
+        approvals: TokioMutex::new(vec![
+            approval("wallet-approval:pay", "0xde0b6b3a7640000", "0x"),
+            approval("wallet-approval:call", "0x0", "0x095ea7b3"),
+            approval("wallet-approval:none", "0x0", "0x"),
+        ]),
+        ..MockWalletProvider::default()
+    };
+    let (state, _) = wallet_test_state_with_recording_provider(dir.path(), provider).await;
+    let wallet_authority =
+        runtime_wallet_authority_for_app_token(dir.path(), INBOX_CAPSULE_ID, &token);
+    let listed = system_wallet_approvals_summary(&state, &wallet_authority, false).await;
+    assert_eq!(listed.approval_requests.len(), 3);
+    for request in &listed.approval_requests {
+        let review = request.review.as_ref().unwrap().as_object().unwrap();
+        assert_eq!(review.keys().collect::<Vec<_>>(), ["asks"]);
+        assert!(request.review_hash.is_none());
+    }
+    let answer = gateway_router(state)
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/inbox/summary")
+                .header("x-elastos-home-token", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(!text.contains(to), "{text}");
+    let summary: Value = serde_json::from_str(&text).unwrap();
+    let entries = home_entries_of_kind(&summary["notifications"], "wallet_approval_request");
+    let kind = |id: &str| {
+        let id = format!("wallet-approval-request:wallet-approval:{id}");
+        entries.iter().find(|entry| entry["id"] == id).unwrap()["asks"].clone()
+    };
+    assert_eq!(
+        [kind("pay"), kind("call"), kind("none")],
+        ["payment", "instruction", "transaction"]
+    );
+}
+
 #[test]
 fn test_capsule_capability_requests_render_as_inbox_notifications() {
     let mut notifications = HomeNotificationsSummary::default();
@@ -1586,6 +1655,7 @@ async fn test_inbox_reject_resolved_wallet_request_returns_bad_request() {
                 defaults: TokioMutex::default(),
                 approvals_unavailable: TokioMutex::default(),
                 reject_behaviour: TokioMutex::default(),
+                ..Default::default()
             };
             let state = wallet_test_state_with_provider(dir.path(), provider).await;
             let app = gateway_router(state);
@@ -1656,9 +1726,12 @@ async fn test_inbox_reject_resolved_wallet_request_returns_bad_request() {
                 );
             }
             if expected != StatusCode::OK {
-                assert!(String::from_utf8(body.to_vec())
-                    .unwrap()
-                    .contains("cannot be rejected"));
+                let said = String::from_utf8(body.to_vec()).unwrap();
+                if surface == INBOX_CAPSULE_ID {
+                    assert_eq!(said, "This question is over.");
+                } else {
+                    assert!(said.contains("cannot be rejected"), "{said}");
+                }
             }
         }
     }

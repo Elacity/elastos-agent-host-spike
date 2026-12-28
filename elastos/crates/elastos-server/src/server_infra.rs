@@ -682,6 +682,27 @@ async fn request_media_provider_status(
     .map_err(|_| anyhow::anyhow!("media-provider status request failed"))
 }
 
+async fn register_installed_home_media(
+    registry: &provider::ProviderRegistry,
+    data_dir: &Path,
+) -> anyhow::Result<()> {
+    if binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID)?.is_none() {
+        return Ok(());
+    }
+    elastos_server::setup::prepare_installed_home_media(data_dir).await?;
+    if elastos_server::protected_content_runtime::protected_content_enabled(data_dir) {
+        if let (Some(path), Some(config)) = (
+            binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID)?,
+            media_provider_bridge_config(data_dir)?,
+        ) {
+            let bridge = Arc::new(provider::ProviderBridge::spawn_media(&path, config).await?);
+            start_media_provider(registry, bridge, MEDIA_PROVIDER_STATUS_TIMEOUT).await?;
+            tracing::info!("media-provider capsule from verified install");
+        }
+    }
+    Ok(())
+}
+
 async fn start_media_provider(
     registry: &provider::ProviderRegistry,
     bridge: Arc<provider::ProviderBridge>,
@@ -1998,40 +2019,14 @@ async fn setup_server_infrastructure_impl(
     }
 
     if elastos_server::protected_content_runtime::protected_content_enabled(&data_dir) {
-        match binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID) {
-        Ok(Some(path)) => match media_provider_bridge_config(&data_dir) {
-            Ok(Some(media_config)) => {
-                match provider::ProviderBridge::spawn_media(&path, media_config).await {
-                    Ok(bridge) => {
-                        let bridge = Arc::new(bridge);
-                        match start_media_provider(
-                            &provider_registry,
-                            bridge,
-                            MEDIA_PROVIDER_STATUS_TIMEOUT,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                tracing::info!("media-provider capsule from verified install")
-                            }
-                            Err(error) => {
-                                tracing::warn!("Skipping media-provider: {error}")
-                            }
-                        }
-                    }
-                    // The refusal names the setup command that repairs it.
-                    Err(error) => tracing::warn!("Skipping media-provider: {error}"),
-                }
+        let registry = provider_registry.clone();
+        let data_dir = data_dir.clone();
+        // A restart controller keeps the installation writer until Home is ready.
+        tokio::spawn(async move {
+            if let Err(error) = register_installed_home_media(&registry, &data_dir).await {
+                tracing::warn!("Could not prepare media-provider: {error}");
             }
-            Ok(None) => tracing::info!("media-provider is installed but unconfigured"),
-            Err(_) => tracing::warn!("Skipping media-provider due to invalid private config"),
-        },
-        // Protected content ships after 0.8.0; its providers install with `setup --with`.
-        Ok(None) => tracing::debug!(
-            "media-provider binary is not installed; protected-content media sessions will fail closed"
-        ),
-        Err(_) => tracing::warn!("Skipping media-provider due to verification failure"),
-    }
+        });
     }
 
     match binaries::resolve_verified_native_provider_binary("ipfs-provider") {
@@ -2493,6 +2488,15 @@ async fn setup_server_infrastructure_impl(
     // Home's custody provider starts. Cleanup stays available when protected
     // content is off. The providers below do not start.
     elastos_server::custody_pool_setup::finish_interrupted_local_node_changes(&data_dir).await;
+    if let Err(error) = elastos_server::finish_in_progress_custody_rollover(
+        &data_dir,
+        elastos_server::auth::now_ts(),
+    ) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "interrupted custody pool rollover recovery did not finish"
+        );
+    }
     // STAB-50: before Carrier starts, so no member copy is being staged.
     elastos_server::custody_pool_setup::remove_stale_member_copy_staging(&data_dir);
     if elastos_server::protected_content_runtime::protected_content_enabled(&data_dir) {
@@ -2504,6 +2508,10 @@ async fn setup_server_infrastructure_impl(
             provider_registry.clone(),
         )
         .await;
+        elastos_server::carrier::spawn_catchup_worker(
+            data_dir.clone(),
+            Arc::downgrade(&provider_registry),
+        );
 
         if let Some(path) =
             crate::find_installed_provider_binary("protected-content-decrypt-provider")
@@ -2569,42 +2577,44 @@ async fn setup_server_infrastructure_impl(
         );
         }
 
-        if let Some(path) = crate::find_installed_provider_binary("custody-provider") {
-            if let Err(e) = verify_provider_binary("custody-provider", &path) {
-                tracing::warn!(
-                    "Skipping custody-provider due to verification failure: {}",
-                    e
-                );
-            } else {
-                match elastos_server::protected_content_runtime::start_custody_provider_at_boot(
-                &provider_registry,
-                &path,
-                &data_dir,
-            )
-            .await
-            {
-                Ok(elastos_server::protected_content_runtime::CustodyProviderStartup::Registered) => {
-                    tracing::info!("custody-provider registered on the Runtime-only custody target");
-                }
-                Ok(elastos_server::protected_content_runtime::CustodyProviderStartup::NotProvisioned) => {
-                    tracing::info!(
-                        "custody-provider not started: this Home holds no custody root yet; it starts when a pool creates one"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to register inactive Runtime-only custody provider: {}",
-                        e
-                    );
-                }
-            }
-            }
-        } else {
+        let custody_binary = crate::find_installed_provider_binary("custody-provider");
+        if custody_binary.is_none() {
             report_missing_home_provider(
                 &data_dir,
                 "custody-provider",
                 "the inactive Runtime custody route will be unavailable",
             );
+        }
+        let custody_binary =
+            custody_binary.filter(
+                |path| match verify_provider_binary("custody-provider", path) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(%error, "Skipping unverified custody-provider");
+                        false
+                    }
+                },
+            );
+        // A Home whose pool is installed serves the pool without a share of its own,
+        // so this runs also when the program is missing.
+        match elastos_server::protected_content_runtime::start_custody_provider_at_boot(
+            &provider_registry,
+            custody_binary.as_deref(),
+            &data_dir,
+        )
+        .await
+        {
+            Ok(elastos_server::protected_content_runtime::CustodyProviderStartup::Registered) => {
+                tracing::info!("custody-provider registered on the Runtime-only custody target");
+            }
+            Ok(
+                elastos_server::protected_content_runtime::CustodyProviderStartup::NotProvisioned,
+            ) => {
+                tracing::info!(
+                    "custody-provider not started: this Home holds no custody root yet; it starts when a pool creates one"
+                );
+            }
+            Err(error) => tracing::warn!(%error, "Failed to start custody services"),
         }
     }
 
@@ -2682,6 +2692,10 @@ async fn setup_server_infrastructure_impl(
                     carrier_node,
                 ));
                 tracing::info!("Carrier node online (P2P + gossip)");
+                elastos_server::protected_content_runtime::flush_deferred_boot_pool_closes(
+                    &provider_registry,
+                )
+                .await;
             }
             Err(e) if carrier_bind_addr.is_some() => {
                 return Err(e).context("Configured Carrier listener could not start");
@@ -6181,6 +6195,7 @@ fn main() {
                 "protocol_version": MEDIA_PROVIDER_PROTOCOL_VERSION,
                 "version": "0.7.2-alpha.5",
                 "configured": true,
+                "tools_available": true,
                 "supported_operations": ["status", "prepare"],
             }
         })
@@ -17602,6 +17617,15 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
             again["data"]["content"],
             serde_json::json!(b"hello-plain-more".to_vec())
         );
+        // A new file and one in place of it, whole each time.
+        for text in [b"first".to_vec(), b"second".to_vec()] {
+            let path = "localhost://Local/whole.txt";
+            let write = serde_json::json!({"path": path, "append": false, "content": text});
+            let saved = ask("write", write).await;
+            assert_eq!(saved["status"], "ok", "{saved}");
+            let read = ask("read", serde_json::json!({"path": path})).await;
+            assert_eq!(read["data"]["content"], serde_json::json!(text), "{read}");
+        }
         let refused = ask(
             "read",
             serde_json::json!({"path": "localhost://Users/huge.bin"}),

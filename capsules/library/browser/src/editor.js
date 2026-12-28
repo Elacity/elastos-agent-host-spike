@@ -89,7 +89,7 @@ export function createLibraryEditor({
       async commit(name) {
         if (name && name !== object.name) {
           const result = await providerApi("rename", { uri: object.uri, name, if_revision: object.revision });
-          await showAfterReload(movedText(`Renamed ${object.name} to ${name}.`, [result]));
+          await showAfterReload(movedText(`Renamed ${object.name} to ${name}.`, [result], "Renamed"));
         } else {
           renderContent();
         }

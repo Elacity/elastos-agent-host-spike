@@ -25,7 +25,7 @@ h2 { font-size: var(--el-text-lg); font-weight: 600; }
 .connection-quiet { border-color: transparent; background: transparent; color: var(--el-muted); }
 .connection-card { padding: 16px; border: 1px solid var(--el-hairline); border-radius: var(--el-radius-lg); background: var(--el-surface-raised); }
 .connection-card + .connection-card { margin-top: 16px; }
-.connection-account-header, .connection-address-row, .connection-section-heading { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.connection-account-header, .connection-address-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
 .connection-account-header { margin-bottom: 12px; }
 .connection-account-header img { width: 24px; height: 24px; object-fit: contain; }
 .connection-account-name { flex: 1; font-weight: 600; }
@@ -34,14 +34,12 @@ h2 { font-size: var(--el-text-lg); font-weight: 600; }
 .connection-window .connection-copy { min-height: 28px; height: 28px; padding: 0 8px; position: relative; }
 .connection-copy::before { content: ""; position: absolute; inset: -8px 0; }
 .connection-account-foot { margin-top: 8px; display: flex; justify-content: flex-end; }
-.connection-requests, .connection-wallet-options { margin-top: 24px; }
+.connection-wallet-options { margin-top: 24px; }
 .connection-accounts { margin-top: 24px; }
-.connection-section-heading { margin-bottom: 12px; }
 .connection-request p { margin: 4px 0 16px; color: var(--el-muted); }
 .connection-request .connection-note { margin: 0 0 4px; }
 .connection-wait, .connection-notice { margin-top: 8px; }
 .connection-account + .connection-actions, .connection-wait + .connection-actions, .connection-notice + .connection-actions { margin-top: 16px; }
-.connection-panel-note { margin-bottom: 12px; }
 .connection-dialog {
   width: min(440px, calc(100% - 32px));
   max-height: calc(100% - 32px);
@@ -84,7 +82,6 @@ h2 { font-size: var(--el-text-lg); font-weight: 600; }
 .connection-request .connection-wait { margin:16px 0 0; }
 .connection-request .connection-notice { margin:8px 0 0; }
 .connection-request > .el-button { margin-top:16px; }
-.connection-content > .connection-requests:first-child { margin-top:0; }
 .connection-sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
 .connection-status > img { width:24px; height:24px; object-fit:contain; vertical-align:middle; margin-right:8px; }
 
@@ -144,7 +141,6 @@ h2 { font-size: var(--el-text-lg); font-weight: 600; }
 .connection-site-row { display:inline; }
 .connection-site-row .connection-site { display:inline; white-space:normal; overflow:visible; text-overflow:clip; overflow-wrap:anywhere; }
 .connection-app-content { unicode-bidi:isolate; overflow-wrap:anywhere; }
-.connection-detail-label { font-weight:500; }
 .connection-request .connection-detail { margin:4px 0 8px; font-size:var(--el-text-md); }
 .connection-request-account { margin-top:8px; }
 .connection-possessive { white-space:nowrap; }

@@ -1,34 +1,53 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import vm from "node:vm";
+import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, MAX_RECOVERY_KIT_FILE_BYTES, readRecoveryKitFile, recoveryKitKind, RECOVERY_KIT_SIZE_MESSAGE } from "../capsules/home/browser/recovery-kit-file.js";
 
 const source = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
 const controller = source.slice(
   source.indexOf("const RECOVERY_ROOT_CHECKED_SENTENCE"),
   source.indexOf("async function onRecoveryDownload("),
 );
+// The field for a first Profile, and what decides whether it stands there.
+const profileSetup = source.slice(source.indexOf("function renderRecoveryProfileSetup("), source.indexOf("function renderSystemSummary("));
 const recoveryImport = source.slice(
   source.indexOf("async function submitRecoveryImport("),
   source.indexOf("function recoveryImportPlan("),
 );
 
-function render(status) {
+// What System takes from Home to read a kit's file, and the button beside the download.
+const KIT_FILES = { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, readRecoveryKitFile, recoveryKitKind, recoverySaveLocalButton: { hidden: true } };
+
+function render(status, recoveryProfileRequired = false) {
   const shown = {};
   const context = vm.createContext({
-    recoveryProfileStatus: "ready",
-    recoveryProfileRequired: false,
+    recoverySaveLocalButton: {},
+    recoveryProfileStatus: "unavailable", recoveryProfileRequired: false, recoveryStatusSnapshot: null,
+    recoveryProfileSetup: {}, recoveryProfileName: null, recoveryProfileDraftInitialized: false,
     readText: value => typeof value === "string" ? value.trim() : "",
     showRecoveryStatus: (text, tone) => { shown.status = text; shown.statusTone = tone; },
     showRecoveryNote: (text, tone) => { shown.note = text; shown.noteTone = tone; },
     setRecoveryButton: (label, disabled) => { shown.button = label; shown.disabled = disabled; },
   });
-  vm.runInContext(`${controller}\nsetRecoveryStatus(${JSON.stringify(status)});`, context);
+  const identity = { profile_readiness: { schema: "elastos.profile.readiness/v1", status: recoveryProfileRequired ? "setup_required" : "ready" } };
+  // The summary of Home comes again and again, also after the status.
+  vm.runInContext(`${profileSetup}\n${controller}\nrenderRecoveryProfileSetup(${JSON.stringify(identity)});
+    setRecoveryStatus(${JSON.stringify(status)}); renderRecoveryProfileSetup(${JSON.stringify(identity)});`, context);
+  shown.asksForProfile = context.recoveryProfileSetup.hidden === false;
+  assert.equal(context.recoveryProfileRequired, shown.asksForProfile, "a save takes a name only from a field that stands there");
+  shown.localExportVisible = context.recoverySaveLocalButton.hidden === false;
   return shown;
 }
 
 const ready = { recovery_configured: true, recovery_download_available: true, protection_configured: true, required_actions: [] };
 const checked = "No unencrypted file was found in your protected Home folders, and each file there is labelled for this Home's current key. Each file's contents are checked when you open it.";
+
+test("System offers a local archive save only when Runtime enables it", () => {
+  assert.equal(render(ready).localExportVisible, false);
+  assert.equal(render({ ...ready, local_archive_export_available: true }).localExportVisible, true);
+});
 
 test("an encrypted root states what start checked, and nothing more", () => {
   const shown = render({ ...ready, root_encrypted: true });
@@ -166,7 +185,7 @@ test("an import says what this Home kept and what came from the kit", () => {
     "Recovery Kit imported. Kept the contacts already on this Home. Restored your Profile.");
 });
 
-const LEFT = "Not everything in this Recovery Kit came back. This version of Home cannot use the keys of what you published in Creator. Keep this kit, and import it again when a later version can.";
+const LEFT = "Not everything in this Recovery Kit came back. It has a part that this version of Home does not know. Keep this kit, and import it again when a later version can use that part.";
 
 test("a kit of a newer version is never called whole", async () => {
   const { success } = recoveryPage(false);
@@ -200,7 +219,7 @@ test("what an import brought is said whatever the looks after it answer", async 
     let refuse;
     let summary = () => new Promise((_, reject) => { refuse = reject; });
     Object.assign(flow.context, {
-      choices: 0,
+      choices: 0, currentAppearance: null,
       runtimeUpdateActive: true,
       homeEndsUpdate: () => false,
       showCommunityUnavailable: () => {},
@@ -246,10 +265,142 @@ test("an unfinished import says what is back, what is missing and what to press"
     ...["wallet_provider_unavailable", "wallet_provider_invalid_response", "wallet_authority_invalid", "wallet_provider_rejected"]
       .map((reason) => said("restored", "incomplete", "incomplete", reason)),
   ];
-  assert.equal(texts[0], "Your account was recovered, but your Profile and contacts are not back yet. This is not a complete account restore.");
+  assert.equal(texts[0], "Your account was recovered, but your Profile or contacts are not back yet. This is not a complete account restore.");
   assert.equal(texts[1], "Your account and Wallet were recovered. Only this Home's recovery record did not save. Choose Retry Recovery completion below to finish it.");
   assert.equal(texts[2], "Your account was recovered, but none of its 3 Wallet keys. Wallet did not respond. This Home's recovery record did not save either. Choose Retry Recovery completion below.");
   for (const text of texts) assert.doesNotMatch(text, /\b(root|provider|runtime|audit|authority|identity)\b/i);
+});
+
+test("an import counts the Wallet keys that are here, and says so when it cannot", () => {
+  const context = vm.createContext({ readText: (value) => (typeof value === "string" ? value.trim() : "") });
+  vm.runInContext(source.slice(source.indexOf("function recoveryImportIncompleteMessage("), source.indexOf("function recoveryDownloadPassword(")), context);
+  const said = (wallet) => context.recoveryImportIncompleteMessage({ people_identity_restore: { status: "restored" },
+    wallet_restore: { status: "incomplete", reason_code: "wallet_provider_rejected", ...wallet }, runtime_audit: { status: "complete" } });
+  const retry = "Choose Retry Recovery completion below.";
+  assert.equal(said({ expected_count: 5, imported_count: 3 }), `Your account was recovered. Of its 5 Wallet keys, 3 are here. Wallet did not take the others. ${retry}`);
+  assert.equal(said({ expected_count: 5, imported_count: 1 }), `Your account was recovered. Of its 5 Wallet keys, 1 is here. Wallet did not take the others. ${retry}`);
+  assert.equal(said({ expected_count: 5, imported_count: 0 }), `Your account was recovered, but none of its 5 Wallet keys. Wallet did not take the keys. ${retry}`);
+  const unknown = { imported_count: 0, count_unknown: true, reason_code: "wallet_provider_unavailable" };
+  assert.equal(said({ expected_count: 5, ...unknown }), `Your account was recovered. Home could not see which of its 5 Wallet keys are here. Wallet did not respond. ${retry}`);
+  assert.equal(said({ expected_count: 1, ...unknown }), `Your account was recovered. Home could not see if its Wallet key is here. Wallet did not respond. ${retry}`);
+  assert.equal(said({ expected_count: 5, ...unknown, reason_code: "wallet_locked" }), `Your account was recovered. Home could not see which of its 5 Wallet keys are here. Wallet is closed. Open Home keys to see why. ${retry}`);
+  // A second import of the same kit restores nothing, and its keys are here all the same.
+  const { success } = recoveryPage(false);
+  assert.equal(success({ wallet_restore: { imported_count: 5 } }), "Recovery Kit imported. All 5 built-in Wallet accounts of the kit are on this Home.");
+  assert.equal(success({ wallet_restore: { imported_count: 1 } }), "Recovery Kit imported. The kit's built-in Wallet account is on this Home.");
+});
+
+const SAME_KIT = "Recovery is not finished. Import the same Recovery Kit again, and keep that file: it may have Wallet keys that this Home does not have yet.";
+
+test("System asks for a first Profile only when no recovery is unfinished", () => {
+  const F = "finish_recovery_import", L = "recover_profile_from_kit", P = "download_recovery_kit_with_profile";
+  const create = "Create Profile and save kit", download = "Download Recovery Kit";
+  const table = [
+    // Profile is here, what Home asks for, status, button, field for a first Profile
+    [true, [], "", download, false],
+    [true, [P], "Profile needs backup", "Save complete Recovery Kit", false],
+    [true, [F], "Not finished", download, false],
+    [false, [], "Finish setup", create, true],
+    [false, [L], "Profile is missing", create, true],
+    [false, [F], "Not finished", download, false],
+    [false, [F, L], "Not finished", download, false],
+  ];
+  for (const [here, required_actions, status, button, field] of table) {
+    const shown = render({ ...ready, required_actions }, !here);
+    assert.deepEqual([shown.status, shown.button, shown.asksForProfile], [status, button, field], `${here} ${required_actions}`);
+    if (required_actions.includes(F)) {
+      assert.equal(shown.note, SAME_KIT + (required_actions.includes(L) ? " Your Profile did not come back either. Another kit of this account may have it." : ""));
+    }
+  }
+  // Home's summary comes before the status, and says already that a recovery is not finished.
+  const context = vm.createContext({ recoveryStatusSnapshot: null, recoveryProfileSetup: {}, recoveryProfileName: null,
+    recoveryProfileDraftInitialized: false, readText: String });
+  const first = { profile_readiness: { schema: "elastos.profile.readiness/v1", status: "setup_required" }, recovery_readiness: { reason: "recovery_unfinished" } };
+  vm.runInContext(`${profileSetup}\nrenderRecoveryProfileSetup(${JSON.stringify(first)});`, context);
+  assert.equal(context.recoveryProfileSetup.hidden, true);
+});
+
+test("after an import System's button belongs to what the import brought", async () => {
+  for (const [readiness, required_actions, label, hidden] of [
+    ["ready", [], "Download Recovery Kit", true],
+    ["setup_required", ["finish_recovery_import"], "Download Recovery Kit", true],
+    ["setup_required", [], "Create Profile and save kit", false],
+  ]) {
+    const flow = recoveryFlow({ fetchJson: async () => ({ ...ready, principal_id: "person:current", localhost_root: "localhost://Users/current", required_actions }) });
+    const button = { textContent: "Create Profile and save kit", disabled: false };
+    // Before it there was no Profile here, and the page asked for a first one.
+    Object.assign(flow.context, { recoverySaveLocalButton: {}, recoveryDownloadButton: button, recoveryProfileSetup: { hidden: false },
+      recoveryProfileStatus: "setup_required", recoveryProfileRequired: true, recoveryProfileName: null, recoveryProfileDraftInitialized: true });
+    vm.runInContext(`${profileSetup}\n${controller}`, flow.context);
+    const identity = { profile_readiness: { schema: "elastos.profile.readiness/v1", status: readiness } };
+    flow.context.refreshSystemSummary = async () => flow.context.renderRecoveryProfileSetup(identity);
+    await flow.context.submitRecoveryImport({ schema: "elastos.full-recovery-bundle.import.request/v1" });
+    assert.deepEqual([button.textContent, flow.context.recoveryProfileSetup.hidden], [label, hidden]);
+  }
+});
+
+test("an import that lacks people says what Wallet still needs too", () => {
+  const context = vm.createContext({ readText: (value) => (typeof value === "string" ? value.trim() : "") });
+  vm.runInContext(source.slice(source.indexOf("function recoveryImportIncompleteMessage("), source.indexOf("function recoveryDownloadPassword(")), context);
+  const said = (reason, wallet, audit = "complete") => context.recoveryImportIncompleteMessage({
+    people_identity_restore: { status: "incomplete", reason }, wallet_restore: { expected_count: 2, ...wallet }, runtime_audit: { status: audit } });
+  const retry = "Choose Retry Recovery completion below.";
+  const locked = { status: "incomplete", reason_code: "wallet_locked", count_unknown: true };
+  for (const [reason, lacks] of [
+    ["the contacts in this Recovery Kit cannot be used. Your Profile is back", "the contacts in this Recovery Kit cannot be used. Your Profile is back. Keep this kit."],
+    ["the Profile in this Recovery Kit cannot be used", "the Profile in this Recovery Kit cannot be used. Keep this kit."],
+    ["no space left", "your Profile or contacts are not back yet (no space left)."],
+  ]) {
+    const head = `Your account was recovered, but ${lacks} This is not a complete account restore.`;
+    assert.equal(said(reason, { status: "complete" }), head);
+    assert.equal(said(reason, { status: "complete" }, "incomplete"), `${head} This Home's recovery record did not save either. ${retry}`);
+    assert.equal(said(reason, locked), `${head} Wallet is not finished either. Wallet is closed. Open Home keys to see why. ${retry}`);
+    assert.equal(said(reason, { status: "incomplete", imported_count: 1 }), `${head} Wallet is not finished either. Wallet did not take the others. ${retry}`);
+  }
+});
+
+test("a Profile that did not come back is told as that, and not as a first setup", async () => {
+  const first = render({ ...ready }, true);
+  assert.deepEqual([first.status, first.note], ["Finish setup",
+    "If you have a Recovery Kit, import it: with a new Profile your contacts do not know that it is you. If not, confirm your Profile name, then save the complete kit offline."]);
+  const lost = render({ ...ready, required_actions: ["recover_profile_from_kit", "download_recovery_kit_with_wallet_keys"] }, true);
+  assert.equal(lost.status, "Profile is missing");
+  // Wallet's keys are still to come, so this is no first setup either.
+  const unfinished = render({ ...ready, required_actions: ["finish_recovery_import"] }, true);
+  assert.deepEqual([unfinished.status, unfinished.note], ["Not finished", SAME_KIT]);
+  assert.equal(lost.note, "Your Profile did not come back from your Recovery Kit. Keep that kit. Import another kit of this account that has your Profile, or the same one again. If you create a new Profile, your contacts do not know that it is you.");
+  // The same kit again brings nothing, so the card that offers it goes.
+  const importWith = async (more) => {
+    const flow = recoveryFlow({ importResponse: { wallet_restore: { status: "complete", imported_count: 1 }, ...more } });
+    await flow.context.onRecoveryImport({ target: { files: [kitFile("person:current", "localhost://Users/current")] } });
+    return [flow.note.textContent, flow.pending.hidden];
+  };
+  const refused = (reason) => ({ people_identity_restore: { status: "incomplete", reason } });
+  assert.deepEqual(await importWith(refused("the Profile in this Recovery Kit cannot be used")),
+    ["Your account was recovered, but the Profile in this Recovery Kit cannot be used. Keep this kit. This is not a complete account restore.", true]);
+  assert.deepEqual(await importWith(refused("the contacts in this Recovery Kit cannot be used. Your Profile is back")),
+    ["Your account was recovered, but the contacts in this Recovery Kit cannot be used. Your Profile is back. Keep this kit. This is not a complete account restore.", true]);
+  // What a second try can bring keeps the card: a full disk, or Wallet.
+  assert.deepEqual(await importWith(refused("no space left")),
+    ["Your account was recovered, but your Profile or contacts are not back yet (no space left). This is not a complete account restore.", false]);
+  assert.equal((await importWith({ ...refused("the Profile in this Recovery Kit cannot be used"), wallet_restore: { status: "incomplete", expected_count: 2 } }))[1], false);
+  const rust = readFileSync(new URL("../elastos/crates/elastos-server/src/api/auth_gateway.rs", import.meta.url), "utf8");
+  for (const said of ["the Profile in this Recovery Kit cannot be used", "the contacts in this Recovery Kit cannot be used. Your Profile is back"]) assert.ok(rust.includes(`"${said}"`));
+});
+
+const LATER = "A later version of Home made this Recovery Kit, and this version cannot check its keys safely. Update Home first.";
+
+test("a kit that only a later version can check is refused with that reason", async () => {
+  const note = readFileSync(new URL("../elastos/crates/elastos-server/src/api/recovery_note.rs", import.meta.url), "utf8");
+  assert.ok(note.includes(`"${LATER}"`));
+  assert.equal(recoveryPage(false).refusal({ message: `request failed: 422 ${LATER}` }), LATER);
+  assert.equal(recoveryPage(false).refusal({ message: "request failed: 403 invalid full recovery bundle password or ciphertext" }),
+    "This password does not open the Recovery Kit. Check it, then choose the kit again.");
+  // A file of the next format is a kit all the same.
+  const flow = recoveryFlow();
+  const file = new Blob([JSON.stringify({ schema: "elastos.full-recovery-bundle.package/v2" })]);
+  await flow.context.onRecoveryImport({ target: { files: [file] } });
+  assert.deepEqual([flow.note.textContent, flow.posts], ["A later version of Home made this Recovery Kit. Update Home first, then choose the kit again.", []]);
 });
 
 test("the agents sentence is shown only for a confirmed agents answer", async () => {
@@ -306,6 +457,7 @@ function recoveryFlow(options = {}) {
   const button = { textContent: "", disabled: false };
   const agentsError = options.agentsError || FEATURE_OFF;
   const context = vm.createContext({
+    recoveryStatusSnapshot: null,
     hasShellAccess: () => true,
     fetchJson: async (url, init) => {
       calls.push(String(url));
@@ -344,6 +496,7 @@ function recoveryFlow(options = {}) {
     shellHeaders: (extra) => ({ ...extra }),
     crypto: globalThis.crypto,
     TextEncoder,
+    ...KIT_FILES,
     requestPasskeyStepUp: options.requestPasskeyStepUp || (async () => "fresh-import-proof"),
     currentAccess: { role: options.openedAs || options.role || "admin" },
     setAccessPolicy: (access) => { context.currentAccess = access; },
@@ -352,6 +505,7 @@ function recoveryFlow(options = {}) {
     publicSystemError: (value) => String((value && value.message) || value || ""),
     pendingRecoveryImport: null,
     recoveryImportInput: { value: "" },
+    AbortController, setTimeout, clearTimeout,
     recoveryPasswordInput: { value: "" },
     recoveryPasswordRepeat: { value: "" },
     recoveryPendingNode: pending,
@@ -359,8 +513,10 @@ function recoveryFlow(options = {}) {
     recoveryNoteNode: note,
     recoveryStatusNode: statusNode,
     recoveryAttachButton: button,
+    recoveryCancelButton: {},
     recoveryDownloadButton: null,
     recoveryExportBusy: false,
+    renderLocalRecoveryArchives: () => {},
     setRecoveryStatus: () => {},
     focusRequestedSettingsAction: () => {},
     systemSummaryInFlight: null,
@@ -369,21 +525,19 @@ function recoveryFlow(options = {}) {
     notifyHomeSummaryChanged: () => {},
   });
   const refreshSource = source.slice(
-    source.indexOf("async function refreshRecoveryStatus("),
-    source.indexOf("const RECOVERY_ROOT_CHECKED_SENTENCE"),
+    source.indexOf("function freshRecoveryStatus("),
+    source.indexOf("// What to do with a kit that does not fit"),
   );
   vm.runInContext(`${refreshSource}\n${flowSource}`, context);
   return { context, calls, posts, pending, note, statusNode };
 }
 
 function kitFile(principalId, root) {
-  return {
-    text: async () => JSON.stringify({
-      schema: "elastos.full-recovery-bundle/v1",
-      principal_id: principalId,
-      localhost_root: root,
-    }),
-  };
+  return new Blob([JSON.stringify({
+    schema: "elastos.full-recovery-bundle/v1",
+    principal_id: principalId,
+    localhost_root: root,
+  })]);
 }
 
 test("import and Create Recovery Kit show the refusal, not a raw request failed", async () => {
@@ -397,6 +551,8 @@ test("import and Create Recovery Kit show the refusal, not a raw request failed"
   assert.equal(download.includes("String(error.message"), false);
   const note = { hidden: true, textContent: "", dataset: {} };
   const context = vm.createContext({
+    crypto: globalThis.crypto, TextEncoder, requestPasskeyStepUp: async () => "import-proof",
+    recoveryStatusSnapshot: null,
     hasShellAccess: () => true,
     recoveryProfileStatus: "ready",
     recoveryProfileRequired: false,
@@ -407,10 +563,12 @@ test("import and Create Recovery Kit show the refusal, not a raw request failed"
     recoveryPasswordInput: { value: "" },
     recoveryPasswordRepeat: { value: "" },
     recoveryImportInput: { value: "" },
+    AbortController, setTimeout, clearTimeout,
     pendingRecoveryImport: null,
     currentAccess: { role: "admin" },
     crypto: globalThis.crypto,
     TextEncoder,
+    ...KIT_FILES,
     recoveryNoteNode: note,
     clearRecoveryPending: () => {},
     setRecoveryButton: () => {},
@@ -509,6 +667,7 @@ test("each named agent refusal is shown as the server said it", async () => {
   const note = { hidden: true, textContent: "", dataset: {} };
   let refused = AGENT_REFUSALS[0];
   const context = vm.createContext({
+    recoveryStatusSnapshot: null,
     hasShellAccess: () => true,
     recoveryProfileStatus: "ready",
     recoveryProfileRequired: false,
@@ -519,10 +678,12 @@ test("each named agent refusal is shown as the server said it", async () => {
     recoveryPasswordInput: { value: "" },
     recoveryPasswordRepeat: { value: "" },
     recoveryImportInput: { value: "" },
+    AbortController, setTimeout, clearTimeout,
     pendingRecoveryImport: null,
     currentAccess: { role: "admin" },
     crypto: globalThis.crypto,
     TextEncoder,
+    ...KIT_FILES,
     recoveryNoteNode: note,
     clearRecoveryPending: () => {},
     setRecoveryButton: () => {},
@@ -654,7 +815,7 @@ test("System does not call a kit ready when Home cannot read its Wallet keys", (
 test("an unfinished recovery asks for the same kit in System", () => {
   const shown = render({ ...ready, required_actions: ["finish_recovery_import"] });
   assert.equal(shown.status, "Not finished");
-  assert.equal(shown.note, "Recovery is not finished. Import the same Recovery Kit again, and keep that file: it has Wallet accounts that this Home does not have yet.");
+  assert.equal(shown.note, SAME_KIT);
   assert.doesNotMatch(shown.note, /new kit/);
   assert.equal(shown.disabled, false);
 });
@@ -671,7 +832,9 @@ function saveFlow(answer) {
   const shown = { approvals: [], sent: [] };
   const button = { textContent: "Download Recovery Kit", disabled: false };
   const context = vm.createContext({
-    hasShellAccess: () => true, recoveryProfileStatus: "ready", recoveryProfileRequired: false,
+    ...KIT_FILES,
+    recoveryUnfinished: status => status.required_actions.includes("finish_recovery_import"),
+    recoveryStatusSnapshot: null, hasShellAccess: () => true, recoveryProfileStatus: "ready", recoveryProfileRequired: false,
     recoveryDownloadButton: button, recoveryExportBusy: false, recoveryProfileName: null,
     recoveryPasswordInput: { value: "" }, recoveryImportInput: { value: "" }, pendingRecoveryImport: null,
     clearRecoveryPending() {}, shellHeaders: () => ({}), recoveryDownloadPassword: () => "",
@@ -680,6 +843,9 @@ function saveFlow(answer) {
     setRecoveryButton: (label, disabled) => { Object.assign(button, { textContent: label, disabled: disabled || context.recoveryExportBusy }); },
     showRecoveryStatus: text => { shown.status = text; },
     showRecoveryNote: text => { shown.note = text; },
+    recoveryNoteNode: { get textContent() { return shown.note; } },
+    // Its own words for each status are tested with render().
+    setRecoveryStatus: status => { Object.assign(shown, render({ ...ready, ...status })); },
     requestPasskeyStepUp: async (_, intent) => { shown.approvals.push(intent); return "step-up"; },
     downloadRecoveryKit: () => "kit.json", notifyHomeSummaryChanged() {}, refreshSystemSummary: async () => {},
     renderRecoveryProfileSetup() {}, refreshRecoveryStatus: async () => {},
@@ -688,7 +854,8 @@ function saveFlow(answer) {
     fetchJson: async (url, init) => {
       if (url === "/api/auth/recovery/kit-saved") return { saved: true };
       if (String(url).includes("/api/auth/recovery/status")) {
-        return { principal_id: "person:current", localhost_root: "localhost://Users/current", required_actions: shown.actions || [] };
+        if (shown.silent) throw new Error("request failed: 503");
+        return { principal_id: "person:current", localhost_root: "localhost://Users/current", required_actions: shown.actions || [], creator_kit_coverage: shown.creator };
       }
       const body = JSON.parse(init.body);
       shown.sent.push(body);
@@ -730,6 +897,50 @@ test("System saves a kit without a part only after the person agreed to it by na
   assert.equal(shown.sent.at(-1).leave_out, undefined);
 });
 
+test("only the button that says so makes a Profile or leaves a part out", async () => {
+  const start = source.indexOf("function setRecoveryButton("), real = source.slice(start, source.indexOf("\n}\n", start) + 3);
+  const press = { "Download": undefined, "Home computer": { saveToHome: true }, "Save again": { again: true } };
+  for (const [label, local, required, sends] of [
+    // What each of the three buttons sends: a Profile, a part to leave out, or nothing at all.
+    ["Download Recovery Kit", "Save kit on Home computer", false, { "Download": "", "Home computer": "", "Save again": "" }],
+    ["Create Recovery Kit", "Save kit on Home computer", false, { "Download": "", "Home computer": "", "Save again": "" }],
+    ["Save kit without contacts", "Save kit on Home computer without contacts", false, { "Download": "contacts", "Home computer": "contacts", "Save again": "" }],
+    ["Create Profile and save kit", "Create Profile and save kit on Home computer", true, { "Download": "Alex", "Home computer": "Alex", "Save again": null }],
+    ["Create Profile and save kit without contacts", "Create Profile and save kit on Home computer without contacts", true,
+      { "Download": "Alex contacts", "Home computer": "Alex contacts", "Save again": null }],
+    // The page asks for a first Profile, and the buttons do not say so yet.
+    ["Download Recovery Kit", "Save kit on Home computer", true, { "Download": null, "Home computer": null, "Save again": null }],
+    ["Save kit without contacts", "Save kit on Home computer without contacts", true, { "Download": null, "Home computer": null, "Save again": null }],
+  ]) for (const [which, options] of Object.entries(press)) {
+    const { context, shown, button } = saveFlow(() => ({ included: { people_identity: true } }));
+    const saveLocal = {};
+    Object.assign(context, { recoverySaveLocalButton: saveLocal, recoveryProfileRequired: required, recoveryProfileName: { value: "Alex" } });
+    const status = context.fetchJson;
+    context.fetchJson = async (...asked) => ({ ...await status(...asked), local_archive_export_available: true });
+    vm.runInContext(real, context);
+    context.setRecoveryButton(label, false);
+    assert.deepEqual([button.textContent, saveLocal.textContent], [label, local]);
+    await context.onRecoveryDownload(options);
+    const sent = shown.sent[0], approved = shown.approvals[0];
+    const named = (it) => it ? [it.profile_display_name, it.leave_out?.map((part) => part.replace("_", " "))].flat().filter(Boolean).join(" ") : null;
+    assert.equal(named(sent), sends[which], `${which}: ${label}`);
+    assert.equal(named(approved), sends[which], `${which}: ${label}, as the passkey approves it`);
+  }
+});
+
+test("a first kit that cannot have a part asks again with a button that still names the Profile", async () => {
+  const { context, shown, button } = saveFlow((body) => {
+    if (!body.leave_out) throw new Error("request failed: 500 Home cannot read your contacts now, so this Recovery Kit would not have them. You can save it without them.");
+    return { included: { people_identity: true, left_out: body.leave_out } };
+  });
+  Object.assign(context, { recoveryProfileRequired: true, recoveryProfileName: { value: "Alex" } });
+  button.textContent = "Create Profile and save kit";
+  assert.equal(await context.onRecoveryDownload(), false);
+  assert.equal(button.textContent, "Create Profile and save kit without contacts");
+  assert.equal(await context.onRecoveryDownload(), true);
+  assert.deepEqual([shown.sent.at(-1).profile_display_name, ...shown.sent.at(-1).leave_out], ["Alex", "contacts"]);
+});
+
 test("a new kit during an unfinished recovery does not replace the kit it needs", async () => {
   const { context, shown } = saveFlow(() => ({ included: { people_identity: true } }));
   shown.actions = ["finish_recovery_import"];
@@ -740,6 +951,52 @@ test("a new kit during an unfinished recovery does not replace the kit it needs"
   await context.onRecoveryDownload();
   await context.onRecoveryKitSaved();
   assert.equal(shown.note, "Recovery Kit saved as kit.json. Store it offline. It includes your Profile.");
+});
+
+test("a kit is not called whole when something was made after it in another window", async () => {
+  const { context, shown } = saveFlow(() => ({ included: { people_identity: true } }));
+  const saved = async (change) => {
+    Object.assign(shown, { actions: [], creator: undefined, silent: false });
+    await context.onRecoveryDownload();
+    Object.assign(shown, change);
+    await context.onRecoveryKitSaved();
+    return [shown.status, shown.note];
+  };
+  assert.deepEqual(await saved({ actions: ["download_recovery_kit_with_wallet_keys"] }), ["Kit is out of date",
+    "Recovery Kit saved as kit.json. Keep it. Save a new kit. A Wallet address was made or imported here after the last one was saved."]);
+  assert.deepEqual(await saved({ creator: { status: "outdated", missing_count: 1 } }), ["Needs attention",
+    "Recovery Kit saved as kit.json. Keep it. Recovery records for 1 minted item are missing from your last kit. Save a new Recovery Kit to include them."]);
+  const whole = ["", "Recovery Kit saved as kit.json. Store it offline. It includes your Profile."];
+  assert.deepEqual(await saved({}), whole);
+  // The file is there, also when Home does not answer the look after it.
+  assert.deepEqual(await saved({ silent: true }), whole);
+});
+
+test("a locked kit asks for its password before the passkey, also when the question about the account stood there", async () => {
+  const kit = { schema: "elastos.full-recovery-bundle.package/v1", principal_id: "person:other", localhost_root: "localhost://Users/other" };
+  const shown = { asked: 0, focused: 0 };
+  let password = "";
+  const context = vm.createContext({
+    ...KIT_FILES, hasShellAccess: () => true, readText: value => typeof value === "string" ? value.trim() : "",
+    readRecoveryKitFile: async () => kit, clearRecoveryPending() {}, recoveryDownloadPassword: () => password,
+    recoveryPasswordInput: { focus: () => { shown.focused += 1; } }, recoveryImportInput: { value: "" }, recoveryAttachButton: { disabled: false },
+    recoveryCancelButton: { disabled: false }, AbortController, setTimeout, clearTimeout,
+    recoveryExportBusy: false, pendingRecoveryImport: null, showRecoveryStatus: text => { shown.status = text; }, showRecoveryNote: text => { shown.note = text; },
+    fetchJson: async () => { shown.asked += 1; throw new Error("Home was asked"); }, shellHeaders: () => ({}),
+  });
+  vm.runInContext(source.slice(source.indexOf("async function onRecoveryImport("), source.indexOf("async function submitRecoveryImport(")), context);
+  vm.runInContext(recoverySource, context);
+  await context.onRecoveryImport({ target: { files: [{}] } });
+  assert.deepEqual({ ...shown }, { asked: 0, focused: 1, status: "Import failed", note: "Enter the Recovery Kit password, then choose the file again." });
+  // The password was there for the choice and is gone at "Recover account".
+  context.pendingRecoveryImport = { imported: kit };
+  await context.onRecoveryAttach();
+  assert.deepEqual([shown.asked, shown.focused, shown.note], [0, 2, "Enter the Recovery Kit password, then go on."]);
+  assert.equal(context.recoveryAttachButton.disabled, false);
+  password = "a password";
+  await context.onRecoveryAttach();
+  await context.onRecoveryImport({ target: { files: [{}] } });
+  assert.equal(shown.asked, 2);
 });
 
 test("System shows Home's own sentence, and its own words for everything else", () => {
@@ -754,6 +1011,10 @@ test("System shows Home's own sentence, and its own words for everything else", 
   const kit = "Home could not prepare your Recovery Kit: Documents/schema 500 provider.pdf does not carry the label this Home writes on encrypted files: it may be damaged, written by other software, or your own file that looks like one. Otherwise move it out of your Home's data folder; if it is your own unencrypted file, upload it again in Library. After that, select Download Recovery Kit again; you will approve with your passkey again.";
   context.showRecoveryNote(context.recoveryRefusal(new Error(`request failed: 409 ${kit}`)), "error");
   assert.equal(note.textContent, kit);
+  for (const asks of ["Enter the Recovery Kit password, then choose the file again.", "Enter the Recovery Kit password, then go on."]) {
+    context.showRecoveryNote(asks, "error");
+    assert.equal(note.textContent, asks);
+  }
 
   const shown = (answer) => context.publicSystemError(new Error(`request failed: ${answer}`), "In System's words.");
   assert.equal(shown("409 Another change is being saved. Try again."), "Another change is being saved. Try again.");
@@ -765,6 +1026,71 @@ test("System shows Home's own sentence, and its own words for everything else", 
     "409 The provider did not answer.",
     "409 The network is off.",
   ]) assert.equal(shown(answer), "In System's words.", answer);
+});
+
+test("System Security reads both kit formats and keeps the password on the package request", async () => {
+  const status = { principal_id: "person:owner", localhost_root: "localhost://owner" };
+  const password = "fixture pass ".repeat(100).trim();
+  const requests = [];
+  const notes = [];
+  let statusReads = 0;
+  const picker = { files: [], value: "" };
+  const context = vm.createContext({
+    hasShellAccess: () => true,
+    clearRecoveryPending() {},
+    showRecoveryStatus() {},
+    showRecoveryNote: message => notes.push(message),
+    shellHeaders: () => ({}),
+    fetchJson: async () => { statusReads++; return status; },
+    LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, readRecoveryKitFile, recoveryKitKind,
+    readText: value => typeof value === "string" ? value.trim() : "",
+    recoveryDownloadPassword: () => password,
+    recoveryExportBusy: false,
+    pendingRecoveryImport: null,
+    recoveryImportInput: picker,
+    AbortController, setTimeout, clearTimeout,
+    submitRecoveryImport: async body => { requests.push(structuredClone(body)); },
+    recoveryImportIsComplete: () => true,
+  });
+  const handler = source.slice(source.indexOf("async function onRecoveryImport("), source.indexOf("async function onRecoveryAttach("));
+  const plan = source.slice(source.indexOf("function recoveryImportPlan("), source.indexOf("async function exportFullRecoveryBundle("));
+  const request = source.slice(source.indexOf("function fullRecoveryImportRequest("), source.indexOf("function recoveryImportSuccessMessage("));
+  vm.runInContext(handler + plan + request, context);
+  picker.files = [new Blob(["{"])];
+  await context.onRecoveryImport({ target: picker });
+  assert.equal(notes.at(-1), "Choose a valid full Recovery Kit JSON file.");
+  const block = new Blob([" ".repeat(1024 * 1024)]);
+  picker.files = [new Blob(['{"value":"', ...Array(MAX_RECOVERY_KIT_FILE_BYTES / block.size).fill(block), '"}'])];
+  await context.onRecoveryImport({ target: picker });
+  assert.equal(notes.at(-1), RECOVERY_KIT_SIZE_MESSAGE);
+  assert.equal(statusReads, 0);
+  assert.equal(requests.length, 0);
+  for (const [field, schema] of [
+    ["bundle", "elastos.full-recovery-bundle/v1"],
+    ["package", "elastos.full-recovery-bundle.package/v1"],
+  ]) {
+    const kit = { schema, ...status, bundle_id: "fixture" };
+    picker.files = [new Blob([" ".repeat(1024 * 1024), JSON.stringify(kit, null, 2)])];
+    await context.onRecoveryImport({ target: picker });
+    assert.deepEqual(requests.at(-1)[field], kit);
+    assert.equal(requests.at(-1).password, field === "package" ? password : undefined);
+  }
+  assert.equal(requests.length, 2);
+  for (const kind of ["bundle", "package"]) {
+    const ref = { schema: LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, has_profile: false, kind, ...status, bytes: 64_000_000,
+      sha256: "a".repeat(64), capability: "c".repeat(64), filename: "a".repeat(64) + ".json" };
+    picker.files = [new Blob([JSON.stringify(ref)])];
+    await context.onRecoveryImport({ target: picker });
+    assert.deepEqual(requests.at(-1)[kind], ref);
+    assert.equal(Object.hasOwn(requests.at(-1), "require_profile"), false);
+    assert.equal(requests.at(-1).password, kind === "package" ? password : undefined);
+  }
+  assert.equal(requests.length, 4);
+  context.recoveryDownloadPassword = () => "";
+  context.recoveryPasswordInput = { focus() {} };
+  await context.onRecoveryImport({ target: picker });
+  assert.match(notes.at(-1), /Enter the Recovery Kit password/);
+  assert.equal(requests.length, 4);
 });
 
 test("full Recovery Kit import sends a fresh passkey approval bound to the exact request", async () => {
@@ -781,7 +1107,7 @@ test("full Recovery Kit import sends a fresh passkey approval bound to the exact
     crypto: globalThis.crypto,
     TextEncoder,
     recoveryPasswordInput: null,
-    clearRecoveryPassword: () => {},
+    clearRecoveryPassword() {},
     readText: value => typeof value === "string" ? value.trim() : "",
     shellHeaders: extra => ({ "x-elastos-home-token": "system-token", ...extra }),
     requestPasskeyStepUp: async (operation, request) => {
@@ -792,7 +1118,13 @@ test("full Recovery Kit import sends a fresh passkey approval bound to the exact
       posts.push({ url, ...init });
       return response;
     },
-    refreshRecoveryStatus: async () => {},
+    freshRecoveryStatus: async () => null,
+    setRecoveryStatus: () => {},
+    renderLocalRecoveryArchives: () => {},
+    clearRecoveryPending: () => {},
+    recoveryStatusSnapshot: null,
+    recoveryCancelButton: null, recoveryAttachButton: null,
+    AbortController, setTimeout, clearTimeout,
     systemSummaryInFlight: null,
     refreshSystemSummary: async () => {},
     refreshAccountList: async () => {},
@@ -850,6 +1182,103 @@ test("full Recovery Kit import sends a fresh passkey approval bound to the exact
   assert.match(approvals[0].request.request_sha256, /^sha256:[0-9a-f]{64}$/);
   assert(JSON.stringify(approvals[0]).length < 1024, "large encrypted kits use a compact approval intent");
   assert.equal(JSON.parse(posts[0].body).package.ciphertext.length, 128 * 1024);
+
+  const ref = { schema: LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, has_profile: false, kind: "bundle", bytes: 50_000_000,
+    principal_id: request.principal_id, localhost_root: request.localhost_root, sha256: "a".repeat(64), capability: "c".repeat(64), filename: "a".repeat(64) + ".json" };
+  await context.submitRecoveryImport({ ...request, bundle: ref });
+  const body = posts.at(-1).body;
+  assert.deepEqual(JSON.parse(body).bundle, ref);
+  assert.equal(approvals.at(-1).request.request_sha256, "sha256:" + createHash("sha256").update(body).digest("hex"));
+  assert(!JSON.stringify(approvals.at(-1)).includes(ref.capability));
+});
+
+test("recovery download restores status after a non-cancel failure and refreshes after success", () => {
+  const fragment = source.slice(
+    source.indexOf("async function onRecoveryDownload("),
+    source.indexOf("async function onRecoveryImport("),
+  );
+  assert.match(fragment, /recoveryStatusSnapshot/);
+  assert.match(fragment, /showRecoveryStatus\("Error", "error"\)/);
+  assert.doesNotMatch(fragment, /if\s*\(saveToHome\)\s*setRecoveryStatus\(status\)/);
+  assert.match(fragment, /freshStatus[\s\S]*setRecoveryStatus\(freshStatus\)/);
+});
+
+test("System surfaces outdated, unknown, and unavailable creator Recovery Kit coverage", () => {
+  const outdated = render({
+    ...ready,
+    creator_kit_coverage: { status: "outdated", finalized_count: 2, missing_count: 1, unavailable_count: 0 },
+  });
+  assert.equal(outdated.status, "Needs attention");
+  assert.match(outdated.note, /1 minted item.*missing from your last kit/);
+
+  const unknown = render({
+    ...ready,
+    creator_kit_coverage: { status: "unknown", finalized_count: 1, missing_count: 0, unavailable_count: 0 },
+  });
+  assert.equal(unknown.status, "Needs attention");
+  assert.match(unknown.note, /cannot verify which creator recovery records/);
+
+  const unavailableCount = render({
+    ...ready,
+    creator_kit_coverage: { status: "unavailable", finalized_count: 2, missing_count: 2, unavailable_count: 2 },
+  });
+  assert.equal(unavailableCount.status, "Needs attention");
+  assert.match(unavailableCount.note, /2 minted items are unavailable/);
+
+  const unavailableCheck = render({
+    ...ready,
+    creator_kit_coverage: { status: "unavailable", finalized_count: 0, missing_count: 0, unavailable_count: 0 },
+  });
+  assert.match(unavailableCheck.note, /could not check creator Recovery Kit coverage/);
+
+  const current = render({
+    ...ready,
+    creator_kit_coverage: { status: "current", finalized_count: 1, missing_count: 0, unavailable_count: 0 },
+  });
+  assert.equal(current.status, "");
+  assert.match(current.note, /available creator recovery records/);
+});
+
+test("System labels saved plain-text and encrypted local Recovery Kits and reveals remove list", () => {
+  const created = [];
+  const childrenByNode = new Map();
+  const makeNode = (tag) => ({
+    tag,
+    children: [],
+    dataset: {},
+    replaceChildren() { this.children = []; },
+    append(...items) { this.children.push(...items); },
+  });
+  const container = makeNode("div");
+  const context = vm.createContext({
+    recoverySaveLocalButton: {},
+    recoveryLocalArchivesNode: container,
+    document: { createElement: makeNode },
+    recoveryProfileStatus: "ready",
+    recoveryProfileRequired: false, recoveryProfileSetup: {},
+    readText: value => typeof value === "string" ? value.trim() : "",
+    showRecoveryStatus: () => {},
+    showRecoveryNote: () => {},
+    setRecoveryButton: () => {},
+  });
+  const plainSha = "a".repeat(64);
+  const encSha = "b".repeat(64);
+  vm.runInContext(`${profileSetup}\n${controller}\nsetRecoveryStatus(${JSON.stringify({
+    ...ready,
+    local_saved_archives: [
+      { folder: "recovery-kit-transfer", sha256: plainSha, filename: `${plainSha}.json`, bytes: 4096, kind: "bundle", encrypted: false },
+      { folder: "recovery-kit-transfer", sha256: encSha, filename: `${encSha}.json`, bytes: 2048, kind: "package", encrypted: true },
+    ],
+  })});`, context);
+  assert.equal(container.hidden, false);
+  const serialized = JSON.stringify(container.children);
+  assert.match(serialized, /Plain text \(not encrypted; no password was set\)/);
+  assert.match(serialized, /Password-protected/);
+  assert.match(serialized, /Remove from Home computer/);
+
+  vm.runInContext(`setRecoveryStatus(${JSON.stringify({ ...ready, local_saved_archives: [] })});`, context);
+  assert.equal(container.hidden, true);
+  assert.equal(container.children.length, 0);
 });
 
 test("a kit that the passkey did not approve is not sent, and the typed password stays", async () => {
@@ -883,6 +1312,129 @@ test("the passkey answers for the kit that was chosen first", async () => {
   // The next file is taken again.
   await page.context.onRecoveryImport({ target: { files: [kitFile("person:other", "localhost://Users/other")] } });
   assert.match(page.pending.textContent, /another Home account/);
+  // A kit that is being saved comes first too: its yes may be for a first Profile.
+  const saving = recoveryFlow();
+  saving.context.recoveryExportBusy = true;
+  await saving.context.onRecoveryImport({ target: { files: [kitFile("person:current", "localhost://Users/current")] } });
+  assert.match(saving.note.textContent, /^Home is still busy with the first kit\./);
+  assert.deepEqual([saving.calls.length, saving.posts.length], [0, 0]);
+});
+
+test("Cancel takes the buttons away, and no sentence stays that sends the person to them", async () => {
+  const walletIsMissing = { wallet_restore: { status: "incomplete", expected_count: 2 } };
+  const people = { people_identity_restore: { status: "incomplete" }, left_in_kit: "Your kit also holds more." };
+  const record = { runtime_audit: { status: "incomplete", retry_token: "again" } };
+  // Home's own status knows only of Wallet keys that it waits for. What it knows it says itself.
+  const waits = { principal_id: "person:current", localhost_root: "localhost://Users/current", required_actions: ["finish_recovery_import"] };
+  for (const [importResponse, status] of [[walletIsMissing], [people], [record], [walletIsMissing, waits], [{ ...walletIsMissing, ...people }, waits]]) {
+    let answer = null, asked = () => {};
+    const page = recoveryFlow({ importResponse, fetchJson: status && (async () => status), requestPasskeyStepUp: () => { asked(); return answer || Promise.resolve("proof"); } });
+    // What the person reads after Cancel, with System's own functions.
+    Object.assign(page.context, { recoverySaveLocalButton: null, recoveryProfileStatus: "ready", recoveryProfileRequired: false, recoveryProfileSetup: null });
+    const own = (name) => source.slice(source.indexOf(`function ${name}(`), source.indexOf("\n}\n", source.indexOf(`function ${name}(`)) + 3);
+    vm.runInContext(["setRecoveryStatus", "recoveryUnfinished", "showRecoveryProfileSetup", "recoveryAttentionNote"].map(own).join("\n"), page.context);
+    await page.context.onRecoveryImport({ target: { files: [kitFile("person:current", "localhost://Users/current")] } });
+    assert.equal(page.pending.hidden, false);
+
+    // Once Home asks for the passkey, that question is the place to say no.
+    let done;
+    answer = new Promise((resolve) => { done = resolve; });
+    const question = new Promise((resolve) => { asked = resolve; });
+    const again = page.context.onRecoveryAttach();
+    await question;
+    page.context.onRecoveryCancel();
+    assert.equal(page.pending.hidden, false);
+    done("proof");
+    await again;
+    assert.equal(page.posts.length, 2);
+
+    const before = page.note.textContent;
+    assert.match(before, /^Your account was recovered|^Your account and Wallet were recovered/);
+    page.context.onRecoveryCancel();
+    assert.equal(page.pending.hidden, true);
+    const said = page.note.textContent;
+    assert.doesNotMatch(said, /Retry|below/);
+    // Home's own words name the Wallet keys, and not the contacts.
+    if (status && !importResponse.people_identity_restore) assert.match(said, /^Recovery is not finished\. Import the same Recovery Kit again, and keep that file/);
+    else {
+      assert.match(said, /To go on later, import the same Recovery Kit again\./);
+      assert.equal(said.slice(0, 40), before.slice(0, 40));
+    }
+    assert.equal(page.statusNode.textContent, "Not finished");
+  }
+  // A question that is answered with Cancel leaves nothing of itself.
+  const page = recoveryFlow();
+  await page.context.onRecoveryImport({ target: { files: [kitFile("person:other", "localhost://Users/other")] } });
+  assert.equal(page.statusNode.textContent, "Review");
+  page.context.onRecoveryCancel();
+  assert.deepEqual([page.pending.hidden, page.statusNode.textContent, page.note.textContent], [true, "", ""]);
+  assert.match(source, /recoveryCancelButton\.addEventListener\("click", onRecoveryCancel\)/);
+});
+
+test("Cancel before Home was looked at again says what this recovery still lacks, and so does every later drawing", async () => {
+  const own = (name) => source.slice(source.indexOf(`function ${name}(`), source.indexOf("\n}\n", source.indexOf(`function ${name}(`)) + 3);
+  for (const [importResponse, lacks] of [
+    [{ runtime_audit: { status: "incomplete", retry_token: "again" } }, /^Your account and Wallet were recovered\. Only this Home's recovery record did not save\./],
+    [{ people_identity_restore: { status: "incomplete" }, left_in_kit: LEFT }, /your Profile or contacts are not back yet.*Not everything in this Recovery Kit came back/],
+    [{ wallet_restore: { status: "incomplete", expected_count: 2 } }, /none of its 2 Wallet keys/],
+  ]) {
+    // Home does not answer the look after the kit, or it fails.
+    for (const fails of [false, true]) {
+      let silent = false, refuse, sawLook;
+      const looked = new Promise((done) => { sawLook = done; });
+      const account = { principal_id: "person:current", localhost_root: "localhost://Users/current" };
+      const page = recoveryFlow({ importResponse, fetchJson: () => silent ? new Promise((_, reject) => { refuse = reject; sawLook(); }) : account });
+      Object.assign(page.context, { recoverySaveLocalButton: null, recoveryProfileStatus: "ready", recoveryProfileRequired: false, recoveryProfileSetup: null,
+        refreshSystemSummary: async () => { silent = true; } });
+      vm.runInContext(["setRecoveryStatus", "recoveryUnfinished", "showRecoveryProfileSetup", "recoveryAttentionNote"].map(own).join("\n"), page.context);
+      const chosen = page.context.onRecoveryImport({ target: { files: [kitFile("person:current", "localhost://Users/current")] } });
+      await Promise.race([looked, chosen]);
+      assert.ok(refuse, "System looks at Home again after the kit");
+      assert.equal(page.pending.hidden, false);
+      assert.match(page.note.textContent, lacks);
+      if (fails) { refuse(new Error("request failed: 503")); await chosen; }
+      page.context.onRecoveryCancel();
+      await chosen;
+      const said = page.note.textContent;
+      assert.match(said, lacks);
+      assert.match(said, /To go on later, import the same Recovery Kit again\./);
+      assert.doesNotMatch(said, /Retry|below|may have Wallet keys/);
+      assert.deepEqual([page.statusNode.textContent, page.pending.hidden], ["Not finished", true]);
+      page.note.textContent = "";
+      page.context.setRecoveryStatus(page.context.recoveryStatusSnapshot);
+      assert.equal(page.note.textContent, said);
+    }
+  }
+});
+
+test("a Profile that cannot be checked hides nothing of what an import still lacks", async () => {
+  const own = (name) => source.slice(source.indexOf(`function ${name}(`), source.indexOf("\n}\n", source.indexOf(`function ${name}(`)) + 3);
+  const account = { principal_id: "person:current", localhost_root: "localhost://Users/current" };
+  const LACKS = /your Profile or contacts are not back yet/;
+  // After the import Home does not answer the look any more, or it says only that the recovery is not finished.
+  for (const later of [null, { ...account, required_actions: ["finish_recovery_import"] }]) {
+    let checked = false;
+    const buttons = [];
+    const page = recoveryFlow({ importResponse: { people_identity_restore: { status: "incomplete" } }, fetchJson: () => {
+      if (!checked) return account;
+      if (later) return later;
+      throw new Error("request failed: 503");
+    } });
+    Object.assign(page.context, { recoverySaveLocalButton: null, recoveryProfileStatus: "ready", recoveryProfileRequired: false, recoveryProfileSetup: null,
+      setRecoveryButton: (label, disabled) => buttons.push([label, disabled]),
+      refreshSystemSummary: async () => { checked = true; page.context.recoveryProfileStatus = "unavailable"; } });
+    vm.runInContext(["setRecoveryStatus", "recoveryUnfinished", "showRecoveryProfileSetup", "recoveryAttentionNote"].map(own).join("\n"), page.context);
+    await page.context.onRecoveryImport({ target: { files: [kitFile("person:current", "localhost://Users/current")] } });
+    assert.match(page.note.textContent, LACKS);
+    page.context.onRecoveryCancel();
+    assert.deepEqual([page.statusNode.textContent, page.pending.hidden], ["Not finished", true]);
+    assert.match(page.note.textContent, LACKS);
+    assert.deepEqual(buttons.at(-1), ["Download Recovery Kit", true], "no kit is saved while the Profile cannot be checked");
+    if (later) continue;
+    page.note.textContent = "";
+    page.context.setRecoveryStatus(page.context.recoveryStatusSnapshot);
+    assert.match(page.note.textContent, LACKS, "every later drawing says it");
+  }
 });
 
 test("a guest reads who can bring another account here, before any passkey question", async () => {
@@ -922,4 +1474,23 @@ test("a kit of another account goes by the role that Home gives now, not the one
   assert.equal(unknown.statusNode.textContent, "Import failed");
   assert.doesNotMatch(unknown.note.textContent, /Only an admin/);
   assert.equal(unknown.pending.hidden, true);
+});
+
+test("after a kit is in, a Home that stays silent holds System up for 15 seconds at most", async () => {
+  let silent = false, timer, isSilent;
+  const quiet = new Promise((done) => { isSilent = done; });
+  const over = [];
+  const flow = recoveryFlow({ importResponse: { left_in_kit: LEFT }, fetchJson: () => silent ? new Promise(() => {}) : { principal_id: "person:current", localhost_root: "localhost://Users/current" } });
+  Object.assign(flow.context, { setTimeout: (done, ms) => (timer = { done, ms }), clearTimeout: (one) => over.push(one),
+    refreshSystemSummary: async () => { silent = true; isSilent(); } });
+  await flow.context.onRecoveryImport({ target: { files: [kitFile("person:other", "localhost://Users/other")] } });
+  const attached = flow.context.onRecoveryAttach();
+  await Promise.race([quiet, attached]);
+  assert.ok(silent);
+  assert.deepEqual([flow.statusNode.textContent, flow.note.textContent, flow.pending.hidden], ["Account recovered", LEFT, true]);
+  assert.equal(timer.ms, 15_000);
+  timer.done();
+  await attached;
+  assert.equal(flow.note.textContent, LEFT);
+  assert.ok(over.includes(timer), "its limit is over too");
 });

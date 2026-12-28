@@ -2,31 +2,54 @@
 
 use super::*;
 
+/// Activity was opened, or the person asks about one payment that another
+/// wallet got and did not answer.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api::gateway) struct WalletActivityCheckRequest {
+    #[serde(default)]
+    pub(in crate::api::gateway) request_id: Option<String>,
+}
+
 /// A payment that Home prepared and Wallet showed. Home keeps it in memory for
-/// a short time, once per person and sign-in, and signs only this one.
+/// a short time, and signs only what was shown.
 struct ShownPayment {
-    review_hash: String,
     account_id: String,
     chain_namespace: String,
     to: String,
     amount: String,
     intent: serde_json::Value,
     expires_at: u64,
+    /// Counted up with each payment that is shown, because a clock can go back.
+    shown_as: u64,
+    /// Another payment took its number meanwhile.
+    overtaken: bool,
 }
 
 const SHOWN_PAYMENT_TTL_SECS: u64 = 5 * 60;
 
-type ShownPaymentKey = (std::path::PathBuf, String, String);
+/// So many payments can lie open for one person and sign-in, in several Wallet
+/// windows and tabs. The one that was shown first makes room.
+const SHOWN_PAYMENTS_AT_ONCE: usize = 8;
+
+/// The Home, the person, their sign-in, and the hash of what was shown. Two
+/// windows that show the same payment show one: it is signed once.
+type ShownPaymentKey = (std::path::PathBuf, String, String, String);
 static SHOWN_PAYMENTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<ShownPaymentKey, ShownPayment>>,
 > = std::sync::OnceLock::new();
 
-fn shown_payment_key(state: &GatewayState, authority: &RuntimeWalletAuthority) -> ShownPaymentKey {
+fn shown_payment_key(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    review_hash: &str,
+) -> ShownPaymentKey {
     let context = authority.verified_context();
     (
         state.data_dir.clone(),
         context.principal_id().to_string(),
         context.session_id().to_string(),
+        review_hash.to_string(),
     )
 }
 
@@ -44,25 +67,49 @@ pub(in crate::api::gateway) fn forget_shown_payments(data_dir: &FsPath) {
     shown_payments().retain(|(home, ..), _| home != data_dir);
 }
 
-/// Takes the payment that was shown, when it is the one this request names.
-fn take_shown_payment(
+const NOT_THE_SHOWN_PAYMENT: &str = "This payment is not the one Wallet showed. Review it again.";
+const ANOTHER_PAYMENT_WENT_FIRST: &str =
+    "Another payment from this address went first. Review this one again.";
+
+/// Why this request names no payment that was shown and can still be signed.
+fn shown_payment_refusal(
+    payments: &std::collections::HashMap<ShownPaymentKey, ShownPayment>,
     key: &ShownPaymentKey,
     input: &WalletSendTransactionRequest,
-) -> Option<serde_json::Value> {
-    let mut payments = shown_payments();
-    // Another window's answer does not take away what this one shows.
-    let named = payments.get(key).is_some_and(|shown| {
-        input.review_hash.as_deref() == Some(shown.review_hash.as_str())
-            && shown.expires_at > now_ts()
+) -> Option<&'static str> {
+    let shown = payments.get(key).filter(|shown| {
+        shown.expires_at > now_ts()
             && shown.account_id == input.account_id
             && shown.chain_namespace == input.chain_namespace
             && shown.to == input.to
             && shown.amount == input.amount
     });
-    named
-        .then(|| payments.remove(key))
-        .flatten()
-        .map(|shown| shown.intent)
+    match shown {
+        None => Some(NOT_THE_SHOWN_PAYMENT),
+        Some(shown) if shown.overtaken => Some(ANOTHER_PAYMENT_WENT_FIRST),
+        Some(_) => None,
+    }
+}
+
+/// Takes the payment that was shown, when it is the one this request names.
+/// What another window shows stays. When it would use the same number of the
+/// same address, it has to be prepared again: of those the chain takes one.
+fn take_shown_payment(
+    key: &ShownPaymentKey,
+    input: &WalletSendTransactionRequest,
+) -> Result<serde_json::Value, &'static str> {
+    let mut payments = shown_payments();
+    if let Some(why) = shown_payment_refusal(&payments, key, input) {
+        return Err(why);
+    }
+    let intent = payments.remove(key).ok_or(NOT_THE_SHOWN_PAYMENT)?.intent;
+    for (other, shown) in payments.iter_mut() {
+        shown.overtaken |= (&other.0, &other.1) == (&key.0, &key.1)
+            && shown.chain_namespace == input.chain_namespace
+            && shown.intent["from"] == intent["from"]
+            && shown.intent["nonce"] == intent["nonce"];
+    }
+    Ok(intent)
 }
 
 /// Prepares the payment and gives back all that would be signed.
@@ -116,7 +163,13 @@ async fn wallet_send_review(
     let chain = intent["chain_id"].as_u64().unwrap_or_default();
     let transaction =
         gateway_transaction_effects::checked_tx_fields(&intent, chain, None).map_err(unreadable)?;
-    let review = serde_json::json!({"kind": "payment", "transaction": transaction});
+    let mut review = serde_json::json!({"kind": "payment", "transaction": transaction});
+    // Base takes a part beside units times price. It is shown with the payment,
+    // and null when Base did not say how much it is.
+    let extra = &funds.as_ref().unwrap_or(&serde_json::Value::Null)["data_fee"];
+    if extra != "0x0" {
+        review["extra_fee"] = extra.clone();
+    }
     let review_hash = format!(
         "0x{:x}",
         Sha256::digest(
@@ -127,10 +180,22 @@ async fn wallet_send_review(
     let now = now_ts();
     let mut shown = shown_payments();
     shown.retain(|_, payment| payment.expires_at > now);
+    let key = shown_payment_key(state, authority, &review_hash);
+    let mut open: Vec<_> = shown
+        .iter()
+        .filter(|(one, _)| (&one.0, &one.1, &one.2) == (&key.0, &key.1, &key.2) && **one != key)
+        .map(|(one, payment)| (payment.shown_as, one.clone()))
+        .collect();
+    open.sort();
+    for (_, first) in open.iter().rev().skip(SHOWN_PAYMENTS_AT_ONCE - 1) {
+        shown.remove(first);
+    }
+    let shown_as = open.last().map_or(0, |(last, _)| last + 1);
     shown.insert(
-        shown_payment_key(state, authority),
+        key,
         ShownPayment {
-            review_hash: review_hash.clone(),
+            shown_as,
+            overtaken: false,
             account_id: input.account_id,
             chain_namespace: input.chain_namespace,
             to: input.to,
@@ -161,10 +226,19 @@ fn missing_funds(
     };
     let funds = funds.ok_or_else(|| anyhow::anyhow!("the chain did not say what is there"))?;
     let balance = quantity(funds, "balance")?.unwrap_or(u128::MAX);
+    // Without it the fee is only the part that is known, and the page says so.
+    let extra = funds
+        .get("data_fee")
+        .ok_or_else(|| anyhow::anyhow!("the chain did not say what else it takes"))?;
+    let data_fee = if extra.is_null() {
+        Some(0)
+    } else {
+        quantity(funds, "data_fee")?
+    };
     let fee = quantity(intent, "gas_limit")?
         .zip(quantity(intent, "gas_price")?)
         .and_then(|(gas, price)| gas.checked_mul(price))
-        .zip(quantity(funds, "data_fee")?)
+        .zip(data_fee)
         .and_then(|(gas, data)| gas.checked_add(data))
         .unwrap_or(u128::MAX);
     let most = balance.saturating_sub(fee);
@@ -174,6 +248,7 @@ fn missing_funds(
             "balance": format!("0x{balance:x}"),
             "highest_fee": format!("0x{fee:x}"),
             "most": format!("0x{most:x}"),
+            "extra_fee_unknown": extra.is_null(),
         })
     }))
 }
@@ -192,6 +267,17 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
         Ok(authority) => authority,
         Err(err) => return system_error_response(err),
     };
+    if let Err((status, raw)) =
+        validate_wallet_send_request_inputs(&input.chain_namespace, &input.to, &input.amount)
+    {
+        let reason_code = classify_wallet_send_error_code(status, &raw);
+        tracing::warn!(
+            status = %status,
+            reason_code = reason_code,
+            "wallet send input rejected"
+        );
+        return (status, public_wallet_send_error_message(status, &raw)).into_response();
+    }
     let context = launch.context.clone();
     if input.review_hash.is_none() {
         return (
@@ -216,7 +302,13 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
         &step_up_request,
     ) {
         Ok(step_up) => step_up,
-        Err(err) => return system_error_response(err),
+        Err(err) => {
+            tracing::warn!(
+                reason_code = "step_up_failed",
+                "wallet send passkey step-up failed"
+            );
+            return system_error_response(err);
+        }
     };
     let effect_id = match runtime_transaction_effect_id(
         NATIVE_TRANSACTION_SOURCE,
@@ -232,20 +324,142 @@ pub(in crate::api::gateway) async fn wallet_app_send_transaction(
     match wallet_send_transaction(&state, &context, &authority, &input, &effect_id, &step_up).await
     {
         Ok(payload) => Json(payload).into_response(),
-        Err((status, message)) => (status, message).into_response(),
+        Err((status, message)) => {
+            let reason_code = classify_wallet_send_error_code(status, &message);
+            tracing::warn!(
+                status = %status,
+                reason_code = reason_code,
+                "wallet send rejected"
+            );
+            (status, public_wallet_send_error_message(status, &message)).into_response()
+        }
+    }
+}
+
+/// What a payment form can have wrong by itself. It is checked before the yes
+/// with the passkey is used up.
+fn validate_wallet_send_request_inputs(
+    chain_namespace: &str,
+    to: &str,
+    amount: &str,
+) -> Result<(&'static str, String), (StatusCode, String)> {
+    let Some(network) = wallet_chain_namespace_network(chain_namespace) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Wallet send currently supports EVM accounts on ESC and Base".to_string(),
+        ));
+    };
+    validate_wallet_evm_address(to, "to")?;
+    validate_address_case(to)?;
+    let value = native_amount_to_hex_quantity(amount, 18)?;
+    Ok((network, value))
+}
+
+/// What the person reads. A whole sentence of Home's own stays as it is; the
+/// words of a helper or a chain source are said in Wallet's.
+fn public_wallet_send_error_message(status: StatusCode, raw: &str) -> String {
+    let own_sentence = raw.starts_with(|first: char| first.is_ascii_uppercase())
+        && raw.ends_with(['.', '!', '?'])
+        && !raw.contains(['{', '<']);
+    if own_sentence {
+        return raw.to_string();
+    }
+    known_wallet_send_error(status, raw).to_string()
+}
+
+fn known_wallet_send_error(status: StatusCode, raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if status == StatusCode::NOT_FOUND && lower.contains("no durable runtime effect") {
+        return "Step-up recovery found no durable Runtime effect.";
+    }
+    if lower.contains("outoffunds") || lower.contains("insufficient") {
+        return "Not enough funds to cover this amount and its fee.";
+    }
+    if lower.contains("nonce too low")
+        || lower.contains("already known")
+        || lower.contains("replacement transaction underpriced")
+        || lower.contains("replacement underpriced")
+    {
+        return "A pending transaction is already in progress. Wait a moment and try again.";
+    }
+    if lower.contains("gas required exceeds allowance")
+        || lower.contains("underpriced")
+        || lower.contains("max fee per gas")
+    {
+        return "Home could not work out the fee. Try a smaller amount or try again.";
+    }
+    if lower.contains("supports evm accounts") {
+        return "Wallet send currently supports EVM accounts on ESC and Base.";
+    }
+    if lower.contains("address must start with 0x") || lower.contains("20-byte evm address") {
+        return "Enter a valid destination address.";
+    }
+    if lower.contains("amount is too large") {
+        return "Amount is too large.";
+    }
+    if lower.contains("amount supports") {
+        return "Amount supports at most 18 decimal places.";
+    }
+    if lower.contains("amount must be")
+        || lower.contains("too precise")
+        || lower.contains("precision is unsupported")
+    {
+        return "Enter a valid amount greater than zero.";
+    }
+    if lower.contains("not linked") {
+        return "Selected wallet address is not linked on this Home.";
+    }
+    if lower.contains("passkey-managed") {
+        return "This address requires passkey signing on this device.";
+    }
+    if status == StatusCode::SERVICE_UNAVAILABLE || lower.contains("unavailable") {
+        return "Home cannot reach the chain right now. Try again in a moment.";
+    }
+    "Wallet action could not be completed."
+}
+
+fn classify_wallet_send_error_code(status: StatusCode, message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("outoffunds") || lower.contains("insufficient") {
+        "insufficient_funds"
+    } else if lower.contains("supports evm accounts") {
+        "unsupported_network"
+    } else if lower.contains("address") {
+        "invalid_recipient"
+    } else if lower.contains("amount") {
+        "invalid_amount"
+    } else if lower.contains("not linked") || lower.contains("passkey-managed") {
+        "account_unavailable"
+    } else if status == StatusCode::SERVICE_UNAVAILABLE || lower.contains("unavailable") {
+        "rpc_unavailable"
+    } else {
+        "send_rejected"
     }
 }
 
 /// Activity was opened: Home asks about the payments it could not confirm, and
-/// the next read of the requests says what the chain answered.
+/// the next read of the requests says what the chain answered. Named one
+/// payment that another wallet got, Home looks for that one and says what it saw.
 pub(in crate::api::gateway) async fn wallet_app_activity_check(
     State(state): State<GatewayState>,
     headers: HeaderMap,
+    input: Option<Json<WalletActivityCheckRequest>>,
 ) -> Response {
     let authority = match require_wallet_app_launch_authority(&state.data_dir, &headers) {
         Ok(authority) => authority,
         Err(err) => return system_error_response(err),
     };
+    let asked = input.map(|Json(input)| input).unwrap_or_default();
+    if let Some(request_id) = asked.request_id {
+        return match chain_has_handed_over_payment(&state, &authority, &request_id).await {
+            Ok(seen) => Json(serde_json::json!({
+                "schema": "elastos.wallet.activity-check/v1",
+                "number_used": seen,
+            }))
+            .into_response(),
+            Err((status, message)) => (status, message).into_response(),
+        };
+    }
     match ask_about_unconfirmed_payments(&state, &authority).await {
         Ok(()) => Json(serde_json::json!({
             "schema": "elastos.wallet.activity-check/v1",
@@ -285,10 +499,10 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
             (effect_id.to_string(), step_up.request_sha256.clone()),
         )
         .await?;
-        let shown = take_shown_payment(&shown_payment_key(state, authority), input).ok_or((
-            StatusCode::BAD_REQUEST,
-            "This payment is not the one Wallet showed. Review it again.".to_string(),
-        ))?;
+        let review_hash = input.review_hash.as_deref().unwrap_or_default();
+        let key = shown_payment_key(state, authority, review_hash);
+        let shown = take_shown_payment(&key, input)
+            .map_err(|why| (StatusCode::BAD_REQUEST, why.to_string()))?;
         ensure_runtime_transaction_approval_shown(state, authority, request, Some(shown)).await?
     };
     let completed = complete_runtime_transaction_effect(
@@ -311,7 +525,7 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
             let effect = RuntimeTransactionLookup::EffectId(&approval.effect_id);
             match complete_runtime_transaction_effect(state, authority, effect, None, None).await {
                 Ok(completion) => completion,
-                Err(no) if no.1 == gateway_transaction_effects::TRANSACTION_NUMBER_USED => {
+                Err(no) if no.1 == gateway_transaction_effects::TRANSACTION_EFFECT_CANNOT_LAND => {
                     return Err(no);
                 }
                 Err(_) => {
@@ -326,6 +540,10 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
         }
         completed => completed?,
     };
+    let public_completion_error = completion
+        .completion_error
+        .as_deref()
+        .map(|err| public_wallet_send_error_message(StatusCode::BAD_REQUEST, err));
     Ok(serde_json::json!({
         "schema": "elastos.wallet.send-transaction-result/v1",
         "request_id": completion.approval_request_id,
@@ -334,7 +552,7 @@ pub(in crate::api::gateway) async fn wallet_send_transaction(
         "signed_result": completion.signed_result,
         "receipt": completion.receipt,
         "completion_status": if completion.completion_pending { "pending" } else { "complete" },
-        "completion_error": completion.completion_error,
+        "completion_error": public_completion_error,
     }))
 }
 
@@ -345,15 +563,7 @@ async fn wallet_send_request(
     (account_id, chain_namespace, to, amount): (&str, &str, &str, &str),
     (effect_id, request_sha256): (String, String),
 ) -> Result<RuntimeTransactionRequest, (StatusCode, String)> {
-    let Some(network) = wallet_chain_namespace_network(chain_namespace) else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Wallet send currently supports EVM accounts on ESC and Base".to_string(),
-        ));
-    };
-    validate_wallet_evm_address(to, "to")?;
-    validate_address_case(to)?;
-    let value = native_amount_to_hex_quantity(amount, 18)?;
+    let (network, value) = validate_wallet_send_request_inputs(chain_namespace, to, amount)?;
     let accounts = wallet_action_accounts(state, authority).await?;
     let Some(account) = accounts.accounts.iter().find(|account| {
         account.account_id == account_id
@@ -504,31 +714,49 @@ pub(in crate::api::gateway) fn native_amount_to_hex_quantity(
     Ok(format!("0x{raw:x}"))
 }
 
+pub(in crate::api::gateway) enum WalletChainProviderFailure {
+    Unavailable(String),
+    Admission { code: String, message: String },
+}
+
+pub(in crate::api::gateway) async fn wallet_chain_provider_call(
+    state: &GatewayState,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, WalletChainProviderFailure> {
+    let registry = state.provider_registry.as_ref().ok_or_else(|| {
+        WalletChainProviderFailure::Unavailable("chain provider unavailable".into())
+    })?;
+    let response = registry.send_raw("chain", &request).await.map_err(|err| {
+        WalletChainProviderFailure::Unavailable(format!("chain provider unavailable: {err}"))
+    })?;
+    if let Some((code, message)) = gateway_browser::provider_response_admission_error(&response) {
+        return Err(WalletChainProviderFailure::Admission { code, message });
+    }
+    gateway_browser::provider_response_data(&response).ok_or_else(|| {
+        WalletChainProviderFailure::Unavailable("chain provider returned malformed response".into())
+    })
+}
+
+pub(in crate::api::gateway) fn wallet_chain_provider_failure_http(
+    failure: WalletChainProviderFailure,
+) -> (StatusCode, String) {
+    match failure {
+        WalletChainProviderFailure::Unavailable(message) => {
+            (StatusCode::SERVICE_UNAVAILABLE, message)
+        }
+        WalletChainProviderFailure::Admission { code, message } => {
+            (StatusCode::BAD_REQUEST, format!("{code}: {message}"))
+        }
+    }
+}
+
 pub(in crate::api::gateway) async fn wallet_chain_provider_data(
     state: &GatewayState,
     request: serde_json::Value,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
-    let registry = state.provider_registry.as_ref().ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "chain provider unavailable".to_string(),
-        )
-    })?;
-    let response = registry.send_raw("chain", &request).await.map_err(|err| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("chain provider unavailable: {err}"),
-        )
-    })?;
-    if let Some(message) = gateway_browser::provider_response_error_message(&response) {
-        return Err((StatusCode::BAD_REQUEST, message));
-    }
-    gateway_browser::provider_response_data(&response).ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "chain provider returned malformed response".to_string(),
-        )
-    })
+    wallet_chain_provider_call(state, request)
+        .await
+        .map_err(wallet_chain_provider_failure_http)
 }
 
 pub(crate) fn is_managed_wallet_proof_type(proof_type: &str) -> bool {

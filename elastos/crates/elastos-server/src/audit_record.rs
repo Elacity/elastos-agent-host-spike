@@ -35,7 +35,7 @@ const TRUSTED: &str = "elastos/trusted-code.json";
 /// Only a deliberate change here can take a file out of the review. A file leaves when it
 /// leaves the code, never because the record grew too large: then the record gets shorter
 /// words or more room.
-const REVIEWED: &str = "8163281d97281d18a40af3d577ae7968ecaaf23cdf9427c718e41bb478c37552";
+const REVIEWED: &str = "493c0c925e17423fa3664b01915cf0388e21539e72330dfa3f0c788c440f561a";
 /// Decision files that trusted-code.json cannot list, because they use `include!`.
 const DECISIONS: [&str; 2] = [
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
@@ -670,14 +670,15 @@ fn coverage(
          server/src/runtime.rs compute/src/providers/component/access.rs",
         "identity/ auth/ runtime/src/capability/ runtime/src/session/ runtime/src/auth
          server/src/auth server/src/home_audit server/src/audit_record server/src/crypto server/src/signature_envelope
-         server/src/update server/src/api/auth_ server/src/api/middleware
+         server/src/update server/src/api/auth_ server/src/api/recovery_kit_password server/src/api/middleware
          server/src/api/gateway_passkey_ server/src/api/gateway_wallet_signin
          server/src/api/gateway_walletconnect server/src/api/routes.rs
-         server/src/capsule_record server/src/setup.rs common/src/localhost.rs
+         server/src/capsule_record server/src/setup.rs server/src/setup/ common/src/localhost.rs
          server/src/provider_resource server/src/resource_bridge
          server/src/api/gateway_home_system.rs server/src/api/handlers/provider
          server/src/api/handlers/storage server/src/api/handlers/namespace
          server/src/api/home_lock_gateway server/src/api/gateway_home_token
+         server/src/api/gateway_home_session_cookies
          server/src/api/gateway_home_cli_mint server/src/api/gateway_frontdoor
          server/src/api/gateway_home_update server/src/api/handlers/capability
          server/src/api/handlers/settle server/src/api/handlers/attach

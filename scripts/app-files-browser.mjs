@@ -255,6 +255,7 @@ async function signOut(first, known, running) {
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   const homeToken = await shellToken(page);
   await shell.evaluate((homeToken) => parent.postMessage({ type: "home:sign-out", requestId: "leave", homeToken }, "*"), homeToken);
+  await page.getByRole("dialog", { name: "Sign Out?" }).getByRole("button", { name: "Sign Out" }).click(wait);
   await page.locator("#home-unlock").waitFor({ state: "visible", ...wait });
   for (const window of [first, second]) await picture(window).waitFor({ state: "hidden", timeout: 10000 });
   try {

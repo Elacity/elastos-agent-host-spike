@@ -303,11 +303,15 @@ enum Tab {
 }
 
 const DEFAULT_TABS: &[Tab] = &[Tab::Home, Tab::Inbox, Tab::People, Tab::Apps, Tab::System];
+/// On a Home whose release leaves out everything with other people.
+const TABS_ALONE: &[Tab] = &[Tab::Home, Tab::Inbox, Tab::Apps, Tab::System];
+const NO_PEOPLE_TEXT: &str = "This version of Home has no chats and no contacts.";
 const HOME_ACTION_IDS: &[&str] = &["room-approve", "room-deny", "room-revoke-all"];
 
 #[derive(Debug, Clone)]
 struct TuiState {
     tab: Tab,
+    tabs: &'static [Tab],
     home_index: usize,
     inbox_index: usize,
     people_index: usize,

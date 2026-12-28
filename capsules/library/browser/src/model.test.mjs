@@ -14,6 +14,7 @@ import {
   protectedContentKindFor,
   protectionLabel,
   viewerForProtectedContent,
+  viewerOptions,
 } from "./model.js";
 
 function protectableObject(overrides = {}) {
@@ -26,6 +27,13 @@ function protectableObject(overrides = {}) {
     ...overrides,
   };
 }
+
+test("Open With names Documents only for a text that Documents can read", () => {
+  const viewers = [{ id: "documents", label: "Documents" }, { id: "other", label: "Other" }];
+  const names = (size) => viewerOptions({ name: "notes.md", size, viewers }).map((viewer) => viewer.id);
+  assert.deepEqual(names(16 * 1024), ["documents", "other"]);
+  assert.deepEqual(names(16 * 1024 + 1), ["other"]);
+});
 
 test("Library marks the files that an earlier Documents published, until that ends", () => {
   const file = (name) => ({ uri: `localhost://Users/test/Documents/${name}`, name });
@@ -246,6 +254,21 @@ test("Only a technical text from Home becomes a general sentence", () => {
   ]) {
     assert.equal(said(technical), "Library action could not be completed.", technical);
   }
+});
+
+test("Whoever came too late reads why, whatever the file is called", () => {
+  assert.equal(homeErrorText({ message: "library destination already exists", code: "name_taken" }),
+    "Something with this name is already there. Choose another name, or try again.");
+  assert.equal(homeErrorText({ message: "library object revision precondition failed", code: "stale_revision" }),
+    "This file changed. Refresh Library and try again.");
+  for (const name of ["photo.jpg", "runtime objects.json", 'a "schema", so.txt']) {
+    const said = `A file or folder named "${name}" is already in "Provider", so the rest of this folder was not moved. Rename one of them, then move it again.`;
+    assert.equal(homeErrorText({ message: said }), said);
+    const stopped = `Extraction stopped: A file or folder named "${name}" is already in "Provider", so it was not saved. Files extracted before this stay in Documents/runtime.`;
+    assert.equal(homeErrorText({ message: stopped }), stopped);
+  }
+  assert.equal(homeErrorText({ message: "Extraction stopped: provider failed. Files extracted before this stay in Documents." }),
+    "Library action could not be completed.");
 });
 
 test("The ending of a name is its type, not any part after a dot", () => {

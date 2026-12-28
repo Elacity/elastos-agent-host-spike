@@ -8,11 +8,12 @@ mod gateway_browser_wallet_reads;
 
 use gateway_browser_wallet_bridge::{
     browser_account_access_account, browser_account_access_request_uses_supported_signer,
-    browser_wallet_account_is_signable_evm, BROWSER_SUPPORTED_EVM_CHAIN_NAMESPACES,
+    browser_transaction_reason, browser_wallet_account_is_signable_evm,
+    BROWSER_SUPPORTED_EVM_CHAIN_NAMESPACES,
 };
 pub(in crate::api::gateway) use gateway_browser_wallet_bridge::{
     browser_chain_namespace_network, browser_wallet_bridge_payload, browser_wallet_home_port,
-    is_browser_wallet_intent,
+    is_browser_wallet_intent, site_request_sentence, wallet_request_asks,
 };
 use gateway_browser_wallet_reads::browser_wallet_read;
 
@@ -664,14 +665,7 @@ async fn create_browser_wallet_transaction_request(
     });
     let effect_id = runtime_transaction_effect_id(BROWSER_TRANSACTION_SOURCE, authority, &this_ask)
         .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    let approval_reason = format!(
-        "Browser asks you to send a payment on {}.",
-        match network {
-            "esc-mainnet" => "Elastos Smart Chain",
-            "base-mainnet" => "Base",
-            _ => "the selected network",
-        }
-    );
+    let approval_reason = browser_transaction_reason(value, data, network);
     let approval = ensure_runtime_transaction_approval(
         state,
         authority,

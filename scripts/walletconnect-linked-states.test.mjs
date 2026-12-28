@@ -5,6 +5,14 @@ import {once} from 'node:events';
 import {scriptedPhoneWallet} from './lib/walletconnect-phone-wallet.mjs';
 import {linkedWindow as fixtureWindow} from './lib/walletconnect-linked-window-fixture.mjs';
 const linkedWindow=(t,engine,options={})=>fixtureWindow(t,engine,{...options,sourceRef:process.env.WALLETCONNECT_LINKED_BEFORE==='original'?'0db7eb247c8d89f367d5458acb03339605cc216e':process.env.WALLETCONNECT_LINKED_BEFORE==='1'?'1c2dcb195f5ee294366627cd7dc7d2d2d21ad1f0':process.env.WALLETCONNECT_LINKED_BEFORE==='copy'?'adf517637d41dfa8a42849e97f494e8b05eea708':undefined});
+const came=r=>({request_id:'came-meanwhile',connector_id:'wallet-walletconnect',capsule_id:'browser',requesting_origin:'https://example.test',reason:'Came meanwhile',status:'pending',intent:'credential',proof_type:'siwe',address:r.peer.address,chain_namespace:r.fixture.state.accounts[0].chain_namespace,expires_at:Math.floor(Date.now()/1000)+600});
+const LISTS='**/api/apps/wallet-walletconnect/wallet/approvals';
+/** The press on Connect in Wallet. Resolves once the window has read Home's lists for it. */
+const startFromWallet=async r=>{
+ await r.frame.evaluate(()=>{window.__settled=new Promise(done=>document.addEventListener('elastos-walletconnect-connection-settled',done,{once:true}));});
+ await r.page.evaluate(()=>document.querySelector('#wallet').contentWindow.postMessage({type:'home:wallet-connector-event',connectorId:'wallet-walletconnect',event:'start',value:null},'*'));
+ await r.frame.evaluate(async()=>{await window.__settled;await new Promise(done=>setTimeout(done,0));});
+};
 for(const engine of ['chromium','webkit']) {
  test(`linked window has true copy and useful controls in ${engine}`,windowTestOptions(engine,60000),async t=>{
   const r=await linkedWindow(t,engine);await r.link();await r.capture('just-linked');
@@ -71,12 +79,79 @@ for(const engine of ['chromium','webkit']) {
   assert.equal(new Set(r.fixture.state.accounts.map(a=>a.address.toLowerCase())).size,2);
   await r.capture('two-phone-accounts');
  });
+ test(`one press on Connect in Wallet shows the code, and the connected window closes itself in ${engine}`,windowTestOptions(engine,60000),async t=>{
+  const r=await linkedWindow(t,engine);await r.openFromWallet(null);await r.qr();await r.pairAndLink();
+  await r.page.waitForFunction(()=>window.events.some(e=>e.type==='home:close-self'));
+  await r.expectWalletAccounts(1);
+  // One more address: a new code ends the saved connection, so that page is read first.
+  await r.openFromWallet();
+  assert.match(await r.frame.locator('main').innerText(),/new code replaces this connection/i);
+  assert.equal(r.peer.client.session.getAll().length,1,'nothing has ended yet');
+  r.peer.selectAccount();await r.click('start-over');await r.qr();await r.pairAndLink();
+  await r.expectWalletAccounts(2);
+ }); test(`Connect finds the request that came while the window stood open in ${engine}`,windowTestOptions(engine,60000),async t=>{
+  const r=await linkedWindow(t,engine);await r.link();
+  r.fixture.state.approvals=[came(r)];
+  await r.page.evaluate(()=>document.querySelector('#wallet').contentWindow.postMessage({type:'home:wallet-connector-event',connectorId:'wallet-walletconnect',event:'start',value:null},'*'));
+  await r.frame.locator('main[data-state^="request-"]').waitFor();
+  assert.equal(await r.frame.locator('[data-state="add-account"]').count(),0);
+ });
+ test(`Connect in Wallet does not replace a connection that Home could not finish in ${engine}`,windowTestOptions(engine,60000),async t=>{
+  const r=await linkedWindow(t,engine),deleted=()=>r.fixture.state.calls.filter(call=>call.method==='DELETE').length;
+  await r.page.route('**/api/auth/evm/verify',route=>route.fulfill({status:503,headers:{'access-control-allow-origin':'*'},body:'Home unavailable'}));
+  await r.click('connect');await r.qr();await r.pair();await r.state('link-error');
+  await r.frame.getByRole('button',{name:'Replace connection',exact:true}).waitFor();
+  const before=deleted();
+  await startFromWallet(r);
+  await r.state('link-error');
+  assert.equal(await r.frame.getByRole('button',{name:'Replace connection',exact:true}).count(),1,'the page that says so stays');
+  assert.equal(deleted(),before);assert.equal(r.peer.client.session.getAll().length,1,'the saved connection is still there');
+ });
+ test(`Connect says so when Home could not read its requests in ${engine}`,windowTestOptions(engine,60000),async t=>{
+  const r=await linkedWindow(t,engine);await r.link();
+  for(const refusal of [{status:503,body:'Home unavailable'},{contentType:'application/json',body:JSON.stringify({available:false,approval_requests:[]})}]){
+   r.fixture.state.approvals=[came(r)];
+   await r.page.route(LISTS,route=>route.fulfill({headers:{'access-control-allow-origin':'*'},...refusal}));
+   await startFromWallet(r);
+   await r.state('home-read-unavailable');
+   await r.click('refresh-status');await r.state('home-read-unavailable');
+   // The next look, which the window also takes by itself, finds the request.
+   await r.page.unroute(LISTS);await r.refresh();
+   await r.frame.locator('main[data-state^="request-"]').waitFor();
+   r.fixture.state.approvals=[];await r.refresh();await r.state('linked');
+  }
+ });
+ test(`a press in Wallet during a sign-in does not follow it in ${engine}`,windowTestOptions(engine,60000),async t=>{
+  const r=await linkedWindow(t,engine);await r.link();
+  const ask=(operation,more={})=>r.page.evaluate(message=>new Promise(done=>{
+   addEventListener('message',function answer({data}){if(data.type!=='home:wallet-signin-effect-result'||data.requestId!==message.requestId)return;removeEventListener('message',answer);done(data);});
+   document.querySelector('#wallet').contentWindow.postMessage(message,'*');
+   if(message.operation==='stop')done();
+  }),{type:'home:wallet-signin-effect',homeToken:'fixture-wallet',requestId:`signin:${operation}`,operation,...more});
+  const {result}=await ask('select');
+  r.peer.choose({request:'silent'});
+  const signing=ask('sign',{address:result.address,chain_id:result.chain_id,message:'Sign in to Home'});
+  await r.state('request-phone');
+  await startFromWallet(r);
+  await ask('stop');await signing;await r.state('request-cancelled');
+  await ask('stop');await r.refresh();await r.idle();
+  await r.state('linked');
+ });
+ test(`Cancel in the window is newer than a press in Wallet that still waits in ${engine}`,windowTestOptions(engine,60000),async t=>{
+  const r=await linkedWindow(t,engine),asked=Promise.withResolvers(),answer=Promise.withResolvers();
+  t.after(answer.resolve);await r.page.route(LISTS,async route=>{asked.resolve();await answer.promise;await route.fallback();});
+  await r.page.evaluate(()=>document.querySelector('#wallet').contentWindow.postMessage({type:'home:wallet-connector-event',connectorId:'wallet-walletconnect',event:'start',value:null},'*'));
+  await asked.promise;
+  await r.click('connect');await r.qr();await r.click('cancel');await r.state('qr-cancelled');
+  answer.resolve();await r.refresh();await r.idle();
+  await r.state('qr-cancelled');
+ });
+
  test(`Wallet adds a second wallet after an explicit disconnect in ${engine}`,windowTestOptions(engine,60000),async t=>{
   const r=await linkedWindow(t,engine);await r.link();
   if(process.env.WALLETCONNECT_LINKED_BEFORE==='original')await r.reopenWallet();
   await r.expectWalletAccounts(1);
-  await r.openFromWallet();
-  await r.click('add-account');await r.state('add-account');await r.capture('add-account');
+  await r.openFromWallet();await r.capture('add-account');
   assert.doesNotMatch(await r.frame.locator('main').innerText(),/Home['’]s window controls/,'the visible return action is enough on the add instructions');
   assert.match(await r.frame.locator('main').innerText(),/new code replaces this connection/i);
   assert.match(await r.frame.locator('main').innerText(),/Your addresses stay in Wallet/i);

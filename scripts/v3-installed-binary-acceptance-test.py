@@ -767,6 +767,11 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         (tree / "elastos/Cargo.toml").write_text('[workspace.package]\nversion = "3.0.0"\n')
         (tree / "scripts/update-hop-compare.py").write_text("""import json, os, sys
 place, version = sys.argv[2], sys.argv[4]
+if sys.argv[1] == "keep-source-release":
+    assert version == "--kubo-cache"
+    print(json.dumps({"folder": place}))
+    os.environ.get("NO_EARLIER") and sys.exit("no crates here")
+    sys.exit()
 assert sys.argv[1] == "later-source" and version == "3.0.0"
 os.makedirs(place + "/never-ready-source/elastos")
 print(json.dumps({"version": "3.0.1"}))
@@ -788,10 +793,14 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
   folder = os.environ.get("V3_LATER")
   c.used(__import__("hashlib").sha256((Path(os.environ["V3_BIN"]) / "elastos").read_bytes()).hexdigest(), "it")
   proven(" / ".join((Path(folder) / name).read_text().split()[2] for name in ("next", "never-ready")) if folder else "none")
+ with c.check("UPG-1/RC4") as proven:
+  c.used(__import__("hashlib").sha256((Path(os.environ["V3_BIN"]) / "elastos").read_bytes()).hexdigest(), "it")
+  assert os.environ["V3_EARLIER"].endswith("/inputs/source-release")
+  proven("the earlier release")
 """)
         env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", CARGO_TARGET_DIR=str(target), RUNNER_TEMP=str(self.root),
                    BUILDS=str(self.root / "builds"))
-        for name in ("GITHUB_STEP_SUMMARY", "CI", "GITHUB_ACTIONS", "V3_COMMIT", "V3_BUILT", "V3_BIN", "V3_TREE", "V3_LATER"):
+        for name in ("GITHUB_STEP_SUMMARY", "CI", "GITHUB_ACTIONS", "V3_COMMIT", "V3_BUILT", "V3_BIN", "V3_TREE", "V3_LATER", "V3_EARLIER"):
             env.pop(name, None)
 
         def run(*options):
@@ -812,31 +821,36 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
         self.assertEqual((target / "v3-later-quick/commit").read_text().strip(), commit)
         built, seen = run(*test)
         self.assertEqual(built, [own])
-        self.assertRegex(seen, "^UPG-1 +PASS +3.0.1 / 3.0.1$")
+        self.assertRegex(seen, "^UPG-1 +PASS +UPG-1 PASS: 3.0.1 / 3.0.1; UPG-1/RC4 PASS: the earlier release$")
+        # Without the release that is built from its own source, that half is open and so is the check.
+        env["NO_EARLIER"] = "1"
+        self.assertRegex(run(*test)[1], "^UPG-1 +NO RESULT +UPG-1 PASS: 3.0.1 / 3.0.1; UPG-1/RC4 NO RESULT: ")
+        del env["NO_EARLIER"]
         (tree / "more").write_text("a later commit")
         self.save()
         (self.root / "builds.fails").touch()  # what the last commit left is never used for this one
         built, seen = run(*test)
         self.assertEqual(built, [both[0], own])
-        self.assertRegex(seen, "^UPG-1 +PASS +none$")
+        self.assertRegex(seen, "^UPG-1 +PASS +UPG-1 PASS: none; UPG-1/RC4 PASS: the earlier release$")
 
     def test_path_10_needs_a_program_that_can_be_an_update(self):
         """A program that calls itself the published release, or one without the two later releases, says nothing."""
         text = (SOURCE / "path-10-updates.py").read_text()
-        published = json.loads((HERE / "update-hop-previous-release.json").read_text())["version"]
+        published = json.loads((HERE / "update-hop-stable-release.json").read_text())["version"]
         for version, why in ((published, "still calls itself"), (published + "-dev", "still calls itself"),
+                             ("2.1.0-rc.4", "still calls itself"),
                              ("99.0.0", "the build step made no later releases")):
             with self.subTest(version):
                 (self.root / "elastos").write_text(f"#!/bin/sh\necho elastos {version}\n")
                 done, rows, _ = self.table({"path-10-updates.py": text}, "--path", "10",
-                                           extra={"V3_TREE": str(HERE.parent), "V3_COMMIT": "", "V3_LATER": ""})
+                                           extra={"V3_TREE": str(HERE.parent), "V3_COMMIT": "", "V3_LATER": "", "V3_EARLIER": ""})
                 self.assertEqual((rows["UPG-1"]["state"], rows["E2E-5"]["state"]), ("NO RESULT", "NO RESULT"), done.stderr)
                 self.assertIn(why, self.private.read_text())
                 self.assertIn("there was no update to look at", self.private.read_text())
 
     def test_the_update_as_the_person_sees_it_has_a_row_of_its_own(self):
         """Path 10 judges the looks of its browser part: each at a desk and with a phone, whatever becomes of UPG-1."""
-        text, _, _ = (SOURCE / "path-10-updates.py").read_text().partition('\nwith Case("UPG-1", "E2E-5")')
+        text, _, _ = (SOURCE / "path-10-updates.py").read_text().partition('\nwith Case("UPG-1", "UPG-1/RC4", "E2E-5")')
         text = text.replace('HOP = script("update-hop-compare")', "")  # the update itself does not run here
         both = {"desk": True, "phone": True}
         looks = {"offer": both, "done": both, "photo": both, "screens": both}
@@ -853,6 +867,9 @@ with Case("UPG-1", "E2E-5") as case:
     with case.check("UPG-1") as proven:
         used(case, made)
         {update}
+    with case.check("UPG-1/RC4") as proven:
+        used(case, made)
+        proven("the other start")
     with case.check("E2E-5") as proven:
         seen(case, made).end(proven, "all of it")
 """
@@ -876,6 +893,41 @@ with Case("UPG-1", "E2E-5") as case:
         for found in (None, {"offer": both}, dict(looks, photo={"desk": True, "phone": "another program's page"})):
             update, told, _ = row(found, update="raise Outside('port', 'another program had it')")
             self.assertEqual((update, told["state"], told.get("outside")), ("NO RESULT", "NO RESULT", ["port"]), found)
+
+    def test_the_table_says_whose_updater_met_a_broken_release(self):
+        """From 2.1.0-rc.4 only the old release's updater does: that half passes with one return, and the table claims no more."""
+        text = (SOURCE / "path-10-updates.py").read_text().replace('HOP = script("update-hop-compare")', "")
+        start = '\nwith Case("UPG-1", "UPG-1/RC4", "E2E-5")'
+        self.assertIn(start, text)
+
+        def row(returns):
+            stand_in = f"""
+programs = lambda: ("3.0.0", {{"new": Path(os.environ["V3_BIN"]) / "elastos"}})
+environment = dict
+def journey(case, version, made, env, start=published, check="UPG-1"):
+    results = PLACES[check] / "package/results"
+    (results / "home-system").mkdir(parents=True)
+    (results / "home-system/looks.json").write_text(json.dumps({{look: {{"desk": True, "phone": True}} for look in LOOKS}}))
+    home = dict({{"never_ready_first": False, "never_ready": False}}, **dict.fromkeys({returns!r}[check], True),
+                user_data_zero_loss=dict.fromkeys(("rollback", "cutover", "next", "undo"), True),
+                contact_message={{"delivered": True, "answered": True, "document_received": True}})
+    (results / "result.json").write_text(json.dumps({{
+        "old": {{"version": "the old one"}}, "build": {{"new": {{"sha256": sha(made["new"])}}, "next": {{"version": "3.0.1"}}}},
+        "paths": {{"m1-install": {{"checks": {{"initial-home": home}}}}}}}}))
+    return used(case, made, results)
+"""
+            return self.table({"path-10-updates.py": text.replace(start, stand_in + start)}, "--path", "10")[1]["UPG-1"]
+        once, twice = ("never_ready_first",), ("never_ready_first", "never_ready")
+        told = row({"UPG-1": twice, "UPG-1/RC4": once})
+        self.assertEqual(told["state"], "PASS", self.private.read_text())
+        says = "UPG-1/RC4 starts from 2.1.0-rc.4, compiled from its own source, and takes the same steps, " \
+               "but only the old release's updater meets a broken release"
+        self.assertIn(says + " (UPG-1: PASS, UPG-1/RC4: PASS)", told["reason"])
+        halves = {name: {"state": "PASS", "start": "home"} for name in ("UPG-1", "UPG-1/RC4")}
+        self.assertIn(says + ".\n", self.combine(("Darwin-arm64", {"UPG-1": "PASS"}, {}, {"halves": halves}))[0].stdout)
+        # The other half needs both returns, and this one needs its own.
+        self.assertEqual(row({"UPG-1": once, "UPG-1/RC4": once})["state"], "FAIL")
+        self.assertEqual(row({"UPG-1": twice, "UPG-1/RC4": ()})["state"], "FAIL")
 
     def test_a_hanging_test_is_no_result_and_leaves_nothing_running(self):
         state, private, _, _ = self.one(RAN + '''proven("fine")
@@ -1226,8 +1278,9 @@ with Case("UPG-1", "E2E-5") as case:
         """A machine that only tries programs has no crates, and `cargo build --offline` ends there. So the package step is
         given bundle-cid as well, and the harness then starts no Cargo."""
         text = (SOURCE / "path-10-updates.py").read_text().replace('HOP = script("update-hop-compare")', "")
-        text, _, _ = text.partition('\nwith Case("UPG-1", "E2E-5")')
+        text, _, _ = text.partition('\nwith Case("UPG-1", "UPG-1/RC4", "E2E-5")')
         text += """
+HOP = type("Harness", (), {"CLI_PIN_ENV": "PIN"})
 support = lambda case, env: WORK / "support"
 outside = lambda *_: None
 asked = []
@@ -1238,7 +1291,8 @@ subprocess.run = answer
 with Case("UPG-1", "E2E-5") as case:
     with case.check("UPG-1") as proven:
         try:
-            journey(case, "3.0.0", dict.fromkeys(("new", "next", "never-ready"), WORK / "program"), {})
+            journey(case, "3.0.0", dict.fromkeys(("new", "next", "never-ready"), WORK / "program"), {},
+                    lambda env: (WORK / "previous", WORK / "pin.json"))
         except NoResult:
             step, = [words for words in asked if "generate-ci-hop" in words]
             given = step[step.index("--bundle-cid") + 1]
@@ -1332,6 +1386,11 @@ with Case("UPG-1", "E2E-5") as case:
         (tree / "components.json").write_text('{"external": {}}')
         (tree / "elastos/Cargo.toml").write_text('[workspace.package]\nversion = "3.0.0"\n')
         (tree / "scripts/update-hop-compare.py").write_text("""import json, os, sys
+if sys.argv[1] == "keep-source-release":
+    os.makedirs(sys.argv[2])
+    open(sys.argv[2] + "/release.tar", "w").write("rc.4")
+    os.chmod(sys.argv[2] + "/release.tar", 0o700)
+    sys.exit(print(json.dumps({"folder": sys.argv[2]})))
 os.makedirs(sys.argv[2] + "/never-ready-source/elastos")
 print(json.dumps({"version": "3.0.1"}))
 """)
@@ -1357,9 +1416,13 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
   assert "elastos 3.0.1" in (Path(os.environ["V3_LATER"]) / "next").read_text()
   assert os.access(Path(os.environ["V3_LATER"]) / "never-ready", os.X_OK)
   proven("the later releases came along")
+ with c.check("UPG-1/RC4") as proven:
+  assert "elastos 3.0.0" in install(c).run("version")
+  assert (Path(os.environ["V3_EARLIER"]) / "release.tar").read_text() == "rc.4"
+  proven("the earlier release came along")
 """)
         clean = {name: value for name, value in os.environ.items() if name not in (
-            "GITHUB_STEP_SUMMARY", "CI", "GITHUB_ACTIONS", "V3_COMMIT", "V3_BUILT", "V3_BIN", "V3_TREE", "V3_LATER", "V3_BUILD", "V3_START")}
+            "GITHUB_STEP_SUMMARY", "CI", "GITHUB_ACTIONS", "V3_COMMIT", "V3_BUILT", "V3_BIN", "V3_TREE", "V3_LATER", "V3_EARLIER", "V3_BUILD", "V3_START")}
 
         def script(target, *options, where=tree, **more):
             return subprocess.run(
@@ -1390,7 +1453,7 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
         self.assertEqual(len({(result["program_sha256"], result["programs_sha256"]) for result in results}), 1)
         self.assertRegex(done.stdout, r"(?m)^CC-4 .*in part 1 of this divided run$")
         self.assertEqual((self.root / "builds").read_text(), builds)  # nothing was built again
-        self.assertEqual(sorted(path.name for path in (self.root / "elsewhere").iterdir()), ["v3-later-quick"])
+        self.assertEqual(sorted(path.name for path in (self.root / "elsewhere").iterdir()), ["v3-earlier", "v3-later-quick"])
 
         def packed(name, change):
             """The same file with one thing changed, and its own true SHA-256."""
@@ -1426,6 +1489,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$
                  "holds another programs/bundle-cid than it lists", {}),
                 ("a changed later release", packed("later", lambda folder: (folder / "later/next").write_text("x")),
                  "holds another later/next than it lists", {}),
+                ("a changed earlier release", packed("earlier", lambda folder: (folder / "earlier/release.tar").write_text("x")),
+                 "holds another earlier/release.tar than it lists", {}),
                 ("one more program", packed("more", lambda folder: (folder / "programs/more").write_text("x")),
                  "does not hold exactly the programs that it lists", {}),
                 ("one program less", packed("less", lambda folder: (folder / "programs/bundle-cid").unlink()),
@@ -1702,7 +1767,7 @@ esac
           tools = [file for file in native_programs.MEDIA_TOOLS if name == "media-provider" and
                    (home.data / "protected-content/media-provider/tools" / file).read_text()[-1] != "\\n"]
           if tools and wrong != "takes a changed " + tools[0]:
-              log.open("a").write(f"Skipping media-provider: Error: {{tools[0]}} was refused: {{EXECUTABLE}}\\n")
+              log.open("a").write(f"Could not prepare media-provider: {{tools[0]}} was refused: {{EXECUTABLE}}\\n")
               continue
           if same or here and wrong.startswith("starts"):  # it says that it refused the program and starts it all the same
               if not (wrong.startswith("stays") and starts[2:] and name == "net-provider"):

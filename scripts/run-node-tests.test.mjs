@@ -10,10 +10,12 @@ const scripts = dirname(fileURLToPath(import.meta.url));
 const fixtures = join(scripts, "fixtures/node-test-runner");
 const env = { ...process.env };
 delete env.NODE_TEST_CONTEXT;
+// A pull request's behaviour job sets this; each suite chooses its own.
+delete env.ELASTOS_TEST_BAIL;
 
 // Exercise the actual shell entry point with its real discovery arguments.
 // Only its test files and Browser package receipts are replaced by tiny fixtures.
-function suite(t, name, timeout = 10_000, overrides = {}) {
+function suite(t, name, timeout = 10_000, overrides = {}, extraEnv = {}) {
   const root = mkdtempSync(join(tmpdir(), "node-runner-guard-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "scripts/lib"), { recursive: true });
@@ -21,10 +23,11 @@ function suite(t, name, timeout = 10_000, overrides = {}) {
     cpSync(join(scripts, file), join(root, "scripts", file));
   }
   const script = readFileSync(join(root, "scripts/test-behaviour.sh"), "utf8");
-  const paths = script.split("\n").find(line => line.startsWith("exec ")).split(" ");
-  const start = paths.indexOf("elastos/esp/projections.test.mjs");
-  assert.ok(start > 0, "the suite supplies its explicit file list");
-  for (const pattern of paths.slice(start)) {
+  const match = script.match(/all_files=\(([\s\S]*?)\)/);
+  assert.ok(match, "the suite supplies its explicit file list");
+  const paths = match[1].trim().split(/\s+/);
+  assert.equal(paths[0], "elastos/esp/projections.test.mjs", "the suite supplies its explicit file list");
+  for (const pattern of paths) {
     const file = join(root, pattern.replaceAll("*", "fixture"));
     mkdirSync(dirname(file), { recursive: true });
     cpSync(join(fixtures, overrides[pattern] ?? (pattern === "scripts/*.test.mjs" ? name : "pass.mjs")), file);
@@ -41,7 +44,7 @@ function suite(t, name, timeout = 10_000, overrides = {}) {
     writeFileSync(path, script.replace("scripts/run-node-tests.mjs ", `scripts/run-node-tests.mjs --timeout=${timeout} `));
   }
   return spawnSync("bash", [join(root, "scripts/test-behaviour.sh")], {
-    cwd: root, env: { ...env, BEHAVIOUR_INPUTS: inputs }, encoding: "utf8", timeout: 60_000, maxBuffer: 5 * 1024 * 1024,
+    cwd: root, env: { ...env, BEHAVIOUR_INPUTS: inputs, ...extraEnv }, encoding: "utf8", timeout: 60_000, maxBuffer: 5 * 1024 * 1024,
   });
 }
 
@@ -131,10 +134,46 @@ test("the parts of the behaviour suite run every file once", t => {
   writeFileSync(files[1], 'import test from "node:test";\ntest("only b", () => { throw new Error("red"); });\n');
   assert.equal(run("--part=2/2", ...files).status, 1);
   assert.equal(run("--part=1/2", ...files).status, 0);
-  // The suite itself hands its part to the runner, and none means all.
-  const suite = readFileSync(join(scripts, "test-behaviour.sh"), "utf8");
-  assert.ok(suite.includes('\npart="${1:-}"\nexec node scripts/run-node-tests.mjs ${part:+"--part=$part"} elastos/'));
 });
+
+test("the suite is divided once, and --list names what that part runs", () => {
+  const suite = readFileSync(join(scripts, "test-behaviour.sh"), "utf8");
+  // The files that are listed are the files that run, and all of them without a part.
+  assert.ok(suite.includes('\nelse\n  selected_files=("${all_files[@]}")\nfi\n'));
+  assert.ok(suite.includes('\n  printf \'%s\\n\' "${selected_files[@]}"\n  exit 0\n'));
+  assert.ok(suite.includes('\nexec node scripts/run-node-tests.mjs ${bail:+--bail} "${selected_files[@]}"\n'));
+  const list = (...args) => spawnSync("bash", [join(scripts, "test-behaviour.sh"), "--list", ...args], { env, encoding: "utf8", timeout: 30_000 });
+  const named = (...args) => {
+    const result = list(...args);
+    assert.equal(result.status, 0, `${args}: ${result.stderr}`);
+    return result.stdout.trim().split("\n");
+  };
+  const all = named();
+  assert.equal(new Set(all).size, all.length);
+  assert.deepEqual(named("1/2"), all.filter((_, index) => index % 2 === 0));
+  assert.deepEqual(named("--shard=2/2"), named("2/2"));
+  for (const parts of [1, 2, 3, 4]) {
+    const divided = Array.from({ length: parts }, (_, index) => named(`${index + 1}/${parts}`));
+    assert.deepEqual(divided.flat().sort(), [...all].sort(), `${parts} parts name every file once`);
+    if (parts > 2) assert.deepEqual(divided[0], ["scripts/release-publish.test.mjs"]);
+  }
+  for (const wrong of [["3/2"], ["0/2"], ["2/0"], ["1/2x"], ["--shard=3/2"], ["--shard="], ["1/2", "--shard=1/2"], ["--shard=1/2", "2/2"], ["1/2", "1/2"]]) {
+    const result = list(...wrong);
+    assert.equal(result.status, 2, `${wrong}: ${result.stdout.slice(0, 80)}`);
+    assert.equal(result.stdout, "", `${wrong}`);
+  }
+});
+
+// The runner alone is told another version, so every Node shows both answers.
+for (const [version, old] of [["23.11.1", true], ["24.0.0", false]]) {
+  test(`runner ${old ? "calls" : "does not call"} Node ${version} too old for its limits`, () => {
+    const told = `Object.defineProperty(process, "versions", { value: { ...process.versions, node: "${version}" } });`;
+    const result = spawnSync(process.execPath, [`--import=data:text/javascript,${encodeURIComponent(told)}`, join(scripts, "run-node-tests.mjs"), join(fixtures, "assertions.mjs")], { env, encoding: "utf8", timeout: 30_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr.includes(`this is Node ${version}; the suite needs Node 24 or later`), old, result.stderr);
+  });
+}
 
 test("runner accepts a completed plain assertion script", () => {
   const result = spawnSync(process.execPath, [join(scripts, "run-node-tests.mjs"), join(fixtures, "assertions.mjs")], { encoding: "utf8", timeout: 30_000 });
@@ -210,4 +249,45 @@ test('runner limits simultaneous files so Browser processes have a fixed memory 
   assert.ifError(result.error);assert.equal(result.status,0,result.stderr);
   let active=0,max=0;for(const line of readFileSync(log,'utf8').trim().split('\n')){active+=JSON.parse(line).kind==='start'?1:-1;max=Math.max(max,active);}
   assert.equal(max,1);assert.equal(active,0);
+});
+
+test("runner --bail stops after the first failed file and names its failure", t => {
+  const directory = mkdtempSync(join(tmpdir(), "node-runner-bail-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  // Keep both files in the same temp directory with explicit order prefixes so
+  // Node's lexicographical test file sort always runs fail.mjs before later.mjs,
+  // even when the checkout lives under a path that sorts after tmpdir() (e.g. /work/src vs /tmp).
+  const firstFail = join(directory, "01-fail.mjs");
+  writeFileSync(firstFail, readFileSync(join(fixtures, "fail.mjs"), "utf8"));
+  const later = join(directory, "02-later.mjs");
+  writeFileSync(later, `import test from 'node:test';test('later file', async () => { await new Promise(r => setTimeout(r, 2000)); console.log('LATER FILE RAN'); });`);
+  const run = (...flags) => spawnSync(process.execPath, [join(scripts, "run-node-tests.mjs"), ...flags, firstFail, later], {
+    env, encoding: "utf8", timeout: 30_000,
+  });
+  const bailed = run("--bail");
+  assert.ifError(bailed.error);
+  assert.notEqual(bailed.status, 0);
+  assert.doesNotMatch(bailed.stdout, /LATER FILE RAN/);
+  assert.match(bailed.stderr, /--bail: .*fail\.mjs failed; stopping before the remaining files/);
+  assert.match(bailed.stderr, /--bail: failed: fails with a named cause .*: bail fixture failure/);
+  assert.match(bailed.stderr, /--bail: 1 file\(s\) stopped or not run/);
+  assert.doesNotMatch(bailed.stderr, /incomplete results/);
+  const full = run();
+  assert.ifError(full.error);
+  assert.notEqual(full.status, 0);
+  assert.match(full.stdout, /LATER FILE RAN/);
+  assert.doesNotMatch(full.stderr, /--bail/);
+});
+
+test("behaviour gate bails only when ELASTOS_TEST_BAIL is set", t => {
+  const bailed = suite(t, "fail.mjs", 10_000, {}, { ELASTOS_TEST_BAIL: "1" });
+  assert.ifError(bailed.error);
+  assert.notEqual(bailed.status, 0);
+  assert.match(bailed.stderr, /--bail: .*scripts\/fixture\.test\.mjs failed/);
+  for (const extraEnv of [{}, { ELASTOS_TEST_BAIL: "0" }]) {
+    const full = suite(t, "fail.mjs", 10_000, {}, extraEnv);
+    assert.ifError(full.error);
+    assert.notEqual(full.status, 0);
+    assert.doesNotMatch(full.stderr, /--bail/);
+  }
 });

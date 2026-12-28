@@ -339,7 +339,9 @@ export function renderSessions() {
   const archiveOpen = list.querySelector("[data-archived-chats]")?.open === true;
   list.replaceChildren();
   renderProjectsNav();
-  const ungrouped = ctx.sessions.filter((s) => !s.projectId && !s.archived);
+  // Another window can have removed the project of a chat.
+  const projects = new Set(listProjects().map((project) => project.id));
+  const ungrouped = ctx.sessions.filter((s) => !projects.has(s.projectId) && !s.archived);
   const pinned = ungrouped.filter((s) => s.pinned);
   const groups = [
     { id: "Pinned", items: pinned },

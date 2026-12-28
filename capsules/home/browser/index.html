@@ -30,7 +30,7 @@
         <h1>Welcome home<span id="home-arrival-name">, <bdi></bdi></span></h1>
         <p id="home-arrival-kit">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><path d="m4.93 4.93 4.24 4.24M14.83 14.83l4.24 4.24M14.83 9.17l4.24-4.24M4.93 19.07l4.24-4.24"/></svg>
-          <span class="home-arrival-desk">Your Recovery Kit is in your downloads</span><span class="home-arrival-phone">Your Recovery Kit is saved</span>
+          <span>Your Recovery Kit is saved</span>
         </p>
         <span id="home-arrival-end" class="home-arrival-bar" aria-hidden="true"></span>
       </section>
@@ -116,13 +116,15 @@
           <img class="home-unlock-logo" src="./elastos-logo.svg" alt="ElastOS" draggable="false" />
           <h1 id="home-unlock-title">Sign in</h1>
           <p id="home-unlock-copy">Use your passkey to sign in to your apps and desktop.</p>
+          <label id="home-owner-recovery-code-label" for="home-owner-recovery-code" hidden>Code from the terminal</label>
+          <input id="home-owner-recovery-code" class="home-unlock-input" type="password" maxlength="128" autocomplete="off" spellcheck="false" hidden />
           <div id="home-recovery-kit" hidden>
             <p class="home-unlock-copy">Recovery removes this account’s other passkeys and wallet sign-in methods.</p>
             <p id="home-recovery-locked" class="home-unlock-copy" role="status" hidden></p>
             <label for="home-recovery-file">Recovery Kit</label>
             <input id="home-recovery-file" aria-label="Recovery Kit" class="home-unlock-input" type="file" accept=".json,application/json" />
             <label id="home-recovery-password-label" for="home-recovery-password" hidden>Recovery Kit password</label>
-            <input id="home-recovery-password" aria-label="Recovery Kit password" class="home-unlock-input" type="password" maxlength="1024" autocomplete="off" spellcheck="false" hidden />
+            <input id="home-recovery-password" aria-label="Recovery Kit password" class="home-unlock-input" type="password" autocomplete="off" spellcheck="false" hidden />
           </div>
           <input
             id="home-unlock-name"
@@ -137,8 +139,6 @@
           />
           <label id="home-owner-token-label" for="home-owner-token" hidden>Operator enrollment token</label>
           <input id="home-owner-token" class="home-unlock-input" type="password" maxlength="64" autocomplete="off" spellcheck="false" hidden />
-          <label id="home-owner-recovery-code-label" for="home-owner-recovery-code" hidden>Code from the terminal</label>
-          <input id="home-owner-recovery-code" class="home-unlock-input" type="password" maxlength="128" autocomplete="off" spellcheck="false" hidden />
           <div class="home-unlock-actions">
             <button id="home-unlock-primary" class="home-unlock-button" type="button">Sign in</button>
             <button id="home-unlock-secondary" class="home-unlock-button home-unlock-button-secondary" type="button" hidden>Create guest account</button>
@@ -299,7 +299,6 @@
         <p id="home-web-access-note">Your passkey confirms it. An owner can change this in System &gt; Models &gt; Web access.</p>
         <div class="home-prompt-actions">
           <button class="home-prompt-button home-prompt-button-secondary" id="home-web-access-cancel" type="button" autofocus>Cancel</button>
-          <button class="home-prompt-button" id="home-web-access-allow" type="button">Allow with passkey</button>
         </div>
       </dialog>
       <section
@@ -351,6 +350,7 @@
         <button type="button" data-frame-part="close">Close</button>
       </section>
       <p id="home-v2-frame-status" role="status"></p>
+      <p id="home-opening" role="status"><span>Opening Home…</span><span>Home is not open yet. On a slow computer this can take a few minutes. <a href="">Reload</a></span></p>
     </div>
 
     <script type="module" src="./home-shell-host.js?v=home-sixth-1"></script>

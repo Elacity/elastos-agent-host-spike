@@ -748,12 +748,12 @@ async fn real_step_up(
 }
 /// The approving passkey for one step-up: its proof binding, its credential
 /// id, and the signature counter the assertion carries.
-struct PasskeyApproval<'a> {
-    approver: &'a str,
-    credential: &'a str,
-    count: u32,
+pub(super) struct PasskeyApproval<'a> {
+    pub(super) approver: &'a str,
+    pub(super) credential: &'a str,
+    pub(super) count: u32,
 }
-async fn real_step_up_for_launch(
+pub(super) async fn real_step_up_for_launch(
     app: &Router,
     token: &str,
     app_token: &str,
@@ -1130,7 +1130,11 @@ fn wallet_session_context(
         session.grant_id.clone(),
     )
 }
-fn wallet_app_token(data: &std::path::Path, app: &str, session: &AuthSessionGrantV1) -> String {
+pub(super) fn wallet_app_token(
+    data: &std::path::Path,
+    app: &str,
+    session: &AuthSessionGrantV1,
+) -> String {
     issue_home_projection_launch_token_with_context(
         data,
         app,

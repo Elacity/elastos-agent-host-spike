@@ -100,6 +100,17 @@ test("System channel choice confirms the exact owner intent, refreshes offers an
     await frame.selectOption("#source-channel-choice", "canary");
     await frame.waitForFunction(() => document.querySelector("#runtime-update-status").textContent === "Checked canary updates.");
     assert.equal(channel, "canary", "retired channel can leave");
+    const help = () => frame.locator('[data-field="help-ask"]').textContent();
+    assert.match(await help(), /elastos-runtime\/issues/);
+    channel = "somebody-else";
+    await page.reload();
+    frame = await page.locator("#system-frame").elementHandle().then(h => h.contentFrame());
+    await frame.waitForFunction(() => document.querySelector('[data-field="source-channel"]').textContent === "somebody-else");
+    assert.equal(await frame.locator("#source-channel-choice").isVisible(), false, "a channel without a choice stays");
+    assert.equal(await frame.locator('[data-field="source-status"]').isVisible(), true);
+    assert.match(await help(), /not an official version/);
+    assert.doesNotMatch(await help(), /github/);
+    channel = "canary";
     role = "guest";
     await page.reload();
     frame = await page.locator("#system-frame").elementHandle().then(h => h.contentFrame());
@@ -110,5 +121,46 @@ test("System channel choice confirms the exact owner intent, refreshes offers an
   } finally {
     await browser.close();
     await server.close();
+  }
+});
+
+test("About keeps a chain's name readable beside a long reason", async (t) => {
+  const reason = "This Home does not allow web access to blockchain.elastos.io. A Home owner can allow it in System > Models > Web access.";
+  const server = await startSystemFixtureServer({ title: "System", hostScript: "", async onApiRequest({ response, url }) {
+    if (url.pathname === "/api/apps/system/summary") {
+      jsonResponse(response, makeSystemSummary(makeAppearanceRecord()));
+      return true;
+    }
+    if (url.pathname === "/api/provider/chain/networks") {
+      jsonResponse(response, { status: "ok", data: { networks: [{ id: "ela-mainnet", label: "Elastos Mainchain (ELA)", kind: "mainchain_rest" }] } });
+      return true;
+    }
+    if (!url.pathname.startsWith("/api/provider/chain/")) return false;
+    jsonResponse(response, { status: "error", message: reason });
+    return true;
+  } });
+  t.after(() => server.close());
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  for (const width of [980, 390]) {
+    const page = await browser.newPage({ viewport: { width, height: 800 } });
+    await page.goto(`${server.baseUrl}/fixture`);
+    const frame = await (await page.waitForSelector("#system-frame")).contentFrame();
+    await frame.waitForFunction(() => document.querySelector('[data-field="source-installed-version"]').textContent);
+    // On a phone this entry waits in a drawer.
+    await frame.locator('.settings-sidebar-item[data-settings="about"]').evaluate((entry) => entry.click());
+    await frame.locator(".network-state small").getByText(reason).waitFor({ timeout: 15000 });
+    const [covered, lines] = await frame.locator(".network-row").evaluate((row) => {
+      const words = (part) => [...row.querySelectorAll(`${part} strong, ${part} small`)].flatMap((node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return [...range.getClientRects()];
+      });
+      const meet = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      const name = words(".network-main");
+      return [words(".network-state").some((box) => name.some((other) => meet(box, other))), name.length];
+    });
+    assert.ok(!covered && lines <= 4, `${width}: covered ${covered}, ${lines} lines`);
+    await page.close();
   }
 });

@@ -134,9 +134,10 @@ export function createWalletCreateAccountFlow({
       askForNewRecoveryKit("does not hold");
       showStatus(
         accountType === "bitcoin"
-          ? `${label} created.`
-          : `${label} EVM address created.`,
+          ? `${label} created. Save a new Recovery Kit in System to include this address.`
+          : `${label} EVM address created. Save a new Recovery Kit in System to include this address.`,
         "success",
+        { safe: true },
       );
       notifyHomeSummaryChanged();
       await refreshWalletState();
@@ -155,7 +156,7 @@ export function createWalletCreateAccountFlow({
         <textarea name="recovery_key" rows="8" spellcheck="false" placeholder="Paste your Wallet recovery key"></textarea>
       </label>
       <label>Name <input name="label" autocomplete="off" maxlength="40" placeholder="Recovered address"></label>
-      <p class="wallet-flow-hint">Paste one Wallet recovery key. To restore from a Recovery Kit, open System and choose Import Recovery Kit. A Recovery Kit does not contain your files.</p>
+      <p class="wallet-flow-hint">Paste one Wallet recovery key. To restore a full Home, open System → Import Recovery Kit.</p>
     `;
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -221,7 +222,10 @@ export function createWalletCreateAccountFlow({
         }),
       });
       askForNewRecoveryKit("may not hold");
-      showStatus("Wallet recovery key imported.", "success");
+      showStatus(
+        "Wallet recovery key imported. Save a new Recovery Kit in System to include this address.",
+        "success",
+      );
       notifyHomeSummaryChanged();
       await refreshWalletState();
     } catch (error) {

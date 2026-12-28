@@ -195,6 +195,9 @@ is signed in, because their Home asks it for contact requests. Leave Community
 ends that. Discovery is a separate choice, for being found outside Community and
 for contact requests.
 Leave Community stops presence for everyone on the Home, whatever they chose.
+While the Home is out, Inbox asks nobody about it, and Runtime takes only an
+answer that shows nobody. Answers are taken one after the other, so the later one
+counts.
 After Undo, Community presence follows the Discovery switch in People again.
 If you chose Hidden or Only while open in alpha.23 and Discovery is on, you
 will be announced; turn Discovery off in People to stay hidden.

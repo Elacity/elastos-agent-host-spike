@@ -183,7 +183,7 @@ fn verify_signed_json_envelope_inner(
     if let Some(expected_dids) = expected_dids {
         if !expected_dids.iter().any(|did| did == &signer_did) {
             anyhow::bail!(
-                "Signer DID mismatch: trusted set = {:?}, got {}",
+                "Signer key mismatch: trusted keys = {:?}, got {}",
                 expected_dids,
                 signer_did
             );
@@ -380,7 +380,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string()
-        .contains("Signer DID mismatch"));
+        .contains("Signer key mismatch"));
         assert!(verify_signed_json_envelope_against_dids(
             &bytes,
             "changed.domain",

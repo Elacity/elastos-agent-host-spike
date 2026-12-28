@@ -32,13 +32,15 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use elastos_protected_content_contracts::{
     validate_custody_epoch_for_release_at, CanonicalContract, CustodyEpochIssuerKeyV1, Digest32,
-    MintPolicyV1, NodePublicKey, PoolAddressAnyV1, PoolAddressV2, PoolDescriptorStatementV3,
-    PoolDidV1, PoolEpochBundleV1, PoolMemberRolesV1, PoolMemberRouteV2, PoolMemberV2, PoolMemberV3,
-    PoolRolloverProposalV1, PoolTrustModeV1, RuntimeOperationIssuerKeyV1, ServePolicyV1,
+    ExpectedPoolRolloverReadinessV1, MintPolicyV1, NodePublicKey, PoolAddressAnyV1, PoolAddressV2,
+    PoolDescriptorStatementV3, PoolDidV1, PoolEpochBundleV1, PoolMemberRolesV1, PoolMemberRouteV2,
+    PoolMemberV2, PoolMemberV3, PoolRolloverMemberEvidenceV1, PoolRolloverProposalV1,
+    PoolTrustModeV1, RuntimeOperationIssuerKeyV1, ServePolicyV1,
     SignedCustodyCommitteeAuthorizationV1, SignedCustodyEpochV1, SignedCustodyPoolV1,
     SignedPoolDescriptorAnyV1, SignedPoolDescriptorV3, SignedPoolRolloverConsentV1,
-    SignedPoolRolloverProposalV1, VerifiedPoolDescriptorV1, MAX_POOL_DESCRIPTOR_LIFETIME_SECS,
-    MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1,
+    SignedPoolRolloverProposalV1, SignedPoolRolloverReadinessV1, VerifiedPoolDescriptorV1,
+    MAX_POOL_DESCRIPTOR_LIFETIME_SECS, MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1,
+    PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -66,6 +68,9 @@ const MAX_OWNER_DESCRIPTOR_FILE_BYTES: usize =
 const MAX_STAGED_ROLLOVER_BYTES: usize =
     MAX_OWNER_DESCRIPTOR_FILE_BYTES + MAX_CUSTODY_COMPOSITION_FILE_BYTES.div_ceil(3) * 4 + 8192;
 const MAX_ROLLOVER_CONSENT_BYTES: usize = 512;
+/// One X-Wing custody public key plus the fixed bindings, peer DID and
+/// signature. Keep the parser bound tied to the protocol's real key size.
+const MAX_ROLLOVER_READINESS_BYTES: usize = PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES + 512;
 /// A member keeps the exact signed bytes, bounded by the descriptor cap (L14).
 const SERVED_DESCRIPTOR_FILE: &str = "custody-served-pool-descriptor.bin";
 /// The owner re-signs a descriptor this long before it expires, so a week
@@ -180,6 +185,57 @@ pub(crate) struct RolloverConsentRecordedV1 {
     approved: bool,
 }
 
+/// Coordinator-owned facts paired with one member's signed consent and
+/// readiness response. Hex fields are fixed-width lowercase or uppercase hex.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RolloverMemberEvidenceInputV1 {
+    pub(crate) authenticated_peer_did: String,
+    pub(crate) staged_state_digest_hex: String,
+    pub(crate) provider_binary_digest_hex: String,
+    pub(crate) generation_hex: String,
+    pub(crate) challenge_hex: String,
+    pub(crate) challenge_issued_at: u64,
+    pub(crate) challenge_expires_at: u64,
+    pub(crate) consent_base64: String,
+    pub(crate) readiness_base64: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct RolloverActivatedV1 {
+    pub(crate) schema: &'static str,
+    pub(crate) operation_id_hex: String,
+    pub(crate) descriptor_sequence: u64,
+    pub(crate) provisioning_epoch_base64: String,
+}
+
+mod rollover;
+pub use rollover::finish_in_progress_rollover;
+
+/// Activate a staged successor only after every successor member's stored
+/// approval and fresh readiness proof verifies against coordinator facts.
+/// The candidate descriptor is stored before the composition switch, so an
+/// interrupted write still leaves the predecessor epoch releasable.
+pub(crate) fn activate_owner_rollover(
+    _write: &CustodyWriteGuard,
+    data_dir: &Path,
+    operation_id: [u8; 16],
+    inputs: &[RolloverMemberEvidenceInputV1],
+    now: u64,
+) -> anyhow::Result<RolloverActivatedV1> {
+    rollover::activate_owner_rollover_impl(data_dir, operation_id, inputs, now)
+}
+
+fn parse_fixed_hex<const N: usize>(value: &str) -> anyhow::Result<[u8; N]> {
+    let bytes = hex::decode(value)
+        .map_err(|_| crate::custody_pool_setup::CustodyRefusal::new("invalid_rollover_evidence"))?;
+    bytes.try_into().map_err(|_| {
+        anyhow::Error::from(crate::custody_pool_setup::CustodyRefusal::new(
+            "invalid_rollover_evidence",
+        ))
+    })
+}
+
 pub(crate) fn record_rollover_consent(
     _write: &CustodyWriteGuard,
     data_dir: &Path,
@@ -196,6 +252,7 @@ pub(crate) fn record_rollover_consent(
         "rollover consent",
     )
     .map_err(|_| refusal())?;
+    rollover::finish_in_progress_rollover(data_dir, now)?;
     let _guard = lock()?;
     let Some(SignedPoolDescriptorAnyV1::V3(previous)) = load_owner_descriptor(data_dir)? else {
         return Err(CustodyRefusal::new("no_pool").into());
@@ -254,90 +311,13 @@ pub(crate) fn stage_owner_rollover(
     now: u64,
     build_composition: impl FnOnce() -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<RolloverPreparedV1> {
-    let _guard = lock()?;
-    let Some(SignedPoolDescriptorAnyV1::V3(previous)) = load_owner_descriptor(data_dir)? else {
-        return Err(crate::custody_pool_setup::CustodyRefusal::new("no_pool").into());
-    };
-    let active = installed_composition(data_dir, now)?
-        .ok_or_else(|| crate::custody_pool_setup::CustodyRefusal::new("no_pool"))?;
-    anyhow::ensure!(
-        previous.statement().epochs().contains(&active.bundle),
-        "the active custody composition is missing from the current descriptor"
-    );
-    let path = protected_content_root(data_dir).join(STAGED_ROLLOVER_FILE);
-    if let Some(kept) = StagedRolloverV1::load(&path)? {
-        if kept.operation_id == operation_id {
-            anyhow::ensure!(
-                kept.input_digest == input_digest,
-                "custody rollover operation has different inputs"
-            );
-            kept.verify(&previous, now)?;
-            return Ok(kept.prepared);
-        }
-        anyhow::ensure!(
-            kept.prepared.expires_at <= now,
-            "a custody rollover candidate is already staged"
-        );
-    }
-
-    let bytes = build_composition()?;
-    anyhow::ensure!(
-        bytes.len() <= MAX_CUSTODY_COMPOSITION_FILE_BYTES,
-        "staged custody composition exceeds its limit"
-    );
-    let composition = parse_owner_composition(&bytes, now)?;
-    let stored = SignedPoolDescriptorAnyV1::from(previous.clone());
-    let candidate = build_descriptor(
+    rollover::stage_owner_rollover_impl(
         data_dir,
-        &composition,
-        Some(&stored),
-        *stored.serve_policy(),
-        stored.mint_policy().clone(),
-        now,
-    )?;
-    let expires_at = now
-        .saturating_add(86_400)
-        .min(previous.statement().expires_at())
-        .min(candidate.statement().expires_at());
-    let statement = PoolRolloverProposalV1 {
-        pool: *previous.statement().pool(),
-        predecessor_sequence: previous.statement().sequence(),
-        predecessor_digest: previous.canonical_hash()?,
-        candidate_descriptor_digest: candidate.canonical_hash()?,
-        candidate_composition_digest: Digest32::new(Sha256::digest(&bytes).into()),
-        provisioning_epoch: composition.bundle.epoch_identity()?,
-        operation_id,
-        issued_at: now,
-        expires_at,
-    };
-    let signature = policy_authority_signature(
-        &crate::custody_pool_setup::policy_authority_key_path(data_dir),
-        &statement.canonical_bytes()?,
-    )?;
-    let digest = statement.candidate_composition_digest;
-    let proposal = SignedPoolRolloverProposalV1::new(
-        statement,
-        signature
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid custody rollover signature size"))?,
-    )?;
-    proposal.verify(&previous, &candidate, digest, now)?;
-    let base64 = base64::engine::general_purpose::STANDARD;
-    let prepared = RolloverPreparedV1 {
-        proposal_base64: base64.encode(proposal.canonical_bytes()?),
-        descriptor_base64: base64.encode(candidate.canonical_bytes()?),
-        expires_at,
-    };
-    StagedRolloverV1 {
-        schema: STAGED_ROLLOVER_SCHEMA_V1.into(),
         operation_id,
         input_digest,
-        prepared: prepared.clone(),
-        composition_base64: base64.encode(bytes),
-        consents: BTreeMap::new(),
-    }
-    .write(&path)?;
-    Ok(prepared)
+        now,
+        build_composition,
+    )
 }
 
 fn owner_descriptor_path(data_dir: &Path) -> PathBuf {
@@ -521,14 +501,31 @@ pub(crate) fn owner_descriptor(
         return Ok(None);
     };
     let stored = load_owner_descriptor(data_dir)?;
+    owner_descriptor_for_composition(data_dir, &composition, stored, now).map(Some)
+}
+
+/// Caller holds the descriptor lock.
+fn owner_descriptor_for_composition(
+    data_dir: &Path,
+    composition: &InstalledComposition,
+    stored: Option<SignedPoolDescriptorAnyV1>,
+    now: u64,
+) -> anyhow::Result<SignedPoolDescriptorV3> {
     let (serve, mint) = match &stored {
         Some(stored) => (*stored.serve_policy(), stored.mint_policy().clone()),
         None => (
-            ServePolicyV1::DEFAULT,
+            ServePolicyV1::recommended_for_total(
+                composition
+                    .bundle
+                    .signed_epoch()
+                    .statement()
+                    .threshold()
+                    .total(),
+            ),
             MintPolicyV1::owner_default(own_runtime_issuer(data_dir)?),
         ),
     };
-    sign_descriptor(data_dir, &composition, stored, serve, mint, now).map(Some)
+    sign_descriptor(data_dir, composition, stored, serve, mint, now)
 }
 
 /// Sets the pool's policies and re-signs the descriptor at the next
@@ -587,6 +584,13 @@ fn sign_descriptor(
     Ok(descriptor)
 }
 
+fn duplicate_epoch_refusal() -> crate::custody_pool_setup::CustodyRefusal {
+    crate::custody_pool_setup::CustodyRefusal::with_detail(
+        "duplicate_epoch",
+        "To renew this pool, rotate at least one node's custody key or replace a committee node.",
+    )
+}
+
 /// Sign and verify a candidate before publishing it as the owner's head.
 fn build_descriptor(
     data_dir: &Path,
@@ -610,10 +614,9 @@ fn build_descriptor(
     if !epochs.contains(&composition.bundle) {
         let active_epoch = composition.bundle.epoch_identity()?;
         for kept in &epochs {
-            anyhow::ensure!(
-                kept.epoch_identity()? != active_epoch,
-                "the installed custody composition would replace a kept epoch bundle"
-            );
+            if kept.epoch_identity()? == active_epoch {
+                return Err(duplicate_epoch_refusal().into());
+            }
         }
         epochs.push(composition.bundle.clone());
     }
@@ -916,7 +919,7 @@ pub(crate) fn pool_member_content_holder_peer_dids(data_dir: &Path, now: u64) ->
     let own = elastos_identity::load_existing_did(data_dir)
         .map(|(_, did)| did)
         .unwrap_or_default();
-    let served = served_descriptors(data_dir, now).unwrap_or_else(|error| {
+    let served = served_descriptors_for_release_continuity(data_dir, now).unwrap_or_else(|error| {
         tracing::debug!(error = %format!("{error:#}"), "served pools are unreadable for holders");
         Vec::new()
     });
@@ -925,7 +928,7 @@ pub(crate) fn pool_member_content_holder_peer_dids(data_dir: &Path, now: u64) ->
         .flatten()
         .into_iter()
         .chain(served)
-        .filter_map(|descriptor| descriptor.verify(now).ok())
+        .filter_map(|descriptor| descriptor.verify_for_release_continuity(now).ok())
         .flat_map(|verified| {
             verified
                 .members()
@@ -1050,12 +1053,24 @@ fn load_served_descriptor(
 
 /// The descriptor this node keeps for `pool`, verified at `now` by the
 /// release rule.
+#[cfg(test)]
 pub(crate) fn served_descriptor(
     data_dir: &Path,
     pool: &PoolDidV1,
     now: u64,
 ) -> anyhow::Result<Option<VerifiedPoolDescriptorV1>> {
     Ok(load_served_descriptor(data_dir, pool)?.and_then(|descriptor| descriptor.verify(now).ok()))
+}
+
+/// The descriptor this node retained for `pool`, verified for playback after
+/// its discovery/provisioning window as well as during it.
+pub(crate) fn served_descriptor_for_release_continuity(
+    data_dir: &Path,
+    pool: &PoolDidV1,
+    now: u64,
+) -> anyhow::Result<Option<VerifiedPoolDescriptorV1>> {
+    Ok(load_served_descriptor(data_dir, pool)?
+        .and_then(|descriptor| descriptor.verify_for_release_continuity(now).ok()))
 }
 
 /// Plan B S4 (T3.3 amendment R4; item 10) and T2.2 (re-anchor F6): the
@@ -1072,6 +1087,21 @@ pub(crate) fn served_descriptors(
         .filter_map(|entry| entry.descriptor.as_deref())
         .filter_map(decode_entry_descriptor)
         .filter(|descriptor| descriptor.verify(now).is_ok())
+        .collect())
+}
+
+/// Retained served-pool descriptors for playback resolution. This does not
+/// change the strict descriptor set used by minting and provisioning.
+pub(crate) fn served_descriptors_for_release_continuity(
+    data_dir: &Path,
+    now: u64,
+) -> anyhow::Result<Vec<SignedPoolDescriptorAnyV1>> {
+    Ok(crate::custody_consent::served_pools(data_dir)?
+        .entries
+        .values()
+        .filter_map(|entry| entry.descriptor.as_deref())
+        .filter_map(decode_entry_descriptor)
+        .filter(|descriptor| descriptor.verify_for_release_continuity(now).is_ok())
         .collect())
 }
 

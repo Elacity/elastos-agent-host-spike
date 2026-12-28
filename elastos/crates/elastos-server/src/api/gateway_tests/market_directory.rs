@@ -1,5 +1,340 @@
 use super::*;
 
+static MARKETPLACE_CATALOG_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct MarketplaceCatalogEnvRestore {
+    previous: Option<String>,
+}
+
+impl MarketplaceCatalogEnvRestore {
+    fn set(value: &str) -> Self {
+        let key = crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV;
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { previous }
+    }
+
+    fn unset() -> Self {
+        let key = crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV;
+        let previous = std::env::var(key).ok();
+        std::env::remove_var(key);
+        Self { previous }
+    }
+}
+
+#[tokio::test]
+async fn marketplace_catalog_does_not_apply_the_explicit_connect_default() {
+    let _env_lock = MARKETPLACE_CATALOG_ENV_LOCK.lock().await;
+    let env = MarketplaceCatalogEnvRestore::unset();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        data.path().join("config.toml"),
+        "protected_content = true\n",
+    )
+    .unwrap();
+
+    let payload = request_marketplace_catalog_payload(data.path()).await;
+    assert_eq!(payload["schema"], "elastos.capsules.catalog/v1");
+    assert!(payload.get("degraded").is_none(), "{payload}");
+    assert!(!data.path().join("protected-content").exists());
+
+    drop(env);
+}
+
+impl Drop for MarketplaceCatalogEnvRestore {
+    fn drop(&mut self) {
+        let key = crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV;
+        match &self.previous {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+}
+
+async fn commerce_request(
+    app: &Router,
+    token: &str,
+    route: &str,
+    input: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = test_browser_request("localhost:61180", "null")
+        .uri(route)
+        .header("x-elastos-home-token", token);
+    let request = if let Some(body) = input {
+        request
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+    } else {
+        request.body(Body::empty())
+    };
+    let response = app.clone().oneshot(request.unwrap()).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or_else(|_| json!(String::from_utf8_lossy(&body))),
+    )
+}
+
+async fn request_marketplace_catalog_payload(data_dir: &std::path::Path) -> Value {
+    let app = gateway_router(test_state(data_dir));
+    let token = issue_home_launch_token(data_dir, MARKETPLACE_CAPSULE_ID).unwrap();
+    let (status, answer) = commerce_request(&app, &token, "/api/capsules/catalog", None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    answer
+}
+
+const CONNECT: &str = "/api/protected-content/default-pool/connect";
+
+#[tokio::test]
+async fn default_pool_connect_route_fails_closed_when_protected_content_is_off() {
+    let data = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(data.path()));
+    let owner = passkey_authority_with_profile(data.path(), "Owner");
+    for actor in [CREATOR_CAPSULE_ID, MARKETPLACE_CAPSULE_ID] {
+        let token = projection_launch_token_for_authority_context(data.path(), actor, &owner);
+        let (status, answer) = commerce_request(
+            &app,
+            &token,
+            CONNECT,
+            Some(json!({
+                "schema": gateway_marketplace::DEFAULT_POOL_CONNECT_SCHEMA,
+                "step_up_token": "unused-while-off"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{actor}: {answer}");
+        assert_eq!(answer["code"], "protected_content_off", "{actor}");
+    }
+    assert!(!data.path().join("protected-content").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn default_pool_connect_accepts_one_admin_passkey_approval_per_commerce_launch() {
+    use super::wallet_signin::{
+        install_real_approver, real_step_up_for_launch, wallet_app_token, PasskeyApproval,
+    };
+    use crate::auth::{grant_passkey_session, PasskeySessionPurpose, PasskeySessionRequest};
+    use crate::custody_pool_resolver::tests::serving_default_pool_for_test;
+    use crate::protected_content_config::tests::{owner_only_dir, safe_ancestor_tempdir};
+
+    let _env_lock = MARKETPLACE_CATALOG_ENV_LOCK.lock().await;
+    let dir = safe_ancestor_tempdir();
+    let data = dir.path().join("buyer");
+    let peer = dir.path().join("peer");
+    owner_only_dir(&data);
+    owner_only_dir(&peer);
+    std::fs::write(data.join("config.toml"), "protected_content = true\n").unwrap();
+    let (address, registry) = serving_default_pool_for_test(peer).await;
+    let _env = MarketplaceCatalogEnvRestore::set(&address);
+    let (approver, credential_id) =
+        install_real_approver(&data, "person:local:owner", b"commerce-owner");
+    let state = GatewayState {
+        provider_registry: Some(registry),
+        ..test_state(&data)
+    };
+    let credential = state
+        .identity_manager()
+        .unwrap()
+        .lock()
+        .await
+        .credentials()
+        .into_iter()
+        .find(|key| key.credential_id == credential_id)
+        .unwrap();
+    let session = grant_passkey_session(
+        &data,
+        PasskeySessionRequest {
+            credential: &credential,
+            origin: "http://localhost:61180",
+            user_verified: true,
+            display_name: None,
+            profile_display_name: None,
+            reason: "commerce fixture sign-in",
+            purpose: PasskeySessionPurpose::SignIn,
+        },
+    )
+    .unwrap();
+    let home = issue_home_launch_token_for_auth_grant(&data, HOME_CAPSULE_ID, &session).unwrap();
+    let app = gateway_router(state);
+    let intent = json!({ "schema": gateway_marketplace::DEFAULT_POOL_CONNECT_SCHEMA });
+    assert!(crate::custody_pool_resolver::known_pools(&data)
+        .unwrap()
+        .is_empty());
+
+    for (count, actor) in [(1, CREATOR_CAPSULE_ID), (2, MARKETPLACE_CAPSULE_ID)] {
+        let launch = wallet_app_token(&data, actor, &session);
+        let approval = real_step_up_for_launch(
+            &app,
+            &home,
+            &launch,
+            gateway_marketplace::DEFAULT_POOL_CONNECT_OPERATION,
+            &intent,
+            PasskeyApproval {
+                approver: &approver,
+                credential: &credential_id,
+                count,
+            },
+        )
+        .await;
+        let approved = json!({ "schema": intent["schema"], "step_up_token": approval });
+        if count == 2 {
+            let before = crate::custody_pool_resolver::known_pools(&data).unwrap();
+            let _different_default = MarketplaceCatalogEnvRestore::set(
+                crate::protected_content_config::DEFAULT_WCI_RC2_POOL_ADDRESS,
+            );
+            let (status, result) =
+                commerce_request(&app, &launch, CONNECT, Some(approved.clone())).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{result}");
+            assert_eq!(result["code"], "custom_pool_configured");
+            assert!(result["detail"].as_str().unwrap().contains("Open Custody"));
+            assert_eq!(
+                crate::custody_pool_resolver::known_pools(&data).unwrap(),
+                before
+            );
+        }
+        let (status, result) =
+            commerce_request(&app, &launch, CONNECT, Some(approved.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{actor}: {result}");
+        assert_eq!(
+            result,
+            json!({ "connected": count == 1, "configured": true })
+        );
+        let kept = crate::custody_pool_resolver::known_pools(&data).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].address, address);
+
+        let (status, result) = commerce_request(&app, &launch, CONNECT, Some(approved)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{actor}: {result}");
+        assert!(
+            result.as_str().unwrap().contains("already been used"),
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn creator_recovery_route_reports_only_its_principals_recovery_status() {
+    const ROUTE: &str = "/api/apps/creator/recovery";
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let owner = passkey_authority_with_name(data, Some("Owner"));
+    let creator = projection_launch_token_for_authority_context(data, CREATOR_CAPSULE_ID, &owner);
+    let app = gateway_router(test_state(data));
+
+    for configured in [false, true] {
+        if configured {
+            crate::auth::store_test_principal_root_protection(data, &owner.principal_id);
+        }
+        let (status, answer) = commerce_request(&app, &creator, ROUTE, None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            answer,
+            json!({
+                "recovery_configured": configured,
+                "creator_kit_coverage": {
+                    "status": "unknown",
+                    "finalized_count": 0,
+                    "missing_count": 0,
+                    "unavailable_count": 0
+                }
+            })
+        );
+    }
+    for actor in [MARKETPLACE_CAPSULE_ID, INBOX_CAPSULE_ID] {
+        let launch = projection_launch_token_for_authority_context(data, actor, &owner);
+        let (status, _) = commerce_request(&app, &launch, ROUTE, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{actor}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_marketplace_catalog_is_read_only_and_reports_custody_degradation() {
+    use elastos_protected_content_contracts::test_fixtures::pool_did;
+    use elastos_protected_content_contracts::{PoolAddressV2, PoolMemberRouteV2};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _env_lock = MARKETPLACE_CATALOG_ENV_LOCK.lock().await;
+    let valid_address = crate::custody_pool_descriptor::encode_pool_address(
+        &PoolAddressV2::new(
+            pool_did(),
+            PoolMemberRouteV2::new("did:key:z6MkPoolNode01".to_string()).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let env = MarketplaceCatalogEnvRestore::set(&valid_address);
+
+    let unpinned = tempfile::tempdir().unwrap();
+    std::fs::write(
+        unpinned.path().join("config.toml"),
+        "protected_content = true\n",
+    )
+    .unwrap();
+    let known_pools = unpinned
+        .path()
+        .join("protected-content/custody-known-pools.json");
+    let payload = request_marketplace_catalog_payload(unpinned.path()).await;
+    assert_eq!(payload["schema"], "elastos.capsules.catalog/v1");
+    assert!(payload["capsules"].is_array());
+    assert_eq!(payload["degraded"], true);
+    assert!(payload["degradedReason"]
+        .as_str()
+        .unwrap()
+        .contains("not pinned"));
+    assert!(payload["remediation"].as_str().unwrap().contains("Custody"));
+    assert!(!known_pools.exists(), "a catalog read must not pin a pool");
+
+    std::env::set_var(
+        crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV,
+        "elastos-pool:not-a-valid-address",
+    );
+    let invalid = tempfile::tempdir().unwrap();
+    std::fs::write(
+        invalid.path().join("config.toml"),
+        "protected_content = true\n",
+    )
+    .unwrap();
+    let payload = request_marketplace_catalog_payload(invalid.path()).await;
+    assert_eq!(payload["degraded"], true);
+    assert!(payload["degradedReason"]
+        .as_str()
+        .unwrap()
+        .contains("invalid"));
+
+    std::env::set_var(
+        crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV,
+        &valid_address,
+    );
+    let unreadable = tempfile::tempdir().unwrap();
+    std::fs::write(
+        unreadable.path().join("config.toml"),
+        "protected_content = true\n",
+    )
+    .unwrap();
+    let protected = unreadable.path().join("protected-content");
+    std::fs::create_dir(&protected).unwrap();
+    std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let served = protected.join(crate::custody_consent::SERVED_POOLS_FILE);
+    std::fs::write(&served, b"{not-json").unwrap();
+    std::fs::set_permissions(&served, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let before = std::fs::read(&served).unwrap();
+    let payload = request_marketplace_catalog_payload(unreadable.path()).await;
+    assert_eq!(payload["degraded"], true);
+    assert!(payload["degradedReason"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be read"));
+    assert_eq!(std::fs::read(&served).unwrap(), before);
+
+    drop(env);
+}
+
 /// Shops asks a different question from the Creator's picker, and the
 /// difference matters: `access: "mint:0x…"` is the set THIS account may
 /// publish into, which as a shop window would show a person their own
@@ -92,40 +427,24 @@ fn test_market_directory_bounds_what_the_index_says() {
     assert_eq!(channels[0].categories.len(), 8);
 }
 
-/// Marketplace's approval is its own. The Creator's channel-list approval must
-/// not enable it, and its own must not enable the Creator's -- one endpoint is
-/// not one consent, and the two surfaces ask for different things.
+/// Creator and Marketplace ask different read-only questions of the same Base
+/// directory. One approval grants that public read boundary to both surfaces;
+/// request and audit identities remain separate.
 #[test]
-fn test_market_directory_is_not_approved_by_the_creator_s_approval() {
-    let creator_policy = || {
-        Some(OnchainDirectoryPolicy {
-            schema: "elastos.creator.channel-directory-policy/v1".to_string(),
-            source: "onchain_graphql".to_string(),
-            external_http_approved: true,
-            approved_by_principal_id: "did:example:someone".to_string(),
-            approved_at: 1_731_000_000,
-        })
-    };
-    let market_policy = || {
-        Some(OnchainDirectoryPolicy {
-            schema: "elastos.marketplace.directory-policy/v1".to_string(),
-            source: "onchain_graphql".to_string(),
-            external_http_approved: true,
-            approved_by_principal_id: "did:example:someone".to_string(),
-            approved_at: 1_731_000_000,
-        })
-    };
-    // `load_policy` is what refuses a file written for another surface, so the
-    // schemas are asserted to differ rather than the decision being asked to
-    // tell them apart after the fact.
-    assert_ne!(
+fn test_market_and_creator_share_the_public_directory_grant() {
+    assert_eq!(
         CREATOR_CHANNEL_DIRECTORY.policy_schema,
         MARKET_DIRECTORY.policy_schema
     );
-    assert_ne!(
+    assert_eq!(
+        CREATOR_CHANNEL_DIRECTORY.policy_root,
+        MARKET_DIRECTORY.policy_root
+    );
+    assert_eq!(
         CREATOR_CHANNEL_DIRECTORY.policy_file,
         MARKET_DIRECTORY.policy_file
     );
+    // The two Inbox requests and audit streams still identify their callers.
     assert_ne!(
         CREATOR_CHANNEL_DIRECTORY.approve_action_id,
         MARKET_DIRECTORY.approve_action_id
@@ -134,19 +453,77 @@ fn test_market_directory_is_not_approved_by_the_creator_s_approval() {
         CREATOR_CHANNEL_DIRECTORY.request_id,
         MARKET_DIRECTORY.request_id
     );
-    // Neither surface reads the other's environment variables either.
-    assert_ne!(
-        CREATOR_CHANNEL_DIRECTORY.approved_env,
-        MARKET_DIRECTORY.approved_env
-    );
-    assert!(MARKET_DIRECTORY
-        .source_decision(|_| None, creator_policy)
-        .is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    CREATOR_CHANNEL_DIRECTORY
+        .store_policy(dir.path(), "did:example:creator-admin", 1_731_000_000)
+        .unwrap();
+    assert!(MARKET_DIRECTORY.validate_source(dir.path()).is_ok());
+
+    let other = tempfile::tempdir().unwrap();
+    MARKET_DIRECTORY
+        .store_policy(other.path(), "did:example:market-admin", 1_731_000_001)
+        .unwrap();
     assert!(CREATOR_CHANNEL_DIRECTORY
-        .source_decision(|_| None, market_policy)
+        .validate_source(other.path())
         .is_ok());
-    // Nothing configured approves nothing.
-    assert!(MARKET_DIRECTORY.source_decision(|_| None, || None).is_err());
+
+    // An approval recorded before unification also bridges in both
+    // directions when no shared decision has replaced it.
+    let legacy = tempfile::tempdir().unwrap();
+    let legacy_root =
+        rooted_localhost_fs_path(legacy.path(), CREATOR_CHANNELS_LEGACY_POLICY_ROOT).unwrap();
+    std::fs::create_dir_all(&legacy_root).unwrap();
+    std::fs::write(
+        legacy_root.join(CREATOR_CHANNELS_LEGACY_POLICY_FILE),
+        serde_json::to_vec(&OnchainDirectoryPolicy {
+            schema: CREATOR_CHANNELS_LEGACY_POLICY_SCHEMA.to_string(),
+            source: ONCHAIN_DIRECTORY_SOURCE_GRAPHQL.to_string(),
+            external_http_approved: true,
+            approved_by_principal_id: "did:example:legacy-admin".to_string(),
+            approved_at: 1_731_000_001,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(MARKET_DIRECTORY.validate_source(legacy.path()).is_ok());
+
+    let denied = tempfile::tempdir().unwrap();
+    MARKET_DIRECTORY
+        .store_policy(denied.path(), "did:example:admin", 1_731_000_002)
+        .unwrap();
+    assert!(MARKET_DIRECTORY.validate_source(denied.path()).is_ok());
+    assert!(CREATOR_CHANNEL_DIRECTORY
+        .validate_source(denied.path())
+        .is_ok());
+    CREATOR_CHANNEL_DIRECTORY
+        .append_policy_audit(
+            denied.path(),
+            "did:example:admin",
+            "session:deny",
+            "rejected",
+            "Rejected shared public directory HTTP source through Inbox",
+        )
+        .unwrap();
+    assert!(MARKET_DIRECTORY.validate_source(denied.path()).is_err());
+    assert!(CREATOR_CHANNEL_DIRECTORY
+        .validate_source(denied.path())
+        .is_err());
+}
+
+/// A No that 2.1 wrote down stays a No, though an earlier Yes was given.
+#[cfg(unix)]
+#[test]
+fn a_no_of_2_1_to_the_public_list_stays() {
+    let home = crate::home_of_2_1_fixture::HomeOf21::open("directory-no");
+    for directory in [&MARKET_DIRECTORY, &CREATOR_CHANNEL_DIRECTORY] {
+        assert!(directory.validate_source(&home.dir).is_err());
+    }
+    // The same Home without the answer has none, so the look above read it.
+    MARKET_DIRECTORY
+        .store_policy(&home.dir, "did:example:admin", 1_731_000_003)
+        .unwrap();
+    assert!(MARKET_DIRECTORY.validate_source(&home.dir).is_ok());
 }
 
 /// Only a refusal the person can resolve raises an Inbox item. A directory
@@ -384,13 +761,15 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
         &usdc,
     )
     .unwrap();
-    assert_eq!(unknown[0].price, "0");
+    assert_eq!(unknown[0].price, "");
+    assert_eq!(unknown[0].access_state, "price_unavailable");
 
     // More precision than the token has is refused rather than rounded:
     // rounding a price is changing it.
     let too_precise =
         market_catalog_from_payload(&row(json!(0.123_456_789), usdc_address), &usdc).unwrap();
-    assert_eq!(too_precise[0].price, "0");
+    assert_eq!(too_precise[0].price, "");
+    assert_eq!(too_precise[0].access_state, "price_unavailable");
 
     // Whole numbers, strings and zero all convert exactly.
     for (given, expected) in [
@@ -401,6 +780,7 @@ fn test_market_catalog_refuses_a_price_it_cannot_scale() {
     ] {
         let items = market_catalog_from_payload(&row(given.clone(), usdc_address), &usdc).unwrap();
         assert_eq!(items[0].price, expected, "price {given}");
+        assert_eq!(items[0].access_state, "available", "price {given}");
     }
 }
 
@@ -488,12 +868,14 @@ fn test_market_catalog_expands_exponent_prices() {
         ("1.5e-5", "15"),
         ("2e1", "20000000"),
         ("1.5e3", "1500000000"),
-        // Beyond the token's precision, and so refused rather than rounded.
-        ("1e-9", "0"),
     ] {
         let items = market_catalog_from_payload(&row(given), &usdc).unwrap();
         assert_eq!(items[0].price, expected, "price {given}");
     }
+    // A ninth decimal place cannot be expressed in a six-decimal token.
+    let items = market_catalog_from_payload(&row("1e-9"), &usdc).unwrap();
+    assert_eq!(items[0].price, "");
+    assert_eq!(items[0].access_state, "price_unavailable");
 }
 
 /// An item is something to buy until this Home holds a listing for it, and
@@ -507,6 +889,8 @@ fn test_market_catalog_item_is_buyable_until_this_home_holds_it() {
     let payload = json!({ "data": { "result": { "data": [{
         "contractAddress": "0x1431cf1924654df027d9d7184a9e721b42a10ce4",
         "hexTokenID": "0x9",
+        "paymentToken": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "price": "1.25",
         "metadata": { "kid": "27df70c564295e2fbc1967719ffdb12e" }
     }] } } });
     let item = &market_catalog_from_payload(&payload, &usdc).unwrap()[0];
@@ -713,7 +1097,8 @@ fn test_market_catalog_reads_each_price_in_its_own_scale() {
     // And when neither can be read, the card shows no price rather than a
     // number arrived at by guessing.
     let items = market_catalog_from_payload(&row(json!([]), json!("not a price")), &usdc).unwrap();
-    assert_eq!(items[0].price, "0");
+    assert_eq!(items[0].price, "");
+    assert_eq!(items[0].access_state, "price_unavailable");
 }
 
 /// What the directory test server does with one accepted connection.
@@ -987,6 +1372,7 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
             "needsApproval": false,
             "items": [],
             "note": note,
+            "finalityLagSecs": 0,
         })
     );
 
@@ -1021,6 +1407,17 @@ async fn test_directory_does_not_retry_an_http_error_status() {
     }
 }
 
+#[test]
+fn test_directory_truncates_and_sanitizes_http_error_bodies() {
+    let body = format!("first line\n{}\u{7}hidden-tail", "é".repeat(400));
+    let detail = bounded_http_error_body(&body);
+    assert_eq!(detail.chars().count(), 256);
+    assert!(detail.starts_with("first line "));
+    assert!(detail.ends_with('…'));
+    assert!(!detail.contains(char::is_control));
+    assert!(!detail.contains("hidden-tail"));
+}
+
 /// R49: each request is bounded by a connect timeout of its own, apart from
 /// the whole request's, and at most two requests are made.
 #[test]
@@ -1032,5 +1429,50 @@ fn test_directory_timeouts_separate_connect_from_total() {
     assert_eq!(
         OnchainDirectoryTimeouts::DEFAULT.total,
         std::time::Duration::from_secs(20)
+    );
+}
+
+#[test]
+fn a_balance_below_the_price_is_told_apart_from_one_that_covers_it() {
+    assert_eq!(market_balance_below_price("0x0", "0x186a0"), Some(true));
+    assert_eq!(
+        market_balance_below_price("0x186a0", "0x186a0"),
+        Some(false)
+    );
+    assert_eq!(
+        market_balance_below_price("0x000186a1", "0x186a0"),
+        Some(false)
+    );
+    assert_eq!(
+        market_balance_below_price("0x186A0", "0x0186a1"),
+        Some(true)
+    );
+    assert_eq!(
+        market_balance_below_price("0x1000000", "0xffffff"),
+        Some(false)
+    );
+    // Not a quantity: no verdict, so nothing is refused on it.
+    assert_eq!(market_balance_below_price("0x", "0x1"), None);
+    assert_eq!(market_balance_below_price("12", "0x1"), None);
+    assert_eq!(market_balance_below_price("0xzz", "0x1"), None);
+}
+
+/// The page keeps no finality lag of its own: it reads Runtime's from the
+/// catalog answer, whether the index answered or not.
+#[test]
+fn test_catalog_answer_carries_runtime_finality_lag() {
+    assert_eq!(
+        market_catalog_items_answer(9, &[]),
+        json!({
+            "asOf": 9,
+            "unavailable": false,
+            "needsApproval": false,
+            "items": [],
+            "finalityLagSecs": 0,
+        })
+    );
+    assert_eq!(
+        market_catalog_unavailable_answer(9, true, "x")["finalityLagSecs"],
+        json!(0)
     );
 }

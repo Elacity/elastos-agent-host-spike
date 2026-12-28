@@ -139,9 +139,6 @@ pub(crate) const RUNTIME_CUSTODY_GRANT_STAGE: &str = "grant";
 pub(crate) const RUNTIME_CUSTODY_OPEN_DENIED_MESSAGE: &str =
     "Runtime custody open is denied before purchase";
 
-pub(crate) const RUNTIME_CUSTODY_OPEN_FINALIZING_MESSAGE: &str =
-    "Runtime custody open awaits chain finality of the acquisition";
-
 pub(crate) const RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE: &str =
     "Runtime custody decrypt provider is unavailable";
 
@@ -160,10 +157,12 @@ pub(crate) const RUNTIME_CUSTODY_OPEN_PENDING_MESSAGE: &str =
 /// a fresh recipient and a new Wallet request were raised, and the approval the
 /// person had just granted had nothing left to complete.
 ///
-/// 290 s is the largest window that stays inside both contracts the open
-/// depends on. `MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS` and
-/// `MAX_RIGHTS_REQUEST_LIFETIME_SECS` are each 300 s measured from `issued_at`,
-/// and the open issues both 5 s behind `now`. The short-lived artifacts of the
+/// The window is the largest that stays inside both contracts the open
+/// depends on. `MAX_RIGHTS_REQUEST_LIFETIME_SECS` and
+/// `MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS` are each one viewing
+/// session measured from `issued_at`, and the open issues both
+/// [`OPEN_ISSUED_AT_BACKDATE_SECS`] behind `now`; the window keeps the same
+/// margin again on top. The short-lived artifacts of the
 /// release itself -- release request, release operation, node contribution,
 /// terminal receipt -- are all minted after the signature comes back, so human
 /// latency never reaches them and none of them is widened here.
@@ -173,7 +172,29 @@ pub(crate) const RUNTIME_CUSTODY_OPEN_PENDING_MESSAGE: &str =
 /// closes here is a window that closed there, and the Wallet's existing
 /// lapsed-request path accepts the fresh ask rather than colliding with a
 /// stale one.
-pub(crate) const RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS: u64 = 290;
+pub(crate) const RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS: u64 =
+    elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS
+        - 2 * OPEN_ISSUED_AT_BACKDATE_SECS;
+
+/// How far behind `now` an open issues its rights request and recipient
+/// attestations, so a peer whose clock runs slightly behind still sees them
+/// as already valid.
+pub(crate) const OPEN_ISSUED_AT_BACKDATE_SECS: u64 = 5;
+
+const _: () = assert!(
+    RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS + OPEN_ISSUED_AT_BACKDATE_SECS
+        <= elastos_protected_content_contracts::MAX_RIGHTS_REQUEST_LIFETIME_SECS
+);
+// The time to sign is the Wallet's own bound (`MAX_INVOCATION_TTL_SECS`),
+// read where a Wallet request is built; it never outlasts a viewing session.
+const _: () = assert!(
+    elastos_wallet_contract::MAX_INVOCATION_TTL_SECS
+        <= elastos_protected_content_contracts::VIEWING_SESSION_MAX_SECS
+);
+const _: () = assert!(
+    RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS + OPEN_ISSUED_AT_BACKDATE_SECS
+        <= elastos_protected_content_contracts::MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS
+);
 
 /// The least time a release operation needs left to be worth resuming: one
 /// round of node calls, rights then contribution, with each node's bounded
@@ -205,16 +226,24 @@ pub(crate) fn custody_release_round_fits(
         && round < prepared_expires_at.min(pending_expires_at)
 }
 
-/// The latest second after a pending open's reading at which a resume still
+/// The latest second after an open's reading at which its release round still
 /// fits every lifetime. The prepared recipient and the rights request both
 /// run `RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS` past that reading.
 #[cfg(all(test, unix))]
-pub(crate) fn latest_custody_resume_offset_secs() -> u64 {
+pub(crate) fn latest_custody_release_offset_secs() -> u64 {
     let prepared_after = RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS;
     RIGHTS_REQUEST_AHEAD_SECS
         .saturating_sub(WHOLE_RELEASE_SECS)
         .min(prepared_after.saturating_sub(RELEASE_CONTRIBUTION_WINDOW_SECS))
         .min(prepared_after.saturating_sub(1))
+}
+
+/// The latest second after a pending open's reading at which a resume still
+/// replays it: the last one of the Wallet request, which ends earlier.
+#[cfg(all(test, unix))]
+pub(crate) fn latest_custody_resume_offset_secs() -> u64 {
+    latest_custody_release_offset_secs()
+        .min(elastos_wallet_contract::MAX_INVOCATION_TTL_SECS.saturating_sub(1))
 }
 
 /// Wire identity of the typed answer an app gets when a wallet approval can
@@ -228,6 +257,11 @@ pub(crate) const RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE: &str =
 pub(crate) const RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE: &str =
     "This transaction may already have been sent, so Home does not send it again. Check your wallet.";
 
+/// What every page says of a request that the person declined, whatever it was for.
+pub(crate) const RUNTIME_CUSTODY_DECLINED_MESSAGE: &str = "You declined this in your wallet.";
+const RUNTIME_CUSTODY_APPROVAL_EXPIRED_MESSAGE: &str =
+    "This request expired before you answered it in your wallet. Try again.";
+
 /// Why an outstanding wallet approval will never complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuntimeCustodyApprovalClosedReason {
@@ -235,10 +269,6 @@ pub(crate) enum RuntimeCustodyApprovalClosedReason {
     Rejected,
     /// It lapsed before anyone answered it.
     Expired,
-    /// Local authority expired after dispatch; the wallet may still send.
-    HandoffExpired,
-    /// Signed, and never to be mined: its number went to another payment.
-    PaymentNumberUsed,
     /// It left Home's list of payments, and it may have been sent.
     MaybeSent,
 }
@@ -248,8 +278,6 @@ impl RuntimeCustodyApprovalClosedReason {
         match self {
             Self::Rejected => "approval_rejected",
             Self::Expired => "approval_expired",
-            Self::HandoffExpired => "handoff_expired",
-            Self::PaymentNumberUsed => "payment_number_used",
             Self::MaybeSent => "maybe_sent",
         }
     }
@@ -261,9 +289,6 @@ impl RuntimeCustodyApprovalClosedReason {
 /// other than `completed` produced one "not completed" answer, so a declined
 /// transaction read exactly like one the person had not got to. A caller
 /// polling for completion waited on it forever.
-///
-/// An expired external handoff may still produce a transaction in the wallet.
-/// Its local approval is closed; the person checks the wallet before a new ask.
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeCustodyApprovalClosed {
     reason: RuntimeCustodyApprovalClosedReason,
@@ -289,250 +314,20 @@ impl RuntimeCustodyApprovalClosed {
 
 impl std::fmt::Display for RuntimeCustodyApprovalClosed {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.reason {
-            RuntimeCustodyApprovalClosedReason::Rejected => write!(
-                formatter,
-                "This transaction was declined in the wallet, so the listing did not complete"
-            ),
-            RuntimeCustodyApprovalClosedReason::Expired => write!(
-                formatter,
-                "This transaction approval expired before it was answered, so the listing did not \
-                 complete"
-            ),
-            RuntimeCustodyApprovalClosedReason::HandoffExpired => {
-                formatter.write_str(RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE)
-            }
-            RuntimeCustodyApprovalClosedReason::PaymentNumberUsed => write!(
-                formatter,
-                "This transaction was not made, because the address used its number for another \
-                 payment, so the listing did not complete"
-            ),
-            RuntimeCustodyApprovalClosedReason::MaybeSent => {
-                formatter.write_str(RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE)
-            }
-        }
+        formatter.write_str(match self.reason {
+            RuntimeCustodyApprovalClosedReason::Rejected => RUNTIME_CUSTODY_DECLINED_MESSAGE,
+            RuntimeCustodyApprovalClosedReason::Expired => RUNTIME_CUSTODY_APPROVAL_EXPIRED_MESSAGE,
+            RuntimeCustodyApprovalClosedReason::MaybeSent => RUNTIME_CUSTODY_MAYBE_SENT_MESSAGE,
+        })
     }
 }
 
 impl std::error::Error for RuntimeCustodyApprovalClosed {}
 
-/// Wire identity of the state an app renders while a protected item opens.
-pub(crate) const RUNTIME_CUSTODY_OPEN_PROGRESS_SCHEMA_V1: &str =
-    "elastos.protected-content.open-progress/v1";
-
-/// Where one open has got to.
-///
-/// The open ceremony has three outcomes a viewer has to present differently,
-/// and until now all three arrived as one English sentence in an error. The
-/// viewer showed the sentence and stopped, so the ordinary case -- the Wallet
-/// holding a rights-signature request that the person is about to approve --
-/// read exactly like a file that could never be opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuntimeCustodyOpenStage {
-    /// The Wallet holds the rights-signature request for this exact open. The
-    /// person approves it there, and the identical open then resumes the same
-    /// attempt against the recipient the decrypt provider still holds.
-    RightsApproval,
-    /// Something this open depends on is absent for now: verified content
-    /// availability, the decrypt provider, or the custody composition. The same
-    /// open can succeed later.
-    Unavailable,
-    /// This principal may not open this item. Asking again answers the same.
-    Denied,
-    /// The acquisition is confirmed at the chain head but not yet at the
-    /// finalized block, which is the only state custody releases a key on.
-    /// Nobody has to act: the same open succeeds once finality passes it.
-    Finalizing,
-}
-
-impl RuntimeCustodyOpenStage {
-    const fn wire_value(self) -> &'static str {
-        match self {
-            Self::RightsApproval => "rights_approval",
-            Self::Unavailable => "unavailable",
-            Self::Denied => "denied",
-            Self::Finalizing => "finalizing",
-        }
-    }
-
-    /// Whether re-issuing the identical open can produce a different answer.
-    ///
-    /// This is the one fact a viewer needs to choose between waiting and
-    /// offering the person a retry, and it is a property of the stage rather
-    /// than of the words describing it.
-    const fn resumable(self) -> bool {
-        match self {
-            Self::RightsApproval | Self::Unavailable | Self::Finalizing => true,
-            Self::Denied => false,
-        }
-    }
-}
-
-/// Who is being waited on for a rights approval, and where they act.
-#[derive(Debug, Clone)]
-struct RuntimeCustodyOpenApproval {
-    /// True when the account is an external wallet reached through a
-    /// connector, so the outstanding approval needs the person to act there.
-    external_signer: bool,
-    /// Names the connector when there is one, so a viewer can say "MetaMask"
-    /// rather than "your wallet". A connector id is a local wallet-surface
-    /// identifier, not a secret and not an account.
-    connector_id: Option<String>,
-    /// The approval the person answers. It already reached callers inside the
-    /// diagnostic cause chain; carrying it as data lets a viewer name the exact
-    /// request instead of parsing it back out of a sentence.
-    approval_request_id: String,
-}
-
-/// How far an open has got, carried as data beside the stable message.
-///
-/// A viewer reads `resumable` to decide whether to keep asking, and
-/// `awaits_person` to decide whether to ask the person for anything at all.
-/// Neither decision is taken by matching words in `message`.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyOpenProgress {
-    stage: RuntimeCustodyOpenStage,
-    /// Present only for a rights approval; the other stages wait on nobody.
-    approval: Option<RuntimeCustodyOpenApproval>,
-    /// When the resumable window closes, for the stages that have one.
-    expires_at: Option<u64>,
-    /// When a finalizing open is expected to succeed. An estimate for the
-    /// viewer to show, never a bound on how long it may keep asking.
-    ready_at: Option<u64>,
-}
-
-impl RuntimeCustodyOpenProgress {
-    /// The Wallet holds this open's rights-signature request.
-    pub(crate) fn awaiting_rights_approval(
-        external_signer: bool,
-        connector_id: Option<&str>,
-        approval_request_id: &str,
-        expires_at: u64,
-    ) -> Self {
-        Self {
-            stage: RuntimeCustodyOpenStage::RightsApproval,
-            approval: Some(RuntimeCustodyOpenApproval {
-                external_signer,
-                connector_id: connector_id.map(ToString::to_string),
-                approval_request_id: approval_request_id.to_string(),
-            }),
-            expires_at: Some(expires_at),
-            ready_at: None,
-        }
-    }
-
-    /// Something the open depends on is absent for now.
-    pub(crate) const fn unavailable() -> Self {
-        Self {
-            stage: RuntimeCustodyOpenStage::Unavailable,
-            approval: None,
-            expires_at: None,
-            ready_at: None,
-        }
-    }
-
-    /// This principal may not open this item.
-    pub(crate) const fn denied() -> Self {
-        Self {
-            stage: RuntimeCustodyOpenStage::Denied,
-            approval: None,
-            expires_at: None,
-            ready_at: None,
-        }
-    }
-
-    /// The acquisition awaits finality; `ready_at` is the estimate to show.
-    pub(crate) const fn finalizing(ready_at: u64) -> Self {
-        Self {
-            stage: RuntimeCustodyOpenStage::Finalizing,
-            approval: None,
-            expires_at: None,
-            ready_at: Some(ready_at),
-        }
-    }
-
-    /// Whether re-issuing the identical open can produce a different answer.
-    pub(crate) const fn resumable(&self) -> bool {
-        self.stage.resumable()
-    }
-
-    /// Stage code for the operator log. Carries no account and no address.
-    pub(crate) const fn stage_label(&self) -> &'static str {
-        self.stage.wire_value()
-    }
-
-    /// Whether the person has to do something, or the open is simply waiting.
-    /// A managed approval is outstanding too, and nobody has to act on it.
-    pub(crate) fn awaits_person(&self) -> bool {
-        self.approval
-            .as_ref()
-            .is_some_and(|approval| approval.external_signer)
-    }
-
-    pub(crate) fn as_json(&self) -> Value {
-        let mut answer = json!({
-            "schema": RUNTIME_CUSTODY_OPEN_PROGRESS_SCHEMA_V1,
-            "stage": self.stage.wire_value(),
-            "resumable": self.stage.resumable(),
-            "awaits_person": self.awaits_person(),
-        });
-        if let Some(approval) = self.approval.as_ref() {
-            answer["external_signer"] = Value::Bool(approval.external_signer);
-            answer["connector_id"] = approval
-                .connector_id
-                .as_ref()
-                .map_or(Value::Null, |id| Value::String(id.clone()));
-            answer["approval_request_id"] = Value::String(approval.approval_request_id.clone());
-        }
-        if let Some(expires_at) = self.expires_at {
-            answer["expires_at"] = json!(expires_at);
-        }
-        if let Some(ready_at) = self.ready_at {
-            answer["ready_at"] = json!(ready_at);
-        }
-        answer
-    }
-}
-
-impl std::fmt::Display for RuntimeCustodyOpenProgress {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.stage {
-            RuntimeCustodyOpenStage::RightsApproval if self.awaits_person() => {
-                match self
-                    .approval
-                    .as_ref()
-                    .and_then(|approval| approval.connector_id.as_deref())
-                {
-                    Some(connector) => write!(
-                        formatter,
-                        "Approve opening this item in {connector}; it opens on its own once you do"
-                    ),
-                    None => write!(
-                        formatter,
-                        "Approve opening this item in your wallet; it opens on its own once you do"
-                    ),
-                }
-            }
-            RuntimeCustodyOpenStage::RightsApproval => write!(
-                formatter,
-                "Approve opening this item in your wallet; it opens on its own once you do"
-            ),
-            RuntimeCustodyOpenStage::Unavailable => write!(
-                formatter,
-                "This item is unavailable for now; opening it again later can succeed"
-            ),
-            RuntimeCustodyOpenStage::Denied => {
-                write!(formatter, "This item belongs to a different account")
-            }
-            RuntimeCustodyOpenStage::Finalizing => write!(
-                formatter,
-                "This item's transaction is confirmed and awaits chain finality; it opens once finality passes"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RuntimeCustodyOpenProgress {}
+mod open_stage;
+pub(crate) use open_stage::RuntimeCustodyOpenProgress;
+#[cfg(test)]
+pub(crate) use open_stage::RUNTIME_CUSTODY_OPEN_PROGRESS_SCHEMA_V1;
 
 pub(super) const RUNTIME_VIEWER_SCHEMA_V1: &str = "elastos.library.runtime-custody-viewer-state/v1";
 
@@ -547,11 +342,13 @@ const RUNTIME_CUSTODY_VIEWER_SCHEMA_V2: &str = "elastos.library.runtime-custody-
 /// First bytes of the staged Merkle leaves of one v2 viewer session.
 const RUNTIME_VIEWER_LEAVES_MAGIC: &[u8; 8] = b"epc-lv01";
 
-const MAX_RUNTIME_VIEWER_RECONCILE_MINT_DIRS: usize = 256;
+pub(super) const MAX_RUNTIME_VIEWER_RECONCILE_MINT_DIRS: usize = 256;
 
-const MAX_RUNTIME_VIEWER_RECONCILE_RECORDS: usize = 1024;
+pub(super) const MAX_RUNTIME_VIEWER_RECONCILE_RECORDS: usize = 1024;
 
-const MAX_RUNTIME_VIEWER_RECORD_BYTES: u64 = 64 * 1024;
+// Allow the existing record plus up to four 32-KiB prepare continuations
+// encoded in base64. The same cap applies on read and write.
+pub(super) const MAX_RUNTIME_VIEWER_RECORD_BYTES: u64 = 256 * 1024;
 
 const WALLET_PROVIDER_ID: &str = "wallet";
 
@@ -975,13 +772,14 @@ pub(super) struct RuntimeViewerPlayBinding {
 }
 
 /// Everything a resumed open needs to replay the exact rights-signature
-/// request against the recipient the decrypt provider still holds under the
-/// viewer session handle. The recipient private key never leaves the decrypt
-/// provider; only its public identity is persisted.
+/// request. For a local open, it resumes against the local recipient held by
+/// the decrypt provider under the viewer session handle; the recipient private
+/// key never leaves the decrypt provider and only its public identity is
+/// persisted.
 ///
-/// Plan B T4.4: a pool open keeps its prepared server sessions in `pool`
-/// instead, and leaves the local recipient fields empty. Its delivery
-/// secret stays in this process only.
+/// Plan B T4.4: a pool open keeps its opaque stateless continuations in `pool`
+/// instead and leaves the local recipient fields empty, reserving no server
+/// session until verified open. Its delivery secret stays in this process only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RuntimeCustodyPendingRelease {
     wallet_request_hex: String,
@@ -994,6 +792,14 @@ pub(super) struct RuntimeCustodyPendingRelease {
     recipient_key_id_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pool: Option<crate::protected_content_pool_open::PoolPendingSessions>,
+}
+
+/// A pending open is resumable only while the Wallet request it replays is
+/// valid. The Wallet bounds a request's life itself (`MAX_INVOCATION_TTL_SECS`),
+/// which is shorter than the approval window the pending record is kept for;
+/// past it the replay would be refused, so the open starts fresh instead.
+pub(super) fn pending_wallet_request_live(wallet_request: &[u8], now: u64) -> bool {
+    WalletProviderRequestV2::decode_at(wallet_request, now).is_ok()
 }
 
 impl RuntimeCustodyPendingRelease {
@@ -1031,6 +837,12 @@ impl RuntimeCustodyPendingRelease {
         decode_hex_bytes(&self.wallet_request_hex).map_err(release_unavailable!())
     }
 
+    /// Whether the Wallet request this pending open replays is still valid.
+    fn wallet_request_live(&self, now: u64) -> bool {
+        decode_hex_bytes(&self.wallet_request_hex)
+            .is_ok_and(|bytes| pending_wallet_request_live(&bytes, now))
+    }
+
     fn recipient_public_key(&self) -> anyhow::Result<RecipientPublicKeyBytesV1> {
         let bytes =
             decode_hex_bytes(&self.recipient_public_key_hex).map_err(release_unavailable!())?;
@@ -1054,6 +866,12 @@ impl RuntimeCustodyPendingRelease {
             Digest32::new(key_id),
         )
         .map_err(release_unavailable!())
+    }
+
+    pub(super) fn pool_sessions(
+        &self,
+    ) -> Option<&crate::protected_content_pool_open::PoolPendingSessions> {
+        self.pool.as_ref()
     }
 }
 
@@ -1180,12 +998,20 @@ impl RuntimeCustodyViewerRecord {
     }
 
     /// Whether this viewer reads through the pool (Plan B T4.4).
-    fn is_pool(&self) -> bool {
+    pub(super) fn is_pool(&self) -> bool {
         self.pool.is_some()
             || self
                 .pending_release
                 .as_ref()
                 .is_some_and(|pending| pending.pool.is_some())
+    }
+
+    pub(super) fn profile_did(&self) -> &str {
+        &self.profile_did
+    }
+
+    pub(super) fn has_partial_cleanup(&self) -> bool {
+        self.pending_close_result.is_some() || self.pending_cancel_result.is_some()
     }
 
     fn validates_authority_identity(
@@ -1232,7 +1058,7 @@ impl RuntimeCustodyViewerRecord {
             .map_err(|_| anyhow::anyhow!("Runtime custody viewer session is unavailable"))
     }
 
-    fn to_runtime_viewer_session(
+    pub(super) fn to_runtime_viewer_session(
         &self,
         encrypted_content: &EncryptedContentIdentityV1,
     ) -> anyhow::Result<RuntimeViewerSession> {
@@ -1304,7 +1130,7 @@ impl RuntimeCustodyViewerRecord {
     /// pass the ordering check for `chunk_index == chunk_count` and only fail
     /// once the whole framed object had been fetched and re-hashed.
     pub(super) fn require_object_chunk_index(
-        &self,
+        &mut self,
         chunk_index: u32,
         chunk_count: u32,
     ) -> anyhow::Result<()> {
@@ -1320,6 +1146,7 @@ impl RuntimeCustodyViewerRecord {
             )
             .context(MESSAGE));
         }
+        self.start_at_first_read(chunk_index);
         if chunk_index != self.next_media_part_index {
             tracing::warn!(
                 requested_chunk = chunk_index,
@@ -1381,15 +1208,17 @@ impl RuntimeCustodyViewerRecord {
         Ok(())
     }
 
-    fn open_pending_close_result(&self) -> Option<RuntimeCustodyOpenPendingCloseResult> {
+    pub(super) fn open_pending_close_result(&self) -> Option<RuntimeCustodyOpenPendingCloseResult> {
         self.pending_close_result
     }
 
-    fn open_pending_cancel_result(&self) -> Option<RuntimeCustodyOpenPendingCancelResult> {
+    pub(super) fn open_pending_cancel_result(
+        &self,
+    ) -> Option<RuntimeCustodyOpenPendingCancelResult> {
         self.pending_cancel_result
     }
 
-    fn mark_open_pending_close_result(
+    pub(super) fn mark_open_pending_close_result(
         &mut self,
         result: RuntimeViewerSessionCloseResult,
         now: u64,
@@ -1403,7 +1232,7 @@ impl RuntimeCustodyViewerRecord {
         self.updated_at = now;
     }
 
-    fn mark_open_pending_cancel_result(
+    pub(super) fn mark_open_pending_cancel_result(
         &mut self,
         result: RuntimePreparedRecipientCancelResult,
         now: u64,
@@ -1432,7 +1261,7 @@ impl RuntimeCustodyViewerRecord {
     /// never outlives the session that verified it. Absent is the normal case
     /// for a media session and for one whose staging failed, so a missing file
     /// is not an error.
-    fn release_staged_object(data_dir: &Path, principal_id: &str, mint_id: Digest32) {
+    pub(super) fn release_staged_object(data_dir: &Path, principal_id: &str, mint_id: Digest32) {
         let path = runtime_viewer_object_path(data_dir, principal_id, mint_id);
         match fs::remove_file(&path) {
             Ok(()) => tracing::debug!("runtime custody cleanup: staged object released"),
@@ -1539,6 +1368,14 @@ pub(crate) fn runtime_custody_open_unavailable(
     anyhow::Error::new(RuntimeCustodyOpenProgress::unavailable())
         .context(format!("{cause:?}"))
         .context(message)
+}
+
+/// No reachable pool member Home supported stateless session ops (answering
+/// members required an update). Not resumable; the
+/// viewer shows the update instruction and does not ask Wallet again.
+pub(crate) fn runtime_custody_open_pool_home_update_required() -> anyhow::Error {
+    anyhow::Error::new(RuntimeCustodyOpenProgress::pool_home_update_required())
+        .context(super::RUNTIME_CUSTODY_POOL_NEEDS_UPDATE_MESSAGE)
 }
 
 /// How long finality usually trails a confirmed acquisition on Base: Ethereum
@@ -1669,51 +1506,6 @@ async fn runtime_custody_access_at(
         }
         Ok(_) | Err(_) => RuntimeCustodyAccessAt::Unanswered,
     }
-}
-
-/// Whether an open should wait for finality instead of asking custody now.
-///
-/// Custody releases a key only on finalized rights evidence, while an
-/// acquisition is readable at the head seconds after it confirms. Inside that
-/// lag, every custody node would answer "unbound" and the open would fail
-/// after spending a Wallet approval. This asks the same question custody will
-/// ask first, and answers `finalizing` when only the head has the grant.
-///
-/// It only ever turns a certain failure into a wait: when the copy is already
-/// finalized, not granted at the head either, or the chain cannot answer, it
-/// returns `None` and the open proceeds exactly as before. OPEN-LOOP OP2: it
-/// is asked however long ago the copy confirmed, so no Wallet request is
-/// raised that cannot lead to a release.
-pub(crate) async fn runtime_custody_open_finality_progress(
-    registry: &ProviderRegistry,
-    network: &str,
-    wallet: &str,
-    content_access_id: ContentAccessIdV1,
-    request_id: &str,
-    confirmed_at: u64,
-    now: u64,
-) -> Option<RuntimeCustodyOpenProgress> {
-    let read = |block| {
-        runtime_custody_access_at(
-            registry,
-            network,
-            wallet,
-            content_access_id,
-            request_id,
-            block,
-        )
-    };
-    if !matches!(read("finalized").await, RuntimeCustodyAccessAt::NotGranted) {
-        return None;
-    }
-    if !matches!(read("latest").await, RuntimeCustodyAccessAt::Granted) {
-        return None;
-    }
-    let expected = confirmed_at.saturating_add(RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS);
-    // A lag longer than usual reads as "any moment now", never a time gone by.
-    Some(RuntimeCustodyOpenProgress::finalizing(
-        expected.max(now.saturating_add(60)),
-    ))
 }
 
 /// Where a viewer's access to an item comes from. A completed purchase by
@@ -1861,8 +1653,8 @@ pub(crate) async fn open_runtime_custody_viewer(
     }
     // An open-pending record that still waits on the Wallet approval of its
     // rights-signature request is resumed for the same runtime session
-    // (same prepared recipient, same wallet request) instead of being torn
-    // down and re-prepared, which would orphan the pending approval.
+    // (same prepared recipient, same Wallet request). Pool records from
+    // before v2 settle below so the next prepare can supply continuations.
     let mut resumed_pending_release: Option<RuntimeCustodyViewerRecord> = None;
     if let Some(record) =
         load_runtime_custody_viewer_record(data_dir, &input.principal_id, mint_id)?
@@ -1877,7 +1669,18 @@ pub(crate) async fn open_runtime_custody_viewer(
         }
         // The open's one reading judges the stored record.
         let viewer_now = now;
-        match record.lifecycle_status {
+        let pending_wallet_request_live = record
+            .pending_release
+            .as_ref()
+            .is_some_and(|pending| pending.wallet_request_live(viewer_now));
+        if record.pending_release.is_some() && !pending_wallet_request_live {
+            tracing::debug!(
+                mint_id = %hex::encode(mint_id.as_bytes()),
+                "runtime custody open: the pending Wallet request lapsed; opening fresh"
+            );
+        }
+        let viewer_mode = ViewerMode::from_record(&record);
+        match viewer_mode {
             // A pool viewer is reused only while its delivery secret lives in
             // this process (Plan B T4.4); otherwise it settles below and the
             // open starts fresh. A pinned open (the gateway always pins) reuses
@@ -1885,7 +1688,8 @@ pub(crate) async fn open_runtime_custody_viewer(
             // or unpinned record settles. An open with no pin claim changes no
             // binding: it gets the live session back, and every segment read
             // still verifies the record's own pin.
-            RuntimeCustodyViewerLifecycleStatus::Active
+            ViewerMode::Local(LocalViewerState::Active)
+            | ViewerMode::Pool(PoolViewerState::Active)
                 if record.matches_runtime_session_binding(&runtime_session_binding)
                     && input
                         .player_pin
@@ -1903,12 +1707,13 @@ pub(crate) async fn open_runtime_custody_viewer(
                     session.expires_at(),
                 );
             }
-            RuntimeCustodyViewerLifecycleStatus::OpenPending
-                if record.pending_release.is_some()
-                    && record.matches_runtime_session_binding(&runtime_session_binding)
-                    && record.play_binding.player_pin == input.player_pin
-                    && !record.is_expired(viewer_now)
-                    && runtime_custody_pool_record_has_secret(&record, viewer_now) =>
+            mode if mode.can_resume_pending_release()
+                && pending_wallet_request_live
+                && runtime_custody_pool_record_has_pending_continuations(&record, viewer_now)
+                && record.matches_runtime_session_binding(&runtime_session_binding)
+                && record.play_binding.player_pin == input.player_pin
+                && !record.is_expired(viewer_now)
+                && runtime_custody_pool_record_has_secret(&record, viewer_now) =>
             {
                 tracing::debug!(
                     mint_id = %hex::encode(mint_id.as_bytes()),
@@ -1922,7 +1727,8 @@ pub(crate) async fn open_runtime_custody_viewer(
             // (closed at its servers, its secret dropped) and this launch
             // opens fresh, instead of a final "different account" refusal
             // for the rest of the old session's life.
-            RuntimeCustodyViewerLifecycleStatus::Active
+            ViewerMode::Local(LocalViewerState::Active)
+            | ViewerMode::Pool(PoolViewerState::Active)
                 if !record.matches_runtime_session_binding(&runtime_session_binding)
                     && !record.is_expired(viewer_now) =>
             {
@@ -1940,9 +1746,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                 )
                 .await?;
             }
-            RuntimeCustodyViewerLifecycleStatus::OpenPending
-            | RuntimeCustodyViewerLifecycleStatus::Active
-            | RuntimeCustodyViewerLifecycleStatus::CleanupPending => {
+            mode if mode.needs_cleanup() => {
                 let _ = settle_runtime_custody_viewer_cleanup(
                     data_dir,
                     registry.clone(),
@@ -1953,8 +1757,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                 )
                 .await?;
             }
-            RuntimeCustodyViewerLifecycleStatus::Closed
-            | RuntimeCustodyViewerLifecycleStatus::AlreadyAbsent => {}
+            _ => {}
         }
     }
     // J3-F5: a failed fresh check is an unavailable (resumable) answer, so a
@@ -2012,13 +1815,11 @@ pub(crate) async fn open_runtime_custody_viewer(
         Some(policy) => buy.with_sealed_policy(policy)?,
         None => buy,
     };
-    // Inside the finality lag custody would refuse this copy as unbound, and
-    // only after the Wallet approved the release. Ask first and answer a wait.
-    // A resumed approval is past this point already and is left to finish.
     if resumed_pending_release.is_none() {
         // A granted copy rests on nothing but the grant, so the grant is read
-        // again, at finalized, before anything is asked of the Wallet: an
-        // admin removed from the channel is refused here, not after approving.
+        // again, at corroborated `latest`, before anything is asked of the
+        // Wallet: an admin removed from the channel is refused here, not after
+        // approving.
         if let RuntimeCustodyPurchaseProgress::Granted { .. } = &purchase.progress {
             match runtime_custody_access_at(
                 registry.as_ref(),
@@ -2026,7 +1827,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                 &purchase.address,
                 draft.content_access_id(),
                 &format!("open-grant:{}", hex::encode(mint_id.as_bytes())),
-                "finalized",
+                "latest",
             )
             .await
             {
@@ -2046,27 +1847,6 @@ pub(crate) async fn open_runtime_custody_viewer(
                 // A chain that cannot answer here leaves the answer to
                 // custody, which reads the same grant before any release.
                 RuntimeCustodyAccessAt::Granted | RuntimeCustodyAccessAt::Unanswered => {}
-            }
-        }
-        if let RuntimeCustodyPurchaseProgress::Complete { terminal } = &purchase.progress {
-            if let Some(progress) = runtime_custody_open_finality_progress(
-                registry.as_ref(),
-                &purchase.network,
-                &purchase.address,
-                draft.content_access_id(),
-                &format!("open-finality:{}", hex::encode(mint_id.as_bytes())),
-                terminal.confirmed_at,
-                crate::auth::now_ts(),
-            )
-            .await
-            {
-                tracing::debug!(
-                    stage = progress.stage_label(),
-                    "runtime custody open: acquisition awaits finality, answering with typed open progress"
-                );
-                return Err(anyhow::Error::new(progress)
-                    .context(format!("{}:{}", file!(), line!()))
-                    .context(RUNTIME_CUSTODY_OPEN_FINALIZING_MESSAGE));
             }
         }
     }
@@ -2091,7 +1871,7 @@ pub(crate) async fn open_runtime_custody_viewer(
             Vec::new()
         });
         let resolved = crate::custody_pool_resolver::home_pool_resolver(data_dir, registry.clone())
-            .resolve(draft.key_envelope(), &own_node_keys, crate::auth::now_ts())
+            .resolve_for_release(draft.key_envelope(), &own_node_keys, crate::auth::now_ts())
             .await;
         let local_holder = match &resolved {
             Ok(_) => false,
@@ -2191,7 +1971,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                 runtime_session_binding,
                 audit_request_id,
                 runtime_issuer,
-                now.saturating_sub(5),
+                now.saturating_sub(OPEN_ISSUED_AT_BACKDATE_SECS),
                 now + RUNTIME_CUSTODY_OPEN_APPROVAL_WINDOW_SECS,
             )
             .await
@@ -2821,6 +2601,19 @@ fn runtime_custody_pool_record_has_secret(record: &RuntimeCustodyViewerRecord, n
     })
 }
 
+fn runtime_custody_pool_record_has_pending_continuations(
+    record: &RuntimeCustodyViewerRecord,
+    now: u64,
+) -> bool {
+    if !record.is_pool() {
+        return true;
+    }
+    record.viewer_session_handle_bytes().is_ok_and(|handle| {
+        crate::protected_content_pool_open::PoolDeliveryKeys::global()
+            .has_pending_continuations(&handle, now)
+    })
+}
+
 /// The open's public answer, from the identity the draft verified.
 pub(super) fn runtime_custody_viewer_response_for(
     identity: &RuntimeContentIdentityV1,
@@ -3344,36 +3137,22 @@ impl crate::protected_content_pool_open::PoolOpenPorts for RuntimePoolOpenPorts<
 
     async fn rights_denied_verdict(
         &self,
-        now: u64,
+        _now: u64,
     ) -> crate::protected_content_pool_open::RightsDeniedVerdict {
         use crate::protected_content_pool_open::{
             rights_denied_class, RightsDeniedClass, RightsDeniedVerdict,
         };
         let request_id = format!("open-pool-denied:{}", hex::encode(self.mint_id.as_bytes()));
-        let read = |block| {
-            runtime_custody_access_at(
-                self.registry.as_ref(),
-                &self.purchase.network,
-                &self.purchase.address,
-                self.draft.content_access_id(),
-                &request_id,
-                block,
-            )
-        };
-        let finalized = read("finalized").await;
-        let latest = read("latest").await;
-        match rights_denied_class(finalized, latest) {
-            RightsDeniedClass::Finalizing => {
-                let confirmed_at = match &self.purchase.progress {
-                    RuntimeCustodyPurchaseProgress::Complete { terminal } => terminal.confirmed_at,
-                    _ => now,
-                };
-                let expected =
-                    confirmed_at.saturating_add(RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS);
-                RightsDeniedVerdict::Finalizing(RuntimeCustodyOpenProgress::finalizing(
-                    expected.max(now.saturating_add(60)),
-                ))
-            }
+        let latest = runtime_custody_access_at(
+            self.registry.as_ref(),
+            &self.purchase.network,
+            &self.purchase.address,
+            self.draft.content_access_id(),
+            &request_id,
+            "latest",
+        )
+        .await;
+        match rights_denied_class(latest) {
             RightsDeniedClass::Denied => RightsDeniedVerdict::Denied,
             RightsDeniedClass::Unavailable => RightsDeniedVerdict::Unavailable,
         }
@@ -3916,9 +3695,7 @@ async fn read_runtime_custody_pool_part(
             first_segment_index,
         )
         .await?;
-        record.mark_media_part_read(crate::auth::now_ts())?;
-        persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record)
-            .map_err(|_| anyhow::anyhow!("Runtime custody viewer session is unavailable"))
+        record.mark_media_part_read(crate::auth::now_ts())
     }
     .await;
     if let Err(error) = prepared {
@@ -3932,6 +3709,14 @@ async fn read_runtime_custody_pool_part(
         )
         .await;
         return Err(error);
+    }
+    if persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record).is_err() {
+        // Keep the pool handle active. The persisted cursor still names this
+        // part, and the pool delivery entry caches its clear result. A retry
+        // can therefore return the same bytes and persist the cursor without
+        // spending another server read or release.
+        tracing::warn!("runtime custody viewer: the pool cursor was not persisted");
+        return Err(RuntimeCustodyPoolReadUnavailable::error());
     }
     Ok(response)
 }
@@ -4037,9 +3822,9 @@ pub(crate) async fn close_runtime_custody_viewer(
         }
         // Plan B T4.5: a pool viewer ends its server sessions and drops its
         // delivery secret; this Home's decrypt provider is not involved.
-        RuntimeCustodyViewerLifecycleStatus::Active if record.is_pool() => {
-            Some(runtime_custody_close_pool_viewer(data_dir, &registry, &handle).await)
-        }
+        RuntimeCustodyViewerLifecycleStatus::Active if record.is_pool() => Some(
+            runtime_custody_close_pool_viewer(data_dir, &registry, &handle, Some(&record)).await?,
+        ),
         RuntimeCustodyViewerLifecycleStatus::Active => {
             let session =
                 record.to_runtime_viewer_session(asset.content_identity.encrypted_content())?;
@@ -4200,7 +3985,7 @@ pub(super) fn load_runtime_custody_viewer_record(
     Ok(Some(record))
 }
 
-fn load_runtime_custody_viewer_record_from_path(
+pub(super) fn load_runtime_custody_viewer_record_from_path(
     path: &Path,
 ) -> anyhow::Result<Option<RuntimeCustodyViewerRecord>> {
     let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
@@ -4271,9 +4056,9 @@ pub(super) fn validate_runtime_custody_viewer_record_identity(
     if record.expires_at == 0 {
         anyhow::bail!("viewer record expiry is invalid");
     }
-    // Media parts are the init segment plus one per encrypted segment;
-    // object parts are chunks read strictly in order from 0, with no init
-    // part, so the ceiling is the chunk count itself.
+    // Media parts are the init segment plus one per encrypted segment. Object
+    // parts start at the first requested chunk and continue in order, with no
+    // init part, so the ceiling is the chunk count itself.
     let max_content_part_index = match &asset.content_identity {
         RuntimeContentIdentityV1::Media(media_identity) => {
             u32::try_from(media_identity.encrypted_segments().len())
@@ -4674,315 +4459,6 @@ pub(super) fn persist_runtime_custody_viewer_record(
     Ok(())
 }
 
-/// Plan B T4.5: closes a pool viewer's server sessions and drops its
-/// delivery secret, as a local close result.
-async fn runtime_custody_close_pool_viewer(
-    data_dir: &Path,
-    registry: &Arc<ProviderRegistry>,
-    handle: &[u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1],
-) -> RuntimeViewerSessionCloseResult {
-    let sessions = elastos_protected_content_runtime::PoolSessionClient::new(
-        crate::custody_pool_resolver::RegistryPoolSessionTransport::new(data_dir, registry.clone()),
-    );
-    match crate::protected_content_pool_open::close_pool_viewer(
-        handle,
-        &sessions,
-        crate::protected_content_pool_open::PoolDeliveryKeys::global(),
-    )
-    .await
-    {
-        crate::protected_content_pool_open::PoolCloseResult::Closed => {
-            RuntimeViewerSessionCloseResult::Closed
-        }
-        crate::protected_content_pool_open::PoolCloseResult::AlreadyAbsent => {
-            RuntimeViewerSessionCloseResult::AlreadyAbsent
-        }
-    }
-}
-
-pub(super) async fn settle_runtime_custody_viewer_cleanup(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-    listing: &RuntimeCustodyListingRecord,
-    principal_id: &str,
-    mint_id: Digest32,
-    mut record: RuntimeCustodyViewerRecord,
-) -> anyhow::Result<RuntimeCustodyViewerRecord> {
-    let purchase = load_runtime_custody_purchase(data_dir, principal_id, mint_id)?
-        .ok_or_else(|| anyhow::anyhow!("Runtime custody viewer session is unavailable"))?;
-    let asset = validate_runtime_custody_viewer_asset(
-        listing,
-        principal_id,
-        &record.profile_did,
-        mint_id,
-        &purchase,
-    )?;
-    // Plan B T4.4/T4.5: a pool viewer holds nothing in this Home's decrypt
-    // provider. It settles by `session.close` at its servers, which drops
-    // its delivery secret; a server that does not answer keeps its session
-    // only until the session's end.
-    if record.is_pool() {
-        let result = match record.viewer_session_handle_bytes() {
-            Ok(handle) => runtime_custody_close_pool_viewer(data_dir, &registry, &handle).await,
-            Err(_) => RuntimeViewerSessionCloseResult::AlreadyAbsent,
-        };
-        record.mark_terminal(result, crate::auth::now_ts());
-        persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record)?;
-        return Ok(record);
-    }
-    // Plan B T4.5: a Home with no ready decrypt target holds no local
-    // session or recipient, so an old local record settles here as absent
-    // and no longer blocks the next open, which goes through the pool.
-    if !registry
-        .has_ready_runtime_provider_target(PROTECTED_CONTENT_DECRYPT_PROVIDER_ID)
-        .await
-    {
-        tracing::debug!(
-            "runtime custody viewer: no decrypt target; a local record settles as absent"
-        );
-        record.mark_terminal(
-            RuntimeViewerSessionCloseResult::AlreadyAbsent,
-            crate::auth::now_ts(),
-        );
-        RuntimeCustodyViewerRecord::release_staged_object(data_dir, principal_id, mint_id);
-        persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record)?;
-        return Ok(record);
-    }
-    let decrypt = RuntimeDecryptRegistryAdapter::new(registry);
-    match record.lifecycle_status {
-        RuntimeCustodyViewerLifecycleStatus::OpenPending => {
-            let session =
-                record.to_runtime_viewer_session(asset.content_identity.encrypted_content())?;
-            let close_result = match record.open_pending_close_result() {
-                Some(RuntimeCustodyOpenPendingCloseResult::Closed) => {
-                    RuntimeViewerSessionCloseResult::Closed
-                }
-                Some(RuntimeCustodyOpenPendingCloseResult::AlreadyAbsent) => {
-                    RuntimeViewerSessionCloseResult::AlreadyAbsent
-                }
-                None => {
-                    let result = close_viewer_session_with_result(&decrypt, &session)
-                        .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE)
-                        })?;
-                    record.mark_open_pending_close_result(result, crate::auth::now_ts());
-                    persist_runtime_custody_viewer_record(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                        &record,
-                    )?;
-                    result
-                }
-            };
-            let cancel_result = match record.open_pending_cancel_result() {
-                Some(RuntimeCustodyOpenPendingCancelResult::Cancelled) => {
-                    RuntimePreparedRecipientCancelResult::Cancelled
-                }
-                Some(RuntimeCustodyOpenPendingCancelResult::AlreadyAbsent) => {
-                    RuntimePreparedRecipientCancelResult::AlreadyAbsent
-                }
-                None => {
-                    let result = cancel_prepared_recipient_with_result_by_handle(
-                        &decrypt,
-                        record.audit_request_id()?,
-                        record.viewer_session_handle_bytes()?,
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!(RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE))?;
-                    record.mark_open_pending_cancel_result(result, crate::auth::now_ts());
-                    persist_runtime_custody_viewer_record(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                        &record,
-                    )?;
-                    result
-                }
-            };
-            let _ = cancel_result;
-            record.mark_terminal(close_result, crate::auth::now_ts());
-            RuntimeCustodyViewerRecord::release_staged_object(data_dir, principal_id, mint_id);
-            persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record)?;
-            Ok(record)
-        }
-        RuntimeCustodyViewerLifecycleStatus::Active
-        | RuntimeCustodyViewerLifecycleStatus::CleanupPending => {
-            let session =
-                record.to_runtime_viewer_session(asset.content_identity.encrypted_content())?;
-            match close_viewer_session_with_result(&decrypt, &session).await {
-                Ok(result) => {
-                    record.mark_terminal(result, crate::auth::now_ts());
-                    RuntimeCustodyViewerRecord::release_staged_object(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                    );
-                    persist_runtime_custody_viewer_record(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                        &record,
-                    )?;
-                    Ok(record)
-                }
-                Err(_) => {
-                    record.mark_cleanup_pending(crate::auth::now_ts());
-                    persist_runtime_custody_viewer_record(
-                        data_dir,
-                        principal_id,
-                        mint_id,
-                        &record,
-                    )?;
-                    anyhow::bail!(RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE);
-                }
-            }
-        }
-        RuntimeCustodyViewerLifecycleStatus::Closed
-        | RuntimeCustodyViewerLifecycleStatus::AlreadyAbsent => Ok(record),
-    }
-}
-
-/// Reconciles durable protected-content viewer records after canonical decrypt
-/// provider registration so restart cleanup can settle exact viewer sessions.
-pub async fn reconcile_runtime_custody_viewers_after_decrypt_registration(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-) -> anyhow::Result<()> {
-    reconcile_runtime_custody_viewer_records(data_dir, registry, false).await
-}
-
-/// Plan B T4.5: at boot, whether or not a decrypt target registers, pool
-/// viewer records settle. Their delivery secrets lived only in the process
-/// that stopped, so each one is dropped and its next open starts fresh.
-pub async fn reconcile_runtime_custody_pool_viewers_at_boot(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-) {
-    if let Err(error) = reconcile_runtime_custody_viewer_records(data_dir, registry, true).await {
-        tracing::warn!(
-            error = %error,
-            "Runtime custody pool viewer reconciliation at boot failed closed"
-        );
-    }
-}
-
-/// Settles every unresolved viewer record, or only the pool ones.
-async fn reconcile_runtime_custody_viewer_records(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-    only_pool: bool,
-) -> anyhow::Result<()> {
-    let root = data_dir.join(RUNTIME_OPEN_MATERIAL_ROOT);
-    if !root.is_dir() {
-        return Ok(());
-    }
-    let mut unresolved_mint_dirs = 0usize;
-    let mut unresolved_viewer_records = 0usize;
-    for mint_entry in fs::read_dir(&root)? {
-        let mint_entry = mint_entry?;
-        if !mint_entry.file_type()?.is_dir() {
-            continue;
-        }
-        let viewers_dir = mint_entry.path().join("viewers");
-        if !viewers_dir.is_dir() {
-            continue;
-        }
-        let mut counted_mint_dir = false;
-        for viewer_entry in fs::read_dir(&viewers_dir)? {
-            let viewer_entry = viewer_entry?;
-            if !viewer_entry.file_type()?.is_file() {
-                continue;
-            }
-            let path = viewer_entry.path();
-            let _viewer_lifecycle_guard =
-                acquire_runtime_custody_viewer_lifecycle_guard_for_path(&path).await;
-            let Some(record) = load_runtime_custody_viewer_record_from_path(&path)? else {
-                continue;
-            };
-            let lifecycle_status = record.lifecycle_status;
-            if only_pool && !record.is_pool() {
-                continue;
-            }
-            if !matches!(
-                record.lifecycle_status,
-                RuntimeCustodyViewerLifecycleStatus::OpenPending
-                    | RuntimeCustodyViewerLifecycleStatus::Active
-                    | RuntimeCustodyViewerLifecycleStatus::CleanupPending
-            ) {
-                if validate_runtime_custody_viewer_record_identity(data_dir, &path, &record)
-                    .is_err()
-                {
-                    continue;
-                }
-                continue;
-            }
-            if !counted_mint_dir {
-                unresolved_mint_dirs += 1;
-                counted_mint_dir = true;
-                if unresolved_mint_dirs > MAX_RUNTIME_VIEWER_RECONCILE_MINT_DIRS {
-                    anyhow::bail!(
-                        "Runtime custody viewer reconciliation exceeds unresolved mint directory limit"
-                    );
-                }
-            }
-            unresolved_viewer_records += 1;
-            if unresolved_viewer_records > MAX_RUNTIME_VIEWER_RECONCILE_RECORDS {
-                anyhow::bail!(
-                    "Runtime custody viewer reconciliation exceeds unresolved record limit"
-                );
-            }
-            let (mint_id, listing) = validate_runtime_custody_viewer_record_identity(
-                data_dir, &path, &record,
-            )
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "Runtime custody viewer reconciliation found invalid {:?} record at {}: {}",
-                    lifecycle_status,
-                    path.display(),
-                    error
-                )
-            })?;
-            let principal_id = record.principal_id.clone();
-            if let Err(error) = settle_runtime_custody_viewer_cleanup(
-                data_dir,
-                registry.clone(),
-                &listing,
-                &principal_id,
-                mint_id,
-                record,
-            )
-            .await
-            {
-                tracing::warn!(
-                    "Runtime custody viewer cleanup reconciliation remains pending at {}: {}",
-                    path.display(),
-                    error
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Boot-path hook after successful Runtime-only decrypt registration.
-/// Viewer records created before decrypt came up are the state this reconcile
-/// exists for. Boot keeps serving when reconciliation fails closed.
-pub async fn reconcile_runtime_custody_viewers_after_decrypt_boot(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-) {
-    if let Err(error) =
-        reconcile_runtime_custody_viewers_after_decrypt_registration(data_dir, registry).await
-    {
-        tracing::warn!(
-            error = %error,
-            "Runtime custody viewer reconciliation after decrypt registration failed closed"
-        );
-    }
-}
-
 pub(super) fn reconstructed_buy_receipt(
     draft: &RuntimeMintDraft,
     availability: &elastos_protected_content_runtime::RuntimeAvailabilityEvidenceV1,
@@ -5052,382 +4528,17 @@ pub(super) fn reconstructed_buy_receipt(
         .map_err(runtime_open_error)
 }
 
-pub(super) struct RuntimeReleaseWalletInvocation<'a> {
-    pub(super) principal_id: &'a str,
-    pub(super) account_id: &'a str,
-    pub(super) proof_binding_id: &'a str,
-    pub(super) session_id: &'a str,
-    pub(super) grant_id: &'a str,
-    pub(super) mint_id: Digest32,
-    pub(super) runtime_session_binding: RuntimeSessionBindingV1,
-}
-
-/// What the Wallet answered to the viewer release rights-signature request.
-#[derive(Debug)]
-pub(super) enum RuntimeReleaseWalletOutcome {
-    /// The exact wallet request/response pair and the verified signed rights.
-    Signed {
-        request_bytes: Vec<u8>,
-        response_bytes: Vec<u8>,
-        /// Boxed: the signed rights request dwarfs the pending arm.
-        signed_rights: Box<WalletSignedRightsRequestV1>,
-    },
-    /// The account needs the principal's explicit approval first; the exact
-    /// request must be replayed once the approval is completed. Every first
-    /// rights-signature request lands here, for managed and external accounts
-    /// alike, so this is the ordinary path rather than an edge case.
-    PendingApproval {
-        request_bytes: Vec<u8>,
-        approval_request_id: String,
-        /// Read from the approval record the Wallet just created, which names
-        /// the account the approval actually belongs to. An external account
-        /// is waiting on its connector, which means it is waiting on a person.
-        external_signer: bool,
-        connector_id: Option<String>,
-    },
-}
-
-/// The V1 rights request of a local-decrypt open: one recipient, the one
-/// this Home's decrypt provider prepared.
-fn runtime_release_v1_rights_request(
-    buy: &elastos_protected_content_runtime::RuntimeBuyReceipt,
-    recipient: &RecipientKeyIdentityV1,
-    invocation: &RuntimeReleaseWalletInvocation<'_>,
-    now: u64,
-) -> anyhow::Result<RightsRequestAnyV1> {
-    let mut replay_nonce = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut replay_nonce);
-    RightsRequestV1::new(
-        buy.binding_for_session(invocation.runtime_session_binding)
-            .map_err(release_unavailable!())?,
-        buy.action(),
-        recipient.clone(),
-        now.saturating_sub(RELEASE_ISSUE_SKEW_SECS),
-        now.saturating_add(RIGHTS_REQUEST_AHEAD_SECS),
-        ReplayNonce16::new(replay_nonce),
-    )
-    .map(RightsRequestAnyV1::V1)
-    .map_err(release_unavailable!())
-}
-
-/// Builds the exact wallet rights-signature request for this open, or
-/// decodes the persisted one when a pending release is being resumed (the
-/// rights request is bound to its recipients, so a resumed release must
-/// replay byte-identical bytes for the Wallet to return its stored result).
-///
-/// Plan B T4.4 (R1): the request is V1 or V2, decoded by domain. A replay
-/// must be the request this open stands on (`replay_matches`): V1 compares
-/// the recipient, V2 the recipient set and the delivery key.
-fn runtime_release_wallet_request(
-    fresh: impl FnOnce() -> anyhow::Result<RightsRequestAnyV1>,
-    replay_matches: impl Fn(&RightsRequestAnyV1) -> bool,
-    invocation: &RuntimeReleaseWalletInvocation<'_>,
-    replay_request: Option<&[u8]>,
-    now: u64,
-) -> anyhow::Result<(WalletProviderRequestV2, RightsRequestAnyV1)> {
-    if let Some(bytes) = replay_request {
-        let wallet_request =
-            WalletProviderRequestV2::decode_at(bytes, now).map_err(release_unavailable!())?;
-        let WalletProviderOperationV2::RequestProtectedContentRightsSignature {
-            canonical_rights_request_hex,
-            ..
-        } = &wallet_request.operation
-        else {
-            return Err(release_unavailable_missing!()());
-        };
-        let rights_request = RightsRequestAnyV1::from_canonical_bytes(
-            &decode_hex_bytes(canonical_rights_request_hex).map_err(release_unavailable!())?,
-        )
-        .map_err(release_unavailable!())?;
-        if !replay_matches(&rights_request) {
-            return Err(release_unavailable_missing!()());
-        }
-        return Ok((wallet_request, rights_request));
-    }
-    let rights_request = fresh()?;
-    let mut request_entropy = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut request_entropy);
-    let context = VerifiedWalletInvocationContext::new(
-        invocation.principal_id.to_string(),
-        invocation.session_id,
-        Some(invocation.proof_binding_id.to_string()),
-        invocation.grant_id,
-        RUNTIME_PROVIDER_ID,
-        format!(
-            "runtime-open-{}",
-            hex::encode(invocation.mint_id.as_bytes())
-        ),
-    )
-    .map_err(release_unavailable!())?;
-    let wallet_request = WalletProviderRequestV2::new(
-        &context,
-        format!("wallet-request:{}", hex::encode(request_entropy)),
-        now,
-        now.saturating_add(MAX_INVOCATION_TTL_SECS),
-        WalletProviderOperationV2::RequestProtectedContentRightsSignature {
-            account_id: invocation.account_id.to_string(),
-            canonical_rights_request_hex: hex::encode(
-                rights_request
-                    .canonical_bytes()
-                    .map_err(release_unavailable!())?,
-            ),
-            reason: "Open protected content".to_string(),
-        },
-    )
-    .map_err(release_unavailable!())?;
-    Ok((wallet_request, rights_request))
-}
-
-/// Whether the Wallet signed exactly `request`, V1 or V2.
-fn wallet_signed_rights_request_is(
-    signed: &WalletSignedRightsRequestAnyV1,
-    request: &RightsRequestAnyV1,
-) -> bool {
-    match (signed, request) {
-        (WalletSignedRightsRequestAnyV1::V1(signed), RightsRequestAnyV1::V1(request)) => {
-            signed.request() == request
-        }
-        (WalletSignedRightsRequestAnyV1::V2(signed), RightsRequestAnyV1::V2(request)) => {
-            signed.request() == request
-        }
-        _ => false,
-    }
-}
-
-/// [`RuntimeReleaseWalletOutcome`] for a V1 or V2 rights request.
-#[derive(Debug)]
-enum RuntimeReleaseWalletAnyOutcome {
-    Signed {
-        request_bytes: Vec<u8>,
-        response_bytes: Vec<u8>,
-        signed_rights: Box<WalletSignedRightsRequestAnyV1>,
-    },
-    PendingApproval {
-        request_bytes: Vec<u8>,
-        approval_request_id: String,
-        external_signer: bool,
-        connector_id: Option<String>,
-    },
-}
-
-/// The V1 open's Wallet call: a V1 request, and a V1 signature back.
-pub(super) async fn invoke_runtime_release_wallet(
-    registry: &ProviderRegistry,
-    buy: &elastos_protected_content_runtime::RuntimeBuyReceipt,
-    recipient: &RecipientKeyIdentityV1,
-    invocation: RuntimeReleaseWalletInvocation<'_>,
-    replay_request: Option<&[u8]>,
-    now: u64,
-) -> anyhow::Result<RuntimeReleaseWalletOutcome> {
-    let fresh = || runtime_release_v1_rights_request(buy, recipient, &invocation, now);
-    let replay_matches = |request: &RightsRequestAnyV1| matches!(request, RightsRequestAnyV1::V1(request) if request.recipient() == recipient);
-    match invoke_runtime_release_wallet_any(
-        registry,
-        fresh,
-        replay_matches,
-        &invocation,
-        replay_request,
-        now,
-    )
-    .await?
-    {
-        RuntimeReleaseWalletAnyOutcome::Signed {
-            request_bytes,
-            response_bytes,
-            signed_rights,
-        } => match *signed_rights {
-            WalletSignedRightsRequestAnyV1::V1(signed_rights) => {
-                Ok(RuntimeReleaseWalletOutcome::Signed {
-                    request_bytes,
-                    response_bytes,
-                    signed_rights: Box::new(signed_rights),
-                })
-            }
-            WalletSignedRightsRequestAnyV1::V2(_) => Err(release_unavailable!()(
-                "wallet signed a pool rights request for a local open",
-            )),
-        },
-        RuntimeReleaseWalletAnyOutcome::PendingApproval {
-            request_bytes,
-            approval_request_id,
-            external_signer,
-            connector_id,
-        } => Ok(RuntimeReleaseWalletOutcome::PendingApproval {
-            request_bytes,
-            approval_request_id,
-            external_signer,
-            connector_id,
-        }),
-    }
-}
-
-async fn invoke_runtime_release_wallet_any(
-    registry: &ProviderRegistry,
-    fresh: impl FnOnce() -> anyhow::Result<RightsRequestAnyV1>,
-    replay_matches: impl Fn(&RightsRequestAnyV1) -> bool,
-    invocation: &RuntimeReleaseWalletInvocation<'_>,
-    replay_request: Option<&[u8]>,
-    now: u64,
-) -> anyhow::Result<RuntimeReleaseWalletAnyOutcome> {
-    let (wallet_request, rights_request) =
-        runtime_release_wallet_request(fresh, replay_matches, invocation, replay_request, now)?;
-    let response = registry
-        .invoke_provider(ProviderInvocation {
-            source: RUNTIME_PROVIDER_ID.to_string(),
-            target: WALLET_PROVIDER_ID.to_string(),
-            op: WALLET_BUS_OPERATION.to_string(),
-            request: serde_json::json!({
-                "op": WALLET_BUS_OPERATION,
-                "request": wallet_request,
-            }),
-            transfer: ProviderTransfer::Json,
-            range: None,
-            progress: None,
-            transport: ProviderInvocationTransport::Local,
-        })
-        .await
-        .map_err(release_unavailable!())?;
-    if response.get("status").and_then(Value::as_str) != Some("ok") {
-        let code = response
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let message = response
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("wallet rights signature request rejected");
-        return Err(release_unavailable!()(format!(
-            "wallet rights signature request rejected: {code}: {message}"
-        )));
-    }
-    let data = response
-        .get("data")
-        .ok_or_else(release_unavailable_missing!())?;
-    let request_bytes = serde_json::to_vec(&wallet_request).map_err(release_unavailable!())?;
-    let response_bytes = serde_json::to_vec(data).map_err(release_unavailable!())?;
-    // The Wallet answers with its approval record until the signature exists;
-    // the exact request is then replayed.
-    let payload = data
-        .get("result")
-        .and_then(|result| result.get("data"))
-        .unwrap_or(data);
-    // An approval is outstanding while it is `pending` -- waiting on the
-    // person -- AND while it is `approved`, which is the gap between the person
-    // confirming in their wallet and the connector posting the signature back.
-    //
-    // `requires_approval` reports only the first of those, because it is
-    // `status == Pending`. Reading it alone made `approved` look like a
-    // finished approval carrying no signature, so the release failed closed on
-    // a state that was about to succeed. An external wallet passes through that
-    // gap on every single open, and a viewer polling every two seconds lands in
-    // it reliably -- which is exactly what "approved it, then it errored" is.
-    let approval_status = payload
-        .get("approval_request")
-        .and_then(|approval| approval.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let requires_approval = payload
-        .get("requires_approval")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    // A terminal answer is neither of those. It is reported by its own type so
-    // a viewer stops waiting rather than polling something already decided.
-    if matches!(approval_status, "rejected" | "expired") {
-        let reason = if approval_status == "rejected" {
-            RuntimeCustodyApprovalClosedReason::Rejected
-        } else {
-            RuntimeCustodyApprovalClosedReason::Expired
-        };
-        let closed = RuntimeCustodyApprovalClosed::new(reason);
-        tracing::debug!(
-            reason = closed.reason_label(),
-            "runtime custody open: viewer release approval is closed"
-        );
-        return Err(anyhow::Error::new(closed)
-            .context(format!("{}:{}", file!(), line!()))
-            .context(RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE));
-    }
-    if requires_approval || approval_status == "approved" {
-        let approval = payload
-            .get("approval_request")
-            .ok_or_else(release_unavailable_missing!())?;
-        let approval_request_id = approval
-            .get("request_id")
-            .and_then(Value::as_str)
-            .ok_or_else(release_unavailable_missing!())?
-            .to_string();
-        let external_signer =
-            !crate::api::gateway::gateway_wallet::gateway_wallet_send::is_managed_wallet_proof_type(
-                approval
-                    .get("proof_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            );
-        let connector_id = approval
-            .get("connector_id")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        tracing::debug!(
-            %approval_request_id,
-            external_signer,
-            approval_status,
-            "runtime custody open: viewer release awaits exact Wallet approval"
-        );
-        return Ok(RuntimeReleaseWalletAnyOutcome::PendingApproval {
-            request_bytes,
-            approval_request_id,
-            external_signer,
-            connector_id,
-        });
-    }
-    let signed_rights = wallet_signed_rights_from_bytes(&request_bytes, &response_bytes, now)
-        .map_err(release_unavailable!())?;
-    if !wallet_signed_rights_request_is(&signed_rights, &rights_request) {
-        return Err(release_unavailable!()(
-            "wallet signed a rights request other than the one issued",
-        ));
-    }
-    Ok(RuntimeReleaseWalletAnyOutcome::Signed {
-        request_bytes,
-        response_bytes,
-        signed_rights: Box::new(signed_rights),
-    })
-}
-
-/// Decodes the Wallet's signed rights result from the exact request/response
-/// pair, naming the step that failed so a live failure is diagnosable.
-pub(super) fn wallet_signed_rights_from_bytes(
-    wallet_request_bytes: &[u8],
-    wallet_response_bytes: &[u8],
-    now: u64,
-) -> Result<WalletSignedRightsRequestAnyV1, String> {
-    let request =
-        elastos_wallet_contract::WalletProviderRequestV2::decode_at(wallet_request_bytes, now)
-            .map_err(|err| format!("wallet request does not decode: {err:?}"))?;
-    let response = elastos_wallet_contract::WalletProviderResponseV2::decode_for_request(
-        wallet_response_bytes,
-        &request,
-    )
-    .map_err(|err| format!("wallet response is not bound to the request: {err:?}"))?;
-    let data = match response.result {
-        elastos_wallet_contract::WalletResultV2::Ok { data } => data,
-        elastos_wallet_contract::WalletResultV2::Error { code, message } => {
-            return Err(format!("wallet answered an error: {code}: {message}"));
-        }
-    };
-    let result = elastos_protected_content_runtime::wallet_rights_signature_result(&data)
-        .ok_or_else(|| {
-            let keys = data
-                .as_object()
-                .map(|object| object.keys().cloned().collect::<Vec<_>>().join(","))
-                .unwrap_or_default();
-            format!("wallet result carries no rights signature (keys: {keys})")
-        })?;
-    let bytes = decode_hex_bytes(&result.wallet_signed_rights_request_hex)
-        .map_err(|err| format!("signed rights hex is invalid: {err}"))?;
-    WalletSignedRightsRequestAnyV1::from_canonical_bytes(&bytes)
-        .map_err(|err| format!("signed rights bytes are not canonical: {err:?}"))
-}
+#[path = "viewer_wallet.rs"]
+mod wallet;
+#[cfg(test)]
+pub(super) use wallet::wallet_signed_rights_from_bytes;
+pub(super) use wallet::{
+    invoke_runtime_release_wallet, RuntimeReleaseWalletInvocation, RuntimeReleaseWalletOutcome,
+};
+use wallet::{
+    invoke_runtime_release_wallet_any, runtime_release_v1_rights_request,
+    runtime_release_wallet_request, RuntimeReleaseWalletAnyOutcome,
+};
 
 /// `pub(super)` so the release-clock rows in `tests/viewer.rs` reach it, as
 /// they did when it lived in the module root.
@@ -6189,7 +5300,7 @@ pub(super) async fn acquire_runtime_custody_viewer_lifecycle_guard(
     acquire_runtime_custody_viewer_lifecycle_guard_by_key(key).await
 }
 
-async fn acquire_runtime_custody_viewer_lifecycle_guard_for_path(
+pub(super) async fn acquire_runtime_custody_viewer_lifecycle_guard_for_path(
     path: &Path,
 ) -> RuntimeViewerLifecycleExecutionGuard {
     acquire_runtime_custody_viewer_lifecycle_guard_by_key(

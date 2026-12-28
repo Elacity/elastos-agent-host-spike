@@ -22,7 +22,7 @@ for(const engine of ['chromium','webkit'])test(`${baseline?'baseline':'one-grant
   try{const body=execFileSync('git',['show',`097f1ce55:capsules/home/browser/${name}`],{encoding:'utf8',stdio:['ignore','pipe','ignore']});await route.fulfill({contentType:'text/javascript',body});}catch{await route.continue();}
  });
  const shot=async name=>{if(output){await mkdir(output,{recursive:true});await page.screenshot({path:join(output,`${engine}-${name}.png`),animations:'disabled'});}};
- await page.goto(f.origin+'/home/');await page.getByRole('button',{name:'Sign in',exact:true}).click();
+ await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.getByRole('button',{name:'Sign in',exact:true}).click();
  await page.waitForFunction(()=>window.openedPrincipal==='principal:alex');
  await page.evaluate(()=>window.showFixtureApps());
  await page.locator('#show-system').evaluate(el=>el.click());
@@ -52,7 +52,7 @@ for(const engine of ['chromium','webkit'])test(`${baseline?'baseline':'one-grant
  }
  await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await page.waitForLoadState('networkidle');
  f.state.signed=false;f.state.internetStatus='off';f.state.methods=[{connector:'walletconnect',address:evmAddress,chain_id:20,network:'',proof_binding_id:'phone',sign_in_enabled:true}];
- await page.goto(f.origin+'/home/');await page.getByRole('button',{name:'Sign in',exact:true}).click();
+ await page.goto(f.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.getByRole('button',{name:'Sign in',exact:true}).click();
  const choice=page.locator('.signin-dialog .connection-option').filter({hasText:'WalletConnect'});await choice.waitFor();
  await choice.click();
  if(baseline){await page.locator('.signin-dialog[data-state=pairing]').waitFor();assert.equal(f.state.internetStatus,'off');await shot('signed-out-off-opened-qr');await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await page.waitForLoadState('networkidle');}

@@ -14,6 +14,10 @@ impl VerifiedExecutable {
         Err(super::windows_unsupported("Verified executable start"))
     }
 
+    pub(crate) fn prepare_with_any_room(path: &Path, checksum: &str) -> Result<Self> {
+        Self::prepare(path, checksum)
+    }
+
     pub(crate) fn prepare_in_place(_path: &Path, _checksum: &str) -> Result<Self> {
         Err(super::windows_unsupported("Verified executable start"))
     }

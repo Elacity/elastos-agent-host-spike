@@ -172,8 +172,16 @@ enum CatalogCommand {
     All resource access is capability-gated by the local control plane.")]
 #[command(version = ELASTOS_VERSION, after_help = elastos_server::ASK_FOR_HELP)]
 struct Cli {
+    /// Override the ElastOS data directory for commands that support it.
+    #[arg(long, global = true, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+fn command_data_dir(cli: Option<PathBuf>, environment: Option<std::ffi::OsString>) -> PathBuf {
+    sources::whole_data_dir(cli.or_else(|| environment.map(PathBuf::from)))
 }
 
 /// `elastos setup --host-trust` (#388 A1).
@@ -483,6 +491,14 @@ enum Commands {
     /// Offline operator provisioning for protected-content custody and chain prerequisites
     #[command(subcommand, hide = true)]
     ProtectedContentConfig(elastos_server::protected_content_config::ProtectedContentConfigCommand),
+
+    /// Inspect and configure custody hosts, nodes, and pools.
+    #[command(subcommand)]
+    Custody(elastos_server::custody_cmd::CustodyCommand),
+
+    /// Stage a large Recovery Kit for Home or System, or enable local archive export.
+    #[command(subcommand)]
+    RecoveryKit(elastos_server::recovery_kit_transfer::Command),
 
     /// Show and manage the local DID-backed profile
     #[command(subcommand)]
@@ -1624,8 +1640,6 @@ fn main() -> anyhow::Result<()> {
         libc::umask(inherited | 0o022);
     }
     #[cfg(unix)]
-    elastos_server::newer_formats::refuse_as_candidate()?;
-    #[cfg(unix)]
     elastos_server::update_controller::take_inherited_lease();
     // Browser helpers (VZ supervisor, local exit) inherit this; macOS starts
     // Terminal launches at 256 fds, too few for the 128-session web egress.
@@ -1790,6 +1804,8 @@ fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
         | Commands::Config(_)
         | Commands::CollaborationConfig(_)
         | Commands::ProtectedContentConfig(_)
+        | Commands::Custody(_)
+        | Commands::RecoveryKit(_)
         | Commands::Identity(_)
         | Commands::Emergency(_)
         | Commands::Security(_)
@@ -1816,28 +1832,31 @@ fn with_a_passphrase(command: &Commands) -> WithAPassphrase {
     }
 }
 
-/// Whether a command may read or change the data of this Home. The updater and
-/// the installer look for themselves, and must also be able to bring back the
-/// version before this one. The others work on a project's folder only.
-fn uses_this_home(command: &Commands) -> bool {
-    !matches!(
+/// Every command reads `--data-dir`, but only these use it. The others would open
+/// the usual Home instead of the named one, so they refuse it.
+fn takes_a_data_dir(command: &Commands) -> bool {
+    use elastos_server::protected_content_config::ProtectedContentConfigCommand as Content;
+    matches!(
         command,
-        Commands::Version
-            | Commands::Update { .. }
-            | Commands::UpdateController { .. }
+        Commands::Custody(_)
+            | Commands::RecoveryKit(_)
+            | Commands::Setup { .. }
+            | Commands::PrincipalRootMigrate { .. }
+            | Commands::PrincipalRootUpgrade { .. }
+            | Commands::PrincipalRootCleanup { .. }
             | Commands::InstallRelease { .. }
-            | Commands::Init { .. }
-            | Commands::BuildCapsule { .. }
-            | Commands::Capsule {
-                command: Some(
-                    CapsuleSubcommand::Init { .. }
-                        | CapsuleSubcommand::Renew { .. }
-                        | CapsuleSubcommand::Build(_)
-                ),
-                ..
-            }
+            | Commands::ProtectedContentConfig(
+                Content::ProvisionCustodyNode { .. }
+                    | Content::GenerateCustodyComposition { .. }
+                    | Content::VerifyCustodyComposition { .. }
+                    | Content::ShowRuntimeIssuer { .. }
+                    | Content::GenerateChainConfig { .. }
+            )
     )
 }
+
+const NO_DATA_DIR_HERE: &str =
+    "This command does not take --data-dir. To use another Home, set ELASTOS_DATA_DIR for it.";
 
 /// `elastos catalog refresh`: by the running Home, or here when none runs.
 async fn refresh_catalog(publisher: &str) -> anyhow::Result<()> {
@@ -1872,6 +1891,8 @@ fn on_the_heap<F: std::future::Future>(start: impl FnOnce() -> F) -> std::pin::P
 }
 
 async fn run_cli(cli: Cli) -> anyhow::Result<()> {
+    let named_a_folder = cli.data_dir.is_some();
+    let data_dir = command_data_dir(cli.data_dir, std::env::var_os("ELASTOS_DATA_DIR"));
     let command = cli.command.unwrap_or(Commands::Home {
         browser: false,
         no_open: false,
@@ -1879,15 +1900,8 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         json: false,
         cli_launch_token: false,
     });
-    if uses_this_home(&command) {
-        let data_dir = sources::default_data_dir();
-        // An unfinished restart goes back to its controller first. Without one the
-        // start below looks.
-        if !(matches!(&command, Commands::Home { browser: true, .. })
-            && elastos_server::update_controller::has_active_request(&data_dir))
-        {
-            elastos_server::newer_formats::refuse(&data_dir)?;
-        }
+    if named_a_folder && !takes_a_data_dir(&command) {
+        anyhow::bail!(NO_DATA_DIR_HERE);
     }
     if with_a_passphrase(&command) == WithAPassphrase::Refused {
         runtime_control::refuse_with_a_passphrase(&default_data_dir()).await?;
@@ -1903,7 +1917,11 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         let data_dir = sources::default_data_dir();
         elastos_server::host_lock::authorize_host_process_start(&data_dir)?;
     }
+    // The commands together need more of the stack than a refusal may cost.
+    Box::pin(run_command(command, data_dir)).await
+}
 
+async fn run_command(command: Commands, data_dir: PathBuf) -> anyhow::Result<()> {
     match command {
         Commands::Run {
             path,
@@ -2030,6 +2048,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             config_cmd::run_config(cmd)?;
         }
 
+        Commands::RecoveryKit(cmd) => {
+            elastos_server::recovery_kit_transfer::run(cmd, &data_dir)?;
+        }
+
         Commands::CollaborationConfig(cmd) => {
             elastos_server::collaboration_config::run_collaboration_config_command(cmd).await?;
         }
@@ -2037,6 +2059,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::ProtectedContentConfig(cmd) => {
             elastos_server::protected_content_config::run_protected_content_config_command(cmd)
                 .await?;
+        }
+
+        Commands::Custody(cmd) => {
+            return elastos_server::custody_cmd::run(cmd, &data_dir).await;
         }
 
         Commands::Identity(cmd) => {
@@ -2269,11 +2295,12 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             max_storage_bytes,
         } => {
             if browser {
-                setup::enable_browser().await?;
+                setup::enable_browser_for_data_dir(&data_dir).await?;
                 return Ok(());
             }
             if let Some(host_trust) = host_trust {
-                setup::choose_host_trust(
+                setup::choose_host_trust_for_data_dir(
+                    &data_dir,
                     match host_trust {
                         HostTrustArg::Everyday => setup::HostTrustChoice::Everyday,
                         HostTrustArg::WciOperated => setup::HostTrustChoice::WciOperated,
@@ -2282,9 +2309,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 )?;
             }
             if isolated {
-                setup::choose_isolated_collaboration()?;
+                setup::choose_isolated_collaboration_for_data_dir(&data_dir)?;
             }
-            setup::run(
+            setup::run_with_data_dir(
+                data_dir,
                 profile,
                 with,
                 without,
@@ -3399,6 +3427,14 @@ mod tests {
 
         /// Commands without a row. The program gives each of their groups one rule.
         const STARTS_NOTHING: &[&str] = &[
+            "custody status",
+            "custody host init",
+            "custody nodes list",
+            "custody nodes check",
+            "custody pool check",
+            "custody pool health",
+            "custody pool verify",
+            "custody pool rollover",
             "catalog revoke",
             "catalog refresh",
             "content repair-worker",
@@ -3415,6 +3451,10 @@ mod tests {
             "protected-content-config verify-custody-composition",
             "protected-content-config show-runtime-issuer",
             "protected-content-config generate-chain-config",
+            "recovery-kit stage",
+            "recovery-kit enable-export",
+            "recovery-kit list",
+            "recovery-kit remove",
             "identity arm-owner",
             "identity arm-owner-recovery",
             "identity nickname get",
@@ -3837,6 +3877,122 @@ mod tests {
     use sha2::Digest;
     use std::fs;
 
+    #[tokio::test]
+    async fn a_command_that_ignores_data_dir_refuses_it() {
+        use clap::Parser;
+        for args in [
+            &["elastos", "--data-dir", "/tmp/other"][..],
+            &["elastos", "--data-dir", "/tmp/other", "home", "--status"],
+            &["elastos", "config", "show", "--data-dir", "/tmp/other"],
+            &["elastos", "version", "--data-dir", "/tmp/other"],
+        ] {
+            let error = super::run_cli(super::Cli::try_parse_from(args).unwrap()).await;
+            assert_eq!(
+                error.unwrap_err().to_string(),
+                super::NO_DATA_DIR_HERE,
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["elastos", "--data-dir", "/tmp/other", "custody", "status"][..],
+            &[
+                "elastos",
+                "recovery-kit",
+                "enable-export",
+                "--data-dir",
+                "/tmp/other",
+            ],
+            &["elastos", "setup", "--data-dir", "/tmp/other"],
+        ] {
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            assert!(super::takes_a_data_dir(&cli.command.unwrap()), "{args:?}");
+        }
+    }
+
+    /// A command with a `--data-dir` of its own sets the one of every command too,
+    /// so the rule has to know it.
+    #[test]
+    fn each_command_that_asks_for_a_data_dir_takes_it() {
+        use clap::{CommandFactory, Parser};
+        fn ask(command: &clap::Command, path: &[String], found: &mut Vec<Vec<String>>) {
+            for next in command.get_subcommands() {
+                let path = [path, &[next.get_name().to_string()]].concat();
+                if next.get_arguments().any(|arg| arg.get_id() == "data_dir") {
+                    // Whatever else it must have.
+                    let more = next.get_arguments().filter(|arg| arg.is_required_set());
+                    let more = more.flat_map(|arg| {
+                        let words = arg.get_long().map(|long| format!("--{long}"));
+                        words.into_iter().chain(["1".to_string()])
+                    });
+                    found.push([&path[..], &more.collect::<Vec<_>>()].concat());
+                }
+                ask(next, &path, found);
+            }
+        }
+        let mut found = Vec::new();
+        ask(&super::Cli::command(), &[], &mut found);
+        assert_eq!(found.len(), 9, "{found:?}");
+        for words in found {
+            let words = [vec!["elastos".to_string()], words].concat();
+            let cli = super::Cli::try_parse_from(&words).unwrap_or_else(|why| panic!("{why}"));
+            assert!(super::takes_a_data_dir(&cli.command.unwrap()), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn custody_cmd_inherits_global_data_dir_and_cli_wins_over_environment() {
+        for args in [
+            vec![
+                "elastos",
+                "--data-dir",
+                "/tmp/cli/elastos",
+                "custody",
+                "status",
+                "--json",
+            ],
+            vec![
+                "elastos",
+                "custody",
+                "status",
+                "--json",
+                "--data-dir",
+                "/tmp/cli/elastos",
+            ],
+        ] {
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            assert_eq!(
+                super::command_data_dir(
+                    cli.data_dir,
+                    Some(std::ffi::OsString::from("/tmp/environment/elastos"))
+                ),
+                std::path::PathBuf::from("/tmp/cli/elastos")
+            );
+            assert!(matches!(
+                cli.command,
+                Some(super::Commands::Custody(
+                    elastos_server::custody_cmd::CustodyCommand::Status { json: true }
+                ))
+            ));
+        }
+
+        assert_eq!(
+            super::command_data_dir(
+                None,
+                Some(std::ffi::OsString::from("/tmp/environment/elastos"))
+            ),
+            std::path::PathBuf::from("/tmp/environment/elastos")
+        );
+    }
+
+    /// The box of a helper takes no path that starts from the folder of a command.
+    #[test]
+    fn a_data_dir_named_from_the_folder_of_the_command_becomes_a_whole_path() {
+        let whole = std::env::current_dir().unwrap().join("near/elastos");
+        let near = "near/elastos";
+        assert_eq!(super::command_data_dir(Some(near.into()), None), whole);
+        assert_eq!(super::command_data_dir(None, Some(near.into())), whole);
+    }
+
     #[test]
     fn update_cli_accepts_force_only_when_requested() {
         for command in ["update"] {
@@ -4097,6 +4253,45 @@ mod tests {
         let mut approved_rotation = args.to_vec();
         approved_rotation.push("--allow-signer-rotation");
         assert!(super::Cli::try_parse_from(approved_rotation).is_ok());
+    }
+
+    /// A sentence that sends a person to a command helps only when Home has it.
+    #[test]
+    fn every_command_that_a_sentence_names_exists() {
+        use clap::CommandFactory;
+        let cli = super::Cli::command();
+        let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let (mut named, mut missing) = (0, Vec::new());
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|kind| kind != "rs") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                let lines = source.lines().enumerate();
+                for (at, line) in lines.filter(|(_, line)| !line.trim_start().starts_with("//")) {
+                    for after in line.split("`elastos ").skip(1) {
+                        let word = |c: char| c.is_ascii_lowercase() || c == '-';
+                        let name = after.split(|c| !word(c)).next().unwrap_or_default();
+                        // An option such as `--version`, or a name that is filled in later.
+                        if name.is_empty() || name.starts_with('-') {
+                            continue;
+                        }
+                        named += 1;
+                        if cli.find_subcommand(name).is_none() {
+                            missing.push(format!("{}:{}: {name}", path.display(), at + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(named > 50, "only {named} sentences were read");
+        assert!(missing.is_empty(), "{}", missing.join("\n"));
     }
 
     #[test]

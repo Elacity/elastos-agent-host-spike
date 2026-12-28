@@ -228,13 +228,17 @@ test("Chromium keeps its target and form while DPR-1 layout follows portrait and
 // The pinned headless shell supports CDP visual/pinch zoom, but not Chrome's
 // extension-based page zoom. Keep real scrolling/zoom coverage within that API.
 // The guest X server and writer socket are substituted.
+// The product's page always runs in a Linux guest, where a scrollbar takes 15 pixels
+// of the page. On a Mac a scrollbar lies over the page and takes none, so there the
+// page brings bars of its own with the same 15 pixels.
+const guestScrollbars = process.platform === "darwin" ? "::-webkit-scrollbar{width:15px;height:15px}" : "";
 test("scrolling page resizes and restores with CDP visual zoom in an isolated world", async () => {
   const { resizeBrowserPage } = await import("./browser-selkies-control-service.mjs");
   const browser = await chromium.launch({ headless: true, ignoreDefaultArgs: ["--hide-scrollbars"] });
   try {
     const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
     const page = await context.newPage();
-    await page.route("http://resize.test/**", route => route.fulfill({ contentType: "text/html", body: '<style>body {height:10000px;width:2000px}</style><input id="draft" value="kept">' }));
+    await page.route("http://resize.test/**", route => route.fulfill({ contentType: "text/html", body: `<style>body {height:10000px;width:2000px}${guestScrollbars}</style><input id="draft" value="kept">` }));
     await page.goto("http://resize.test/");
     const session = await context.newCDPSession(page);
     const targetId = (await session.send("Target.getTargetInfo")).targetInfo.targetId;

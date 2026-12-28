@@ -1142,7 +1142,7 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
         "B::open(client).await.context(CarrierTransportFailure)?",
         "super::write_in_time(&mut send, &bytes).await.context(CarrierTransportFailure)?",
         "B::finish(&mut send).await.context(CarrierTransportFailure)?",
-        "read_provider_reply(recv, reply_bound, reply_wait, timed_out).await?",
+        "read_provider_reply(recv, (&invocation.target, &invocation.op), reply_bound, reply_wait, timed_out,).await?",
     ] {
         assert!(
             compact(&wire).matches(&compact(required)).count() == 1,

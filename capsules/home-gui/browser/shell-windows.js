@@ -18,6 +18,7 @@ import {
   saveShellSessionState,
   ignoreRepeatedAction,
   targetById,
+  catalogListsTarget,
   WINDOW_TOP_INSET,
   WINDOW_BOTTOM_INSET,
   pushUiPreferencesToFrameWindow,
@@ -362,6 +363,7 @@ const BROWSER_WINDOW_CLOSE_RESULT_TYPE =
 const OPAQUE_CAPSULE_ORIGIN = "null";
 const HOME_AGENT_TARGET_ID = "assistant";
 const MAX_SESSION_WINDOWS = 24;
+const CATALOG_GATED_TARGETS = ["custody"];
 function isSingleWindowTarget(targetId, summary = shellState.currentSummary) {
   const target = targetById(summary, targetId)
     || (targetId === "wallet-walletconnect" ? summary?.capsule_catalog?.capsules?.find(capsule => capsule.launchable && capsule.launch_target === targetId) : undefined);
@@ -845,12 +847,20 @@ export function showAllTargetWindows(targetId) {
   return true;
 }
 
+/* A Space of a hidden app shows nothing, not even the Dock. */
+function leaveFullscreenBeforeHiding(entries) {
+  for (const entry of entries) {
+    if (entry.fullscreenStage) exitFullscreenStage(entry.id, { shown: false });
+  }
+}
+
 function hideWindowEntries(entries) {
   if (entries.length === 0) {
     return false;
   }
   const hidActiveWindow = entries.some((entry) => shellState.activeWindowId === entry.id);
   const hidFocusedWindow = entries.some((entry) => windowOwnsFocus(entry.node));
+  leaveFullscreenBeforeHiding(entries);
   const movedFocus = hidActiveWindow || hidFocusedWindow
     ? moveFocusAwayFromEntries(entries)
     : false;
@@ -1239,6 +1249,31 @@ function postChatNavigate(entry, query) {
   return true;
 }
 
+function creatorNavigateFrameReady(entry, frame) {
+  return Boolean(
+    entry
+    && shellState.windows.get(entry.id) === entry
+    && entry.targetId === "creator"
+    && frame
+    && frame.dataset.route
+    && String(frame.dataset.route).includes("/apps/creator/")
+    && frame.contentWindow,
+  );
+}
+
+function postCreatorNavigate(entry, query) {
+  const frame = entry.node.querySelector(".window-frame");
+  if (!creatorNavigateFrameReady(entry, frame)) return false;
+  const homeToken = browserLaunchAuthority(frame.dataset.route)?.homeToken;
+  if (!homeToken) return false;
+  frame.contentWindow.postMessage({
+    type: "elastos.creator.navigate/v1",
+    homeToken,
+    query,
+  }, "*");
+  return true;
+}
+
 const BROWSER_ONE_WINDOW_MESSAGE =
   "Only one Browser window can be open at a time. Close the other one first.";
 let pendingBrowserWindowCreate = null;
@@ -1255,6 +1290,9 @@ function postBrowserNavigate(entry, url) {
  * launcher, New Window, Spotlight, assistant or app links) focuses the
  * existing Browser window and navigates it to the requested URL. */
 async function openBrowserWindowOnce(options) {
+  // A window that closes takes no address any more. Its close ends first.
+  const closing = sortWindowEntriesByZOrder(browserWindowEntriesForTarget("browser"))[0]?.browserCloseRequest;
+  if (closing) await closing.promise;
   let entry = sortWindowEntriesByZOrder(browserWindowEntriesForTarget("browser"))[0] || null;
   if (!entry && pendingBrowserWindowCreate) {
     entry = await pendingBrowserWindowCreate.catch(() => null);
@@ -1269,7 +1307,7 @@ async function openBrowserWindowOnce(options) {
       if (pendingBrowserWindowCreate === pending) pendingBrowserWindowCreate = null;
     }
   }
-  focusWindow(entry.id);
+  activateWindowEntry(entry);
   const url = typeof options.query?.url === "string" ? options.query.url : "";
   if (url && !postBrowserNavigate(entry, url)) {
     throw Object.assign(new Error(BROWSER_ONE_WINDOW_MESSAGE), { userMessage: BROWSER_ONE_WINDOW_MESSAGE });
@@ -1488,7 +1526,7 @@ function renderSystemErrorWindow({
 
 function renderTargetLaunchError(targetId, error) {
   // A selection refusal stays in the existing app, which owns its review feedback.
-  if (error?.selectionOnly) return;
+  if (error?.selectionOnly || error?.catalogGated) return;
   const title = shellState.currentSummary ? targetTitle(shellState.currentSummary, targetId) : targetId;
   console.error(`failed to launch ${targetId}`, error);
   renderSystemErrorWindow({
@@ -1595,10 +1633,25 @@ function launchActionKey(targetId, query) {
   return `open-target:${targetId}:${JSON.stringify(pairs)}`;
 }
 
+export function closeCatalogGatedWindows(summary = shellState.currentSummary) {
+  for (const entry of [...shellState.windows.values()]) {
+    if (CATALOG_GATED_TARGETS.includes(entry.targetId) && !catalogListsTarget(summary, entry.targetId)) {
+      closeWindow(entry.id);
+    }
+  }
+}
+
 export function openTarget(targetId, options = {}) {
   if (windowHooks?.holdHomeSetupAct?.(targetId) === true) {
     return;
   }
+  if (
+    CATALOG_GATED_TARGETS.includes(targetId)
+    && !catalogListsTarget(shellState.currentSummary, targetId)
+  ) {
+    return;
+  }
+  windowHooks?.hideLauncher?.();
   if (targetId === HOME_AGENT_TARGET_ID || targetId === "home-agent") {
     showAssistantFace(normalizedLaunchQuery(options.query));
     return;
@@ -1666,13 +1719,14 @@ export function showDesktopHome() {
   if (!isDesktopSpace(getActiveStageId())) {
     setActiveStage(desktopStageId(), { announce: false, focus: false });
   }
+  leaveFullscreenBeforeHiding([...shellState.windows.values()]);
   for (const entry of shellState.windows.values()) {
     entry.node.classList.add("hidden");
     entry.node.classList.remove("window-active");
     entry.node.setAttribute("aria-hidden", "true");
   }
   shellState.activeWindowId = null;
-  requireWindowHooks().updateTaskbarState();
+  refreshWindowUi();
   persistBrowserSession();
 }
 
@@ -1735,7 +1789,7 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
     && !options.restoredPlacement && isChatConversationQuery(options.query)) {
     const open = topDefaultHybridWindow(targetId);
     if (open && postChatNavigate(open, options.query)) {
-      focusWindow(open.id);
+      activateWindowEntry(open);
       return open;
     }
   }
@@ -1770,6 +1824,9 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
   }
   if (targetId === "marketplace" && Object.keys(options.query || {}).length > 0) {
     postMarketplaceNavigate(entry, options.query);
+  }
+  if (targetId === "creator" && Object.keys(options.query || {}).length > 0) {
+    postCreatorNavigate(entry, options.query);
   }
   if ((targetId === "inbox" || targetId === "wallet") && Object.keys(options.query || {}).length > 0) {
     const ok = await requestSelectionWindow(entry, options.query);
@@ -1826,6 +1883,12 @@ async function createBrowserTargetWindow(targetId, options = {}) {
     } finally {
       picture?.remove();
     }
+  }
+  if (
+    CATALOG_GATED_TARGETS.includes(targetId)
+    && !catalogListsTarget(shellState.currentSummary, targetId)
+  ) {
+    throw Object.assign(new Error("This app is not in the catalog."), { catalogGated: true });
   }
   launched.title = canonicalTargetTitle(launched.target, launched.title);
   if (launched.attach_kind === "component") {

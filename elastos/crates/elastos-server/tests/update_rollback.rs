@@ -289,6 +289,29 @@ async fn the_installer_keeps_a_home_whose_release_source_does_not_answer() {
         assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
     }
 
+    // A route to another computer than the configured one: another connection does
+    // not help, and nothing says so.
+    let mut other: Value = serde_json::from_slice(&fs::read(&candidate[1]).unwrap()).unwrap();
+    other["sources"][0]["publisher_node_id"] = iroh::SecretKey::from_bytes(&[48; 32])
+        .public()
+        .to_string()
+        .into();
+    fs::write(&candidate[1], serde_json::to_vec(&other).unwrap()).unwrap();
+    let refused = check().await.unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let said = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        said.contains("this installation was not changed")
+            && said.contains("routes do not match its configured key"),
+        "{said}"
+    );
+    for word in [
+        "4433", "hotspot", "Internet", "internet", "network", "Carrier", "DID",
+    ] {
+        assert!(!said.contains(word), "{word}: {said}");
+    }
+    assert_eq!(fs::read(&binary).unwrap(), b"old program");
+
     // The parts of this release are there already: nothing to ask for.
     fs::write(data.join("components.json"), &next.components).unwrap();
     let repeated = check().await.unwrap();

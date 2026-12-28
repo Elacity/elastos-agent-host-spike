@@ -173,6 +173,7 @@ bindAgentWorkspaceStore({
   setActiveSessionId: (v) => {
     activeSessionId = v;
   },
+  renderSessions,
   getSessionMode: () => sessionMode,
   setSessionMode: (v) => {
     sessionMode = v;
@@ -659,6 +660,7 @@ function clearFloatingMenuStyle(menu) {
   menu.style.removeProperty("right");
   menu.style.removeProperty("bottom");
   menu.style.removeProperty("width");
+  menu.style.removeProperty("max-height");
   menu.style.removeProperty("z-index");
   menu.setAttribute("aria-hidden", "true");
 }
@@ -677,6 +679,8 @@ function positionFloatingMenu(menu, btn, { minWidth = 280, maxWidth = 360, prefe
   left = Math.min(Math.max(12, left), window.innerWidth - width - 12);
   menu.style.zIndex = "200090";
   menu.style.width = `${width}px`;
+  menu.style.maxHeight = `${window.innerHeight - 24}px`;
+  menu.style.overflowY = "auto";
   menu.style.left = `${left}px`;
   menu.style.right = "auto";
   menu.style.bottom = "auto";
@@ -861,7 +865,7 @@ function buildInstalledModelRows(host, emptyText) {
   }
   for (const [action, label] of [
     ["refresh-models", "Refresh models"],
-    ["open-models", "Find models in Marketplace"],
+    ...(getLiveInferenceState().localModels ? [["open-models", "Find models in Marketplace"]] : []),
     ["open-ai-provider-settings", "Manage models"],
   ]) {
     const button = document.createElement("button");
@@ -908,7 +912,7 @@ function openModelMenu(anchor = null) {
   const selected = menu.querySelector('[role="option"][aria-selected="true"]') || menu.querySelector('[role="option"]');
   if (selected) {
     menu.setAttribute("aria-activedescendant", selected.id);
-    selected.focus?.({ preventScroll: true });
+    selected.focus?.();
   } else {
     menu.focus?.({ preventScroll: true });
   }
@@ -1287,13 +1291,6 @@ function renderDesktopAttachOptions(menu) {
   }
   list.replaceChildren();
   const objects = desktopObjects(shellState.currentSummary).slice(0, 24);
-  if (!objects.length) {
-    const empty = document.createElement("p");
-    empty.className = "agent-attach-menu-empty";
-    empty.textContent = "No Desktop objects yet — choose a local file or open Library later.";
-    list.append(empty);
-    return;
-  }
   for (const object of objects) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -1483,7 +1480,7 @@ export function bindAgentHarness() {
       });
       const row = options[next];
       menu.setAttribute("aria-activedescendant", row.id);
-      row.focus({ preventScroll: true });
+      row.focus();
     };
     if (event.key === "ArrowDown") {
       move(current < 0 ? 0 : current + 1);

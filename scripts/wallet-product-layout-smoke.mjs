@@ -81,6 +81,7 @@ function defaultState() {
     escUnits: 12,
     qrCalls: [],
     qrGate: null,
+    viewBodies: [],
     sendBodies: [],
     sendReviews: [],
     rejectBodies: [],
@@ -364,6 +365,12 @@ async function startServer() {
         json(response, 200, summaryResponse(state));
         return;
       }
+      if (url.pathname === "/api/apps/wallet/view" && request.method === "POST") {
+        assert(request.headers["x-elastos-home-token"] === "wallet-home-token", "a choice carries Wallet authority");
+        state.viewBodies.push(await readBody(request));
+        json(response, 200, { currency: "usd", hidden: false });
+        return;
+      }
       if (url.pathname === "/api/apps/wallet/wallet/approvals/approved-send/reject" && request.method === "POST") {
         assert(request.headers["x-elastos-home-token"] === "wallet-home-token", "dismissal carries Wallet authority");
         state.rejectBodies.push(await readBody(request));
@@ -552,6 +559,7 @@ function trackWalletRequests(page) {
 }
 
 async function assertNoErrors(page, server, label) {
+  await page.__waitForWalletIdle();
   const details = await page.evaluate(() => ({
     fixture: structuredClone(window.__walletFixture),
   }));
@@ -712,10 +720,12 @@ async function run(engine) {
     await waitForCondition(()=>server.state.sendBodies.length===1,5000,'exact Base send');assert(server.state.sendBodies[0].account_id==='acc-base'&&server.state.sendBodies[0].chain_namespace==='eip155:8453','Send binds the selected Base record');
     assert(server.state.sendBodies[0].review_hash===server.state.sendReviews[0].hash,'Send names the payment that was shown');
     assert((await fixtureState(page)).stepUps.at(-1)?.request?.review_hash===server.state.sendReviews[0].hash,'the passkey stands for the shown payment');
+    // It stays until the person closes it.
+    const sent=frame.getByRole('dialog',{name:'Transaction sent',exact:true});await sent.waitFor();await sent.getByRole('button',{name:'Done',exact:true}).click();await sent.waitFor({state:'detached'});
     await frame.locator('#wallet-receive').click();await frame.locator('.wallet-qr svg').waitFor();assert(server.state.qrCalls[0].address===groupAddress,'Receive binds the shared address');
     assert((await frame.locator('.wallet-flow-hint').last().innerText()).includes('Always choose the correct chain'),'Receive retains its network warning');await frame.getByRole('button',{name:'Done',exact:true}).click();
     await frame.locator('.wallet-account').first().click();await frame.getByRole('button',{name:'Open settings',exact:true}).click();await frame.locator('#wallet-settings-drawer').waitFor();
-    await frame.locator('#wallet-currency-settings [data-wallet-currency="usd"]').click();assert(await frame.evaluate(()=>localStorage.getItem('wallet.displayCurrency'))==='usd','currency remains a display preference');await frame.getByRole('button',{name:'Close settings',exact:true}).click();
+    await frame.locator('#wallet-currency-settings [data-wallet-currency="ela"]').click();await waitForCondition(()=>server.state.viewBodies.length===1,5000,'Home keeps the currency');assert(JSON.stringify(server.state.viewBodies)==='[{"currency":"ela"}]','the currency is all that is sent',server.state.viewBodies);await frame.locator('#wallet-currency-settings [data-wallet-currency="usd"]').click();await waitForCondition(()=>server.state.viewBodies.length===2,5000,'Home keeps the last choice');await frame.getByRole('button',{name:'Close settings',exact:true}).click();
     await frame.getByRole('button',{name:'Hide balances',exact:true}).click();await waitForCondition(async()=>((await fixtureState(page)).privacyMessages.at(-1)?.privacyMode===true),5000,'privacy chrome state');assert((await fixtureState(page)).privacyMessages.at(-1).privacyMode===true,'privacy remains a chrome fact');
     const copied=await observeCopiedFeedback(frame,'#wallet-account-card-copy .wallet-copy-icon');try{await frame.locator('#wallet-account-card-copy .wallet-copy-icon').click();await copied.wait();}finally{await copied.close();}
     assert((await fixtureState(page)).clipboardRequests.at(-1).purpose==='wallet.address','Copy uses Home Clipboard for the address');
@@ -730,10 +740,10 @@ async function run(engine) {
     await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Use by default'}).click();await frame.locator('.wallet-flow-row').filter({hasText:'Base'}).click();await waitForCondition(()=>server.state.defaultBodies.length===2,5000,'Base default');assert(server.state.defaultBodies[1].account_id==='acc-base'&&server.state.defaultBodies[1].chain_namespace==='eip155:8453','Default binds the exact Base account and network');
     const recoveryStepUpCount=(await fixtureState(page)).stepUps.length;
     await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Show recovery key'}).click();await frame.locator('.wallet-flow-row').filter({hasText:'Elastos Smart Chain'}).click();await frame.locator('.wallet-secret').waitFor();assert(server.state.recoveryCalls.at(-1).accountId==='acc-esc'&&(await fixtureState(page)).stepUps.at(-1)?.request?.account_id==='acc-esc','Recovery binds the exact network');assert((await fixtureState(page)).stepUps.length===recoveryStepUpCount+1,'Recovery uses one passkey approval');assert(!(await frame.getByRole('dialog',{name:'Recovery key'}).innerText()).includes('undefined'),'Recovery has wallet and network labels');await frame.getByRole('button',{name:'Done',exact:true}).click();
-    await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Rename'}).click();assert((await frame.locator('.wallet-flow-hint').innerText()).includes('updates 2 network records'),'Grouped rename names its scope');await frame.locator('input[name="label"]').fill('Family Office');await frame.getByRole('button',{name:'Save',exact:true}).click();await waitForCondition(()=>server.state.renameBodies.length===2,5000,'grouped rename');
+    await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Rename'}).click();assert((await frame.locator('.wallet-flow-hint').innerText()).includes('This address is on 2 chains. The new name is for all of them.'),'Grouped rename names its scope');await frame.locator('input[name="label"]').fill('Family Office');await frame.getByRole('button',{name:'Save',exact:true}).click();await waitForCondition(()=>server.state.renameBodies.length===2,5000,'grouped rename');
     await frame.locator('body').press('Escape');for(const width of [1280,390]){await page.setViewportSize({width,height:900});await assertNoHorizontalOverflow(frame,'wallet '+width);await screenshot(frame,join(tempDir,'wallet-'+width+'.png'));}
     const deleteStepUpCount=(await fixtureState(page)).stepUps.length;
-    await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Delete address'}).click();assert((await frame.getByRole('dialog',{name:'Delete address',exact:true}).innerText()).includes('removes 2 network records'),'Delete explains the grouped scope');assert(server.state.deleteBodies.length===0,'Delete waits for confirmation');await frame.getByRole('button',{name:'Delete',exact:true}).click();await waitForCondition(()=>server.state.deleteBodies.length===2,5000,'grouped deletion');assert(server.state.deleteBodies.some(row=>row.accountId==='acc-esc')&&server.state.deleteBodies.some(row=>row.accountId==='acc-base'),'Delete binds both exact records');assert((await fixtureState(page)).stepUps.length===deleteStepUpCount+2,'Grouped address deletion approves each exact network record');
+    await openAccountMenu(frame);await frame.locator('.wallet-flow-row').filter({hasText:'Delete address'}).click();assert((await frame.getByRole('dialog',{name:'Delete address',exact:true}).innerText()).includes('from this Wallet, on all 2 chains.'),'Delete explains the grouped scope');assert(server.state.deleteBodies.length===0,'Delete waits for confirmation');await frame.getByRole('button',{name:'Delete',exact:true}).click();await waitForCondition(()=>server.state.deleteBodies.length===2,5000,'grouped deletion');assert(server.state.deleteBodies.some(row=>row.accountId==='acc-esc')&&server.state.deleteBodies.some(row=>row.accountId==='acc-base'),'Delete binds both exact records');assert((await fixtureState(page)).stepUps.length===deleteStepUpCount+2,'Grouped address deletion approves each exact network record');
     // The restored dashboard keeps Create and Import reachable in Addresses.
     await frame.locator('.wallet-section-actions [data-wallet-create-account]').click();
     await frame.getByRole('dialog',{name:'Create address',exact:true}).waitFor();

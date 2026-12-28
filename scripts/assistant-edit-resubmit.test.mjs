@@ -1038,6 +1038,78 @@ test("Settings names the model that the button names, also while Home is asked t
   assert.deepEqual(app.errors, []);
 });
 
+test("a release without models on this Home leads to none, also beside an online one", async t => {
+  const online = KINDS.find(kind => !kind.here);
+  for (const leftOut of [undefined, ["models", "people"]]) {
+    const app = await openAssistant(t, { offers: [online.offer], chosen: online.offer.id,
+      catalog: { schema: "elastos.capsules.catalog/v1", model_catalog_state: "unconfigured", capsules: [], policy: { left_out: leftOut } } });
+    await app.frame.locator("#agent-model-picker").click();
+    const entries = await app.frame.locator("#agent-model-menu [data-model-action]").allTextContents();
+    assert.deepEqual(entries, leftOut ? ["Refresh models", "Manage models"] : ["Refresh models", "Find models in Marketplace", "Manage models"]);
+    await app.page.keyboard.press("Escape");
+    await app.frame.locator('[data-sidebar-nav="configure"]').click();
+    await app.frame.locator('[data-configure-section="prompt"]').click();
+    await app.frame.locator("[data-system-prompt]").waitFor();
+    assert.equal(await app.frame.locator("[data-agent-notes]").isVisible(), !leftOut, "notes are for a model on this Home");
+    assert.deepEqual(app.errors, []);
+  }
+});
+
+test("Assistant leads to models on this Home only after Home has said that it has them", async t => {
+  const online = KINDS.find(kind => !kind.here);
+  for (const leftOut of [undefined, ["models"]]) {
+    let say, refuse = false; const said = new Promise(done => { say = done; });
+    t.after(() => say());
+    const app = await openAssistant(t, { offers: [online.offer], chosen: online.offer.id, catalogReady: () => said,
+      refused: path => refuse && path === "/api/capsules/catalog",
+      catalog: { schema: "elastos.capsules.catalog/v1", capsules: [], policy: { left_out: leftOut } } });
+    const entries = async () => {
+      await app.frame.locator("#agent-model-picker").click();
+      const all = await app.frame.locator("#agent-model-menu [data-model-action]").allTextContents();
+      await app.page.keyboard.press("Escape");
+      return all;
+    };
+    assert.deepEqual(await entries(), ["Refresh models", "Manage models"]);
+    await app.frame.locator('[data-sidebar-nav="configure"]').click();
+    await app.frame.locator('[data-configure-section="prompt"]').click();
+    await app.frame.locator("[data-system-prompt]").waitFor();
+    const notes = app.frame.locator("[data-agent-notes]");
+    assert.equal(await notes.isVisible(), false);
+    const answered = app.page.waitForResponse(answer => answer.url().endsWith("/api/capsules/catalog"));
+    say(); await answered;
+    if (leftOut) await app.page.waitForTimeout(300); else await notes.waitFor();
+    assert.equal(await notes.isVisible(), !leftOut);
+    // A look that fails later keeps what Home has said.
+    refuse = true;
+    const asked = app.page.waitForResponse(answer => answer.url().endsWith("/api/capsules/catalog") && answer.status() === 503);
+    await app.frame.locator("#agent-model-picker").click();
+    await app.frame.locator('[data-model-action="refresh-models"]').first().click();
+    await asked;
+    await app.page.keyboard.press("Escape");
+    await modelName(app, online.title);
+    assert.deepEqual(await entries(), leftOut ? ["Refresh models", "Manage models"] : ["Refresh models", "Find models in Marketplace", "Manage models"]);
+    assert.equal(await notes.isVisible(), !leftOut);
+  }
+});
+
+test("a Home without a model says where to get one only when it has said what it has", async t => {
+  let refuse = true;
+  const app = await openAssistant(t, { offers: [], chosen: "", refused: path => refuse && path === "/api/capsules/catalog",
+    catalog: { schema: "elastos.capsules.catalog/v1", model_catalog_state: "unconfigured", capsules: [], policy: { left_out: ["models"] } } });
+  const hero = app.frame.locator(".agent-harness-empty");
+  await app.composer.fill("Hello"); await app.composer.press("Enter");
+  await app.frame.getByText("Could not read the models. Try again.").first().waitFor();
+  assert.doesNotMatch(await hero.innerText(), /Get a model|run on this Home/);
+  refuse = false;
+  await lookAgain(app);
+  await hero.getByText("Get a model to start. Online models work with a key of your own.").waitFor();
+  // It is known now, so one failed look does not lead to a model on this Home.
+  refuse = true;
+  const asked = app.page.waitForResponse(answer => answer.url().endsWith("/api/capsules/catalog") && answer.status() === 503);
+  await lookAgain(app); await asked;
+  assert.doesNotMatch(await hero.innerText(), /run on this Home/);
+});
+
 test("Notes on this Home reach only a model on this Home, as Settings says", async t => {
   const app = await openAssistant(t, { offers: KINDS.map(kind => kind.offer) });
   await app.frame.locator('[data-sidebar-nav="configure"]').click();

@@ -55,6 +55,36 @@ pub(crate) enum HostTrustReadV1 {
     Refused,
 }
 
+/// The common answer from current policy and future remote-attestation
+/// verifiers. The verifier owns how it establishes trust; callers own the
+/// decision to accept only `Trusted` hosts for protected key roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostTrustVerificationV1 {
+    Trusted,
+    Refused,
+}
+
+/// A seam for host-trust evidence. `WciOperatedPolicyVerifier` implements the
+/// current operator policy. A future `AttestedTee` implementation can verify
+/// quotes here without changing ciphertext, release tokens, or their domains.
+pub(crate) trait HostTrustVerifier {
+    fn verify_host_trust(&self, data_dir: &Path) -> HostTrustVerificationV1;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct WciOperatedPolicyVerifier;
+
+impl HostTrustVerifier for WciOperatedPolicyVerifier {
+    fn verify_host_trust(&self, data_dir: &Path) -> HostTrustVerificationV1 {
+        match read_host_trust(data_dir) {
+            HostTrustReadV1::WciOperated => HostTrustVerificationV1::Trusted,
+            HostTrustReadV1::Everyday | HostTrustReadV1::Refused => {
+                HostTrustVerificationV1::Refused
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostTrustFileV1 {
@@ -162,10 +192,22 @@ fn captured_read(data_dir: &Path) -> HostTrustReadV1 {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *captured.entry(data_dir.to_path_buf()).or_insert_with(|| {
-        let read = read_host_trust(data_dir);
+        // The policy decides who is trusted. What it refuses is told apart only for
+        // `hosts_visitors`, and never becomes trust.
+        let read = match host_trusted_by(data_dir, &WciOperatedPolicyVerifier) {
+            true => HostTrustReadV1::WciOperated,
+            false => match read_host_trust(data_dir) {
+                HostTrustReadV1::Everyday => HostTrustReadV1::Everyday,
+                HostTrustReadV1::WciOperated | HostTrustReadV1::Refused => HostTrustReadV1::Refused,
+            },
+        };
         tracing::debug!(?read, "host trust setting captured");
         read
     })
+}
+
+pub(crate) fn host_trusted_by(data_dir: &Path, verifier: &dyn HostTrustVerifier) -> bool {
+    verifier.verify_host_trust(data_dir) == HostTrustVerificationV1::Trusted
 }
 
 /// Captures the setting for this Home's `data_dir` at startup, before any

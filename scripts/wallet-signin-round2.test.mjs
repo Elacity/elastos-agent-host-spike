@@ -75,8 +75,9 @@ for(const phase of ['passkey','sent'])test(`a person switch closes the Add walle
   fixture.state.methods=fixture.state.methods.filter(m=>m.connector!=='metamask');
   const context=await browser.newContext({viewport:{width:1280,height:900},locale:'en-US'});
   await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress,theme:'light'});
-  const page=await context.newPage();page.setDefaultTimeout(10000);let releaseComplete;
-  await page.route('**/api/auth/wallet-methods/complete',async route=>{await new Promise(resolve=>{releaseComplete=resolve;});await route.abort('failed');});
+  const page=await context.newPage();page.setDefaultTimeout(10000);let releaseComplete,acknowledgeComplete;
+  const completeHeld=new Promise(resolve=>acknowledgeComplete=resolve);
+  await page.route('**/api/auth/wallet-methods/complete',async route=>{await new Promise(resolve=>{releaseComplete=resolve;acknowledgeComplete();});await route.abort('failed');});
   try {
     await page.goto(fixture.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
     await page.frameLocator('iframe[title=system]').getByRole('button',{name:'Add wallet',exact:true}).click();
@@ -86,12 +87,15 @@ for(const phase of ['passkey','sent'])test(`a person switch closes the Add walle
     await page.getByRole('button',{name:'Sign message',exact:true}).click();
     await page.getByRole('button',{name:'Approve with passkey',exact:true}).click();
     await page.locator(`.signin-dialog[data-state=${phase==='sent'?'completing':'passkey'}]`).waitFor();
+    // The sheet says that it saves before the browser has sent anything.
+    if(phase==='sent')await completeHeld;
     const sent=path=>fixture.state.calls.filter(c=>c.path.endsWith(path)).length;
     const reads=sent('/api/auth/wallet-methods');
     await page.evaluate(async()=>(await import('/apps/home/shell-auth.js?v=wallet-signin-fixture')).closeWalletSignin());
     assert.equal(await page.locator('.signin-dialog').count(),0,'the sheet leaves at once');
     await page.evaluate(()=>{for(const p of window.walletFixture.pending.splice(0))p.resolve(p.result);});
-    releaseComplete?.();await page.waitForTimeout(2500);
+    if(phase==='sent'){const answered=page.waitForEvent('requestfailed',request=>request.url().endsWith('/wallet-methods/complete'));releaseComplete();await answered;}
+    await page.waitForTimeout(2500);
     assert.equal(await page.locator('.signin-dialog').count(),0,'the sheet stays closed after the late answer');
     if(phase==='passkey')assert.equal(sent('/wallet-methods/complete'),0,'the late passkey changes nothing');
     else {

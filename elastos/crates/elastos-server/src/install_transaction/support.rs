@@ -76,19 +76,25 @@ pub(super) fn validate_entries(tx: &InstallTransaction, entries: &[Entry]) -> an
 // the tree's stage/live/rollback location. Open regular files without following links.
 #[cfg(unix)]
 fn state(path: &Path) -> anyhow::Result<Option<String>> {
-    match fs::symlink_metadata(path) {
+    state_with(path, 0)
+}
+
+/// [`state`], as it would be without the permissions `opened` of the tree's own folder.
+#[cfg(unix)]
+fn state_with(path: &Path, opened: u32) -> anyhow::Result<Option<String>> {
+    let top = match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
-        Ok(_) => {}
-    }
-    fn visit(path: &Path, hash: &mut Sha256) -> anyhow::Result<()> {
+        Ok(meta) => meta.mode() & 0o777 & !opened,
+    };
+    fn visit(path: &Path, top: Option<u32>, hash: &mut Sha256) -> anyhow::Result<()> {
         let meta = fs::symlink_metadata(path)?;
         if meta.uid() != unsafe { libc::geteuid() }
             || meta.mode() & 0o7022 != 0 && !meta.file_type().is_symlink()
         {
             bail!(concat!("unsafe release support ownership or mode at {}. Keep the recovery files and ask for help at ", help_address!(), "."), path.display());
         }
-        hash.update((meta.mode() & 0o777).to_le_bytes());
+        hash.update(top.unwrap_or(meta.mode() & 0o777).to_le_bytes());
         if meta.file_type().is_symlink() {
             hash.update(b"link");
             let target = fs::read_link(path)?;
@@ -105,7 +111,7 @@ fn state(path: &Path) -> anyhow::Result<Option<String>> {
                 let bytes = name.as_encoded_bytes();
                 hash.update((bytes.len() as u64).to_le_bytes());
                 hash.update(bytes);
-                visit(&child.path(), hash)?;
+                visit(&child.path(), None, hash)?;
             }
         } else if meta.is_file() {
             hash.update(b"file");
@@ -119,7 +125,7 @@ fn state(path: &Path) -> anyhow::Result<Option<String>> {
         Ok(())
     }
     let mut digest = Sha256::new();
-    visit(path, &mut digest)?;
+    visit(path, Some(top), &mut digest)?;
     Ok(Some(hex::encode(digest.finalize())))
 }
 
@@ -143,8 +149,20 @@ impl Write for HashWriter<'_> {
     }
 }
 
-#[cfg(unix)]
+/// A copy that keeps the shared free space.
 pub(super) fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
+    copy_tree_with(source, dest, &|parent, count| {
+        let (total, available) = disk_space(parent)?;
+        require_update_space(total, available, count as u128)
+    })
+}
+
+#[cfg(unix)]
+fn copy_tree_with(
+    source: &Path,
+    dest: &Path,
+    room: &dyn Fn(&Path, usize) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let meta = fs::symlink_metadata(source)?;
     if meta.file_type().is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(source)?, dest)?;
@@ -173,11 +191,11 @@ pub(super) fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
     } else if meta.is_dir() {
         // Open for the copy: the source can be a folder that Home sealed.
         fs::DirBuilder::new()
-            .mode(meta.mode() & 0o777 | 0o700)
+            .mode((meta.mode() & 0o777) | 0o700)
             .create(dest)?;
         for child in fs::read_dir(source)? {
             let child = child?;
-            copy_tree(&child.path(), &dest.join(child.file_name()))?;
+            copy_tree_with(&child.path(), &dest.join(child.file_name()), room)?;
         }
         let directory = OpenOptions::new()
             .read(true)
@@ -195,8 +213,7 @@ pub(super) fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
             if count == 0 {
                 break;
             }
-            let (total, available) = disk_space(dest.parent().unwrap())?;
-            require_update_space(total, available, count as u128)?;
+            room(dest.parent().unwrap(), count)?;
             output.write_all(&buffer[..count])?;
         }
         output.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o777))?;
@@ -209,18 +226,16 @@ pub(super) fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-pub(super) fn copy_tree(_source: &Path, _dest: &Path) -> anyhow::Result<()> {
+fn copy_tree_with(
+    _source: &Path,
+    _dest: &Path,
+    _room: &dyn Fn(&Path, usize) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     Err(unsupported_windows("installation support tree copy"))
 }
 
 fn remove(path: &Path) -> anyhow::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => crate::setup::remove_tree(path)?,
-        Ok(_) => fs::remove_file(path)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
+    crate::setup::local_model_engine_receipt::remove_protected_tree(path)
 }
 
 // Home seals the local AI engine: its folders have no write permission. Such a folder
@@ -289,6 +304,65 @@ fn put_live(from: &Path, live: &Path, copy: bool) -> anyhow::Result<()> {
     }
     step()?;
     Ok(fs::rename(&beside, live)?)
+}
+
+/// Whether `path` is the recorded tree. [`move_sealed`] opens a sealed folder while
+/// it moves it, and a stop leaves it open. That folder is the recorded one too.
+#[cfg(unix)]
+fn is_recorded(path: &Path, recorded: &Option<String>) -> anyhow::Result<bool> {
+    Ok(recorded.is_some()
+        && (state(path)? == *recorded
+            || fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+                && state_with(path, 0o200)? == *recorded))
+}
+
+/// [`is_recorded`], and the folder that a stop left open is sealed again.
+#[cfg(unix)]
+fn take_recorded(path: &Path, recorded: &Option<String>) -> anyhow::Result<bool> {
+    let found = is_recorded(path, recorded)?;
+    if found && state(path)? != *recorded {
+        let mode = fs::symlink_metadata(path)?.mode() & 0o777;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o200))?;
+    }
+    Ok(found)
+}
+
+/// Where a stop can leave a sealed folder on its way between two parents.
+#[cfg(unix)]
+fn on_its_way(live: &Path) -> Option<PathBuf> {
+    Some(crate::setup::replacement_scratch(
+        live.parent()?,
+        live.file_name()?,
+    ))
+}
+
+#[cfg(windows)]
+fn is_recorded(path: &Path, recorded: &Option<String>) -> anyhow::Result<bool> {
+    Ok(recorded.is_some() && state(path)? == *recorded)
+}
+
+#[cfg(windows)]
+fn take_recorded(path: &Path, recorded: &Option<String>) -> anyhow::Result<bool> {
+    is_recorded(path, recorded)
+}
+
+#[cfg(windows)]
+fn on_its_way(_live: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Whether the tree of before is still there in one of the places from which
+/// [`restore`] puts it back. Without room for another copy it uses the saved one.
+fn is_saved(tx: &InstallTransaction, index: usize, entry: &Entry) -> anyhow::Result<bool> {
+    if state(&scratch(tx, index, false))? == entry.original
+        || is_recorded(&delivery(tx, index, false), &entry.original)?
+    {
+        return Ok(true);
+    }
+    match on_its_way(&tx.data_dir.join(&entry.path)) {
+        Some(path) => is_recorded(&path, &entry.original),
+        None => Ok(false),
+    }
 }
 
 #[cfg(windows)]
@@ -520,7 +594,7 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
                                 } else {
                                     entry.original.clone()
                                 }
-                                || parked && state(&scratch(tx, index, false))? == entry.original,
+                                || parked && is_saved(tx, index, entry)?,
                             concat!("release support scratch changed at {}. Keep the recovery files and ask for help at ", help_address!(), "."), item.path().display()
                         );
                     }
@@ -677,7 +751,7 @@ pub(super) fn validate_restore(tx: &InstallTransaction, entries: &[Entry]) -> an
         );
         if current != entry.original {
             anyhow::ensure!(
-                state(&scratch(tx, index, false))? == entry.original,
+                is_saved(tx, index, entry)?,
                 concat!("release support rollback changed at {}. Keep the recovery files and ask for help at ", help_address!(), "."),
                 scratch(tx, index, false).display()
             );
@@ -690,7 +764,15 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
     validate_restore(tx, entries)?;
     for (index, entry) in entries.iter().enumerate() {
         let destination = tx.data_dir.join(&entry.path);
-        // What a stop left under the reserved name. Restoring needs that name only for a
+        // A stop can leave the folder of before under the reserved name, one step from
+        // its place. It goes there now: no other copy may be left, nor room for one.
+        if let Some(path) = on_its_way(&destination) {
+            if state(&destination)?.is_none() && take_recorded(&path, &entry.original)? {
+                fs::rename(&path, &destination)?;
+                sync_directory(destination.parent().unwrap())?;
+            }
+        }
+        // Anything else under that name goes. Restoring needs the name only for a
         // sealed folder, and then `beside` refuses a name that stays taken.
         #[cfg(unix)]
         let _ = beside(&destination);
@@ -707,7 +789,16 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
             let parked = delivery(tx, index, false);
             let refill = || -> anyhow::Result<()> {
                 remove(&parked)?;
-                copy_tree(&recorded, &parked)?;
+                match copy_tree(&recorded, &parked) {
+                    // The way back must not ask for room. The saved copy is all it needs.
+                    Err(error) if crate::update_controller::controller_space_error(&error) => {
+                        remove(&parked)?;
+                        step()?;
+                        fs::rename(&recorded, &parked)?;
+                        step()?;
+                    }
+                    copied => copied?,
+                }
                 anyhow::ensure!(state(&parked)? == entry.original, "rollback changed");
                 Ok(())
             };
@@ -723,7 +814,7 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
                 }
                 Ok(())
             };
-            if entry.original.is_some() && state(&parked)? != entry.original {
+            if entry.original.is_some() && !take_recorded(&parked, &entry.original)? {
                 refill()?;
             }
             discard()?;
@@ -761,7 +852,8 @@ fn repair_cache_tree(current: &Path, recorded: &Path) -> anyhow::Result<()> {
     {
         remove(current)?;
         if recorded.exists() {
-            copy_tree(recorded, current)?;
+            // These files take the room of those that just went.
+            copy_tree_with(recorded, current, &|_, _| Ok(()))?;
         }
         return sync_directory(current.parent().unwrap());
     }
@@ -801,6 +893,8 @@ pub(super) fn repair_installed(
             concat!("Release support at {} needs repair. This path needs its verified release before Home starts again. Keep the recovery files and ask for help at ", help_address!(), "."), destination.display());
         repairs.push((source, destination));
     }
+    // Refused above, nothing has changed.
+    tx.release_spare();
     for (source, destination) in repairs {
         repair_cache_tree(&destination, &source)?;
     }
@@ -843,4 +937,42 @@ pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Res
     remove(&retired)?;
     step()?;
     sync_directory(&tx.data_dir)
+}
+
+#[cfg(all(test, unix))]
+mod sealed_copy_tests {
+    use super::*;
+
+    #[test]
+    fn copy_tree_and_remove_handle_sealed_0500_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("sealed");
+        let nested = src.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("weights.bin"), b"payload").unwrap();
+        fs::set_permissions(
+            nested.join("weights.bin"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let dest = tmp.path().join("copied");
+        copy_tree(&src, &dest).expect("copy_tree must copy 0o500 dir trees");
+        assert_eq!(fs::read(dest.join("sub/weights.bin")).unwrap(), b"payload");
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        assert_eq!(
+            fs::metadata(dest.join("sub")).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+
+        remove(&src).expect("remove must clean sealed source");
+        remove(&dest).expect("remove must clean sealed copy");
+        assert!(!src.exists());
+        assert!(!dest.exists());
+    }
 }

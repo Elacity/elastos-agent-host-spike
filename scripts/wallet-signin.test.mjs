@@ -205,6 +205,8 @@ test('signed-out sign-in ignores method-change approval notices',async()=>{
 test('successful passkey retry replaces its earlier refusal message',async()=>{
   const f=fixture({passkeyRetry:true});await f.flow.start({action:'add',method});await f.flow.confirm();await f.flow.approve();
   assert.equal(f.states.at(-1).stage,'approval');assert.match(f.states.at(-1).message,/could not confirm/);
+  // Two screens show it, and the button beside it has another name on each.
+  assert.equal(f.states.at(-1).message,'Home could not confirm your passkey. Try again or cancel.');
   await f.flow.approve();assert.equal(f.states.at(-1).stage,'done');assert.equal(f.states.at(-1).message,'');
 });
 
@@ -554,7 +556,7 @@ test('WalletConnect app use checks the saved identity and preserves the phone se
   chainId=20;assert.deepEqual(await client.effect(action),{status:'linked'});
   assert.equal(calls.filter(c=>c.method==='personal_sign').length,1);assert.equal(routes.filter(p=>p.endsWith('/verify')).length,1);
   hold=true;const pending=client.effect(action);const cancelled=assert.rejects(pending);
-  while(!release)await new Promise(resolve=>setImmediate(resolve));await client.effect({kind:'stop-signin'});release();await cancelled;
+  for(const late=Date.now()+5_000;!release;await new Promise(resolve=>setImmediate(resolve)))assert.ok(Date.now()<late,'Wallet asks for no signature');await client.effect({kind:'stop-signin'});release();await cancelled;
   assert.equal(routes.filter(p=>p.endsWith('/verify')).length,1);assert.equal(connects,0);assert.equal(disconnects,0);
 });
 

@@ -34,7 +34,7 @@ impl VerifiedLaunchTokenSigner {
                 HOME_LAUNCH_TOKEN_DOMAIN,
                 &policy,
             )?;
-            anyhow::ensure!(expected_dids.contains(&did), "Signer DID mismatch");
+            anyhow::ensure!(expected_dids.contains(&did), "Signer key mismatch");
             let payload: serde_json::Value = serde_json::from_slice(&payload)?;
             (
                 serde_json::json!({"payload": payload, "signature": "", "signer_did": did}),
@@ -160,6 +160,6 @@ mod tests {
         assert!(VerifiedLaunchTokenSigner::verify(&bytes, &[other])
             .expect_err("unexpected signer must return Err")
             .to_string()
-            .contains("Signer DID mismatch"));
+            .contains("Signer key mismatch"));
     }
 }

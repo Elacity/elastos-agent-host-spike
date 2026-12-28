@@ -111,8 +111,11 @@ for (const sourceRef of compareRef ? [compareRef, null] : [null]) {
       await capture("recovery", ".notification-center-item-title, .notification-center-item-body");
       await page.locator(".notification-center-item").click();
       await page.locator("#notification-center").waitFor({ state: "hidden" });
-      await page.evaluate((entry) => window.fixture.notifications.recordNotifications({ notifications: { entries: [entry] } }), entry);
+      // A question that stands in its app's window has no card in Inbox, so a line here would lead nowhere.
+      const inItsApp = { id: "browser-internet:permission", kind: "browser_internet_request", asked_in: "browser", title: "Let Browser open websites?" };
+      await page.evaluate((entries) => window.fixture.notifications.recordNotifications({ notifications: { entries } }), [inItsApp, entry]);
       await page.locator("#clock").click();
+      if (!sourceRef) assert.equal(await page.locator(".notification-center-item", { hasText: inItsApp.title }).count(), 0, "it is asked in Browser");
       await capture("history", ".notification-center-item-title, .notification-center-item-body");
       await page.locator("#clock").click();
       await page.evaluate(() => window.fixture.surface.maybeShowInboxRequestToast(

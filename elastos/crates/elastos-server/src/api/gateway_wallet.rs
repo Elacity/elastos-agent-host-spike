@@ -14,7 +14,12 @@ mod gateway_wallet_prices;
 mod gateway_wallet_review;
 #[path = "gateway_wallet_send.rs"]
 pub(crate) mod gateway_wallet_send;
+#[path = "gateway_wallet_view.rs"]
+mod gateway_wallet_view;
 
+pub(in crate::api) use gateway_wallet_accounts::provision_default_evm_wallet_on_enrollment;
+#[cfg(unix)]
+pub(in crate::api) use gateway_wallet_accounts::provision_deferred_default_evm_wallet;
 pub(in crate::api::gateway) use gateway_wallet_accounts::*;
 pub(in crate::api::gateway) use gateway_wallet_app::*;
 pub(in crate::api::gateway) use gateway_wallet_approvals::*;
@@ -25,3 +30,4 @@ pub(crate) use gateway_wallet_connectors::{
 pub(in crate::api::gateway) use gateway_wallet_prices::*;
 use gateway_wallet_review::*;
 pub(in crate::api::gateway) use gateway_wallet_send::*;
+pub(in crate::api::gateway) use gateway_wallet_view::*;

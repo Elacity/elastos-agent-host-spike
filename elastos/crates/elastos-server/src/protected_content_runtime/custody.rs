@@ -1,3 +1,6 @@
+mod storage_usage;
+pub(crate) use storage_usage::host_custody_storage_bytes;
+
 use super::*;
 use crate::binaries::{checked_native_provider, checked_native_provider_with_data_dir};
 
@@ -81,6 +84,7 @@ pub(crate) fn custody_load_trusted_runtime_issuer(
         anyhow::bail!("custody provider requires product-bundle")
     }
 }
+use anyhow::Context as _;
 
 pub(crate) const CUSTODY_PROVIDER_ID: &str = crate::custody_surface::TARGET_CUSTODY;
 
@@ -186,7 +190,20 @@ pub(super) struct RuntimeValidatedCustodyCompositionConfig {
 /// buffer for one composition's calls, and the text in it comes from a remote
 /// peer, so it is bounded in both count and length and is never parsed.
 #[derive(Clone, Default)]
-pub(crate) struct RuntimeCustodyCallDiagnostics(Arc<std::sync::Mutex<Vec<String>>>);
+pub(crate) struct RuntimeCustodyCallDiagnostics(Arc<std::sync::Mutex<CustodyCallReports>>);
+
+#[derive(Default)]
+struct CustodyCallReports {
+    lines: Vec<String>,
+    share_refusals: std::collections::BTreeSet<&'static str>,
+}
+
+// A specific storage refusal takes precedence when different nodes decline.
+const MINT_SHARE_REFUSALS: [&str; 3] = [
+    crate::host_trust::HOST_STORAGE_FULL,
+    crate::host_trust::HOST_STORAGE_MAX_UNSET,
+    "provisioning_refused",
+];
 
 /// Enough to hear from all three nodes on both the rights and the contribution
 /// call, and no more: this is a hint, not a transcript.
@@ -200,7 +217,7 @@ impl RuntimeCustodyCallDiagnostics {
         let Ok(mut recorded) = self.0.lock() else {
             return;
         };
-        if recorded.len() >= RUNTIME_CUSTODY_CALL_DIAGNOSTICS_MAX {
+        if recorded.lines.len() >= RUNTIME_CUSTODY_CALL_DIAGNOSTICS_MAX {
             return;
         }
         let detail = detail.trim();
@@ -210,17 +227,39 @@ impl RuntimeCustodyCallDiagnostics {
             .collect();
         let line = format!("{op}: {detail}");
         // Three nodes refusing for one reason is one fact, not three.
-        if recorded.iter().any(|existing| existing == &line) {
+        if recorded.lines.contains(&line) {
             return;
         }
-        recorded.push(line);
+        recorded.lines.push(line);
+    }
+
+    pub(super) fn record_pool_failure(&self, op: &str, failure: &ProviderInvocationFailure) {
+        if let (
+            OP_CUSTODY_PROVISION_POOL_NODE_SHARE,
+            ProviderInvocationFailure::Refused { code, .. },
+        ) = (op, failure)
+        {
+            if let Some(known) = MINT_SHARE_REFUSALS.into_iter().find(|known| *known == code) {
+                if let Ok(mut reports) = self.0.lock() {
+                    reports.share_refusals.insert(known);
+                }
+            }
+        }
+        self.record(op, &failure.clone().into_message(CUSTODY_PROVIDER_ID, op));
+    }
+
+    pub(super) fn mint_share_refusal(&self) -> Option<&'static str> {
+        let reports = self.0.lock().ok()?;
+        MINT_SHARE_REFUSALS
+            .into_iter()
+            .find(|code| reports.share_refusals.contains(code))
     }
 
     /// What the nodes said, for reporting alongside a refusal.
     pub(crate) fn recorded(&self) -> Vec<String> {
         self.0
             .lock()
-            .map(|recorded| recorded.clone())
+            .map(|recorded| recorded.lines.clone())
             .unwrap_or_default()
     }
 }
@@ -361,7 +400,9 @@ impl InactiveCustodyProvider {
         Self {
             bridge,
             registry,
-            limiter: CustodyReleaseLimiter::new(CUSTODY_NODE_SETTINGS),
+            limiter: CustodyReleaseLimiter::new(
+                crate::custody_release_limits::custody_node_settings_from_env(),
+            ),
             host_trusted,
             data_dir,
         }
@@ -411,18 +452,16 @@ impl InactiveCustodyProvider {
                 })?;
         let store_dir =
             custody_node_share_store_dir(&root_dir).map_err(|_| refused("provisioning_refused"))?;
-        let statement = mint_share.statement().clone();
         let accepted = AcceptedPoolShare {
             root_dir: root_dir.clone(),
-            minter: statement.minter_runtime_issuer(),
+            minter: mint_share.minter_runtime_issuer(),
         };
+        let minter = mint_share.minter_runtime_issuer();
+        let content_access_id = mint_share.content_access_id();
         Ok((
             move || {
                 elastos_protected_content_custody::NodeLocalShareStoreV1::new(node, store_dir)
-                    .pool_slot_held(
-                        statement.minter_runtime_issuer(),
-                        statement.content_access_id(),
-                    )
+                    .pool_slot_held(minter, content_access_id)
                     // An unreadable slot is charged as a new one.
                     .unwrap_or(false)
             },
@@ -964,8 +1003,7 @@ impl RuntimeCustodyRegistryAdapter {
         )
         .await
         .map_err(|failure| {
-            self.diagnostics
-                .record(op, &failure.clone().into_message(CUSTODY_PROVIDER_ID, op));
+            self.diagnostics.record_pool_failure(op, &failure);
             classify_custody_failure(op, &failure)
         })?;
         // As for V1: an `ok` this Runtime cannot read came after the node acted.
@@ -1174,6 +1212,52 @@ impl Provider for InactiveCustodyProvider {
             return Ok(refusal);
         }
         if op == OP_CUSTODY_PROVISION_POOL_NODE_SHARE {
+            if let Some(status) = request.get("mint_handoff_listing_status") {
+                let RuntimeInvocationSource::Carrier {
+                    source_endpoint_did,
+                } = source
+                else {
+                    return Ok(json!({"status": "error", "code": "provisioning_refused"}));
+                };
+                let registry = self.registry.upgrade().ok_or_else(|| {
+                    ProviderError::Provider("custody handoff registry is unavailable".into())
+                })?;
+                return Ok(crate::carrier::mint_handoff_listing_status(
+                    &registry,
+                    &self.data_dir,
+                    &source_endpoint_did,
+                    status.clone(),
+                )
+                .await
+                .unwrap_or_else(|_| json!({"status": "error", "code": "listing_not_confirmed"})));
+            }
+            if request.get("mint_handoff").is_some() {
+                let RuntimeInvocationSource::Carrier {
+                    source_endpoint_did,
+                } = source
+                else {
+                    return Ok(json!({"status": "error", "code": "provisioning_refused"}));
+                };
+                let registry = self.registry.upgrade().ok_or_else(|| {
+                    ProviderError::Provider("custody handoff registry is unavailable".into())
+                })?;
+                return Ok(
+                    match crate::carrier::receive_mint_handoff(
+                        &registry,
+                        &self.data_dir,
+                        &source_endpoint_did,
+                        request,
+                    )
+                    .await
+                    {
+                        Ok(response) => response,
+                        Err(error) => {
+                            tracing::debug!(%error, "custody handoff refused");
+                            json!({"status": "error", "code": "provisioning_refused"})
+                        }
+                    },
+                );
+            }
             if request.get("remote_seal_request").is_some() {
                 return self.write_remote_pool_share(request, source).await;
             }
@@ -1289,7 +1373,7 @@ pub enum CustodyProviderStartup {
 /// and an error reading the custody folder is returned, so both still warn.
 pub async fn start_custody_provider_at_boot(
     registry: &Arc<ProviderRegistry>,
-    binary_path: &Path,
+    binary_path: Option<&Path>,
     data_dir: &Path,
 ) -> anyhow::Result<CustodyProviderStartup> {
     // A present root does not start the provider while protected content is
@@ -1297,9 +1381,18 @@ pub async fn start_custody_provider_at_boot(
     if !protected_content_enabled(data_dir) {
         return Ok(CustodyProviderStartup::NotProvisioned);
     }
+    let pool_service = if crate::custody_pool_setup::pool_installed(data_dir)? {
+        crate::custody_pool_service::register_custody_pool_service(registry, data_dir).await
+    } else {
+        Ok(())
+    };
     if custody_never_provisioned(data_dir)? {
+        pool_service?;
         return Ok(CustodyProviderStartup::NotProvisioned);
     }
+    // A running local share also registers the pool service after startup.
+    let binary_path = binary_path
+        .context("This Home needs a verified custody-provider to serve its local share")?;
     register_custody_provider(registry, binary_path, data_dir).await?;
     Ok(CustodyProviderStartup::Registered)
 }
@@ -1396,12 +1489,40 @@ pub(crate) fn custody_bridge_known(data_dir: &Path) -> bool {
     running_custody_bridge(data_dir).is_some()
 }
 
+pub(crate) async fn provision_handoff_share_child(
+    data_dir: &Path,
+    pool_authority: [u8; 32],
+    mint_handoff: String,
+    descriptor: Vec<u8>,
+) -> anyhow::Result<elastos_protected_content_provider_contracts::HandoffShareProvisionReplyV1> {
+    use elastos_protected_content_provider_contracts::{
+        HandoffShareProvisionReplyV1, ProvisionHandoffShareCommandV1,
+    };
+    let bridge = running_custody_bridge(data_dir)
+        .ok_or_else(|| anyhow::anyhow!("custody provider is unavailable"))?;
+    let request = serde_json::to_value(ProvisionHandoffShareCommandV1::ProvisionHandoffShare {
+        pool_authority,
+        mint_handoff,
+        descriptor,
+    })?;
+    let response = bridge
+        .send_raw(&request)
+        .await
+        .map_err(|error| anyhow::anyhow!("custody handoff share failed: {error}"))?;
+    if response.get("status").and_then(Value::as_str) != Some("ok") {
+        anyhow::bail!("custody handoff share was refused");
+    }
+    let reply: HandoffShareProvisionReplyV1 = serde_json::from_value(response["data"].clone())?;
+    Ok(reply)
+}
+
 /// One root as the running custody provider lists it (local plane only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CustodyRootStatus {
     pub(crate) path: Option<String>,
     pub(crate) configured: bool,
     pub(crate) shares_held: Option<u64>,
+    pub(crate) node_public_key: Option<String>,
 }
 
 /// Plan B T2.2 (S2-Q1): sends the running custody provider a fresh `init`
@@ -1444,6 +1565,7 @@ fn custody_root_statuses(status: &Value) -> Vec<CustodyRootStatus> {
                     path: root["path"].as_str().map(str::to_owned),
                     configured: root["configured"].as_bool() == Some(true),
                     shares_held: root["shares_held"].as_u64(),
+                    node_public_key: root["node_public_key"].as_str().map(str::to_owned),
                 })
                 .collect()
         })
@@ -1502,60 +1624,6 @@ pub(crate) fn custody_provider_roots_config(data_dir: &Path) -> anyhow::Result<P
 /// The folder holding every custody root of this Home.
 pub(crate) fn custody_provider_base(data_dir: &Path) -> PathBuf {
     data_dir.join(CUSTODY_PROVIDER_STATE_DIR)
-}
-
-/// Plan B POOL-MINT: the one host storage account (Anders #388): the bytes
-/// of other parties' custody data this host keeps, across every pool it
-/// serves: every root's share store, the shares a stopped pool's set-aside
-/// root still retains (`pools/*.stopped-*`, PM-F3), the copies of its
-/// pools' files this member keeps (MEMBER-COPIES) and those being staged
-/// (PR2-F1), and the objects staged for pool viewing sessions (PR4-F1).
-/// Nothing is deleted.
-pub(crate) fn host_custody_storage_bytes(data_dir: &Path) -> anyhow::Result<u64> {
-    let mut roots: Vec<PathBuf> = custody_provider_root_paths(data_dir)?
-        .iter()
-        .map(|root| custody_root_dir(data_dir, root))
-        .collect();
-    let pools = custody_provider_base(data_dir).join(custody_pool_roots_dir()?);
-    match fs::read_dir(&pools) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.contains(".stopped-"))
-                {
-                    roots.push(entry.path());
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let mut total = crate::custody_consent::member_copies_bytes(data_dir)?
-        .saturating_add(crate::custody_consent::member_copy_staging_bytes(data_dir)?)
-        .saturating_add(
-            crate::custody_pool_seal::storage::host_remote_seal_storage_bytes(data_dir)?,
-        )
-        .saturating_add(crate::custody_pool_service::pool_session_stage_bytes(
-            data_dir,
-        )?);
-    for root in roots {
-        let store = custody_node_share_store_dir(&root)?;
-        let entries = match fs::read_dir(&store) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        for entry in entries {
-            let metadata = fs::symlink_metadata(entry?.path())?;
-            if metadata.is_file() {
-                total = total.saturating_add(metadata.len());
-            }
-        }
-    }
-    Ok(total)
 }
 
 /// Plan B POOL-MINT (PM-F2): the one host-wide lock every share write takes,
@@ -1918,6 +1986,7 @@ pub fn require_media_provider_status(status: &Value) -> anyhow::Result<()> {
             "protocol_version",
             "version",
             "configured",
+            "tools_available",
             "supported_operations",
         ],
     )?;
@@ -1930,6 +1999,15 @@ pub fn require_media_provider_status(status: &Value) -> anyhow::Result<()> {
     }
     if data.get("configured").and_then(Value::as_bool) != Some(true) {
         anyhow::bail!("media-provider is not configured");
+    }
+    // Broken tools still register the provider, so every prepare names the
+    // cause; the operator learns it here, at startup.
+    match data.get("tools_available").and_then(Value::as_bool) {
+        Some(true) => {}
+        Some(false) => tracing::warn!(
+            "media tools unavailable: this Home cannot prepare video or audio until its operator reinstalls them"
+        ),
+        None => anyhow::bail!("media-provider status has an unsupported shape"),
     }
     require_exact_provider_operations(data, MEDIA_PROVIDER_OPERATIONS, "media-provider")
 }
@@ -2446,6 +2524,15 @@ pub(crate) fn load_runtime_custody_composition(
     .map(|(composition, _)| composition))
 }
 
+fn composition_now() -> u64 {
+    // The pools of the kept Homes of 2.1 ended long ago.
+    #[cfg(all(test, unix))]
+    if let Some(now) = crate::home_of_2_1_fixture::time_of_the_open_home() {
+        return now;
+    }
+    crate::auth::now_ts()
+}
+
 pub(super) fn load_runtime_custody_composition_snapshot(
     data_dir: &Path,
     config_path: &Path,
@@ -2455,7 +2542,7 @@ pub(super) fn load_runtime_custody_composition_snapshot(
         data_dir,
         config_path,
         registry,
-        crate::auth::now_ts(),
+        composition_now(),
         MintCompositionCheck::Provision,
     )
 }
@@ -2848,7 +2935,7 @@ async fn custody_boot_without_protected_content_skips_optional_provider() {
     // A present custody folder would reach the optional adapters if boot missed Off.
     fs::create_dir_all(custody_provider_base(temp.path())).unwrap();
     assert_eq!(
-        start_custody_provider_at_boot(&registry, Path::new("absent-provider"), temp.path())
+        start_custody_provider_at_boot(&registry, Some(Path::new("absent-provider")), temp.path())
             .await
             .unwrap(),
         CustodyProviderStartup::NotProvisioned
@@ -2864,14 +2951,14 @@ async fn custody_boot_with_protected_content_checks_optional_provider() {
     let binary = Path::new("absent-provider");
     fs::write(root.join("config.toml"), "protected_content = true\n").unwrap();
     assert_eq!(
-        start_custody_provider_at_boot(&registry, binary, root)
+        start_custody_provider_at_boot(&registry, Some(binary), root)
             .await
             .unwrap(),
         CustodyProviderStartup::NotProvisioned
     );
 
     fs::create_dir_all(custody_provider_base(root)).unwrap();
-    let error = start_custody_provider_at_boot(&registry, binary, root)
+    let error = start_custody_provider_at_boot(&registry, Some(binary), root)
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");

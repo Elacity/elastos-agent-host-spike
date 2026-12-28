@@ -6,12 +6,14 @@ import {
   gatePreviewAuditView,
   inspectActionRequestValidation,
   provenanceView,
+  publicIpfsStatusView,
 } from "./esp-projections.mjs";
 import { createHomeClipboardClient } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 import { createHomeBackgroundImage } from "/apps/home/home-background-image.js?v=home-20261101d";
 import { bindWebAccess } from "./www-section.js";
 import { bindConnection } from "./connection-section.js";
 import { bindAgents } from "./agents-section.js";
+import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, readRecoveryKitFile, recoveryKitKind } from "/apps/home/recovery-kit-file.js";
 
 const errorNode = document.querySelector(".system-error");
 const backgroundInput = document.querySelector("#background-input");
@@ -24,6 +26,12 @@ const backgroundOverlayOpacityInput = document.querySelector("#background-overla
 const backgroundOverlayOpacityValue = document.querySelector("#background-overlay-opacity-value");
 const overlayStatusNode = document.querySelector('[data-field="overlay-status"]');
 const settingsSearchInput = document.querySelector("#settings-search");
+// The search in System begins once Home has said what it has. What was typed until then is searched at that moment.
+const settingsSearchWaits = new Set(["summary", "agents"]);
+// Whether a person typed in the search last, and has not chosen or used a section since.
+let settingsTypedLast = document.activeElement === settingsSearchInput;
+// What this release leaves out, and what Home has not named yet.
+const NOT_HERE = "[data-left-out], [data-part]:not([data-known])";
 const guestRegistrationInput = document.querySelector("#guest-registration");
 const guestRegistrationStatusNode = document.querySelector('[data-field="guest-registration-status"]');
 const communitySection = document.querySelector("#community-membership");
@@ -57,17 +65,20 @@ const passkeyRemoveDialog = document.querySelector("#passkey-remove-dialog");
 const LAST_ACCOUNT_PASSKEY_REMOVAL_MESSAGE = "Keep a passkey on this account, or choose Remove account.";
 const LAST_ADMIN_PASSKEY_REMOVAL_MESSAGE = "Add another admin passkey first.";
 const recoveryDownloadButton = document.querySelector("#recovery-download");
+const recoverySaveLocalButton = document.querySelector("#recovery-save-local");
 const recoveryProfileSetup = document.querySelector("#recovery-profile-setup");
 const recoveryProfileName = document.querySelector("#recovery-profile-name");
 let recoveryProfileRequired = false;
 let recoveryProfileStatus = "unavailable";
 let recoveryProfileDraftInitialized = false;
 let recoveryExportBusy = false;
+let recoveryStatusSnapshot = null;
 const recoveryImportInput = document.querySelector("#recovery-import");
 const recoveryPasswordInput = document.querySelector("#recovery-password");
 const recoveryPasswordRepeat = document.querySelector("#recovery-password-repeat");
 const recoveryStatusNode = document.querySelector('[data-field="recovery-status"]');
 const recoveryNoteNode = document.querySelector('[data-field="recovery-note"]');
+const recoveryLocalArchivesNode = document.querySelector("#recovery-local-archives");
 const recoveryPendingNode = document.querySelector("#recovery-pending");
 const recoveryPendingTextNode = document.querySelector('[data-field="recovery-pending-text"]');
 const recoveryAttachButton = document.querySelector("#recovery-attach");
@@ -162,16 +173,19 @@ let deviceDidValue = "";
 let deviceDidCopyTimer = 0;
 let systemSummaryInFlight = null;
 let currentProofBindingId = "";
+let signedInAccountId = "";
 let runtimeUpdate;
 let runtimeUpdatePending = null;
 let runtimeUpdateBusy = false;
 let runtimeUpdateActive = true;
 let runtimeUpdateTimer = 0;
 let runtimeUpdateReconnects = 0;
+// Released requests no longer block the controls, but their ids still let a later controller
+// result replace the timeout message without confusing it with an earlier update.
+let runtimeUpdateReleasedRequestIds = [];
 // Set once this page has seen an update in progress (its own request accepted, or a controller phase
-// from staging to restarting). Home may finish restarting between two polls, so the page does not try
-// to observe the restart itself: after this, the update finishing or Home refusing this page's old
-// session reloads the page once. A reloaded page starts with it false, so it reloads at most once.
+// from staging to restarting). Home may restart between two polls, so not the restart is looked for:
+// the update's end, or a refusal of this page's old session, reloads the page, and only once.
 let runtimeUpdateInProgressSeen = false;
 // Why this page's last Update did not start (cancelled, refused). It stays in place of the offer
 // text until the person selects Update again, so a refresh cannot replace it before it is read.
@@ -195,11 +209,11 @@ const SETTINGS_SEARCH_KEYWORDS = Object.freeze({
   account: ["account", "passkey", "accounts", "credential", "signin", "sign in"],
   personalization: ["appearance", "theme", "accent", "background", "wallpaper", "dock", "sound"],
   shell: ["shell", "desktop", "terminal", "home gui", "home cli"],
-  security: ["security", "recovery", "access", "guest", "inspection", "technical"],
+  security: ["security", "recovery", "passphrase", "lock", "access", "guest", "inspection", "technical"],
   models: ["models", "www", "web access", "allowed hosts", "use", "keep", "preparation", "provider", "openrouter", "venice", "key", "ai provider"],
   sharing: ["sharing", "share", "contacts", "request", "services", "browser engine", "browser exit", "ai model"],
   agents: ["agent", "agents", "create"],
-  about: ["about", "connection", "module", "device", "version", "source", "channel", "network", "did", "update", "publisher", "changes"],
+  about: ["about", "device", "version", "source", "channel", "network", "did", "update", "publisher", "changes"],
 });
 const ALLOWED_SETTINGS_TABS = new Set(Object.keys(SETTINGS_SEARCH_KEYWORDS));
 const requestedSettingsTab = settingsTabChosenWhileLoading() || normalizedRequestedSettingsTab(readQueryParam("settings"));
@@ -297,7 +311,7 @@ async function boot() {
   }), requestPasskeyStepUp).load;
   // The sidebar starts hidden. This probe shows it when the build has agents
   // and leaves it hidden on a default build. Boot does not wait for the list.
-  loadAgents();
+  loadAgents()?.then(() => settingsAnswered("agents"));
   configureAppearanceEditor();
   configureAppearancePreferences();
   configureGuestAccess();
@@ -306,13 +320,17 @@ async function boot() {
   configureAiProvider();
   configurePasskeyAccess();
   configureRecoveryAccess();
+  configurePassphrase();
   configureChainAccess();
   configureActiveShell();
   configureTechnicalDetails();
   configureDeviceDidCopy();
   configureRuntimeUpdate();
   initialRecoveryState = (async () => {
-    try { await refreshSystemSummary(); } catch (error) { await reloadWhenUpdateEnds(error); }
+    try { await refreshSystemSummary(); } catch (error) {
+      settingsAnswered("summary");
+      await reloadWhenUpdateEnds(error);
+    }
     await refreshActiveShell().catch((error) => showActiveShellStatus(String(error.message || error), "error"));
     await refreshAccountList().catch(() => {});
     await refreshRecoveryStatus();
@@ -379,6 +397,7 @@ function configureHomeRecoverySave() {
       if (active && frameHomeToken === apiHomeToken) {
         const query = data.query;
         if (data.action === "save" && hasExactKeys(query, [])) {
+          settingsTypedLast = false;
           activateSettingsTab("security");
           recoveryDownloadButton?.focus();
           ok = await onRecoveryDownload({ isActive: () => active && frameHomeToken === apiHomeToken });
@@ -389,6 +408,7 @@ function configureHomeRecoverySave() {
           && normalizedRequestedSettingsTab(query.settings) === query.settings
           && query.settings !== ""
           && (query.recovery === undefined || (query.recovery === "import" && query.settings === "security"))) {
+          settingsTypedLast = false;
           activateSettingsTab(query.settings, query.focus);
           focusUpdateRequested = false;
           if (query.focus === "update" && query.settings === "about") focusUpdateCard();
@@ -468,6 +488,15 @@ function settingsTabChosenWhileLoading() {
 }
 
 function focusRequestedSettingsAction() {
+  const activeElement = document.activeElement;
+  if (
+    activeElement
+    && activeElement !== document.body
+    && activeElement !== document.documentElement
+  ) {
+    requestedSettingsActionFocused = true;
+    return;
+  }
   const action = readQueryParam("recovery") === "import"
     ? recoveryImportInput
     : (recoveryProfileRequired ? recoveryProfileName : recoveryDownloadButton);
@@ -498,11 +527,14 @@ async function refreshSystemSummary() {
   systemSummaryInFlight = (async () => {
     let systemSummary;
     const before = choices;
+    const shown = currentAppearance;
     try {
       systemSummary = await fetchRuntimeUpdateJson({ headers: shellHeaders() });
       if (before !== choices && systemSummary?.access) {
         systemSummary.access.guest_registration_enabled = currentAccess.guest_registration_enabled;
       }
+      // Saved while Home was read: this answer can be from before it.
+      if (shown !== currentAppearance && systemSummary) systemSummary.appearance = currentAppearance;
     } catch (error) {
       if (runtimeUpdateActive && !homeEndsUpdate(error)) showCommunityUnavailable(error);
       throw error;
@@ -537,15 +569,38 @@ function renderRecoveryProfileSetup(identity) {
   const readiness = identity.profile_readiness;
   recoveryProfileStatus = readiness?.schema === "elastos.profile.readiness/v1"
     && ["ready", "setup_required"].includes(readiness.status) ? readiness.status : "unavailable";
-  recoveryProfileRequired = recoveryProfileStatus === "setup_required";
-  if (recoveryProfileSetup) recoveryProfileSetup.hidden = !recoveryProfileRequired;
-  if (recoveryProfileRequired && recoveryProfileName && !recoveryProfileDraftInitialized) {
+  if (recoveryProfileStatus === "setup_required" && recoveryProfileName && !recoveryProfileDraftInitialized) {
     recoveryProfileName.value = readText(identity.profile_setup_display_name);
     recoveryProfileDraftInitialized = true;
+  }
+  showRecoveryProfileSetup(recoveryStatusSnapshot ? recoveryUnfinished(recoveryStatusSnapshot)
+    : identity.recovery_readiness?.reason === "recovery_unfinished");
+}
+
+function recoveryUnfinished(status) {
+  return status?.required_actions?.includes("finish_recovery_import") === true;
+}
+
+// A recovery that is not finished is no first setup, so nothing asks for a new Profile.
+function showRecoveryProfileSetup(unfinished) {
+  recoveryProfileRequired = recoveryProfileStatus === "setup_required" && !unfinished;
+  if (recoveryProfileSetup) recoveryProfileSetup.hidden = !recoveryProfileRequired;
+}
+
+// A release can leave parts of Home out. No way here leads to them, also not before Home has said which.
+function leaveOut(parts) {
+  for (const node of document.querySelectorAll("[data-part]")) {
+    node.dataset.known = "";
+    node.toggleAttribute("data-left-out", parts.includes(node.dataset.part));
+  }
+  if (document.querySelector(".settings-sidebar-item.active[data-left-out]")) {
+    activateSettingsTab("account");
   }
 }
 
 function renderSystemSummary(systemSummary) {
+  const leftOut = Array.isArray(systemSummary.left_out) ? systemSummary.left_out : [];
+  leaveOut(leftOut);
   const identity = systemSummary.identity || {};
   currentProfileName = identity.profile?.schema === "elastos.profile-summary/v1"
     ? readText(identity.profile.display_name) : "";
@@ -562,11 +617,14 @@ function renderSystemSummary(systemSummary) {
   setPasskeyAuthority(authority);
   acceptAppearance(appearance);
   setRuntimeState(runtime);
-  setSourceState(source);
+  setSourceState({ ...source, no_updates: leftOut.includes("updates") });
+  const publicIpfsView = publicIpfsStatusView(systemSummary.public_ipfs);
+  setField("public-ipfs-status", publicIpfsView.text, "Off", publicIpfsView.detail || publicIpfsView.text);
   // A full setting snapshot owns feedback invalidation before either status draws.
   if (backgroundSettingState(systemSummary.runtime_update?.background_checks) !== backgroundSaveState) backgroundSaveError = "";
   renderRuntimeUpdate(systemSummary.runtime_update);
   renderUpdateNotice();
+  settingsAnswered("summary");
 }
 
 function setField(field, value, emptyText, titleValue) {
@@ -627,7 +685,14 @@ function configureSettingsSearch() {
   if (!settingsSearchInput) {
     return;
   }
+  for (const type of ["click", "input"]) {
+    document.querySelector(".settings").addEventListener(type, ({ target }) => {
+      settingsTypedLast = target === settingsSearchInput && (type === "input" || settingsTypedLast);
+    }, true);
+  }
+  setTimeout(settingsAnswered, 3000, "summary", "agents");
   settingsSearchInput.addEventListener("input", () => {
+    if (settingsSearchWaits.size) return;
     const query = readText(settingsSearchInput.value).toLowerCase();
     let firstVisible = "";
     for (const item of document.querySelectorAll(".settings-sidebar-item")) {
@@ -647,12 +712,28 @@ function configureSettingsSearch() {
   });
 }
 
+function settingsAnswered(...parts) {
+  const waited = settingsSearchWaits.size > 0;
+  for (const part of parts) settingsSearchWaits.delete(part);
+  if (settingsSearchWaits.size) return;
+  if (waited && settingsTypedLast) {
+    settingsSearchInput.dispatchEvent(new Event("input"));
+    return;
+  }
+  // Whoever has chosen a section since stays there, and a late answer moves nobody. Only the list follows.
+  const query = readText(settingsSearchInput?.value).toLowerCase();
+  for (const item of document.querySelectorAll(".settings-sidebar-item")) {
+    item.classList.toggle("search-hidden", !settingsSectionMatches(item.dataset.settings, query));
+  }
+  syncSearchHit(document.querySelector(".settings-sidebar-item.active")?.dataset.settings);
+}
+
 function settingsSectionMatches(section, query) {
   if (!section) {
     return false;
   }
   const hidden = document.querySelector(`.settings-sidebar-item[data-settings="${section}"]`);
-  if (hidden && hidden.hidden) {
+  if (hidden && (hidden.hidden || hidden.matches(NOT_HERE))) {
     return false;
   }
   if (!query) {
@@ -663,7 +744,7 @@ function settingsSectionMatches(section, query) {
   const keywords = SETTINGS_SEARCH_KEYWORDS[section] || [];
   const haystack = [
     readText(item?.textContent),
-    readText(content?.textContent),
+    ...[...(content?.children || [])].filter((part) => !part.matches(NOT_HERE)).map((part) => readText(part.textContent)),
     ...keywords,
   ].join(" ").toLowerCase();
   return haystack.includes(query);
@@ -674,7 +755,7 @@ function syncSearchHit(section) {
     content.classList.remove("settings-search-hit");
   }
   const query = readText(settingsSearchInput?.value).toLowerCase();
-  if (!query || !section) {
+  if (!query || settingsSearchWaits.size || !settingsSectionMatches(section, query)) {
     return;
   }
   document.querySelector(`.settings-content[data-settings="${section}"]`)?.classList.add("settings-search-hit");
@@ -712,6 +793,8 @@ function configureAppearanceEditor() {
 }
 
 function configureAppearancePreferences() {
+  // Nobody knows yet how they stand. Home's first answer opens them.
+  setAllAppearanceControlsDisabled(true);
   configureThemeSegment();
   configureAccentPicker();
   configureDockAutoHide();
@@ -1718,11 +1801,12 @@ function configureAccountListPresses() {
 
 function configureRecoveryAccess() {
   if (recoveryDownloadButton) {
-    recoveryDownloadButton.disabled = !hasShellAccess();
+    recoveryDownloadButton.disabled = true;
   }
   if (hasShellAccess()) {
     if (recoveryDownloadButton) {
       recoveryDownloadButton.addEventListener("click", onRecoveryDownload);
+      recoverySaveLocalButton?.addEventListener("click", () => onRecoveryDownload({ saveToHome: true }));
     }
     if (recoveryImportInput) {
       recoveryImportInput.addEventListener("change", onRecoveryImport);
@@ -1731,10 +1815,19 @@ function configureRecoveryAccess() {
       recoveryAttachButton.addEventListener("click", onRecoveryAttach);
     }
     if (recoveryCancelButton) {
-      recoveryCancelButton.addEventListener("click", clearRecoveryPending);
+      recoveryCancelButton.addEventListener("click", onRecoveryCancel);
     }
     recoveryHaveFileButton?.addEventListener("click", onRecoveryKitSaved);
-    recoverySaveAgainButton?.addEventListener("click", onRecoveryDownload);
+    recoverySaveAgainButton?.addEventListener("click", () => onRecoveryDownload({ again: true }));
+    if (recoveryLocalArchivesNode) {
+      recoveryLocalArchivesNode.addEventListener("click", (event) => {
+        const button = event.target?.closest?.("[data-remove-local-archive]");
+        const sha256 = readText(button?.dataset?.removeLocalArchive);
+        if (sha256) {
+          onRemoveLocalArchive(sha256);
+        }
+      });
+    }
   }
 }
 
@@ -1948,7 +2041,7 @@ function parseAppearance(appearance) {
     dock_auto_hide: record.dock_auto_hide,
     sounds: record.sounds,
     focus_mode: record.focus_mode,
-    background_image_url: backgroundImageUrl || "",
+    background_image_url: backgroundImageUrl,
     background_overlay_enabled: record.background_overlay_enabled,
     background_overlay_opacity: backgroundOverlayOpacity,
   };
@@ -1959,8 +2052,10 @@ function acceptAppearance(appearance) {
     restoreAppearanceControls();
     return false;
   }
+  const first = !currentAppearance;
   currentAppearance = appearance;
   applyAppearance(appearance);
+  if (first) setAllAppearanceControlsDisabled(false);
   return true;
 }
 
@@ -2221,6 +2316,23 @@ function pulseDeviceDidCopyButton() {
     deviceDidCopyTimer = 0;
     syncDeviceDidCopy(deviceDidValue);
   }, 1200);
+}
+
+// Home asks for the passphrases on its own page, never in this window.
+function configurePassphrase() {
+  const button = document.querySelector("#passphrase-change"), status = document.querySelector("#passphrase-status");
+  let asked = "";
+  button.addEventListener("click", () => {
+    asked = window.crypto.randomUUID();
+    status.textContent = "";
+    window.top.postMessage({ type: "home:change-passphrase", requestId: asked, homeToken: apiHomeToken }, homeParentOrigin);
+  });
+  window.addEventListener("message", ({ source, origin, data }) => {
+    if (source !== window.top || origin !== homeParentOrigin || data?.type !== "home:shell-response" || !asked || data.requestId !== asked) return;
+    asked = "";
+    if (data.error) status.textContent = "Home could not open this. Try again.";
+    button.focus();
+  });
 }
 
 function openCapsuleTarget(target, query = {}) {
@@ -2982,7 +3094,8 @@ async function loadAccountList(version) {
     return;
   }
   const passkeys = Array.isArray(data.passkeys) ? data.passkeys : [];
-  const currentPrincipal = readText(passkeys.find((account) => account.current)?.principal_id);
+  // Who signed in with a wallet has no current passkey.
+  const currentPrincipal = readText(passkeys.find((account) => account.current)?.principal_id) || signedInAccountId;
   let inventory = null;
   let inventoryUnavailable = false;
   try {
@@ -3346,7 +3459,8 @@ async function onAccountListClick(event) {
     });
     if (!promote && revokingCurrent) {
       apiHomeToken = "";
-      renderAccounts([]);
+      // Nobody is signed in here any more, so who has an account is not known.
+      accountListNode?.replaceChildren();
       showPasskeyStatus("Removed. Open Home to sign in.", "muted");
     } else {
       await refreshAccountList();
@@ -3389,7 +3503,7 @@ function confirmPasskeyRemoval(button) {
   const kitNote = passkeyRemoveDialog.querySelector('[data-field="passkey-remove-kit"]');
   kitNote.hidden = !removeAccount;
   kitNote.textContent = "Without a Recovery Kit, this account’s private files and built-in Wallet addresses cannot be opened again. "
-    + (ownAccount ? `Cancel and save one first: System > Security > ${recoveryDownloadButton.textContent}.`
+    + (ownAccount ? "Cancel and save one first: System > Security > Recovery Kit."
       : "They can save one first: System > Security > Recovery Kit.");
   const currentNote = passkeyRemoveDialog.querySelector('[data-field="passkey-remove-current"]');
   currentNote.hidden = removeAccount || button.dataset.current !== "true";
@@ -3474,7 +3588,7 @@ async function refreshRecoveryStatus() {
     return null;
   }
   try {
-    const status = await fetchJson("/api/auth/recovery/status", {
+    const status = await fetchJson("/api/auth/recovery/status?include_local_archive=true", {
       headers: shellHeaders(),
     });
     setRecoveryStatus(status);
@@ -3483,6 +3597,7 @@ async function refreshRecoveryStatus() {
   } catch (error) {
     showRecoveryStatus("Unavailable", "error");
     showRecoveryNote(String(error.message || error), "error");
+    if (recoverySaveLocalButton) recoverySaveLocalButton.hidden = true;
     setRecoveryButton("Download Recovery Kit", true);
     return null;
   }
@@ -3509,26 +3624,116 @@ function recoveryAttentionNote(status) {
     const more = count > 1 ? ` And ${count - 1} more.` : "";
     notes.push(`${count} file(s) in your protected Home folders need attention: ${readText(first.action)}${more}`);
   }
+  const creator = status?.creator_kit_coverage;
+  if (creator?.status === "outdated") {
+    const items = creator.missing_count === 1 ? "1 minted item" : `${creator.missing_count} minted items`;
+    notes.push(`Recovery records for ${items} are missing from your last kit. Save a new Recovery Kit to include them.`);
+  } else if (creator?.status === "unknown" && creator.finalized_count > 0) {
+    notes.push("Home cannot verify which creator recovery records your earlier kit includes. Save a new kit to record its coverage.");
+  } else if (creator?.status === "unavailable") {
+    if (creator.unavailable_count > 0) {
+      const items = creator.unavailable_count === 1 ? "1 minted item" : `${creator.unavailable_count} minted items`;
+      notes.push(`Recovery records for ${items} are unavailable on this Home. A new kit can include the other available records.`);
+    } else {
+      notes.push("Home could not check creator Recovery Kit coverage. Refresh System and try again.");
+    }
+  }
   return notes.join(" ");
 }
 
+function formatLocalArchiveBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KiB`;
+  return `${n} B`;
+}
+
+function localArchiveSummaryText(archive) {
+  const size = formatLocalArchiveBytes(archive?.bytes);
+  const sizePart = size ? ` (${size})` : "";
+  const folder = readText(archive?.folder) || "recovery-kit-transfer";
+  const filename = readText(archive?.filename);
+  const pathText = filename ? `${folder}/${filename}` : folder;
+  const security = archive?.encrypted === true
+    ? "Password-protected — stays on this Home computer until removed."
+    : "Plain text (not encrypted; no password was set) — stays on this Home computer until removed.";
+  return { pathText, metaText: `${sizePart ? `Size${sizePart}. ` : ""}${security}` };
+}
+
+function renderLocalRecoveryArchives(archives) {
+  // An answer without the list says nothing about it: what is known stays.
+  if (!Array.isArray(archives)) return;
+  const list = archives.filter((item) => item && typeof item === "object" && /^[0-9a-f]{64}$/.test(readText(item.sha256)));
+  if (typeof recoveryLocalArchivesNode !== "object" || recoveryLocalArchivesNode === null) return;
+  recoveryLocalArchivesNode.hidden = list.length === 0;
+  if (typeof recoveryLocalArchivesNode.replaceChildren !== "function" || typeof document?.createElement !== "function") {
+    return;
+  }
+  recoveryLocalArchivesNode.replaceChildren();
+  if (list.length === 0) return;
+  const heading = document.createElement("div");
+  heading.className = "recovery-local-archives-title";
+  heading.textContent = "Saved Recovery Kits on this Home computer";
+  recoveryLocalArchivesNode.append(heading);
+  for (const item of list) {
+    const row = document.createElement("div");
+    row.className = "recovery-local-archive-row";
+    const info = document.createElement("div");
+    info.className = "recovery-local-archive-info";
+    const pathLine = document.createElement("div");
+    pathLine.className = "recovery-local-archive-path";
+    const summary = localArchiveSummaryText(item);
+    pathLine.textContent = summary.pathText;
+    const meta = document.createElement("div");
+    meta.className = "pc2-card-sublabel recovery-local-archive-meta";
+    meta.textContent = summary.metaText;
+    info.append(pathLine, meta);
+    const removeButton = document.createElement("button");
+    removeButton.className = "pc2-btn pc2-btn-secondary";
+    removeButton.type = "button";
+    removeButton.dataset.removeLocalArchive = readText(item.sha256);
+    removeButton.textContent = "Remove from Home computer";
+    row.append(info, removeButton);
+    recoveryLocalArchivesNode.append(row);
+  }
+}
+
 function setRecoveryStatus(status) {
+  if (recoverySaveLocalButton) recoverySaveLocalButton.hidden = status?.local_archive_export_available !== true;
+  if (typeof renderLocalRecoveryArchives === "function") {
+    renderLocalRecoveryArchives(status?.local_saved_archives);
+  }
+  if (status && typeof status === "object") {
+    recoveryStatusSnapshot = status;
+  }
+  const unfinished = recoveryUnfinished(status);
+  showRecoveryProfileSetup(unfinished);
+  // What an import answered comes first: no later look says it again.
+  if (status?.say && !recoveryProfileRequired) {
+    status.say(false);
+    setRecoveryButton("Download Recovery Kit", recoveryProfileStatus === "unavailable");
+    return;
+  }
   if (recoveryProfileStatus === "unavailable") {
     showRecoveryStatus("Unavailable", "error");
     showRecoveryNote("Profile setup could not be checked. Refresh System and try again.", "error");
     setRecoveryButton("Download Recovery Kit", true);
     return;
   }
+  const lost = status?.required_actions?.includes("recover_profile_from_kit");
   if (recoveryProfileRequired) {
-    showRecoveryStatus("Finish setup", "muted");
-    showRecoveryNote("Confirm your Profile name, then save the complete kit offline.", "muted");
+    showRecoveryStatus(lost ? "Profile is missing" : "Finish setup", "muted");
+    showRecoveryNote(lost ? "Your Profile did not come back from your Recovery Kit. Keep that kit. Import another kit of this account that has your Profile, or the same one again. If you create a new Profile, your contacts do not know that it is you."
+      : "If you have a Recovery Kit, import it: with a new Profile your contacts do not know that it is you. If not, confirm your Profile name, then save the complete kit offline.", "muted");
     setRecoveryButton("Create Profile and save kit", false);
     return;
   }
   const attention = recoveryAttentionNote(status);
-  if (status?.required_actions?.includes("finish_recovery_import")) {
+  if (unfinished) {
     showRecoveryStatus("Not finished", "muted");
-    const note = "Recovery is not finished. Import the same Recovery Kit again, and keep that file: it has Wallet accounts that this Home does not have yet.";
+    const note = `Recovery is not finished. Import the same Recovery Kit again, and keep that file: it may have Wallet keys that this Home does not have yet.${lost
+      ? " Your Profile did not come back either. Another kit of this account may have it." : ""}`;
     showRecoveryNote(attention ? `${note} ${attention}` : note, "muted");
     setRecoveryButton("Download Recovery Kit", false);
     return;
@@ -3557,7 +3762,7 @@ function setRecoveryStatus(status) {
   if (configured && downloadAvailable) {
     showRecoveryStatus("", "success");
     const checked = status.root_encrypted === true ? `${RECOVERY_ROOT_CHECKED_SENTENCE} ` : "";
-    showRecoveryNote(`${checked}Saves your Profile, Home recovery authority, and included Wallet keys after passkey verification. Your files are not in it. Back them up in Library, with Download.`, "muted");
+    showRecoveryNote(`${checked}Saves your Profile, Home recovery authority, included Wallet keys, and available creator recovery records after passkey verification. Your files are not in it. Back them up in Library, with Download.`, "muted");
     setRecoveryButton("Download Recovery Kit", false);
     return;
   }
@@ -3588,32 +3793,68 @@ async function onRecoveryDownload(options = {}) {
     recoveryPasswordRepeat?.focus();
     return false;
   }
+  if (recoveryImportBusy) {
+    showRecoveryNote("Home is still busy with the kit you chose. Save a kit when that is done.", "muted");
+    return false;
+  }
   clearRecoveryPending();
   recoveryExportBusy = true;
-  // Its buttons do nothing until this is done, so the question about the file waits.
+  // Its buttons do nothing until this is done, so the question waits.
   if (recoverySavingNode) recoverySavingNode.hidden = true;
-  // The button says what the person agrees to when they press it. Home's own setup
-  // starts a save too, and it always asks for the whole kit.
-  const agreed = /^Save kit without (.+)$/.exec(recoveryDownloadButton.textContent);
-  const leaveOut = agreed && typeof options?.isActive !== "function" ? recoveryPartsNamed(agreed[1]) : [];
+  // The person agrees to what the button that they pressed says, and to nothing else. "Save again"
+  // names neither a Profile nor a part to leave out. Home's own setup starts a save too, and it
+  // always asks for the whole kit.
+  const setup = typeof options?.isActive === "function";
+  const pressed = setup || options?.again ? "" : readText((options?.saveToHome === true ? recoverySaveLocalButton : recoveryDownloadButton)?.textContent);
+  const agreed = / without (.+)$/.exec(pressed);
+  const leaveOut = agreed ? recoveryPartsNamed(agreed[1]) : [];
+  const newProfile = setup ? recoveryProfileRequired : /^Create Profile /.test(pressed);
   setRecoveryButton(recoveryDownloadButton.textContent, true);
   if (recoveryProfileName) recoveryProfileName.readOnly = true;
   showRecoveryStatus("Preparing", "muted");
   showRecoveryNote("", "muted");
   try {
-    const status = await fetchJson("/api/auth/recovery/status", {
+    const status = await fetchJson("/api/auth/recovery/status?include_local_archive=true", {
       headers: shellHeaders(),
     });
     if (!isActive()) return false;
-    const bundle = await exportFullRecoveryBundle(status, isActive, leaveOut);
+    // It may say something else by now, and an unfinished recovery is no first setup.
+    if (recoveryProfileRequired !== newProfile || newProfile && recoveryUnfinished(status)) {
+      setRecoveryStatus(status);
+      return false;
+    }
+    const saveToHome = options?.saveToHome === true;
+    if (saveToHome && status.local_archive_export_available !== true) setRecoveryStatus(status);
+    const bundle = await exportFullRecoveryBundle(status, isActive, saveToHome, leaveOut);
     if (!isActive()) return false;
+    if (saveToHome) {
+      if (bundle?.schema !== LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA || !recoveryKitKind(bundle)
+        || bundle.filename !== `${bundle.sha256}.json` || bundle.principal_id !== status.principal_id
+        || bundle.localhost_root !== status.localhost_root) throw new Error("Home could not confirm the saved archive.");
+      clearRecoveryPassword();
+      await refreshSystemSummary().catch(() => {});
+      if (bundle.has_profile) {
+        renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
+      }
+      const freshStatus = await freshRecoveryStatus();
+      if (!isActive()) return true;
+      setRecoveryStatus(freshStatus || status);
+      const protectionNote = bundle.kind === "bundle"
+        ? ` This saved file is plain text (not encrypted because no password was set) and stays on this Home computer until removed. After copying it offline, choose Remove from Home computer below or run elastos recovery-kit remove --sha256 ${bundle.sha256}.`
+        : ` After copying it offline, choose Remove from Home computer below or run elastos recovery-kit remove --sha256 ${bundle.sha256}.`;
+      const missing = leaveOut.length > 0 ? ` It does not have your ${recoveryPartsInWords(leaveOut)}. Keep the kits you saved before.` : "";
+      showRecoveryNote(`Copy recovery-kit-transfer/${bundle.filename} from this Home’s data directory to private offline storage.${protectionNote} On the destination Home computer, run elastos recovery-kit stage --file <path> with the archive’s path. Choose the new reference file in Home or System. Keep the archive offline.${missing}`, missing ? "muted" : "success");
+      notifyHomeSummaryChanged();
+      return true;
+    }
+    if (bundle?.schema === LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA) throw new Error("Home returned a reference instead of the requested Recovery Kit file.");
     const fileName = downloadRecoveryKit(bundle);
     const peopleIdentity = bundle?.included?.people_identity === true;
     // A page never learns if the browser kept the file, so it asks. The
-    // password stays in its fields until then: "Save again" needs it.
+    // password stays until then: "Save again" needs it.
     const without = bundle?.included?.left_out ? recoveryPartsInWords(bundle.included.left_out) : "";
     const keep = without ? ` It does not have your ${without}. Keep the kits you saved before.`
-      : status?.required_actions?.includes("finish_recovery_import")
+      : recoveryUnfinished(status)
         ? " Recovery is not finished: keep the kit you recovered with, and import it again." : "";
     askForRecoveryKitFile({ id: readText(bundle?.bundle_id), fileName, peopleIdentity, without, keep });
     showRecoveryStatus("Not saved yet", "muted");
@@ -3630,12 +3871,19 @@ async function onRecoveryDownload(options = {}) {
       const words = recoveryPartsInWords(recoveryPartsNamed(unread[1]));
       showRecoveryStatus("Not saved yet", "muted");
       showRecoveryNote(`Home cannot read your ${words} now, so a Recovery Kit would not have them. Save it without them? It still has the key to your private files. Keep every kit you saved before.`, "muted");
-      setRecoveryButton(`Save kit without ${words}`, false);
+      setRecoveryButton(`${newProfile ? "Create Profile and save" : "Save"} kit without ${words}`, false);
       return false;
     }
-    // The kit of before is still what Home says about it. The note is this try's.
-    await refreshRecoveryStatus();
-    showRecoveryNote(recoveryRefusal(error), "error");
+    const cancelled = error?.name === "NotAllowedError" || error?.name === "AbortError";
+    // The kit of before is still what Home says about it, or what it said when
+    // it does not answer now. The note is this try's.
+    const known = recoveryStatusSnapshot;
+    if (await refreshRecoveryStatus() === null) {
+      if (known) setRecoveryStatus(known);
+      else showRecoveryStatus("Error", "error");
+    }
+    if (cancelled) showRecoveryNote(recoveryRefusal(error) || "Recovery Kit save was cancelled.", "muted");
+    else showRecoveryNote(recoveryKitTooLarge(error, options?.saveToHome === true) || recoveryRefusal(error), "error");
     return false;
   } finally {
     recoveryExportBusy = false;
@@ -3645,12 +3893,28 @@ async function onRecoveryDownload(options = {}) {
   }
 }
 
+// What Home says now, with the kits that stay on this computer, or null.
+function freshRecoveryStatus() {
+  return fetchJson("/api/auth/recovery/status?include_local_archive=true", {
+    headers: shellHeaders(),
+  }).catch(() => null);
+}
+
+// What to do with a kit that does not fit, or "" for any other refusal.
+function recoveryKitTooLarge(error, saveToHome) {
+  if (!`${error?.detail || ""} ${error?.message || ""}`.includes("Recovery Kit exceeds the available file size limit")) return "";
+  if (saveToHome) return "Home needs more available memory to save this archive. Free memory on the Home computer and try again.";
+  return recoverySaveLocalButton?.hidden === false
+    ? `This kit is too large to download here. Choose ${readText(recoverySaveLocalButton.textContent) || "Save kit on Home computer"} and approve the save with your passkey.`
+    : "This kit is too large to download here. Ask the operator to run elastos recovery-kit enable-export on the Home computer. Reopen Security and choose Save kit on Home computer.";
+}
+
 function askForRecoveryKitFile(kit) {
   recoveryKitGiven = kit;
   if (recoverySavingNode) recoverySavingNode.hidden = !kit || recoveryExportBusy;
   if (recoverySavingTextNode) {
     recoverySavingTextNode.textContent = kit
-      ? `Your browser is saving ${kit.fileName}. Do you have the file? Until you say so, Home keeps asking for a kit.`
+      ? `Home asked your browser to save ${kit.fileName}. Do you have the file? Until you say so, Home keeps asking for a kit.`
       : "";
   }
 }
@@ -3671,11 +3935,20 @@ async function onRecoveryKitSaved() {
     askForRecoveryKitFile(null);
     clearRecoveryPassword();
     await refreshSystemSummary().catch(() => {});
-    showRecoveryStatus(kit.without ? "Kit is out of date" : "", kit.without ? "muted" : "success");
-    showRecoveryNote(
-      `Recovery Kit saved as ${kit.fileName}. Store it offline.${kit.peopleIdentity ? " It includes your Profile." : ""}${kit.keep}`,
-      kit.keep ? "muted" : "success"
-    );
+    const status = await freshRecoveryStatus();
+    if (recoveryKitGiven) return;
+    if (status) setRecoveryStatus(status);
+    // A key that was made after this file, perhaps in another window, is not in it.
+    if (!kit.keep && (status?.creator_kit_coverage?.status === "outdated"
+      || status?.required_actions?.some((action) => /^download_.*recovery_kit/.test(action)))) {
+      showRecoveryNote(`Recovery Kit saved as ${kit.fileName}. Keep it. ${readText(recoveryNoteNode?.textContent)}`, "muted");
+    } else {
+      showRecoveryStatus(kit.without ? "Kit is out of date" : "", kit.without ? "muted" : "success");
+      showRecoveryNote(
+        `Recovery Kit saved as ${kit.fileName}. Store it offline.${kit.peopleIdentity ? " It includes your Profile." : ""}${kit.keep}`,
+        kit.keep ? "muted" : "success"
+      );
+    }
     notifyHomeSummaryChanged();
   } catch (error) {
     showRecoveryNote(error?.status === 409
@@ -3686,7 +3959,7 @@ async function onRecoveryKitSaved() {
   }
 }
 
-// Parts of a kit that Home may not be able to read, and their names for a person.
+// Parts of a kit that Home may not be able to read, and their names.
 const RECOVERY_PARTS = [["wallet_keys", "Wallet keys"], ["contacts", "contacts"]];
 
 function recoveryPartsInWords(parts) {
@@ -3698,12 +3971,55 @@ function recoveryPartsNamed(words) {
   return RECOVERY_PARTS.filter(([, name]) => named.includes(name)).map(([part]) => part);
 }
 
+async function onRemoveLocalArchive(sha256) {
+  if (!hasShellAccess() || !/^[0-9a-f]{64}$/.test(readText(sha256)) || recoveryExportBusy) {
+    return false;
+  }
+  recoveryExportBusy = true;
+  setRecoveryButton(recoveryDownloadButton?.textContent || "Download Recovery Kit", true);
+  try {
+    const stepUpToken = await requestPasskeyStepUp(
+      "auth.full-recovery-bundle.local-remove",
+      { sha256 },
+    );
+    await fetchJson("/api/auth/recovery/local-archives/remove", {
+      method: "POST",
+      headers: shellHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify({ sha256, step_up_token: stepUpToken }),
+    });
+    const freshStatus = await freshRecoveryStatus();
+    if (freshStatus) {
+      setRecoveryStatus(freshStatus);
+    } else {
+      const known = recoveryStatusSnapshot?.local_saved_archives || [];
+      renderLocalRecoveryArchives(known.filter((item) => item?.sha256 !== sha256));
+      setRecoveryButton("Download Recovery Kit", false);
+    }
+    showRecoveryNote("Saved Recovery Kit removed from this Home computer.", "success");
+    notifyHomeSummaryChanged();
+    return true;
+  } catch (error) {
+    const cancelled = error?.name === "NotAllowedError" || error?.name === "AbortError"
+      || /cancelled|canceled|not allowed/i.test(readText(error?.message));
+    if (cancelled) {
+      if (recoveryStatusSnapshot) setRecoveryStatus(recoveryStatusSnapshot);
+      showRecoveryNote("Removing saved Recovery Kit was cancelled.", "muted");
+    } else {
+      showRecoveryNote(publicSystemError(error, "Could not remove saved Recovery Kit."), "error");
+    }
+    return false;
+  } finally {
+    recoveryExportBusy = false;
+    setRecoveryButton(recoveryDownloadButton?.textContent || "Download Recovery Kit", recoveryProfileStatus === "unavailable");
+  }
+}
+
 async function onRecoveryImport(event) {
   if (!hasShellAccess()) {
     return;
   }
-  if (recoveryImportBusy) {
-    // The passkey answers for the kit that was chosen first.
+  if (recoveryImportBusy || recoveryExportBusy) {
+    // The passkey answers for the first kit.
     if (recoveryImportInput) recoveryImportInput.value = "";
     showRecoveryNote("Home is still busy with the first kit. Confirm or cancel the passkey question, then choose this one again.", "muted");
     return;
@@ -3715,16 +4031,19 @@ async function onRecoveryImport(event) {
   }
   showRecoveryStatus("Importing", "muted");
   showRecoveryNote("", "muted");
-  recoveryImportBusy = true;
+  const turn = recoveryImportBusy = {};
   try {
-    const imported = JSON.parse(await file.text());
-    const status = await fetchJson("/api/auth/recovery/status", {
-      headers: shellHeaders(),
-    });
+    const imported = await readRecoveryKitFile(file);
+    // Asked before the passkey is: its yes counts for one try.
+    if (recoveryKitKind(imported) === "package" && !recoveryDownloadPassword()) {
+      recoveryPasswordInput?.focus();
+      throw new Error("Enter the Recovery Kit password, then choose the file again.");
+    }
+    const status = await lookBeforeRecovery("/api/auth/recovery/status");
     const plan = recoveryImportPlan(status, imported, { allowReassign: false });
     if (plan.reassign) {
-      // An admin can change this account's role while System is open.
-      setAccessPolicy((await fetchJson("/api/apps/system/summary", { headers: shellHeaders() })).access);
+      // An admin can change this role while System is open.
+      setAccessPolicy((await lookBeforeRecovery("/api/apps/system/summary")).access);
       if (currentAccess.role === "guest") throw new Error(RECOVERY_NEEDS_ADMIN);
       pendingRecoveryImport = { imported };
       showRecoveryStatus("Review", "muted");
@@ -3732,17 +4051,12 @@ async function onRecoveryImport(event) {
       return;
     }
     pendingRecoveryImport = { imported };
-    const response = await submitRecoveryImport(plan.request);
-    if (recoveryImportIsComplete(response)) {
-      clearRecoveryPending();
-    } else {
-      showWalletRestorePending(response);
-    }
+    await submitRecoveryImport(plan.request);
   } catch (error) {
     showRecoveryStatus("Import failed", "error");
     showRecoveryNote(recoveryRefusal(error), "error");
   } finally {
-    recoveryImportBusy = false;
+    if (recoveryImportBusy === turn) recoveryImportBusy = false;
     if (recoveryImportInput) {
       recoveryImportInput.value = "";
     }
@@ -3750,39 +4064,71 @@ async function onRecoveryImport(event) {
 }
 
 let recoveryImportBusy = false;
+let recoveryLook = null;
+
+/** What Home says before a kit is sent. Cancel or a silent Home ends it. */
+async function lookBeforeRecovery(url) {
+  const look = recoveryLook = new AbortController();
+  const limit = setTimeout(() => look.abort(), 15_000);
+  try {
+    return await fetchJson(url, { headers: shellHeaders(), signal: look.signal });
+  } catch (error) {
+    throw look.signal.aborted ? new Error("Home did not answer, so nothing was changed. Try again.") : error;
+  } finally {
+    clearTimeout(limit);
+  }
+}
+
+// The question and its buttons go. The rest is about this Home again.
+function onRecoveryCancel() {
+  // Not while Home asks for the passkey or works with the kit.
+  if (recoveryCancelButton?.disabled) return;
+  const unfinished = pendingRecoveryImport?.unfinished;
+  clearRecoveryPending();
+  showRecoveryStatus("", "muted");
+  if (recoveryStatusSnapshot) setRecoveryStatus(recoveryStatusSnapshot);
+  // What Home's status does not know of is said here: also contacts that are missing while Wallet waits.
+  const actions = recoveryStatusSnapshot?.required_actions || [];
+  if (unfinished && (recoveryProfileStatus === "unavailable" || !actions.includes("finish_recovery_import")
+    || unfinished.people_identity_restore?.status === "incomplete" && !actions.includes("recover_profile_from_kit"))) {
+    showRecoveryStatus("Not finished", "muted");
+    showRecoveryNote(recoveryImportIncompleteMessage(unfinished, true), "muted");
+  }
+}
 
 async function onRecoveryAttach() {
   if (!hasShellAccess() || !pendingRecoveryImport || recoveryImportBusy) {
     return;
   }
+  if (recoveryKitKind(pendingRecoveryImport.imported) === "package" && !recoveryDownloadPassword()) {
+    recoveryPasswordInput?.focus();
+    showRecoveryNote("Enter the Recovery Kit password, then go on.", "error");
+    return;
+  }
   if (recoveryAttachButton) {
     recoveryAttachButton.disabled = true;
   }
+  const asked = pendingRecoveryImport;
   showRecoveryStatus("Attaching", "muted");
   showRecoveryNote("", "muted");
-  recoveryImportBusy = true;
+  const turn = recoveryImportBusy = {};
   try {
-    const status = await fetchJson("/api/auth/recovery/status", {
-      headers: shellHeaders(),
-    });
-    const plan = recoveryImportPlan(status, pendingRecoveryImport.imported, { allowReassign: true });
-    const response = await submitRecoveryImport(
-      plan.request,
-      pendingRecoveryImport.terminalRetryToken,
-    );
-    if (recoveryImportIsComplete(response)) {
-      clearRecoveryPending();
-    } else {
-      showWalletRestorePending(response);
-    }
+    const status = await lookBeforeRecovery("/api/auth/recovery/status");
+    if (pendingRecoveryImport !== asked) return;
+    // From here on Home's passkey question is the place to say no.
+    if (recoveryCancelButton) recoveryCancelButton.disabled = true;
+    const plan = recoveryImportPlan(status, asked.imported, { allowReassign: true });
+    await submitRecoveryImport(plan.request, asked.terminalRetryToken);
   } catch (error) {
+    if (pendingRecoveryImport !== asked) return;
     showRecoveryStatus("Attach failed", "error");
     showRecoveryNote(recoveryRefusal(error), "error");
     if (recoveryAttachButton) {
       recoveryAttachButton.disabled = false;
     }
   } finally {
-    recoveryImportBusy = false;
+    if (recoveryImportBusy === turn) recoveryImportBusy = false;
+    if (recoveryCancelButton) recoveryCancelButton.disabled = false;
   }
 }
 
@@ -3816,28 +4162,54 @@ async function submitRecoveryImport(body, terminalRetryToken = "") {
   } else if (readText(response.home_token)) {
     apiHomeToken = readText(response.home_token);
   }
-  // The kit is in. A look that fails now, or one from before it, does not take away what is said of it.
-  const status = await refreshRecoveryStatus();
-  await systemSummaryInFlight?.catch(() => {});
-  await refreshSystemSummary().catch(() => {});
-  await refreshAccountList().catch(() => {});
   notifyHomeSummaryChanged();
-  if (recoveryImportIsComplete(response)) {
-    clearRecoveryPassword();
-    const agentsBuilt = Boolean(status && status.agents_built === true);
+  const complete = recoveryImportIsComplete(response);
+  const spent = !complete && recoveryKitIsSpent(response);
+  const say = (agentsBuilt) => {
+    const cancelled = !complete && !spent && pendingRecoveryImport?.unfinished !== response;
     const left = readText(response.left_in_kit);
-    const tone = left ? "muted" : "success";
-    showRecoveryStatus(left && "Account recovered", tone);
-    showRecoveryNote(
-      response.status === "reassigned"
-        ? `Recovered root attached. ${recoveryImportSuccessMessage(response, agentsBuilt)}`
-        : recoveryImportSuccessMessage(response, agentsBuilt),
-      tone,
-    );
-  } else {
-    showRecoveryStatus("Account recovered", "muted");
-    showRecoveryNote(recoveryImportIncompleteMessage(response), "muted");
-  }
+    const tone = complete && !left ? "success" : "muted";
+    showRecoveryStatus(cancelled ? "Not finished" : (!complete || left) && "Account recovered", tone);
+    showRecoveryNote(!complete ? recoveryImportIncompleteMessage(response, cancelled)
+      : `${response.status === "reassigned" ? "Recovered root attached. " : ""}${recoveryImportSuccessMessage(response, agentsBuilt)}`, tone);
+  };
+  if (complete) clearRecoveryPassword();
+  // Until Home is read again only this is known, and the kits of the same account.
+  const { local_saved_archives, local_archive_export_available } = recoveryStatusSnapshot || {};
+  const known = recoveryStatusSnapshot = { local_saved_archives: response.status === "reassigned" ? [] : local_saved_archives, local_archive_export_available,
+    say, ...(complete || spent ? {} : { required_actions: ["finish_recovery_import"] }) };
+  if (complete || spent) clearRecoveryPending();
+  else showWalletRestorePending(response);
+  renderLocalRecoveryArchives(known.local_saved_archives);
+  // Home's next summary says if a Profile is here now.
+  recoveryProfileStatus = "";
+  setRecoveryStatus(known);
+  say(false);
+  // The kit is in. Cancel, the next kit and a silent Home end this look, and what is said of the kit stays.
+  recoveryImportBusy = false;
+  const look = recoveryLook = new AbortController();
+  if (recoveryCancelButton) recoveryCancelButton.disabled = false;
+  const limit = setTimeout(() => look.abort(), 15_000);
+  const status = await Promise.race([
+    new Promise((done) => look.signal.addEventListener("abort", () => done(null))),
+    (async () => {
+      refreshAccountList().catch(() => {});
+      // The status comes last: it needs to know whether a Profile is here.
+      await systemSummaryInFlight?.catch(() => {});
+      await refreshSystemSummary().catch(() => {});
+      const status = await freshRecoveryStatus();
+      // Only the list of kits is still open.
+      if (look.signal.aborted && recoveryStatusSnapshot === known && status) {
+        renderLocalRecoveryArchives(known.local_saved_archives = status.local_saved_archives);
+      }
+      return status;
+    })(),
+  ]);
+  clearTimeout(limit);
+  if (recoveryAttachButton) recoveryAttachButton.disabled = false;
+  if (look.signal.aborted) return response;
+  setRecoveryStatus(status || recoveryStatusSnapshot);
+  say(status?.agents_built === true);
   return response;
 }
 
@@ -3862,12 +4234,12 @@ function requestFullRecoveryImportApproval(request) {
 function recoveryImportPlan(status, imported, options = {}) {
   const principalId = readText(status && status.principal_id);
   const localhostRoot = readText(status && status.localhost_root);
-  const importedSchema = readText(imported && imported.schema);
+  const kind = recoveryKitKind(imported);
   const kitPrincipal = readText(imported && imported.principal_id);
   const kitRoot = readText(imported && imported.localhost_root);
   const reassign = kitPrincipal !== principalId || kitRoot !== localhostRoot;
   const allowReassign = options.allowReassign === true;
-  if (importedSchema === "elastos.full-recovery-bundle/v1") {
+  if (kind === "bundle") {
     return {
       request: fullRecoveryImportRequest(principalId, localhostRoot, imported, null, reassign, allowReassign),
       reassign,
@@ -3875,7 +4247,7 @@ function recoveryImportPlan(status, imported, options = {}) {
       kitRoot,
     };
   }
-  if (importedSchema === "elastos.full-recovery-bundle.package/v1") {
+  if (kind === "package") {
     return {
       request: fullRecoveryImportRequest(principalId, localhostRoot, null, imported, reassign, allowReassign),
       reassign,
@@ -3886,9 +4258,12 @@ function recoveryImportPlan(status, imported, options = {}) {
   throw new Error("Unsupported Recovery Kit file.");
 }
 
-async function exportFullRecoveryBundle(status, isActive = () => true, leaveOut = []) {
+async function exportFullRecoveryBundle(status, isActive = () => true, saveToHome = false, leaveOut = []) {
   if (recoveryProfileStatus === "unavailable") {
     throw new Error("Profile setup could not be checked. Refresh System and try again.");
+  }
+  if (saveToHome && status.local_archive_export_available !== true) {
+    throw new Error("Saving on the Home computer is unavailable. Download the Recovery Kit or ask the operator to run elastos recovery-kit enable-export on the Home computer.");
   }
   const downloadPassword = recoveryDownloadPassword();
   const intent = {
@@ -3896,6 +4271,7 @@ async function exportFullRecoveryBundle(status, isActive = () => true, leaveOut 
     localhost_root: readText(status.localhost_root),
     label: "Recovery Kit",
     download_password: downloadPassword || null,
+    ...(saveToHome ? { save_to_home: true } : {}),
   };
   if (recoveryProfileRequired) {
     const name = recoveryProfileName?.value.trim() || "";
@@ -3923,6 +4299,7 @@ async function exportFullRecoveryBundle(status, isActive = () => true, leaveOut 
       ...(intent.profile_display_name ? { profile_display_name: intent.profile_display_name } : {}),
       ...(downloadPassword ? { download_password: downloadPassword } : {}),
       ...(leaveOut.length > 0 ? { leave_out: leaveOut } : {}),
+      ...(saveToHome ? { save_to_home: true } : {}),
     }),
   });
 }
@@ -3958,15 +4335,17 @@ function recoveryRefusal(error) {
   }
   const message = String((error && error.message) || error || "");
   if (/admin passkey required for full recovery bundle/.test(message)) return RECOVERY_NEEDS_ADMIN;
+  if (/invalid full recovery bundle password/.test(message)) return "This password does not open the Recovery Kit. Check it, then choose the kit again.";
   const patterns = [
     // Names a file, and a file can have any name.
-    /(Home could not prepare your Recovery Kit: [^]+ you will approve with your passkey again\.)$/,
+    /(Home could not prepare your Recovery Kit: [^]+)$/,
     /(\d+ agent on this Home would stop opening, so nothing was changed\. Use this Recovery Kit on another Home instead\.|\d+ agents on this Home would stop opening, so nothing was changed\. Use this Recovery Kit on another Home instead\.)/,
     /(\d+ agent on this Home uses a key this Home can't put in a Recovery Kit yet, so nothing was changed\.|\d+ agents on this Home use a key this Home can't put in a Recovery Kit yet, so nothing was changed\.)/,
     /(\d+ agents? on this Home would belong to nobody\. This recovery changes the owner id (?:its record names|their records name)\.)/,
     /(This Home has an agents file this build cannot read, so a root-key change is refused\.)/,
     /(This Home cannot open the key that wraps an agent's data, so a root-key change is refused\.)/,
     /(This passkey no longer names the account this recovery started with, so the recovery is refused\.)/,
+    /(A later version of Home made this Recovery Kit, and this version cannot check its keys safely\. Update Home first\.)/,
     /(Save this account's Recovery Kit first\. Without it you cannot come back to its files and Wallet\.)/,
     /(The agents lock changed while this Home was taking it, so the write is refused\.)/,
     /(agents are unavailable: (?:agent file path is not a regular file|agent file mode is wider than 0600|agent file cannot be read|agent file does not parse|agent file holds a field or value this Runtime does not write|agent file schema is unknown|agent file sequence is invalid|agent record version is unknown|agent file holds a record that is not an agent|agent record carries a role an agent never has|agent id is repeated|agent root is repeated|agent id, root or binding is held by a record in the sign-in file|agent storage protection is invalid|agent file custody is unsupported on Windows|agent kind binding mismatch|agent admission kind invalid|agent admission id invalid|agent admission subject mismatch|agent admission root mismatch|agent admission owner missing|agent admission request id missing|agent admission package name missing|agent admission package cid missing|agent admission binding id mismatch))/,
@@ -3981,12 +4360,12 @@ function recoveryRefusal(error) {
 }
 
 function recoveryImportSuccessMessage(response, agentsBuilt) {
-  const count = Number(response && response.wallet_restore && response.wallet_restore.imported_count
-    ? response.wallet_restore.imported_count
-    : 0);
+  // Of the kit's accounts, also those that were here before.
+  const count = Number(response?.wallet_restore?.imported_count || 0);
   const parts = [];
   if (count > 0) {
-    parts.push(`Restored ${count} built-in Wallet ${count === 1 ? "account" : "accounts"}.`);
+    parts.push(count === 1 ? "The kit's built-in Wallet account is on this Home."
+      : `All ${count} built-in Wallet accounts of the kit are on this Home.`);
   }
   const people = response && response.people_identity_restore;
   if (people && readText(people.status) === "restored") {
@@ -4021,11 +4400,25 @@ function recoveryImportIsComplete(response) {
 }
 
 // What is not back yet, and what this version could not take from the kit.
-function recoveryImportIncompleteMessage(response) {
-  return [recoveryImportMissing(response), readText(response && response.left_in_kit)].filter(Boolean).join(" ");
+// After Cancel its button is gone.
+function recoveryImportIncompleteMessage(response, cancelled) {
+  const later = cancelled ? "To go on later, import the same Recovery Kit again." : "";
+  return [recoveryImportMissing(response, later), readText(response && response.left_in_kit)].filter(Boolean).join(" ");
 }
 
-function recoveryImportMissing(response) {
+// The kit's own Profile or contacts are of no use here, so the same kit again changes nothing.
+function recoveryPeopleRefused(response) {
+  const reason = readText(response?.people_identity_restore?.reason);
+  return readText(response?.people_identity_restore?.status) === "incomplete"
+    && /^the (Profile|contacts) in this Recovery Kit cannot be used/.test(reason) ? reason : "";
+}
+
+// Everything else is back, so there is nothing left to do with this kit.
+function recoveryKitIsSpent(response) {
+  return Boolean(recoveryPeopleRefused(response)) && response.wallet_restore?.status === "complete" && response.runtime_audit?.status === "complete";
+}
+
+function recoveryImportMissing(response, later) {
   const walletComplete = readText(
     response && response.wallet_restore && response.wallet_restore.status,
   ) === "complete";
@@ -4033,27 +4426,44 @@ function recoveryImportMissing(response) {
     response && response.runtime_audit && response.runtime_audit.status,
   ) === "complete";
   const people = response && response.people_identity_restore;
+  const refused = recoveryPeopleRefused(response);
+  let lacks = "";
   if (people && readText(people.status) === "incomplete") {
     const detail = readText(people.reason);
-    return `Your account was recovered, but your Profile and contacts are not back yet${detail ? ` (${detail})` : ""}. This is not a complete account restore.`;
+    lacks = `Your account was recovered, but ${refused ? `${refused}. Keep this kit.`
+      : `your Profile or contacts are not back yet${detail ? ` (${detail})` : ""}.`} This is not a complete account restore.`;
+  }
+  if (lacks && walletComplete) {
+    // The same kit brings nothing more when Home refused what it holds.
+    if (auditComplete) return refused || !later ? lacks : `${lacks} ${later}`;
+    return `${lacks} This Home's recovery record did not save either. ${later || "Choose Retry Recovery completion below."}`;
   }
   if (walletComplete && !auditComplete) {
     const only = readText(response.left_in_kit) ? "This" : "Only this";
-    return `Your account and Wallet were recovered. ${only} Home's recovery record did not save. Choose Retry Recovery completion below to finish it.`;
+    return `Your account and Wallet were recovered. ${only} Home's recovery record did not save. ${later || "Choose Retry Recovery completion below to finish it."}`;
   }
   const expected = Number(response && response.wallet_restore && response.wallet_restore.expected_count
     ? response.wallet_restore.expected_count
     : 0);
+  const here = Number(response?.wallet_restore?.imported_count || 0);
+  const back = lacks ? `${lacks} Wallet is not finished either.`
+    : response?.wallet_restore?.count_unknown === true
+    ? `Your account was recovered. Home could not see ${expected === 1 ? "if its Wallet key is" : `which of its ${expected} Wallet keys are`} here.`
+    : here > 0 ? `Your account was recovered. Of its ${expected} Wallet keys, ${here} ${here === 1 ? "is" : "are"} here.`
+      : `Your account was recovered, but none of its ${expected} Wallet keys.`;
   const reason = readText(response && response.wallet_restore && response.wallet_restore.reason_code);
   const reasonText = reason === "wallet_provider_unavailable"
     ? "Wallet did not respond."
     : reason === "wallet_provider_invalid_response"
       ? "Wallet gave no usable answer."
+      : reason === "wallet_locked"
+        ? "Wallet is closed. Open Home keys to see why."
       : reason === "wallet_authority_invalid"
         ? "Wallet could not check that the new passkey is yours."
-        : "Wallet did not take the keys.";
+        : here > 0 ? "Wallet did not take the others."
+          : "Wallet did not take the keys.";
   const auditText = auditComplete ? "" : " This Home's recovery record did not save either.";
-  return `Your account was recovered, but none of its ${expected} Wallet keys. ${reasonText}${auditText} Choose Retry Recovery completion below.`;
+  return `${back} ${reasonText}${auditText} ${later || "Choose Retry Recovery completion below."}`;
 }
 
 function recoveryDownloadPassword() {
@@ -4105,6 +4515,11 @@ function setRecoveryButton(label, disabled) {
   if (recoveryDownloadButton) {
     recoveryDownloadButton.textContent = readText(label) || "Download Recovery Kit";
     recoveryDownloadButton.disabled = disabled || recoveryExportBusy || !hasShellAccess();
+    if (recoverySaveLocalButton) {
+      const [, creates, without = ""] = /^(Create Profile and )?save kit( without .+)?$/i.exec(recoveryDownloadButton.textContent) || [];
+      recoverySaveLocalButton.textContent = `${creates ? "Create Profile and save" : "Save"} kit on Home computer${without}`;
+      recoverySaveLocalButton.disabled = recoveryDownloadButton.disabled;
+    }
   }
 }
 
@@ -4130,18 +4545,20 @@ function showWalletRestorePending(response) {
   recoveryPendingTextNode.textContent = recoveryImportIncompleteMessage(response);
   recoveryPendingNode.hidden = false;
   if (pendingRecoveryImport) {
+    pendingRecoveryImport.unfinished = response;
     pendingRecoveryImport.terminalRetryToken = readText(
       response && response.runtime_audit && response.runtime_audit.retry_token,
     );
   }
   if (recoveryAttachButton) {
     recoveryAttachButton.textContent = "Retry Recovery completion";
-    recoveryAttachButton.disabled = !hasShellAccess();
+    recoveryAttachButton.disabled = recoveryImportBusy || !hasShellAccess();
   }
 }
 
 function clearRecoveryPending() {
   pendingRecoveryImport = null;
+  recoveryLook?.abort();
   if (recoveryPendingNode) {
     recoveryPendingNode.hidden = true;
   }
@@ -4548,6 +4965,7 @@ function setAccessPolicy(access) {
     guest_registration_enabled: access && access.guest_registration_enabled === true,
   };
   setGuestRegistrationControlState();
+  document.querySelector("#passphrase").hidden = !hasShellAccess() || currentAccess.role !== "admin";
   if (walletAddButton) walletAddButton.hidden = !hasShellAccess() || currentAccess.role !== "admin";
   // Only an owner (admin) adds passkeys; the server refuses anyone else.
   if (passkeyAddButton) {
@@ -4590,6 +5008,7 @@ function passkeyRoleLabel(role) {
 function setPasskeyAuthority(authority) {
   const proofBinding = readText(authority && authority.proof_binding_id);
   currentProofBindingId = proofBinding;
+  signedInAccountId = readText(authority?.principal_id);
   if (!proofBinding || !proofBinding.startsWith("proof:passkey:")) {
     return;
   }
@@ -4624,6 +5043,7 @@ function setRuntimeState(runtime) {
 
 const TEST_CHANNEL_LABEL = "Test versions";
 const SOURCE_CHANNEL_NAMES = { canary: TEST_CHANNEL_LABEL, stable: "Stable", "jetson-test": "Retired test channel" };
+const HELP_ASK_TEXT = "Ask at https://github.com/elastos/elastos-runtime/issues. Everybody can read what you write there. Say your version, your system and the exact words you saw.";
 const SOURCE_SIGNED_TEXT = "Home installs only updates signed by its configured publisher.";
 
 function setSourceState(source) {
@@ -4640,14 +5060,18 @@ function setSourceState(source) {
       ? "This is a development build, so System does not check for updates."
       : !checksAllowed
         ? "Home cannot check for updates because its update source names no publisher."
+        : source.no_updates ? "This version of Home does not look for new versions by itself."
         : channelId === "canary"
           ? `Test versions arrive here before they become stable. ${SOURCE_SIGNED_TEXT}`
           : SOURCE_SIGNED_TEXT);
+  setTextFields("help-ask", configured && !SOURCE_CHANNEL_NAMES[channelId]
+    ? "This is not an official version of ElastOS. Ask the people you got it from. Say your version, your system and the exact words you saw." : HELP_ASK_TEXT);
   setTextFields("source-channel", configured ? channel : "None");
   setTextFields("source-installed-version", readText(source && source.installed_version) || "unknown");
   if (sourceChannelChoice) {
     sourceChannelChoice.querySelector('[value="canary"]').textContent = TEST_CHANNEL_LABEL;
-    sourceChannelChoice.hidden = !configured || !hasShellAccess() || currentAccess.role !== "admin";
+    // A Home of a channel that is not in the list stays with it.
+    sourceChannelChoice.hidden = !configured || !SOURCE_CHANNEL_NAMES[channelId] || !hasShellAccess() || currentAccess.role !== "admin";
     refreshSourceChannelChoiceDisabled();
     if (!sourceChannelBusy) sourceChannelChoice.value = channelId;
     setHiddenFields("source-status", !sourceChannelChoice.hidden && ["stable", "canary"].includes(channelId));
@@ -4776,6 +5200,24 @@ function configureRuntimeUpdate() {
   scheduleRuntimeUpdateRefresh();
 }
 
+function runtimeUpdatePhaseIs(phase, group) {
+  const groups = runtimeUpdatePhaseIs.groups || (runtimeUpdatePhaseIs.groups = Object.freeze({
+    transfer: Object.freeze(["staging", "downloading", "verifying"]),
+    active: Object.freeze(["staging", "downloading", "verifying", "restarting"]),
+    successful: Object.freeze(["updated", "restored"]),
+    finished: Object.freeze(["updated", "restored", "failed"]),
+    polling: Object.freeze(["queued", "staging", "downloading", "verifying"]),
+    offer: Object.freeze(["ready", "updated", "restored", "failed"]),
+  }));
+  return groups[group].includes(readText(phase));
+}
+
+function rememberReleasedRuntimeUpdateRequest(requestId) {
+  const id = readText(requestId);
+  if (!id || runtimeUpdateReleasedRequestIds.includes(id)) return;
+  runtimeUpdateReleasedRequestIds = [...runtimeUpdateReleasedRequestIds, id].slice(-4);
+}
+
 // Events Home forwards from its Runtime event stream; null for any other message.
 function homeRuntimeEventsFrom(event) {
   const message = event.data;
@@ -4811,7 +5253,7 @@ function refreshSourceChannelChoiceDisabled() {
 
 function runtimeUpdateControllerBusy() {
   const phase = readText(runtimeUpdate?.controller?.phase);
-  return Boolean(phase) && !["ready", "updated", "restored", "failed"].includes(phase);
+  return Boolean(phase) && !runtimeUpdatePhaseIs(phase, "offer");
 }
 
 function renderRuntimeUpdate(update) {
@@ -4821,8 +5263,8 @@ function renderRuntimeUpdate(update) {
   // An atomic advisory-file replacement can leave one poll without counters.
   // Keep this update's received count; the latest poll owns its total.
   if (previous?.id && current?.id === previous.id
-    && ["staging", "downloading", "verifying"].includes(previous.phase)
-    && ["staging", "downloading", "verifying"].includes(current.phase)) {
+    && runtimeUpdatePhaseIs(previous.phase, "transfer")
+    && runtimeUpdatePhaseIs(current.phase, "transfer")) {
     runtimeUpdate = { ...runtimeUpdate, controller: { ...current,
       completed_bytes: Math.max(previous.completed_bytes || 0, current.completed_bytes || 0),
     } };
@@ -4832,23 +5274,40 @@ function renderRuntimeUpdate(update) {
   runtimeUpdateNode.hidden = !configured && !runtimeUpdatePending;
   const controller = runtimeUpdate?.controller;
   const phase = readText(controller?.phase);
+  const pendingRequestId = readText(runtimeUpdatePending?.intent?.request_id);
+  const controllerRequestId = readText(controller?.id);
+  const matchesPendingRequest = Boolean(pendingRequestId) && controllerRequestId === pendingRequestId;
+  const matchesReleasedRequest = runtimeUpdateReleasedRequestIds.includes(controllerRequestId);
+  const tracksRequests = Boolean(pendingRequestId) || runtimeUpdateReleasedRequestIds.length > 0;
   // With a request of its own pending, only that request's result is this page's update finishing;
   // a result left from an earlier update can still be on display before the controller takes it.
-  const finishes = ["updated", "restored"].includes(phase)
-    && (!runtimeUpdatePending || controller?.id === runtimeUpdatePending.intent.request_id);
+  // Released requests keep only their ids, so they do not disable a new attempt.
+  const finishes = runtimeUpdatePhaseIs(phase, "successful")
+    && (!tracksRequests || matchesPendingRequest || matchesReleasedRequest);
   if (runtimeUpdatePending && (controller?.id === runtimeUpdatePending.intent.request_id
-    && ["updated", "restored", "failed"].includes(phase))) {
+    && runtimeUpdatePhaseIs(phase, "finished"))) {
     runtimeUpdatePending = null;
     runtimeUpdateReconnects = 0;
   }
+  if (matchesReleasedRequest && runtimeUpdatePhaseIs(phase, "finished")) {
+    runtimeUpdateReleasedRequestIds = runtimeUpdateReleasedRequestIds
+      .filter((requestId) => requestId !== controllerRequestId);
+    runtimeUpdateFeedback = "";
+    if (runtimeUpdatePhaseIs(phase, "successful")) runtimeUpdateInProgressSeen = true;
+  }
   refreshSourceChannelChoiceDisabled();
-  if (["staging", "downloading", "verifying", "restarting"].includes(phase)) {
+  if (runtimeUpdatePhaseIs(phase, "active")) {
     // An update running now (from any page) replaces this page's older result.
     runtimeUpdateFeedback = "";
+    if (matchesPendingRequest || (!runtimeUpdatePending && controllerRequestId && !matchesReleasedRequest)) {
+      runtimeUpdateReleasedRequestIds = [];
+    }
     markRuntimeUpdateInProgress();
   }
   // A failed update keeps the current Home and its assets: never reload for it.
-  if (phase === "failed") runtimeUpdateInProgressSeen = false;
+  if (phase === "failed" && (!tracksRequests || matchesPendingRequest || matchesReleasedRequest)) {
+    runtimeUpdateInProgressSeen = false;
+  }
   if (runtimeUpdateInProgressSeen && finishes) {
     // The new (or restored) Home serves different assets; load them instead of running stale code.
     showRuntimeUpdateStatus(readText(controller.message) || "Home is back. Reloading System…");
@@ -4856,14 +5315,14 @@ function renderRuntimeUpdate(update) {
     return;
   }
   if (runtimeUpdateProgressNode) {
-    const show = ["staging", "downloading", "verifying"].includes(phase);
+    const show = runtimeUpdatePhaseIs(phase, "transfer");
     runtimeUpdateProgressNode.hidden = !show;
     announceTransferProgress(runtimeUpdateProgressNode.parentElement, show ? controller?.completed_bytes ?? 0 : null, controller?.total_bytes, "Update download");
     runtimeUpdateProgressNode.replaceChildren(...(show ? [createTransferProgress(controller?.completed_bytes, controller?.total_bytes, "Update download progress")] : []));
   }
   const choice = runtimeUpdatePending?.intent || runtimeUpdate;
   const inProgress = runtimeUpdatePending ? Boolean(runtimeUpdatePending.stepUpToken)
-    : ["staging", "downloading", "verifying", "restarting"].includes(phase);
+    : runtimeUpdatePhaseIs(phase, "active");
   const newVersion = runtimeUpdatePending ? readText(choice?.new_version)
     : inProgress ? readText(controller?.new_version) || readText(choice?.new_version)
       : readText(choice?.new_version);
@@ -4895,7 +5354,7 @@ function renderRuntimeUpdate(update) {
         : progress === "staging" ? "Checking the signed update. Keep Home open."
           : progress === "queued" ? "The update is queued. Keep Home open."
             : "Checking the update with Home. Keep Home open.");
-  } else if (["staging", "downloading", "verifying", "restarting"].includes(phase)) {
+  } else if (runtimeUpdatePhaseIs(phase, "active")) {
     showRuntimeUpdateStatus(phase === "restarting"
       ? RUNTIME_UPDATE_RESTART_TEXT : readText(controller?.message) || "Checking the signed update. Keep Home open.");
   } else if (readText(runtimeUpdate?.start_needed)) {
@@ -4904,7 +5363,7 @@ function renderRuntimeUpdate(update) {
     showRuntimeUpdateStatus(runtimeUpdateFeedback);
   } else if (phase === "updated" && systemReloadedForUpdate() && readText(controller.new_version)) {
     showRuntimeUpdateStatus(`Updated to ${readText(controller.new_version)}. Reload Home to finish.`);
-  } else if (["restored", "failed"].includes(phase) && !runtimeUpdateOffersAnother()) {
+  } else if (runtimeUpdatePhaseIs(phase, "finished") && phase !== "updated" && !runtimeUpdateOffersAnother()) {
     showRuntimeUpdateStatus(readText(controller.message) || "Check the update status again.");
   } else {
     // After an update that worked, what Home finds when it looks again is news, and not how that update ended.
@@ -4929,7 +5388,7 @@ function runtimeUpdateProgressPhase() {
   const phase = readText(runtimeUpdate?.controller?.phase);
   if (!runtimeUpdatePending) return phase;
   if (runtimeUpdate?.controller?.id === runtimeUpdatePending.intent.request_id
-    && ["staging", "downloading", "verifying", "restarting"].includes(phase)) {
+    && runtimeUpdatePhaseIs(phase, "active")) {
     runtimeUpdatePending.dispatched = true;
     runtimeUpdatePending.phase = phase;
   }
@@ -4946,9 +5405,8 @@ function markRuntimeUpdateInProgress() {
 
 // Only an update reloads this frame (reloadForRuntimeUpdate), so a reloaded System has just loaded
 // the updated code; opening System again is a new navigation. The Home page and the windows above
-// still run the code from before the update, and System cannot reload them: it sits inside the
-// Home shell frame, whose sandbox allows no top navigation, and a nested frame inherits that. So
-// System asks the person to reload Home.
+// still run the code from before the update, and System cannot reload them: the sandbox of the Home
+// shell frame around it allows no top navigation. So System asks the person to reload Home.
 function systemReloadedForUpdate() {
   return globalThis.performance?.getEntriesByType?.("navigation")?.[0]?.type === "reload";
 }
@@ -4995,10 +5453,19 @@ function runtimeUpdatePollLimit() {
   return runtimeUpdateInProgressSeen ? RUNTIME_UPDATE_RESTART_POLLS : 90;
 }
 
+function giveUpRuntimeUpdatePending(message) {
+  rememberReleasedRuntimeUpdateRequest(runtimeUpdatePending?.intent?.request_id);
+  runtimeUpdateInProgressSeen = false;
+  runtimeUpdatePending = null;
+  runtimeUpdateReconnects = 0;
+  runtimeUpdateFeedback = message;
+  renderRuntimeUpdate(runtimeUpdate);
+}
+
 function runtimeUpdateCanApply() {
   return runtimeUpdate?.configured === true && runtimeUpdate.available === true
     && runtimeUpdate.can_apply === true
-    && ["ready", "updated", "restored", "failed"].includes(readText(runtimeUpdate.controller?.phase))
+    && runtimeUpdatePhaseIs(runtimeUpdate.controller?.phase, "offer")
     && ["source_name", "channel", "publisher_did", "current_version", "new_version", "head_cid", "release_cid"]
       .every((field) => readText(runtimeUpdate[field]).length > 0);
 }
@@ -5010,9 +5477,10 @@ function showRuntimeUpdateStatus(message) {
 
 function scheduleRuntimeUpdateRefresh(delay) {
   window.clearTimeout(runtimeUpdateTimer);
-  if (!runtimeUpdateActive || (runtimeUpdate !== undefined && runtimeUpdate?.configured !== true && !runtimeUpdatePending)) return;
+  if (!runtimeUpdateActive || (runtimeUpdate !== undefined && runtimeUpdate?.configured !== true
+    && !runtimeUpdatePending && runtimeUpdateReleasedRequestIds.length === 0)) return;
   const phase = runtimeUpdateProgressPhase();
-  const downloading = ["queued", "staging", "downloading", "verifying"].includes(phase);
+  const downloading = runtimeUpdatePhaseIs(phase, "polling");
   runtimeUpdateTimer = window.setTimeout(pollRuntimeUpdate,
     document.hidden ? 30_000 : delay ?? (phase === "restarting"
       || (runtimeUpdateInProgressSeen && runtimeUpdateReconnects > 0) ? 2_000 : downloading ? 1_000 : 5_000));
@@ -5025,9 +5493,10 @@ async function pollRuntimeUpdate() {
     return;
   }
   if (runtimeUpdatePending && ++runtimeUpdatePending.polls >= runtimeUpdatePollLimit()) {
-    showRuntimeUpdateStatus(runtimeUpdatePending.dispatched
+    const message = runtimeUpdatePending.dispatched
       ? "Home has not completed the update. Open System from Home again to check its status."
-      : "Home has not confirmed the update. Open System from Home again to check its status.");
+      : "Home has not confirmed the update. Open System from Home again to check its status.";
+    giveUpRuntimeUpdatePending(message);
     return;
   }
   try {
@@ -5035,15 +5504,15 @@ async function pollRuntimeUpdate() {
     runtimeUpdateReconnects = 0;
     const controller = runtimeUpdate?.controller;
     if (runtimeUpdatePending && controller?.id === runtimeUpdatePending.intent.request_id
-      && ["staging", "downloading", "verifying"].includes(readText(controller.phase))) {
+      && runtimeUpdatePhaseIs(controller.phase, "transfer")) {
       runtimeUpdatePending.polls = 0;
     }
   } catch (error) {
     if (!runtimeUpdateActive) return;
-    if ((error.status === 401 || error.status === 403) && runtimeUpdateInProgressSeen) {
-      // The restarted Home no longer accepts this page's session token. A reload is a plain GET that
-      // asks Home for a fresh session (or its sign-in); no update request is replayed, and the next
-      // load starts with runtimeUpdateInProgressSeen false, so a second refusal stops below.
+    if ((error.status === 401 || error.status === 403)
+      && (runtimeUpdateInProgressSeen || runtimeUpdateReleasedRequestIds.length > 0)) {
+      // The restarted Home no longer accepts this page's session token. A reload asks Home for a
+      // fresh session or its sign-in, and replays no update request. A second refusal stops below.
       reloadForRuntimeUpdate();
       return;
     }
@@ -5054,8 +5523,12 @@ async function pollRuntimeUpdate() {
       return;
     }
     if (++runtimeUpdateReconnects >= runtimeUpdatePollLimit()) {
-      runtimeUpdateButton.disabled = true;
-      showRuntimeUpdateStatus("Home has not reconnected. The window where you started Home says how to go on.");
+      const message = "Home has not reconnected. The window where you started Home says how to go on.";
+      if (runtimeUpdatePending) giveUpRuntimeUpdatePending(message);
+      else {
+        runtimeUpdateButton.disabled = true;
+        showRuntimeUpdateStatus(message);
+      }
       return;
     }
     showRuntimeUpdateStatus(runtimeUpdateInProgressSeen || runtimeUpdateProgressPhase() === "restarting"
@@ -5103,6 +5576,7 @@ async function onRuntimeUpdateApply() {
         if (runtimeUpdatePending !== pending || !runtimeUpdateActive) return;
         if (reply?.id !== intent.request_id || reply?.phase !== "queued") throw new Error("Update queue confirmation is unavailable.");
         pending.dispatched = true;
+        runtimeUpdateReleasedRequestIds = [];
         markRuntimeUpdateInProgress();
         if (pending.phase === "checking") pending.phase = "queued";
         break;
@@ -5130,6 +5604,13 @@ async function onRuntimeUpdateApply() {
         : error.status === 422
           ? "The update could not start: the release was refused or verification failed. Select Update again."
           : "Home could not start the update. Your current version is unchanged. Check that the computer that runs Home has free disk space, then select Update again. Home's log has the reason.";
+      runtimeUpdateFeedback = feedback;
+    } else if (!pending.dispatched) {
+      rememberReleasedRuntimeUpdateRequest(pending.intent.request_id);
+      runtimeUpdateInProgressSeen = false;
+      runtimeUpdatePending = null;
+      runtimeUpdateReconnects = 0;
+      feedback = "Home did not confirm the update. Select Update and restart Home again.";
       runtimeUpdateFeedback = feedback;
     } else {
       feedback = runtimeUpdateProgressPhase() === "restarting"
@@ -5196,7 +5677,11 @@ function requestHomePasskeyStepUp(homeToken, parentOrigin, operation, request) {
         resolve(stepUpToken);
         return;
       }
-      reject(new Error(readText(result.error) || "Passkey verification failed."));
+      const error = new Error(readText(result.error) || "Passkey verification failed.");
+      if (/Passkey verification was cancelled/i.test(error.message)) {
+        error.name = "AbortError";
+      }
+      reject(error);
     };
     window.addEventListener("message", onResult);
     window.top.postMessage({
@@ -5250,6 +5735,7 @@ function publicSystemError(value, fallback) {
   const signIn = "Sign in with your passkey to do this.";
   if (answer.includes(signIn)) return signIn;
   const message = homeSentence(answer);
+  if (/recovery kit password|wrong password|password required|incorrect password/i.test(message)) return message;
   const named = recoveryRefusal(message);
   if (named && (named !== message || recoveryRefusal(`request failed: 409 ${message}`) === message)) {
     return named;

@@ -141,6 +141,17 @@ test("two long files share the room, and a long typed text keeps its start and i
   assert.deepEqual(app.errors, []);
 });
 
+test("Attach offers what works and does not speak of a desktop that Assistant cannot see", async t => {
+  const app = await openAssistant(t), attach = app.frame.locator("#agent-attach-btn");
+  assert.equal(await attach.getAttribute("title"), "Attach a file");
+  await attach.click();
+  const menu = app.frame.locator("[data-agent-attach-menu]");
+  await menu.waitFor();
+  assert.deepEqual((await menu.innerText()).split("\n").map(line => line.trim()).filter(Boolean),
+    ["Attach", "Choose files on this device…", "Assistant reads text files. Long ones are shortened. It cannot see pictures yet."]);
+  assert.deepEqual(app.errors, []);
+});
+
 test("a file that Assistant cannot read says so before and after it is sent", async t => {
   const app = await openAssistant(t);
   await app.attach("lease.pdf", "application/pdf", "%PDF-1.7 fixture");
@@ -472,6 +483,37 @@ test("a waiting question can be taken back, and goes when a chat without its ans
   await app.frame.locator(".agent-msg-agent").filter({ hasText: "Reply 2" }).waitFor({ state: "attached" });
   assert.deepEqual(app.creates.map(run => run.input.messages.at(-1).content), ["First question", "Second question"]);
   assert.equal(await waiting.count(), 0);
+  assert.deepEqual(app.errors, []);
+});
+
+test("Stop gives waiting messages back in the order in which they were written", async t => {
+  const app = await openAssistant(t);
+  const waiting = app.frame.locator(".agent-queue-item");
+  const chips = app.frame.locator(".agent-attach-chip-name");
+  app.ctl.hold = true;
+  await app.send("First question");
+  await until(async () => (await app.answers()).length === 1, "the answer begins");
+  await app.composer.fill("This is my contract: ");
+  await app.paste(paragraphs(300));
+  await app.send("What does it say about pets?");
+  await app.send("And about guests?");
+  await app.attach("lease.txt", "text/plain", "The deposit is 900 euro.");
+  await app.send("Is this the same?");
+  await until(async () => await waiting.count() === 3, "three messages wait");
+  await app.composer.fill("Answer in English");
+  await app.frame.locator("#agent-composer-send").click();
+  await waiting.first().waitFor({ state: "detached" });
+  assert.deepEqual(await chips.allTextContents(),
+    ["This is my contract:", "Paragraph 1 says something about item 1.", "What does it say about pets?", "And about guests?", "lease.txt"]);
+  const field = "Is this the same?\n\nAnswer in English";
+  assert.equal(await app.composer.inputValue(), field);
+  await app.saved(document => document.composerDraft?.text === field && document.composerDraft.parts.length === 5, "the draft");
+  await app.idle();
+  app.ctl.hold = false;
+  await app.composer.press("Enter");
+  await until(() => app.creates.length === 2, "the draft is sent");
+  assert.match(app.sent(2).at(-1).content, new RegExp(["This is my contract:", "Paragraph 1 says", "What does it say about pets", "And about guests",
+    "The deposit is 900 euro", "Is this the same", "Answer in English$"].join("[^]*")));
   assert.deepEqual(app.errors, []);
 });
 

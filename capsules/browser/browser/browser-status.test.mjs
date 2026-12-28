@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   collectWebrtcStats,
+  createWalletNotice,
   friendlyOpenError,
   isAuthoritySessionError,
   runtimeOpenOutcome,
@@ -335,7 +336,7 @@ test("readiness failures explain the repair while cleanup retains priority", () 
     ["host_unsupported", /Browser virtualization is unavailable on the selected host/],
     ["readiness_unsupported", /update to report readiness/],
     ["control_unavailable", /Restore its connection/],
-    ["preparation_required", /needs preparation/],
+    ["preparation_required", /needs preparation.*missing on the computer that runs this Engine.*open Browser again.*run: elastos setup/],
   ]);
   for (const [reason, message] of expected) {
     const error = openError("terminal_pre_effect_failure");
@@ -371,4 +372,24 @@ test("one-page capacity refusal says only one Browser window can be open", () =>
   const acquired = openError("terminal_post_effect_cleanup", { page_acquired: true });
   acquired.payload.code = "browser_capacity_unavailable";
   assert.doesNotMatch(friendlyOpenError(acquired), /Only one Browser window/);
+});
+
+test("Browser says once what a site asked Wallet for in vain, and takes it back when the site leaves", () => {
+  const said = [], tell = createWalletNotice((...words) => said.push(words));
+  const notice = { schema: "elastos.browser.wallet-notice/v1", id: "one", about: "chain", site: "swap.example", chain: "eip155:1" };
+  const ethereum = "swap.example wants to use Ethereum. Wallet does not have it: sites can use Elastos Smart Chain and Base here.";
+  tell(null);
+  tell(notice);
+  tell(notice);
+  assert.deepEqual(said.splice(0), [[ethereum]]);
+  tell({ ...notice, id: "two", chain: "eip155:4242" });
+  assert.deepEqual(said.splice(0), [["swap.example wants to use chain 4242. Wallet does not have it: sites can use Elastos Smart Chain and Base here."]]);
+  tell({ ...notice, id: "three", about: "address", chain: undefined });
+  const address = "swap.example asks for a wallet address. Sites can use only an address made in Home. Open Wallet to make one or to unlock it.";
+  assert.deepEqual(said.splice(0), [[address]]);
+  tell(null);
+  tell(null);
+  assert.deepEqual(said.splice(0), [["", address]]);
+  for (const wrong of [{}, { ...notice, id: "x", schema: "other" }, { ...notice, id: "x", site: "" }, { ...notice, id: "x", chain: "<b>" }]) tell(wrong);
+  assert.deepEqual(said, []);
 });

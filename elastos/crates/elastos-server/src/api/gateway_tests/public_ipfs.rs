@@ -1393,7 +1393,7 @@ async fn public_signature_stable_when_nothing_changes() {
     let _held = slow.hold("status");
     read_status(&fixture).await;
     assert_eq!(
-        PublicIpfsStore::status(&fixture.registry).await.liveness,
+        PublicIpfsStore::status(&fixture.registry).await.liveness(),
         crate::public_ipfs_store::StoreLiveness::Unknown
     );
     assert_eq!(signature(&fixture).unwrap(), running, "a busy slot");
@@ -1466,6 +1466,6 @@ async fn public_gate_closed_read_and_card() {
     assert!(card(&fixture).await.is_none());
     set_config_flags(&fixture.data_dir, &[("protected_content", false)]);
     let (status, read) = public_ipfs_call(&fixture.app, &fixture.token, "GET", READ, None).await;
-    assert_eq!(status, StatusCode::OK, "{read}");
-    assert_eq!(read["gate_open"], false);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{read}");
+    assert_eq!(read["code"], "protected_content_off", "{read}");
 }

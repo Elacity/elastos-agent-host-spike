@@ -280,6 +280,23 @@ fn place(contact: &super::HomePeopleContactSummary) -> (u8, bool, String) {
     (standing(contact), name.is_empty(), order)
 }
 
+/// Everybody with `find` in their name, however its letters are written. Who has
+/// just this name comes before those who have more in theirs.
+fn with_name<'a>(
+    all: &[&'a super::HomePeopleContactSummary],
+    find: &str,
+) -> Vec<&'a super::HomePeopleContactSummary> {
+    let plain =
+        |text: &str| crate::letter_forms::composed(&text.trim().to_lowercase()).into_owned();
+    let wanted = plain(find);
+    let mut found = all.to_vec();
+    if !wanted.is_empty() {
+        found.retain(|contact| plain(&contact.display_name).contains(&wanted));
+        found.sort_by_cached_key(|contact| plain(&contact.display_name) != wanted);
+    }
+    found
+}
+
 fn shown_in_community(state: &GatewayState, context: &HomeLaunchTokenContext) -> bool {
     let presence = super::gateway_collaboration_presence::community_presence_state(state, context);
     matches!(presence, Some("always" | "while_open"))
@@ -287,9 +304,6 @@ fn shown_in_community(state: &GatewayState, context: &HomeLaunchTokenContext) ->
 
 /// What the app shows, under a name that changes with it.
 fn picture(found: home::PeopleFound, find: &str, in_community: bool) -> Value {
-    // A name is found however its letters are written.
-    let found_by = |text: &str| crate::letter_forms::composed(&text.to_lowercase()).into_owned();
-    let wanted = found_by(find.trim());
     let ready = found.identity.profile_readiness.as_ref();
     let name = found
         .identity
@@ -309,10 +323,7 @@ fn picture(found: home::PeopleFound, find: &str, in_community: bool) -> Value {
     let mut all: Vec<_> = found.people.contacts.iter().filter(shown).collect();
     all.sort_by_cached_key(|contact| place(contact));
     let connected = all.iter().filter(|contact| standing(contact) == 0);
-    let matches: Vec<_> = all
-        .iter()
-        .filter(|contact| found_by(&contact.display_name).contains(&wanted))
-        .collect();
+    let matches = with_name(&all, find);
     let rows = matches.iter().take(ROWS).map(|contact| {
         json!({
             "id": contact.contact_id,
@@ -417,5 +428,19 @@ mod tests {
             ]
         );
         assert_eq!(rows.iter().filter(|row| standing(row) == 0).count(), 5);
+
+        // The whole name of one is a part of the others.
+        let rows =
+            ["Anna", "Joann", "Bob", "Ann", "Anne\u{301}"].map(|name| contact(name, "connected"));
+        let all: Vec<_> = rows.iter().collect();
+        let found = |find: &str| {
+            let found = with_name(&all, find).into_iter();
+            found
+                .map(|row| row.display_name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found(" ann "), ["Ann", "Anna", "Joann", "Anne\u{301}"]);
+        assert_eq!(found("ann\u{e9}"), ["Anne\u{301}"]);
+        assert_eq!(found("").len(), all.len());
     }
 }

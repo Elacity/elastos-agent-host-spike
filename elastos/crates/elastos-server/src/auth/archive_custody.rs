@@ -32,7 +32,7 @@ pub(crate) fn load_existing_recovery_archive_key(dir: &Path) -> Result<Key> {
 
 #[cfg(unix)]
 pub(crate) use super::recovery_archive_custody::{
-    inspect_locked, key_lost, prepare_object_helper_key, unlock, KEY_LOST,
+    inspect_locked, key_lost, prepare_object_helper_key, rewrap, unlock, wrapped_salt, KEY_LOST,
 };
 
 pub(crate) fn lock_archive_directory(dir: &Path) -> Option<File> {

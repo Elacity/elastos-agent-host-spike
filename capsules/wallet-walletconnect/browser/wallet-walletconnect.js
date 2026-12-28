@@ -25,6 +25,9 @@ let dispatchedRequestId;
 let shownError;
 let outcome, activeRequest, selectedId, deadline, qrData, qrControls, currentView, renderKey;
 let showPicker = false, addingAccount = false;
+let startAsked = 0, readRevision = 0, connectionRead = false;
+// The wallet that was just connected. The window leaves once nothing of it is on its way to Home any more.
+let leaving = false, reads = 0;
 let copying=false;
 let clipboardFeedback = '';
 let clipboardFeedbackKey;
@@ -38,9 +41,9 @@ const api = (resource, init={}) => {
     if (/^0x[0-9a-fA-F]{64}$/.test(hash || '')) unrecordedHash=hash;
     currentPhase='checking';draw();
   }
-  return fetchJson(resource.startsWith('/api/') ? runtimeOrigin + resource : `${runtimeOrigin}/api/apps/${CONNECTOR_ID}/${resource}`, {
+  return counted(fetchJson(resource.startsWith('/api/') ? runtimeOrigin + resource : `${runtimeOrigin}/api/apps/${CONNECTOR_ID}/${resource}`, {
     ...init,headers:shellHeaders({...init.headers,'content-type':'application/json'}),
-  });
+  }));
 };
 const connector = createWalletConnectClient({api,origin:runtimeOrigin,clearMemory,copyLink:copyConnectionLink,
   pairingView:{show(data, controls){qrData=data;qrControls=controls;draw();},hide(result){qrData=undefined;qrControls=undefined;clipboardFeedback='';if(result?.connected)currentPhase='confirming';draw();}},
@@ -81,9 +84,12 @@ root.addEventListener('click', async event => {
   const button = event.target.closest('button[data-action]');
   if (!button || button.disabled || !mounted?.root.contains(button)) return;
   const action = button.dataset.action;
+  // Whatever is pressed here is newer than a press in Wallet that still waits.
+  startAsked=0;
   if(unresolvedPayment()&&['connect','start-over','finish','send-message','send-request','add-account','back-to-connection','view-requests','select-request'].includes(action)){draw();return;}
   if(action==='open-wallet'){window.top.postMessage({type:'home:open-target',target:'wallet',homeToken:frameHomeToken},homeOrigin);return;}
-  if(action==='close-window'){window.top.postMessage({type:'home:close-self',homeToken:frameHomeToken},homeOrigin);return;}
+  leaving=false;
+  if(action==='close-window'){closeWindow();return;}
   if((signinRequest||appUseRequest)&&action==='stop-waiting'){await stopHomeSignin();return;}
   if (action === 'connect' || action === 'start-over') return onConnect();
   if (action === 'finish' || action === 'send-message') return onConnect({fresh:false});
@@ -138,6 +144,36 @@ root.addEventListener('keydown',event=>{
   else root.querySelector(`[data-action="${result.focus}"]`)?.focus();
 });
 window.addEventListener('pagehide',()=>mounted?.dispose());
+window.addEventListener('message',event=>{
+  const data=event.data;
+  if(event.source!==window.top||event.origin!==homeOrigin||data?.type!=='home:wallet-connector-event'||data.connectorId!==CONNECTOR_ID||data.event!=='start')return;
+  // A request that came while this window stood open is read first, and then keeps the window:
+  // the start waits for a read as new as the press.
+  startAsked=walletStateRevision+1;
+  refreshWalletState().catch(()=>{});
+});
+// "Connect" in Wallet was the press for it. A new code ends the connection that is
+// saved. So "Add address" leads to the page that says so, and only a press in this
+// window does it, also after a connection that Home could not finish.
+function startIfAsked() {
+  if(!startAsked||readRevision<startAsked||currentView.stage==='wallet-loading')return;
+  if(hostEffectInFlight?currentPhase==='disconnecting':!connectionRead)return;
+  startAsked=0;
+  if(hostEffectInFlight||unresolvedPayment())return;
+  // One more address can wait; a request does not.
+  if(requests.length){
+    if(!activeRequest&&(outcome||connectionPage)){outcome=undefined;connectionPage=undefined;addingAccount=false;draw();}
+    return;
+  }
+  const saved=connectionState?.session||connectionState?.permission?.update_finishing;
+  queueMicrotask(()=>mounted.root.querySelector(`[data-action="${saved?'add-account':'connect'}"]:not(:disabled)`)?.click());
+}
+// Without its list, Home cannot say that no request waits.
+function showUnread() {
+  startAsked=0;homeReadFailed=true;
+  if(!activeRequest)outcome=undefined;
+  draw();
+}
 window.addEventListener('focus',event=>{
   if (!root.contains(document.activeElement) && rememberedFocus?.key === renderKey) {
     const target=[...root.querySelectorAll('[data-action],[data-focus]')].find(node=>rememberedFocus.action ? node.dataset.action===rememberedFocus.action&&node.dataset.focusKey===rememberedFocus.focusKey : node.dataset.focus===rememberedFocus.outcome);
@@ -159,6 +195,7 @@ function draw() {
   const canRequestClose=Boolean(frameHomeToken&&homeOrigin&&window.top!==window);
   const shownSignin=signinRequest || signinResult?.request;
   if(shownSignin) {
+    startAsked=0; // The sign-in has the window, and a press from before does not follow it.
     const account={name:(connectionState?.session?.name||'your wallet').slice(0,40),mark:'wallet',connection:'WalletConnect',accounts:[{address:shownSignin.address,networks:[shownSignin.chain_namespace==='eip155:20'?'Elastos Smart Chain':'Base']}]};
     currentView=connectionView({window:'walletconnect',stage:signinResult?.stage||(currentPhase==='checking'?'checking-response':'request-phone'),purpose:'home-signin',signinAction:shownSignin.action,signinComplete:signinResult?.complete,summary:reduceSummary(shownSignin,{connector:CONNECTOR_ID}),account,homeOrigin,supportedActions:canRequestClose?['stop-waiting','close-window']:['stop-waiting']});
     mounted=mountConnection(root,currentView,mounted);renderKey='signin:'+shownSignin.request_id;return;
@@ -195,7 +232,7 @@ function draw() {
   mounted=mountConnection(root,currentView,mounted);renderKey=key;
   for (const button of mounted.root.querySelectorAll('[data-action=send-request]')) {button.dataset.walletRequestSign=currentView.request.id;button.dataset.walletRequestIntent=presentation.request.intent;}
   for(const button of mounted.root.querySelectorAll('[data-action=copy-link],[data-action=copy-address]'))button.disabled=copying;
-
+  startIfAsked();
 }
 
 function watchConnection() {
@@ -219,7 +256,7 @@ async function checkConnection() {
     if (current.permissionFresh !== false) permissionStatus=current.permission.status;
     if (permissionStatus === 'granted') ownerConsentNeeded=false;
     if (current.permissionFresh !== false && saved && pendingEffect === saved && (!saved.requestId || !Number.isFinite(saved.expiresAt) || saved.expiresAt <= Date.now() || current.permission.request?.id !== saved.requestId || !['requested','granted'].includes(permissionStatus))) pendingEffect=undefined;
-    connectionState=current;
+    connectionState=current;connectionRead=true;
     if (previousPermission !== permissionStatus && !activeRequest) outcome=undefined;
     if (previousPermission !== permissionStatus && permissionStatus === 'granted' && activeRequest?.request_id !== dispatchedRequestId && !hostEffectInFlight) {outcome=undefined;activeRequest=undefined;}
     if (!hostEffectInFlight) await refreshWalletState();
@@ -259,6 +296,9 @@ async function performWalletRefresh(requestId) {
       applied = await loadWalletState(generation);
       if (applied) break;
     }
+  } catch (error) {
+    if (startAsked && generation === walletStateRevision) showUnread();
+    throw error;
   } finally {
     document.dispatchEvent(new CustomEvent("elastos-walletconnect-connection-settled", {
       detail: { requestId, generation, applied, accounts: linkedAccounts.length },
@@ -271,13 +311,15 @@ async function loadWalletState(revision) {
     fetchJson(`/api/apps/${CONNECTOR_ID}/wallet/approvals`,{headers:shellHeaders()}),
   ]);
   if (revision !== walletStateRevision) return false;
+  // A list that Home could not read is not an empty one.
+  if (accountSummary?.available === false || requestSummary?.available === false) throw new Error('Home could not read its wallet lists.');
   linkedAccounts=Array.isArray(accountSummary?.accounts) ? accountSummary.accounts : [];
   requests=(Array.isArray(requestSummary?.approval_requests) ? requestSummary.approval_requests : []).filter(signableRequest).map(row=>({...row,capsule_id:readText(row.capsule_id)}));
   if (selectedId && !requests.some(row=>row.request_id===selectedId)) selectedId=undefined;
   if(activeRequest&&!hostEffectInFlight&&!outcome&&activeRequest.request_id!==dispatchedRequestId&&!requests.some(row=>row.request_id===activeRequest.request_id))activeRequest=undefined;
   if (outcome==='request-done' && activeRequest && requests.some(row=>row.request_id !== activeRequest.request_id)) outcome='request-next';
   for(const id of requestOutcomes.keys())if(id!==activeRequest?.request_id&&!requests.some(row=>row.request_id===id))requestOutcomes.delete(id);
-  homeReadFailed=false;const first=!accountsLoaded;accountsLoaded=true;draw();
+  readRevision=revision;homeReadFailed=false;const first=!accountsLoaded;accountsLoaded=true;draw();
   if (first) checkConnection().catch(()=>{});
   return true;
 }
@@ -292,7 +334,7 @@ async function onConnect({fresh=true}={}) {
     if (epoch !== actionEpoch) return;
     notifyHomeSummaryChanged();
     // Home's own list replaces the finished link. A failed read is not a failed link.
-    await refreshWalletState().then(()=>{if(epoch===actionEpoch&&outcome==='linked')outcome=undefined;},()=>{});
+    await refreshWalletState().then(()=>{if(epoch===actionEpoch&&outcome==='linked'){outcome=undefined;leaving=true;}},()=>{});
   } catch (error) {if (epoch === actionEpoch && error !== shownError && !outcome && !awaitingAccess()) {connectionNeedsReplacement=Boolean(error.freshConnection);outcome=errorStage(error,recoveryAction,effectPhase);}}
   finally {if (epoch === actionEpoch) {draw();checkConnection().catch(()=>{});}}
 }
@@ -323,7 +365,7 @@ async function cancelWalletWait() {
   const confirmationAccount=phase === 'ownership' ? proofAccount : undefined;
   const unsent=Boolean(pendingEffect) || activeRequest && activeRequest.request_id !== sentId;
   ++actionEpoch;pendingEffect=undefined;resetFeedback();if(addingAccount)connectionPage='adding-account';proofAccount=confirmationAccount;unrecordedHash=knownHash;dispatchedRequestId=sentId;
-  try {hostEffectInFlight=true;currentPhase='disconnecting';draw();await connector.effect({kind:'cancel'});connectionState={};
+  try {hostEffectInFlight=true;currentPhase='disconnecting';draw();await connector.effect({kind:'cancel'});connectionState={};connectionRead=true;
     if (unsent) {activeRequest=undefined;outcome=undefined;}
     else outcome=phase === 'ownership' ? 'link-cancelled' : phase === 'signature' ? 'request-cancelled' : phase === 'transaction' ? 'transaction-cancelled' : 'qr-cancelled';
   } catch {outcome=!unsent && activeRequest?.intent === 'transaction_intent' ? 'transaction-wallet-error' : 'disconnect-error';draw();}
@@ -333,7 +375,7 @@ async function requestCapsuleWalletEffect(action) {
   const epoch=actionEpoch;recoveryAction=action;pendingEffect=undefined;
   watchConnection();
   if (!frameHomeToken || hostEffectInFlight) throw new Error('A wallet request is already active.');
-  hostEffectInFlight=true;draw();watchConnection();
+  hostEffectInFlight=true;connectionRead=false;draw();watchConnection();
   try {
     if (['link','approve'].includes(action.kind)) {
       const consent=await api('internet',{method:'POST',body:JSON.stringify({action:'request'})});
@@ -367,7 +409,7 @@ async function requestCapsuleWalletEffect(action) {
     if (epoch === actionEpoch) {
       hostEffectInFlight=false;currentPhase='idle';effectPhase='idle';
       deadline=undefined;draw();watchConnection();
-      try {connectionState=await connector.effect({kind:'status'});if(connectionState.permissionFresh !== false)permissionStatus=connectionState.permission.status;if(permissionStatus==='granted')ownerConsentNeeded=false;}catch{}
+      try {connectionState=await connector.effect({kind:'status'});connectionRead=true;if(connectionState.permissionFresh !== false)permissionStatus=connectionState.permission.status;if(permissionStatus==='granted')ownerConsentNeeded=false;}catch{}
       draw();watchConnection();
     }
     await refreshWalletState().catch(()=>{});
@@ -382,6 +424,17 @@ async function copyConnectionLink(uri,{signal}) {
   try {await homeClipboard.writeText(uri,{purpose:'wallet.connection-link',requestId});signal.throwIfAborted();}
   finally {signal.removeEventListener('abort',cancel);}
 }
+function counted(answer) {
+  reads++;
+  return answer.finally(()=>{reads--;leaveWhenDone();});
+}
+// Wallet shows the address now. A request that waits, or a wallet that changed meanwhile, keeps the window.
+function leaveWhenDone() {
+  if(!leaving||reads||hostEffectInFlight)return;
+  leaving=false;
+  if(currentView?.stage==='linked'&&!requests.length)closeWindow();
+}
+function closeWindow() {window.top.postMessage({type:'home:close-self',homeToken:frameHomeToken},homeOrigin);}
 async function fetchJson(url,init) {
   const response=await fetch(url,{...init,headers:{...init?.headers,accept:'application/json'}});
   if (!response.ok) {
@@ -403,9 +456,8 @@ function notifyHomeSummaryChanged() {if(frameHomeToken && homeOrigin && window.t
 function readText(value) {return typeof value === 'string' ? value.trim() : '';}
 function knownOutcome() {return ['linked','request-done','request-next','transaction-done','request-declined','transaction-declined'].includes(outcome);}
 function awaitingAccess() {return Boolean(pendingEffect) || permissionStatus !== 'granted' && Boolean(ownerConsentNeeded || activeRequest && activeRequest.request_id !== dispatchedRequestId);}
-function showError(error) {homeReadFailed=true;if(!launchExpired && !hostEffectInFlight && !knownOutcome()){outcome=activeRequest ? errorStage(error,recoveryAction,effectPhase) : 'link-error';}draw();}
 
-draw();watchConnection();refreshWalletState().catch(showError);
+draw();watchConnection();refreshWalletState().catch(showUnread);
 
 // Both stop controls retire only the Home request that they observed.
 async function stopHomeSignin() {
@@ -413,7 +465,7 @@ async function stopHomeSignin() {
   if(owned){signinResult={request:owned,stage:'request-cancelled'};signinRequest=undefined;hostEffectInFlight=false;currentPhase='idle';draw();}
   if(appUseRequest){appUseRequest=undefined;hostEffectInFlight=false;currentPhase='idle';draw();}
   await connector.effect({kind:'stop-signin'});
-  if(result&&signinResult===result){signinResult=undefined;window.top.postMessage({type:'home:close-self',homeToken:frameHomeToken},homeOrigin);}
+  if(result&&signinResult===result){signinResult=undefined;closeWindow();}
 }
 
 // Only Home can ask this admitted window to sign its Runtime-built message.

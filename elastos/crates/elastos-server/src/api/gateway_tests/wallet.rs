@@ -8,5 +8,6 @@ mod managed_approvals;
 mod prices;
 mod runtime_lane;
 mod send;
+mod view;
 #[cfg(unix)]
 mod walletconnect;

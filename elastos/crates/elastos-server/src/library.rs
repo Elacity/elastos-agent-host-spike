@@ -1,4 +1,13 @@
 use crate::object_store::LibraryContext;
+mod quorum_listing;
+#[cfg(test)]
+pub(crate) use quorum_listing::record_runtime_custody_publication_for_test;
+use quorum_listing::{listing_confirmation_pending, record_listing};
+pub(crate) use quorum_listing::{
+    listing_publication_recorded, quorum_listing_publication_recorded,
+    quorum_listing_recovery_recorded,
+};
+
 use std::collections::BTreeSet;
 #[cfg(not(test))]
 use std::fs;
@@ -64,7 +73,18 @@ mod fs {
     }
 }
 
-const LIBRARY_OBJECT_SCHEMA: &str = "elastos.library.object/v1";
+#[path = "library_redaction.rs"]
+mod redaction;
+
+#[cfg(test)]
+use redaction::text_names_a_local_path;
+pub(crate) use redaction::{hides_a_local_path, is_raw_fault};
+use redaction::{
+    is_full_disk, redact_account_addresses, redact_evm_address_runs, FULL_DISK_MESSAGE,
+    PART_IN_TRASH_MESSAGE, TRASH_ON_A_FULL_DISK_MESSAGE,
+};
+
+pub(crate) const LIBRARY_OBJECT_SCHEMA: &str = "elastos.library.object/v1";
 const LIBRARY_ROOT_SCHEMA: &str = "elastos.library.root/v1";
 const LIBRARY_EVENT_SCHEMA: &str = "elastos.library.event/v1";
 const LIBRARY_ARCHIVE_ENTRIES_SCHEMA: &str = "elastos.library.archive-entries/v1";
@@ -99,6 +119,8 @@ pub(crate) const RUNTIME_CUSTODY_VIEWER_ROUTE_DENIED_MESSAGE: &str =
 
 mod listed_files;
 use listed_files::{FileHead, ListedFiles};
+mod moving;
+pub(crate) use moving::*;
 
 static LIBRARY_EVENT_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
 
@@ -163,6 +185,13 @@ struct LibraryRoot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuorumListingConfirmationV1 {
+    mint_id: String,
+    listing_uri: String,
+    provisioning_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct LibraryPublishRecord {
     schema: String,
     object_uri: String,
@@ -182,6 +211,8 @@ struct LibraryPublishRecord {
     availability: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     listing_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quorum_listing_confirmation: Option<QuorumListingConfirmationV1>,
     /// The file revision this publication shares (plain publications).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
@@ -223,8 +254,15 @@ struct LibraryTrashRecord {
     /// Where a restore puts this. It is written before anything moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored_to: Option<String>,
-    /// Only in the note of a folder that is renamed or moved: which folder that
-    /// is. Another one with its name later has a note of its own.
+    /// What this move put there, as [`moving::what_is_at`] tells it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    put_there: Option<String>,
+    /// The places of earlier tries that were stopped.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    stopped_in: BTreeSet<String>,
+    /// Which file or folder this is: another one with its name later has a note of
+    /// its own. What goes to Trash gets a random number, as a disk may give the
+    /// number and the time of a deleted file to the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     folder: Option<String>,
 }
@@ -393,6 +431,11 @@ enum ObjectProviderRequest {
     },
     EmptyTrash {
         principal_id: String,
+        #[serde(default)]
+        if_revision: Option<String>,
+        /// The names of what the person was told stays.
+        #[serde(default)]
+        stays: Vec<String>,
     },
     Status {
         principal_id: String,
@@ -428,6 +471,8 @@ enum ObjectProviderRequest {
     PublishProgress {
         principal_id: String,
         uri: String,
+        #[serde(default)]
+        custody_mint_id: Option<String>,
     },
     Unpublish {
         principal_id: String,
@@ -832,53 +877,13 @@ const RUNTIME_CUSTODY_ROYALTY_TOTAL_UNITS: u32 = 950;
 /// Upper bound on a cover thumbnail, before base64. Large enough for a real
 /// cover, small enough that a publish cannot be used to push arbitrary bulk
 /// through the metadata directory.
-const RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Validated listing terms. Distinct from the request type so nothing
 /// downstream can reach an unvalidated field.
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyListingTerms {
-    pub(crate) title: String,
-    pub(crate) description: String,
-    pub(crate) category: String,
-    pub(crate) tags: Vec<String>,
-    pub(crate) thumbnail: Option<RuntimeCustodyListingThumbnail>,
-    pub(crate) royalties: Vec<RuntimeCustodyListingRoyalty>,
-    /// The access method this mint creates, alongside the royalty split it
-    /// sits with: both are terms the chain call is re-encoded from on a
-    /// retry, not descriptions of the asset.
-    pub(crate) access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod,
-    pub(crate) reseller_cut: Option<u16>,
-    /// The decimal scale the creator's price was expressed in, checked against
-    /// the pay token the mint settles in before anything is signed.
-    pub(crate) adult: bool,
-    pub(crate) licensing: Option<Value>,
-    pub(crate) legal_attestation: Option<Value>,
-}
-
-#[derive(Clone)]
-pub(crate) struct RuntimeCustodyListingThumbnail {
-    pub(crate) mime: String,
-    pub(crate) bytes: Vec<u8>,
-}
-
-/// Never renders the image bytes: a debug line is for an operator, and an
-/// operator needs the size, not the picture.
-impl std::fmt::Debug for RuntimeCustodyListingThumbnail {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RuntimeCustodyListingThumbnail")
-            .field("mime", &self.mime)
-            .field("bytes", &self.bytes.len())
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RuntimeCustodyListingRoyalty {
-    pub(crate) address: String,
-    pub(crate) units: u32,
-}
+pub(crate) use crate::protected_content_runtime::pending_terms::{
+    RuntimeCustodyListingRoyalty, RuntimeCustodyListingTerms, RuntimeCustodyListingThumbnail,
+};
 
 struct LoadedRuntimeCustodyPublishInput {
     copies: String,
@@ -1104,6 +1109,24 @@ impl Provider for ObjectProvider {
         let data_dir = self.data_dir.clone();
         let marketplace_buy = request.is_marketplace_buy();
         let result = match request {
+            ObjectProviderRequest::PublishProgress {
+                principal_id,
+                uri,
+                custody_mint_id,
+            } => {
+                if let Some(registry) = self.registry.upgrade() {
+                    quorum_listing::publish_progress_with_holder_status(
+                        &data_dir,
+                        &registry,
+                        &principal_id,
+                        &uri,
+                        custody_mint_id.as_deref(),
+                    )
+                    .await
+                } else {
+                    library_publish_progress(&data_dir, &principal_id, &uri)
+                }
+            }
             ObjectProviderRequest::Publish {
                 principal_id,
                 uri,
@@ -1167,9 +1190,6 @@ impl Provider for ObjectProvider {
                     ));
                 };
                 library_repair_in_context(&data_dir, registry, &context, &uri).await
-            }
-            ObjectProviderRequest::PublishProgress { principal_id, uri } => {
-                library_publish_progress(&data_dir, &principal_id, &uri)
             }
             request @ (ObjectProviderRequest::ListRuntimeCustody { .. }
             | ObjectProviderRequest::ImportRuntimeCustody { .. }
@@ -1565,7 +1585,65 @@ fn handle_admitted_object_request(data_dir: &Path, mut raw: Value) -> Value {
 
 const DESTINATION_EXISTS: &str = "library destination already exists";
 
+fn name_is_taken() -> anyhow::Error {
+    library_refusal("name_taken", DESTINATION_EXISTS)
+}
+
+/// Another window or app was first: what this request looked at is not there
+/// any more as it was.
+fn changed_meanwhile() -> anyhow::Error {
+    library_refusal(
+        "stale_revision",
+        "library object revision precondition failed",
+    )
+}
+
+/// Saves a new file. The disk says in the same step whether the name is free,
+/// so what came there since Library looked stays.
+fn create_library_file(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    target: &LibraryTarget,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    let made = context.write(data_dir, &target.uri, &target.path, bytes, true);
+    made.map_err(or_name_is_taken)
+}
+
+fn or_name_is_taken(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<std::io::Error>() {
+        Some(io) if io.kind() == std::io::ErrorKind::AlreadyExists => name_is_taken(),
+        _ => error,
+    }
+}
+
+/// The same for a folder: it joins none that somebody else made.
+fn create_library_folder(data_dir: &Path, target: &LibraryTarget) -> anyhow::Result<()> {
+    make_parent_folders(data_dir, &target.path)?;
+    held(data_dir, &target.path)?
+        .make_folder()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => name_is_taken(),
+            _ => error.into(),
+        })
+}
+
+fn says_name_is_taken(error: &anyhow::Error) -> bool {
+    find_library_refusal(error).is_some_and(|refusal| refusal.code == "name_taken")
+}
+
+/// The name was taken, or the file was changed: nothing of this move stays.
+fn somebody_was_first(error: &anyhow::Error) -> bool {
+    find_library_refusal(error)
+        .is_some_and(|refusal| matches!(refusal.code, "name_taken" | "stale_revision"))
+}
+
 fn upload_name_is_taken(home: &str, uri: &str) -> anyhow::Error {
+    let then = "nothing was uploaded. Rename one of them, then upload again.";
+    name_is_there(home, uri, then)
+}
+
+fn name_is_there(home: &str, uri: &str, then: &str) -> anyhow::Error {
     let (folder, name) = uri.rsplit_once('/').unwrap_or_default();
     let folder = match folder {
         folder if folder == home => "Home",
@@ -1575,10 +1653,7 @@ fn upload_name_is_taken(home: &str, uri: &str) -> anyhow::Error {
         crate::auth::printable_text(folder),
         crate::auth::printable_text(name),
     );
-    anyhow!(
-        "A file or folder named \"{name}\" is already in \"{folder}\", so nothing was uploaded. \
-         Rename one of them, then upload again."
-    )
+    anyhow!("A file or folder named \"{name}\" is already in \"{folder}\", so {then}")
 }
 
 /// An upload replaces a file only when it names the revision that it replaces.
@@ -1624,6 +1699,16 @@ pub fn handle_library_upload_bytes(
     })))
 }
 
+/// Why an upload was not saved. A disk that is full now, though there was room
+/// a moment ago, has the code that Library knows: what arrived waits there.
+pub(crate) fn upload_refusal(error: &anyhow::Error) -> Value {
+    let code = match is_full_disk(error) {
+        true => "not_enough_space",
+        false => "library_error",
+    };
+    json!({ "status": "error", "code": code, "message": error.to_string() })
+}
+
 pub(crate) async fn handle_library_upload_bytes_runtime(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
@@ -1635,10 +1720,13 @@ pub(crate) async fn handle_library_upload_bytes_runtime(
 ) -> anyhow::Result<Value> {
     if is_webspace_uri(uri) {
         let uri = clean_webspace_uri(uri)?;
-        if upload_creates_only(if_revision) && webspace_name_is_taken(&registry, &uri).await? {
-            return Err(upload_name_is_taken("", &uri));
-        }
-        let receipt = webspace_write_bytes(&registry, &uri, bytes).await?;
+        let seen = webspace_seen(data_dir, &registry, &uri, if_revision).await?;
+        let create_only = seen.is_none();
+        let written = webspace_write_bytes(&registry, &uri, bytes, create_only, seen).await;
+        let receipt = written.map_err(|error| match says_name_is_taken(&error) {
+            true => upload_name_is_taken("", &uri),
+            false => error,
+        })?;
         let object = webspace_stat_object(data_dir, &registry, &uri).await?;
         return Ok(provider_ok(json!({
             "object": object,
@@ -1839,8 +1927,19 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             ))
             .await
         }
-        ObjectProviderRequest::PublishProgress { principal_id, uri } => {
-            library_publish_progress(&data_dir, &principal_id, &uri)
+        ObjectProviderRequest::PublishProgress {
+            principal_id,
+            uri,
+            custody_mint_id,
+        } => {
+            quorum_listing::publish_progress_with_holder_status(
+                &data_dir,
+                &registry,
+                &principal_id,
+                &uri,
+                custody_mint_id.as_deref(),
+            )
+            .await
         }
         ObjectProviderRequest::Unpublish {
             principal_id,
@@ -2087,18 +2186,16 @@ async fn handle_library_webspace_request(
         ObjectProviderRequest::Write {
             uri,
             data,
-            if_revision: _,
+            if_revision,
             create_only,
             ..
         } => {
             let uri = clean_webspace_uri(&uri)?;
+            let seen = webspace_seen(data_dir, registry, &uri, if_revision.as_deref()).await?;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(data.trim())
                 .context("library WebSpace write data must be base64")?;
-            if create_only && webspace_name_is_taken(registry, &uri).await? {
-                bail!(DESTINATION_EXISTS);
-            }
-            let receipt = webspace_write_bytes(registry, &uri, &bytes).await?;
+            let receipt = webspace_write_bytes(registry, &uri, &bytes, create_only, seen).await?;
             Ok(json!({
                 "object": webspace_stat_object(data_dir, registry, &uri).await?,
                 "receipt": receipt,
@@ -2115,9 +2212,12 @@ async fn handle_library_webspace_request(
                 "receipt": receipt,
             }))
         }
-        ObjectProviderRequest::DeletePermanently { uri, .. } => {
+        ObjectProviderRequest::DeletePermanently {
+            uri, if_revision, ..
+        } => {
             let uri = clean_webspace_uri(&uri)?;
-            let receipt = webspace_delete_permanently(registry, &uri).await?;
+            let seen = webspace_seen(data_dir, registry, &uri, if_revision.as_deref()).await?;
+            let receipt = webspace_delete_permanently(registry, &uri, seen).await?;
             Ok(json!({
                 "deleted_uri": uri,
                 "receipt": receipt,
@@ -2157,6 +2257,7 @@ fn handle_library_request_in_context(
         ObjectProviderRequest::PublishProgress {
             principal_id: _,
             uri,
+            custody_mint_id: _,
         } => library_publish_progress(data_dir, context.principal_id(), &uri),
         ObjectProviderRequest::List {
             principal_id: _,
@@ -2424,7 +2525,7 @@ fn handle_library_request_in_context(
             if crate::provider_resource::is_agent_signing_custody_ancestor(&new_uri) {
                 bail!("This folder holds an agent's signing key and cannot be renamed");
             }
-            let note = folder_move_note(data_dir, context, &target)?;
+            let note = move_note(data_dir, context, &target)?;
             let left = move_or_finish(data_dir, context, &target, &new_uri, note)?;
             let object = left.moved_object(data_dir, context, &target.uri, &new_uri)?;
             append_library_event_in_context(
@@ -2469,7 +2570,7 @@ fn handle_library_request_in_context(
                 .next()
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("library move target has no name"))?;
-            let note = folder_move_note(data_dir, context, &target)?;
+            let note = move_note(data_dir, context, &target)?;
             let new_uri = match begun_in(data_dir, context, note.as_ref(), &target, &parent)? {
                 Some(begun) => begun,
                 None => unique_child_uri_in_context(data_dir, context, &parent.uri, name)?,
@@ -2572,28 +2673,23 @@ fn handle_library_request_in_context(
                 bail!("This folder holds an agent's signing key and cannot be moved to Trash");
             }
             refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
-            let name = target
-                .uri
-                .rsplit('/')
-                .next()
-                .filter(|name| !name.is_empty())
+            let (_, name) = (target.uri.rsplit_once('/'))
                 .ok_or_else(|| anyhow!("library trash target has no name"))?;
             let trash_root = format!("{}/.Trash", target.localhost_root);
             let trash_uri = unique_child_uri_in_context(data_dir, context, &trash_root, name)?;
             // A delete moves a folder file by file, and this helper moves no
             // link, so the record names the links that it will leave.
-            let left_links = match object_kind(data_dir, &target)? {
-                Some(NameKind::Folder) => every_file_opens_in_context(
-                    data_dir,
-                    context,
-                    &target,
-                    ("moved to Trash", "delete"),
-                )?,
+            let kind = object_kind(data_dir, &target)?;
+            let words = ("moved to Trash", "delete");
+            let left_links = match kind {
+                Some(NameKind::Folder) => {
+                    every_file_opens_in_context(data_dir, context, &target, words)?
+                }
                 Some(NameKind::Link) => vec![String::new()],
                 _ => Vec::new(),
             };
             // The record is there before the first file moves: what a stopped
-            // move left in Trash can be restored.
+            // move left in Trash can be restored, a folder into what stayed of it.
             let mut record = LibraryTrashRecord {
                 schema: LIBRARY_TRASH_RECORD_SCHEMA.to_string(),
                 trash_uri: trash_uri.clone(),
@@ -2601,8 +2697,14 @@ fn handle_library_request_in_context(
                 original_name: name.to_string(),
                 trashed_at: now_ts(),
                 left_links,
-                restored_to: None,
-                folder: None,
+                // Until all of it is there, the note says so.
+                restored_to: (kind == Some(NameKind::Folder)).then(|| target.uri.clone()),
+                put_there: match kind {
+                    Some(NameKind::Folder) => what_is_at(data_dir, &target)?,
+                    _ => None,
+                },
+                stopped_in: BTreeSet::new(),
+                folder: Some(hex::encode(rand::random::<[u8; 16]>())),
             };
             let says_what_helps = |error: anyhow::Error| match is_full_disk(&error) {
                 true => error.context(TRASH_ON_A_FULL_DISK_MESSAGE),
@@ -2612,14 +2714,26 @@ fn handle_library_request_in_context(
             let moved =
                 move_library_object_in_context(data_dir, context, &target.uri, &trash_uri, None);
             let in_trash = library_target_in_context(data_dir, context, &trash_uri)?;
+            if moved.is_err() && record.restored_to.is_some() {
+                // Half a folder in Trash would go with the next Empty Trash.
+                let (from, note) = (&trash_uri, Some(&record));
+                let _ = move_library_object_in_context(data_dir, context, from, &target.uri, note);
+            }
             if moved.is_err() && object_kind(data_dir, &in_trash)?.is_none() {
                 remove_trash_record_in_context(data_dir, context, &trash_uri)?;
             }
-            let left = moved.map_err(says_what_helps)?;
-            // A link that came or went meanwhile.
+            let left = moved.map_err(|error| {
+                let note = trash_note(data_dir, context, &trash_uri);
+                match is_a_part(data_dir, context, &in_trash, &note).unwrap_or(true) {
+                    // Without its code: "try again" is no help here.
+                    true => anyhow!("{error:#}").context(PART_IN_TRASH_MESSAGE),
+                    false => says_what_helps(error),
+                }
+            })?;
+            // All of it is there, and a link that came or went meanwhile.
             let links = left.places_in(&target.uri);
-            if links != record.left_links {
-                record.left_links = links;
+            if record.restored_to.take().is_some() || links != record.left_links {
+                (record.left_links, record.put_there) = (links, None);
                 write_trash_record_in_context(data_dir, context, &record)?;
             }
             let object = left.moved_object(data_dir, context, &target.uri, &trash_uri)?;
@@ -2721,14 +2835,20 @@ fn handle_library_request_in_context(
             )?;
             Ok(json!({ "deleted_uri": target.uri }))
         }
-        ObjectProviderRequest::EmptyTrash { principal_id: _ } => {
+        ObjectProviderRequest::EmptyTrash {
+            principal_id: _,
+            if_revision,
+            stays,
+        } => {
             context.guard_mutation()?;
             let root = context.root().to_string();
             let trash_root = format!("{root}/.Trash");
             let target = library_target_from_root(data_dir, &root, &trash_root)
                 .with_context(|| format!("Library empty Trash at {trash_root}"))?;
+            // A yes covers what lay in Trash when the person was asked.
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
-            let mut deleted_uris = Vec::new();
+            let (mut deleted_uris, mut kept) = (Vec::new(), Vec::new());
             if let Some(kind) = object_kind(data_dir, &target)? {
                 if kind != NameKind::Folder {
                     bail!("library Trash root must be a directory");
@@ -2736,6 +2856,14 @@ fn handle_library_request_in_context(
                 for (name, _) in folder_entries(data_dir, &target)? {
                     let child_uri = format!("{}/{}", target.uri, name);
                     let child = library_target_from_root(data_dir, &root, &child_uri)?;
+                    // What was promised to stay does, whatever Home can read by now.
+                    let note = trash_note(data_dir, context, &child.uri);
+                    if stays.contains(&name)
+                        || is_a_part(data_dir, context, &child, &note).unwrap_or(true)
+                    {
+                        kept.push(name);
+                        continue;
+                    }
                     held(data_dir, &child.path)?.remove()?;
                     remove_trash_record_in_context(data_dir, context, &child.uri)?;
                     deleted_uris.push(child.uri);
@@ -2752,7 +2880,7 @@ fn handle_library_request_in_context(
                     "deleted_uris": deleted_uris,
                 }),
             )?;
-            Ok(json!({ "deleted_count": deleted_count }))
+            Ok(json!({ "deleted_count": deleted_count, "kept": kept }))
         }
         ObjectProviderRequest::Status {
             principal_id: _,
@@ -3257,9 +3385,9 @@ async fn library_unfinished_protections(
             let object_uri = format!("{}/{}", folder.uri.trim_end_matches('/'), name);
             // A finished publish is answered from the Library's own record,
             // without reading the mint journal at all.
-            if read_publish_record_in_context(data_dir, &context, &object_uri)
-                .is_ok_and(|record| record.listing_uri.is_some())
-            {
+            if read_publish_record_in_context(data_dir, &context, &object_uri).is_ok_and(|record| {
+                record.listing_uri.is_some() && !listing_confirmation_pending(&record)
+            }) {
                 continue;
             }
             let outcome = match library_target_in_context(data_dir, &context, &object_uri)
@@ -3353,12 +3481,13 @@ async fn run_runtime_custody_publish(
     } = run;
     // Plan B S7-lite T7.6: a Home with no pool to mint into is told so
     // before any media is processed.
-    crate::protected_content_runtime::load_runtime_custody_mint_pool(
+    crate::protected_content_runtime::load_runtime_custody_mint_pool_with_renewal(
         data_dir,
         Arc::clone(&registry),
         loaded.pool_did.as_deref(),
         Some((principal_id, &target.uri, source_storage)),
-    )?;
+    )
+    .await?;
     let creator_binding = crate::api::gateway::resolve_runtime_custody_creator_publish_binding(
         state,
         authority,
@@ -3457,13 +3586,19 @@ async fn library_publish_in_context(
             crate::protected_content_runtime::protected_content_enabled(data_dir),
             "protected content is not available in this release"
         );
+        // Resume must select its current attempt while holding the source
+        // lock. The background finality watcher enters through this same
+        // Library path, so a foreground retry cannot select the same mint and
+        // then wait outside the critical section while the watcher advances it.
         let (loaded, terms_source) = match protection {
             LibraryPublishProtectionRequest::RuntimeCustodyResume {} => (
-                resumed_runtime_custody_publish_input(data_dir, context, &target)?,
+                None,
                 crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Recorded,
             ),
             protection => (
-                validate_runtime_custody_publish_input(data_dir, context, &target, protection)?,
+                Some(validate_runtime_custody_publish_input(
+                    data_dir, context, &target, protection,
+                )?),
                 crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Requested,
             ),
         };
@@ -3518,18 +3653,28 @@ async fn library_publish_in_context(
             &source_storage,
         )?;
         let _source = source.lock().await;
+        let loaded = match loaded {
+            Some(loaded) => loaded,
+            None => resumed_runtime_custody_publish_input(data_dir, context, &target)?,
+        };
         // An attempt that was sent or mined is not set aside: the publish goes
         // on, and the tail refuses other terms against it, naming them.
         // Boxed: the custody futures are large, and a plain publish shares
         // this function's state machine.
         if loaded.new_attempt {
             Box::pin(crate::api::gateway::archive_runtime_custody_creator_attempt(
+                state, authority, principal_id, &target.uri, &source_storage,
+                crate::protected_content_runtime::RuntimeCustodyAttemptArchiveReason::NewAttempt,
+            )).await?;
+        } else if terms_source
+            == crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Recorded
+        {
+            Box::pin(crate::api::gateway::advance_aborted_escrow_for_resume(
                 state,
                 authority,
                 principal_id,
                 &target.uri,
                 &source_storage,
-                crate::protected_content_runtime::RuntimeCustodyAttemptArchiveReason::NewAttempt,
             ))
             .await?;
         }
@@ -3584,28 +3729,14 @@ async fn library_publish_in_context(
                 return Err(error);
             }
         };
-        let record = runtime_custody_publish_record(&target.uri, &facts);
-        {
-            // Source lock then PUBLICATIONS only for the final record write.
-            // The preflight releases PUBLICATIONS before the mint starts.
-            let _serialized = PUBLICATIONS.lock().await;
-            write_publish_record_in_context(data_dir, context, &record)?;
-        }
-        // MC-F1: the listing is persisted and its publication recorded, so
-        // the members of its pool can now read it back to keep a copy.
-        // STAB-18: the publish answers without waiting for them; each member
-        // still pulls its copy before it answers the placement.
-        if record.listing_uri.is_some() {
-            let registry = Arc::clone(&registry);
-            let data_dir = data_dir.to_path_buf();
-            let mint_id = facts.mint_id;
-            tokio::spawn(async move {
-                crate::api::gateway::place_runtime_custody_listing_copies(
-                    &registry, &data_dir, mint_id,
-                )
-                .await;
-            });
-        }
+        let record = record_listing(
+            data_dir,
+            &registry,
+            context,
+            (&target.uri, &source_storage),
+            &facts,
+        )
+        .await?;
         // The capsule the tail filed for this mint is the openable item, so it
         // is what the publish answers with. The source keeps its own record --
         // which is what stops the Library offering to mint the same bytes a
@@ -3631,13 +3762,21 @@ async fn library_publish_in_context(
                 "object": object,
             }),
         )?;
+        let mut security = record.content_security;
+        if crate::api::gateway::creator_publish_continuation_completed(
+            facts.mint_id,
+            authority,
+            loaded.new_attempt,
+        ) {
+            security["settled_before_this_request"] = json!(false);
+        }
         return Ok(json!({
             "object": object,
             "uri": format!("elastos://{}", record.cid),
             "cid": record.cid,
             "receipt": record.receipt,
             "availability": record.availability,
-            "content_security": record.content_security,
+            "content_security": security,
             "listing_uri": record.listing_uri,
             "published_at": record.published_at,
         }));
@@ -3846,6 +3985,7 @@ async fn publish_plain_locked(
         receipt: Value::Null,
         availability: json!({"status": "storing"}),
         listing_uri: None,
+        quorum_listing_confirmation: None,
         revision: Some(revision),
         publication_id: Some(publication_id.clone()),
         stored_root: None,
@@ -4142,60 +4282,6 @@ fn publish_records_in_context(
         context,
         &format!("{root}/{LIBRARY_RUNTIME_DIR}/Published"),
     )
-}
-
-/// The publish record a creator's protected publish writes for `object_uri`
-/// once its tail answered with `facts`: the Library's publication of the mint.
-fn runtime_custody_publish_record(
-    object_uri: &str,
-    facts: &crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
-) -> LibraryPublishRecord {
-    LibraryPublishRecord {
-        schema: "elastos.library.publish-record/v1".to_string(),
-        object_uri: object_uri.to_string(),
-        cid: facts.content_cid.clone(),
-        published_at: now_ts(),
-        unpublished_at: None,
-        shared_at: None,
-        share_policy: None,
-        share_grants: Vec::new(),
-        content_security: facts.content_security.clone(),
-        receipt: facts.receipt.clone(),
-        availability: facts.availability.clone(),
-        listing_uri: facts.listing_uri.clone(),
-        revision: None,
-        publication_id: None,
-        stored_root: None,
-        size_bytes: None,
-    }
-}
-
-/// Test twin of the publish's last step: record the publication the way the
-/// production publish does after its creator tail answered with `facts`.
-#[cfg(test)]
-pub(crate) fn record_runtime_custody_publication_for_test(
-    data_dir: &Path,
-    principal_id: &str,
-    object_uri: &str,
-    facts: &crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
-) -> anyhow::Result<()> {
-    write_publish_record_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        &runtime_custody_publish_record(object_uri, facts),
-    )
-}
-
-/// Whether this person's Library recorded the publication of the protected
-/// listing at `listing_uri`: the last step of a creator's mint (STAB-13).
-pub(crate) fn listing_publication_recorded(
-    data_dir: &Path,
-    principal_id: &str,
-    listing_uri: &str,
-) -> bool {
-    publish_records(data_dir, principal_id)
-        .iter()
-        .any(|record| record.listing_uri.as_deref() == Some(listing_uri))
 }
 
 /// Every plain (not protected) publish record of this person, active or not.
@@ -4874,7 +4960,15 @@ async fn webspace_provider_data(
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("webspace-provider request failed");
-        bail!("webspace-provider {op} failed [{code}]: {message}");
+        match code {
+            "name_taken" => return Err(name_is_taken()),
+            "stale_object" => return Err(changed_meanwhile()),
+            "disk_full" => {
+                let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+                return Err(anyhow::Error::from(full).context(FULL_DISK_MESSAGE));
+            }
+            _ => bail!("webspace-provider {op} failed [{code}]: {message}"),
+        }
     }
     response
         .get("data")
@@ -5394,15 +5488,23 @@ async fn webspace_read_provider_bytes(
         .collect()
 }
 
-/// A Space answers a stat for any path, so its folder's list says what is there.
-async fn webspace_name_is_taken(registry: &ProviderRegistry, uri: &str) -> anyhow::Result<bool> {
-    let list = json!({ "op": "list", "path": library_uri_parent(uri)?, "token": "" });
-    let entries = webspace_provider_data(registry, list, "list").await?;
-    let entries: Vec<WebSpaceDirEntry> =
-        serde_json::from_value(entries).context("webspace-provider list response is invalid")?;
-    Ok(entries
-        .iter()
-        .any(|entry| uri.rsplit('/').next() == Some(&entry.name)))
+/// Which object the caller looked at, by the revision it was shown. The Space
+/// changes that one or none.
+async fn webspace_seen(
+    data_dir: &Path,
+    registry: &ProviderRegistry,
+    uri: &str,
+    if_revision: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let Some(shown) = if_revision.filter(|shown| !shown.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let object = webspace_stat_object(data_dir, registry, uri).await?;
+    let id = webspace_metadata_string(&object, "object_id");
+    if object.revision != shown || id.is_none() {
+        return Err(changed_meanwhile());
+    }
+    Ok(id)
 }
 
 /// All files of a writable Space lie in one table, which is written whole at
@@ -5421,6 +5523,8 @@ async fn webspace_write_bytes(
     registry: &ProviderRegistry,
     uri: &str,
     bytes: &[u8],
+    create_only: bool,
+    seen: Option<String>,
 ) -> anyhow::Result<Value> {
     refuse_large_space_file(uri, bytes.len() as u64)?;
     webspace_provider_data(
@@ -5431,6 +5535,8 @@ async fn webspace_write_bytes(
             "token": "",
             "content": bytes,
             "append": false,
+            "create_only": create_only,
+            "if_object": seen,
         }),
         "write",
     )
@@ -5451,9 +5557,11 @@ async fn webspace_mkdir(registry: &ProviderRegistry, uri: &str) -> anyhow::Resul
     .await
 }
 
+/// One file, or a folder with nothing in it: no page offers more.
 async fn webspace_delete_permanently(
     registry: &ProviderRegistry,
     uri: &str,
+    seen: Option<String>,
 ) -> anyhow::Result<Value> {
     webspace_provider_data(
         registry,
@@ -5461,7 +5569,8 @@ async fn webspace_delete_permanently(
             "op": "delete",
             "path": uri,
             "token": "",
-            "recursive": true,
+            "recursive": false,
+            "if_object": seen,
         }),
         "delete",
     )
@@ -5523,7 +5632,7 @@ fn webspace_stat_to_object(
             "{}:{}:{}",
             stat.path,
             stat.size,
-            stat.modified.unwrap_or(0)
+            stat.object_id.as_deref().unwrap_or_default()
         )))
     );
     let metadata = webspace_object_metadata(&uri, &stat);
@@ -6554,24 +6663,62 @@ fn library_request_touches_webspace(request: &ObjectProviderRequest) -> bool {
     }
 }
 
+/// Where an item in Trash was before, and whether Empty Trash leaves it there.
+fn say_what_trash_knows(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    item: &LibraryTarget,
+    shown_uri: &str,
+    metadata: &mut Value,
+) {
+    let note = trash_note(data_dir, context, shown_uri);
+    if let Ok(Some(record)) = &note {
+        metadata["trash"] = json!({
+            "schema": LIBRARY_TRASH_RECORD_SCHEMA,
+            "trash_uri": record.trash_uri,
+            "original_uri": record.original_uri,
+            "original_name": record.original_name,
+            "trashed_at": record.trashed_at,
+        });
+    }
+    if is_a_part(data_dir, context, item, &note).unwrap_or(true) {
+        metadata["part"] = json!(true);
+    }
+}
+
 /// A link as an object of its own: it can be seen, moved and deleted, and says
 /// nothing about where it leads. `shown` is the place it is shown at.
 fn library_link_object(
     data_dir: &Path,
+    context: &LibraryContext<'_>,
     link: &LibraryTarget,
     shown: &LibraryTarget,
 ) -> anyhow::Result<LibraryObject> {
     use std::hash::{Hash as _, Hasher as _};
-    let text = held(data_dir, &link.path)?.link_text()?;
+    let there = held(data_dir, &link.path)?;
+    let text = there.link_text()?;
     let mut hasher = std::hash::DefaultHasher::new();
     (&shown.uri, text).hash(&mut hasher);
     let in_trash = is_trash_uri(&shown.localhost_root, &shown.uri);
+    let mut revision = format!("rev:link:{:016x}", hasher.finish());
+    revision = numbered_in_trash(data_dir, context, &shown.uri, revision);
+    // One that is still on its way gets the mark of its new place there.
+    if in_trash && link.uri == shown.uri {
+        revision = revision_in_trash(&revision, there.mark()?);
+    }
     let capabilities = match in_trash {
         true => vec!["restore", "delete_permanently", "properties"],
         false => vec!["rename", "move", "trash", "properties"],
     };
     let visibility =
         library_visibility_metadata(&shown.localhost_root, &shown.uri, false, None, None, false);
+    let mut metadata = json!({
+        "schema": "elastos.library.object-metadata/v1",
+        "visibility": visibility,
+    });
+    if in_trash {
+        say_what_trash_knows(data_dir, context, link, &shown.uri, &mut metadata);
+    }
     Ok(LibraryObject {
         schema: LIBRARY_OBJECT_SCHEMA,
         uri: shown.uri.clone(),
@@ -6581,7 +6728,7 @@ fn library_link_object(
         size: 0,
         created_at: 0,
         modified_at: 0,
-        revision: format!("rev:link:{:016x}", hasher.finish()),
+        revision,
         viewer: None,
         viewers: Vec::new(),
         thumbnail_uri: None,
@@ -6589,10 +6736,7 @@ fn library_link_object(
         blocked_reason: None,
         content_cid: None,
         published_cid: None,
-        metadata: Some(json!({
-            "schema": "elastos.library.object-metadata/v1",
-            "visibility": visibility,
-        })),
+        metadata: Some(metadata),
         published: None,
         publication: None,
         shared: None,
@@ -6672,7 +6816,7 @@ fn library_object(
     if known.is_none() {
         refuse_linked_folders(data_dir, &target)?;
         if object_kind(data_dir, &target)? == Some(NameKind::Link) {
-            return library_link_object(data_dir, &target, &target);
+            return library_link_object(data_dir, context, &target, &target);
         }
     }
     // A place with no directory yet is the empty folder `list` already shows;
@@ -6723,11 +6867,7 @@ fn library_object(
     let metadata_only = context.store.metadata_only(&context.authority);
     let mut blocked_reason = metadata_only.then(|| "home_locked".to_string());
     let (size, revision, content_cid) = if is_dir {
-        (
-            0,
-            directory_revision(data_dir, &target.path, &target.uri)?,
-            None,
-        )
+        (0, directory_revision(data_dir, context, &target)?, None)
     } else if metadata_only {
         blocked_object_projection(&target.uri, file_len, modified_at)
     } else if let Some((_, head)) = &known {
@@ -6753,6 +6893,17 @@ fn library_object(
             }
             Err(err) => return Err(err),
         }
+    };
+    let revision = match is_trash_child_uri(&target.localhost_root, &target.uri) {
+        true => {
+            let mark = match (&known, entry) {
+                (Some(_), Some((_, entry))) => entry.mark,
+                _ => held(data_dir, &target.path)?.mark()?,
+            };
+            let revision = numbered_in_trash(data_dir, context, &target.uri, revision);
+            revision_in_trash(&revision, mark)
+        }
+        false => revision,
     };
     let record = if metadata_only || !listing.has_record(context, &target.uri) {
         None
@@ -6869,15 +7020,7 @@ fn library_object(
             local_metadata["protected_content"] = protected_content;
         }
         if in_trash && !is_trash_root {
-            if let Ok(record) = read_trash_record_in_context(data_dir, context, &target.uri) {
-                local_metadata["trash"] = json!({
-                    "schema": LIBRARY_TRASH_RECORD_SCHEMA,
-                    "trash_uri": record.trash_uri,
-                    "original_uri": record.original_uri,
-                    "original_name": record.original_name,
-                    "trashed_at": record.trashed_at,
-                });
-            }
+            say_what_trash_knows(data_dir, context, &target, &target.uri, &mut local_metadata);
         }
     }
     let local_metadata = Some(local_metadata);
@@ -7000,6 +7143,46 @@ fn is_damaged_principal_root_object(err: &anyhow::Error) -> bool {
     })
 }
 
+/// The revision with the random number in the note of the item in Trash that `uri`
+/// is or is in. Elsewhere, and without that number, it stays as it is.
+fn numbered_in_trash(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+    revision: String,
+) -> String {
+    let trash = format!("{}/.Trash/", context.root());
+    let Some(below) = uri.strip_prefix(&trash) else {
+        return revision;
+    };
+    let item = trash + below.split('/').next().unwrap_or_default();
+    let which = match trash_note(data_dir, context, &item) {
+        Ok(note) => note.and_then(|note| note.folder),
+        // Which note this is on the disk tells the item from a later one, also when
+        // both notes are damaged in the same way.
+        Err(_) => {
+            let note = rooted_localhost_fs_path(data_dir, &trash_record_uri(context.root(), &item));
+            let mark = note.and_then(|note| held(data_dir, &note).ok()?.mark().ok()?);
+            Some(format!("unread:{mark:?}"))
+        }
+    };
+    match which {
+        Some(which) => format!("{revision}:{which}"),
+        None => revision,
+    }
+}
+
+/// In Trash a revision is of this one item, not only of what it holds. A
+/// window that still shows an earlier item with the same name and content must
+/// not delete a later one for good.
+fn revision_in_trash(revision: &str, mark: Option<elastos_common::held_path::FileMark>) -> String {
+    let Some((number, size, (seconds, nanos))) = mark.map(|mark| mark.written()) else {
+        return revision.to_string();
+    };
+    let item = format!("{revision}:{number}:{size}:{seconds}:{nanos}");
+    format!("rev:trash:{}", hex::encode(Sha256::digest(item)))
+}
+
 /// Size, revision and CID of an item Library lists without opening it.
 fn blocked_object_projection(
     uri: &str,
@@ -7049,18 +7232,9 @@ fn write_library_file_bytes_in_context(
     check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
     StartWalkRule::new(data_dir, &target.localhost_root).file(&target.uri)?;
     make_parent_folders(data_dir, &target.path)?;
-    let write = context.write(data_dir, &target.uri, &target.path, bytes, create_only);
-    match write {
-        Ok(()) => {}
-        Err(err)
-            if create_only
-                && err
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists) =>
-        {
-            bail!(DESTINATION_EXISTS);
-        }
-        Err(err) => return Err(err),
+    match create_only {
+        true => create_library_file(data_dir, context, &target, bytes)?,
+        false => context.write(data_dir, &target.uri, &target.path, bytes, false)?,
     }
     let object = library_object_in_context(data_dir, context, &target.uri)?;
     append_library_event_in_context(
@@ -7128,7 +7302,7 @@ fn compress_library_archive(
             &archive_uri,
             Some(LibraryArchiveFormat::Zip.mime()),
             None,
-            false,
+            true,
             &bytes,
         )?;
         append_library_event_in_context(
@@ -7186,7 +7360,7 @@ fn compress_library_archive(
         &archive_uri,
         Some(LibraryArchiveFormat::Zip.mime()),
         None,
-        false,
+        true,
         &bytes,
     )?;
     append_library_event_in_context(
@@ -8834,7 +9008,7 @@ async fn write_selected_archive_webspace_file(
 ) -> anyhow::Result<()> {
     ensure_webspace_archive_parent_dirs(registry, destination_uri, normalized_path).await?;
     let uri = archive_entry_uri(destination_uri, Path::new(normalized_path))?;
-    let mut provider_receipt = webspace_write_bytes(registry, &uri, bytes).await?;
+    let mut provider_receipt = webspace_write_bytes(registry, &uri, bytes, false, None).await?;
     redact_resolver_private_fields(&mut provider_receipt);
     let sync_receipt = webspace_sync_bytes(data_dir, registry, &uri).await?;
     if sync_receipt
@@ -8936,27 +9110,42 @@ fn write_selected_archive_file(
     policy: ArchiveConflictPolicy,
     outcome: &mut ArchiveExtractOutcome,
 ) -> anyhow::Result<()> {
-    let (candidate_uri, in_other_letters) = archive_file_place(
-        data_dir,
-        context,
-        &destination.uri,
-        normalized_path,
-        &mut outcome.respelled,
-    )?;
-    let target_uri = selected_archive_conflict_uri(
-        data_dir,
-        context,
-        (&candidate_uri, in_other_letters),
-        normalized_path,
-        policy,
-        outcome,
-    )?;
-    let Some(target_uri) = target_uri else {
-        return Ok(());
+    // Others who save there without end do not hold up Library.
+    let mut more = 0..16;
+    let target = loop {
+        let (candidate_uri, in_other_letters) = archive_file_place(
+            data_dir,
+            context,
+            &destination.uri,
+            normalized_path,
+            &mut outcome.respelled,
+        )?;
+        let target_uri = selected_archive_conflict_uri(
+            data_dir,
+            context,
+            (&candidate_uri, in_other_letters),
+            normalized_path,
+            policy,
+            outcome,
+        )?;
+        let Some((target_uri, replaces)) = target_uri else {
+            return Ok(());
+        };
+        let target = library_target_from_root(data_dir, context.root(), &target_uri)?;
+        make_parent_folders(data_dir, &target.path)?;
+        if replaces {
+            context.write(data_dir, &target.uri, &target.path, bytes, false)?;
+            break target;
+        }
+        match create_library_file(data_dir, context, &target, bytes) {
+            // Something has the name by now, so the person's rule for that decides.
+            Err(error) if says_name_is_taken(&error) && more.next().is_some() => {}
+            made => {
+                made?;
+                break target;
+            }
+        }
     };
-    let target = library_target_from_root(data_dir, context.root(), &target_uri)?;
-    make_parent_folders(data_dir, &target.path)?;
-    context.write(data_dir, &target.uri, &target.path, bytes, false)?;
     outcome.written.push(json!({
         "path": normalized_path,
         "uri": target.uri,
@@ -8966,6 +9155,7 @@ fn write_selected_archive_file(
     Ok(())
 }
 
+/// The place of a file, and whether the file that is there now is replaced.
 fn selected_archive_conflict_uri(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -8973,7 +9163,7 @@ fn selected_archive_conflict_uri(
     normalized_path: &str,
     policy: ArchiveConflictPolicy,
     outcome: &mut ArchiveExtractOutcome,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<(String, bool)>> {
     let target = library_target_from_root(data_dir, context.root(), candidate_uri)?;
     let ancestor = crate::provider_resource::is_agent_signing_custody_ancestor(&target.uri);
     let there = object_kind(data_dir, &target)?;
@@ -8985,7 +9175,7 @@ fn selected_archive_conflict_uri(
         if ancestor {
             bail!("This folder holds an agent's signing key and cannot be replaced");
         }
-        return Ok(Some(candidate_uri.to_string()));
+        return Ok(Some((candidate_uri.to_string(), false)));
     }
     if ancestor && matches!(policy, ArchiveConflictPolicy::Replace) {
         bail!("This folder holds an agent's signing key and cannot be replaced");
@@ -9009,7 +9199,7 @@ fn selected_archive_conflict_uri(
         }
         // The old file stays until the new one takes its name, in one step.
         ArchiveConflictPolicy::Replace if !in_other_letters && there == Some(NameKind::File) => {
-            Ok(Some(candidate_uri.to_string()))
+            Ok(Some((candidate_uri.to_string(), true)))
         }
         ArchiveConflictPolicy::Replace if !in_other_letters => {
             outcome.blocked.push(json!({
@@ -9024,7 +9214,8 @@ fn selected_archive_conflict_uri(
                 .ok_or_else(|| anyhow!("archive selected extraction target has no parent"))?;
             // The free name has whole letters too, as the first one has.
             let name = crate::letter_forms::composed(name);
-            unique_child_uri_in_context(data_dir, context, parent_uri, &name).map(Some)
+            let free = unique_child_uri_in_context(data_dir, context, parent_uri, &name)?;
+            Ok(Some((free, false)))
         }
     }
 }
@@ -9117,6 +9308,7 @@ fn extract_library_archive(
         destination: &destination,
         rule: &rule,
         respelled: Default::default(),
+        made: Default::default(),
     };
     // The first pass checks every entry against every rule (name, kind,
     // depth, count, expanded size) and writes nothing, so a refused archive
@@ -9183,6 +9375,8 @@ struct WholeArchiveExtract<'a> {
     rule: &'a StartWalkRule,
     /// For [`archive_file_place`].
     respelled: std::cell::RefCell<BTreeSet<String>>,
+    /// The files that this extraction wrote.
+    made: std::cell::RefCell<BTreeSet<String>>,
 }
 
 impl WholeArchiveExtract<'_> {
@@ -9275,13 +9469,21 @@ impl WholeArchiveExtract<'_> {
                 let entry_bytes = expansion.read(&shown, size, reader)?;
                 let entry_target = self.place(&entry_target)?;
                 make_parent_folders(self.data_dir, &entry_target.path)?;
-                self.context.write(
-                    self.data_dir,
-                    &entry_target.uri,
-                    &entry_target.path,
-                    &entry_bytes,
-                    false,
-                )?;
+                let (data_dir, context) = (self.data_dir, self.context);
+                // An archive can hold a name twice, and the last one counts.
+                match self.made.borrow_mut().insert(entry_target.uri.clone()) {
+                    true => create_library_file(data_dir, context, &entry_target, &entry_bytes)
+                        .map_err(|error| {
+                            names_the_file(error, &entry_target, ("extracted", "extract"))
+                        })?,
+                    false => context.write(
+                        data_dir,
+                        &entry_target.uri,
+                        &entry_target.path,
+                        &entry_bytes,
+                        false,
+                    )?,
+                }
             }
         }
         Ok(())
@@ -10335,9 +10537,7 @@ fn validate_runtime_custody_publish_input(
 
 /// The publish input a resume runs with, read from the mint's own record.
 ///
-/// The creator tail takes its terms from the record when resuming and reads
-/// none of these; they are filled from it only so that every stage before the
-/// tail sees the same terms the record holds rather than blanks.
+/// Fill a `LoadedRuntimeCustodyPublishInput` from recorded terms when resuming.
 fn resumed_runtime_custody_publish_input(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -10350,15 +10550,22 @@ fn resumed_runtime_custody_publish_input(
         &target.uri,
         source_storage,
     )?;
+    let pending = crate::protected_content_runtime::pending_terms::load(
+        data_dir,
+        context.principal_id(),
+        &target.uri,
+        source_storage,
+    )?;
+    let listing = pending.as_ref().and_then(|entry| entry.listing.clone());
+    let pool_did = pending.and_then(|entry| entry.pool_did);
     Ok(LoadedRuntimeCustodyPublishInput {
         copies: recorded.copies().to_string(),
         price: recorded.price().to_string(),
         channel: recorded.ledger().to_string(),
         pay_token: recorded.pay_token().to_string(),
-        listing: None,
+        listing,
         new_attempt: false,
-        // A resume keeps the pool its intent recorded (S7-lite T7.6).
-        pool_did: None,
+        pool_did,
     })
 }
 
@@ -10862,6 +11069,10 @@ struct LeftLinks {
     links: Vec<String>,
     /// The old folders that hold nothing but links now, the deepest first.
     folders: Vec<String>,
+    /// The new place holds what a stop of this same move left there.
+    begun: bool,
+    /// The note of the moved object, with the new place in it.
+    note: Option<LibraryTrashRecord>,
 }
 
 const LEFT_LINKS: &str = "_left_links";
@@ -10874,6 +11085,11 @@ impl LeftLinks {
         if !self.links.is_empty() {
             answer[LEFT_LINKS] = json!(self.links);
             answer[LEFT_FOLDERS] = json!(self.folders);
+        }
+        let stopped_in = self.note.iter().flat_map(|note| &note.stopped_in);
+        let stopped_in: Vec<_> = stopped_in.filter(|place| **place != object.uri).collect();
+        if !stopped_in.is_empty() {
+            answer["stopped_in"] = json!(stopped_in);
         }
         answer
     }
@@ -10894,7 +11110,7 @@ impl LeftLinks {
         if self.links.first().is_some_and(|link| link == from_uri) {
             let from = library_target_in_context(data_dir, context, from_uri)?;
             let to = library_target_in_context(data_dir, context, to_uri)?;
-            return library_link_object(data_dir, &from, &to);
+            return library_link_object(data_dir, context, &from, &to);
         }
         library_object_in_context(data_dir, context, to_uri)
     }
@@ -11014,6 +11230,7 @@ fn place_moved_links(data_dir: &Path, moves: Option<LinksMove>, answer: &mut Val
         let moved = answer
             .get("object")
             .and_then(|object| object["uri"].as_str());
+        let into_trash = matches!(moves.to, MoveTo::Trash);
         let (from, to) = moves.places(root, moved.context("no moved object")?)?;
         let at = |uri: &str| {
             let target = library_target_from_root(data_dir, root, uri)?;
@@ -11031,8 +11248,18 @@ fn place_moved_links(data_dir: &Path, moves: Option<LinksMove>, answer: &mut Val
         for rest in &links {
             let link = at(&format!("{from}{rest}"))?;
             anyhow::ensure!(link.kind()? == Some(NameKind::Link), "not a link");
-            link.move_link(&at(&format!("{to}{rest}"))?)?;
+            let new = at(&format!("{to}{rest}"))?;
+            link.move_link(&new)?;
             placed += 1;
+            let object = answer
+                .get_mut("object")
+                .filter(|_| into_trash && rest.is_empty());
+            if let Some(revision) = object.and_then(|object| object.get_mut("revision")) {
+                *revision = json!(revision_in_trash(
+                    revision.as_str().unwrap_or_default(),
+                    new.mark()?
+                ));
+            }
         }
         for rest in &folders {
             at(&format!("{from}{rest}"))?.remove_empty_folder()?;
@@ -11052,397 +11279,6 @@ fn place_moved_links(data_dir: &Path, moves: Option<LinksMove>, answer: &mut Val
 /// How deep folders in a Library go at most.
 const MAX_LINK_DEPTH: usize = crate::auth::MAX_PRINCIPAL_ROOT_INVENTORY_DEPTH;
 
-/// Whether `at` is what an interrupted move of this very object left there: a
-/// folder with nothing in it but folders and links, each of them a `known` one.
-fn only_left_links(
-    data_dir: &Path,
-    at: &LibraryTarget,
-    known: impl Fn(&str) -> anyhow::Result<bool>,
-) -> anyhow::Result<bool> {
-    let mut folders = vec![String::new()];
-    let mut links = 0;
-    while let Some(folder) = folders.pop() {
-        let path = at.path.join(folder.trim_start_matches('/'));
-        let held = held(data_dir, &path)?;
-        if held.kind()? != Some(NameKind::Folder) || folder.matches('/').count() > MAX_LINK_DEPTH {
-            return Ok(false);
-        }
-        for entry in held.entries()? {
-            let place = format!("{folder}/{}", entry.name.to_string_lossy());
-            match entry.kind {
-                NameKind::Folder => folders.push(place),
-                NameKind::Link if known(&place)? => links += 1,
-                _ => return Ok(false),
-            }
-        }
-    }
-    Ok(links > 0)
-}
-
-/// Whether everything of `from` has a free place in `to`. A folder joins a folder,
-/// and a file that is there already is the same one: a stop came before the old
-/// one was removed. So is a link that says the same. A link in a folder has its
-/// own rule and replaces nothing.
-fn nothing_is_in_the_way(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    from: &LibraryTarget,
-    to: &LibraryTarget,
-) -> anyhow::Result<bool> {
-    let mut places = vec![String::new()];
-    while let Some(place) = places.pop() {
-        let at = |target: &LibraryTarget| {
-            library_target_in_context(data_dir, context, &format!("{}{place}", target.uri))
-        };
-        let (old, new) = (at(from)?, at(to)?);
-        let free = match (object_kind(data_dir, &old)?, object_kind(data_dir, &new)?) {
-            (Some(NameKind::Link), _) if !place.is_empty() => true,
-            (Some(NameKind::Link), Some(NameKind::Link)) => {
-                let says = |link: &LibraryTarget| -> anyhow::Result<PathBuf> {
-                    Ok(held(data_dir, &link.path)?.link_text()?)
-                };
-                says(&old)? == says(&new)?
-            }
-            (Some(_), None) => true,
-            (Some(NameKind::Folder), Some(NameKind::Folder)) => {
-                let entries = folder_entries(data_dir, &old)?.into_iter();
-                places.extend(entries.map(|(name, _)| format!("{place}/{name}")));
-                true
-            }
-            (Some(NameKind::File), Some(NameKind::File)) => {
-                let read = |file| read_library_file_bytes_in_context(data_dir, context, file);
-                matches!((read(&old), read(&new)), (Ok(old), Ok(new)) if old == new)
-            }
-            _ => false,
-        };
-        if !free {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Whether restoring `from` to `to` finishes an interrupted move of this object.
-fn finishes_a_move(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    record: Option<&LibraryTrashRecord>,
-    from: &LibraryTarget,
-    to: &LibraryTarget,
-) -> anyhow::Result<bool> {
-    let Some(record) = record else {
-        return Ok(false);
-    };
-    // A link that did come along is in Trash. One with its name is another one.
-    let left = |place: &str| -> anyhow::Result<bool> {
-        let along = held(data_dir, &from.path.join(place.trim_start_matches('/')))
-            .and_then(|link| Ok(link.kind()?));
-        Ok(record.left_links.iter().any(|link| link == place) && !matches!(along, Ok(Some(_))))
-    };
-    Ok((record.restored_to.as_ref() == Some(&to.uri)
-        || (record.original_uri == to.uri && only_left_links(data_dir, to, left)?))
-        && nothing_is_in_the_way(data_dir, context, from, to)?)
-}
-
-/// Which folder this is: its number on the disk and the moment it was made.
-/// `None` where the disk does not know that moment.
-fn folder_itself(data_dir: &Path, folder: &LibraryTarget) -> anyhow::Result<Option<String>> {
-    let metadata = object_metadata(data_dir, &folder.path)?;
-    #[cfg(unix)]
-    let number = std::os::unix::fs::MetadataExt::ino(&metadata);
-    #[cfg(not(unix))]
-    let number = 0;
-    let made = metadata.created().ok();
-    let made = made.and_then(|made| made.duration_since(UNIX_EPOCH).ok());
-    Ok(made.map(|made| format!("{number}:{}", made.as_nanos())))
-}
-
-/// The note of a rename or move of a folder, which goes file by file. Every file
-/// opens before the first one moves. The new place is written into the note
-/// first, so that the same request finishes what a stop left.
-fn folder_move_note(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    from: &LibraryTarget,
-) -> anyhow::Result<Option<LibraryTrashRecord>> {
-    if object_kind(data_dir, from)? != Some(NameKind::Folder) {
-        return Ok(None);
-    }
-    every_file_opens_in_context(data_dir, context, from, ("moved", "move"))?;
-    let folder = folder_itself(data_dir, from)?;
-    let noted = read_trash_record_in_context(data_dir, context, &from.uri).ok();
-    let noted = noted.filter(|note| folder.is_some() && note.folder == folder);
-    Ok(Some(noted.unwrap_or_else(|| LibraryTrashRecord {
-        schema: LIBRARY_TRASH_RECORD_SCHEMA.to_string(),
-        trash_uri: from.uri.clone(),
-        original_uri: from.uri.clone(),
-        original_name: from.uri.rsplit('/').next().unwrap_or_default().to_string(),
-        trashed_at: now_ts(),
-        left_links: Vec::new(),
-        restored_to: None,
-        folder,
-    })))
-}
-
-/// Where in `parent` a stopped move of this folder began to put it.
-fn begun_in(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    note: Option<&LibraryTrashRecord>,
-    from: &LibraryTarget,
-    parent: &LibraryTarget,
-) -> anyhow::Result<Option<String>> {
-    let Some(place) = note.and_then(|note| note.restored_to.as_ref()) else {
-        return Ok(None);
-    };
-    let place = library_target_in_context(data_dir, context, place)?;
-    let begun = library_uri_parent(&place.uri)? == parent.uri
-        && finishes_a_move(data_dir, context, note, from, &place)?;
-    Ok(begun.then_some(place.uri))
-}
-
-fn move_or_finish(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    from: &LibraryTarget,
-    to_uri: &str,
-    note: Option<LibraryTrashRecord>,
-) -> anyhow::Result<LeftLinks> {
-    let moved = move_library_object_in_context(data_dir, context, &from.uri, to_uri, note.as_ref());
-    let Some(note) = note else {
-        return moved;
-    };
-    let nothing_moved = || -> anyhow::Result<bool> {
-        let to = library_target_in_context(data_dir, context, to_uri)?;
-        Ok(note.restored_to.is_none() && object_kind(data_dir, &to)?.is_none())
-    };
-    // The note is needed again when the links do not come along.
-    let over = match &moved {
-        Ok(left) => left.links.is_empty(),
-        Err(_) => nothing_moved()?,
-    };
-    if over {
-        // One that stays names a folder that is gone, so it is never used.
-        let _ = remove_trash_record_in_context(data_dir, context, &from.uri);
-    }
-    moved
-}
-
-fn move_library_object_in_context(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    from_uri: &str,
-    to_uri: &str,
-    trashed: Option<&LibraryTrashRecord>,
-) -> anyhow::Result<LeftLinks> {
-    let from = library_target_in_context(data_dir, context, from_uri)?;
-    let to = library_target_in_context(data_dir, context, to_uri)?;
-    if crate::provider_resource::is_agent_signing_custody_ancestor(&from.uri)
-        || crate::provider_resource::is_agent_signing_custody_ancestor(&to.uri)
-    {
-        bail!("This folder holds an agent's signing key and cannot be moved");
-    }
-    let Some(kind) = object_kind(data_dir, &from)? else {
-        bail!("library source object not found");
-    };
-    // A restore also finishes a move that ended before its links came along.
-    if object_kind(data_dir, &to)?.is_some()
-        && !finishes_a_move(data_dir, context, trashed, &from, &to)?
-    {
-        bail!("library destination already exists");
-    }
-    let rule = StartWalkRule::new(data_dir, &to.localhost_root);
-    if rule.tree(data_dir, &from.path, &to.uri)? > MOST_LEFT_LINKS {
-        return Err(library_unsupported(
-            "too_many_links",
-            "This folder holds more than 4,096 links. Move the folders in it one by one.",
-        ));
-    }
-    // Before anything moves, so that a second restore ends at the same place.
-    if let Some(record) = trashed.filter(|one| one.restored_to.as_ref() != Some(&to.uri)) {
-        let mut record = record.clone();
-        record.restored_to = Some(to.uri.clone());
-        write_trash_record_in_context(data_dir, context, &record)?;
-    }
-    let mut left = LeftLinks::default();
-    move_library_entry(data_dir, context, &rule, (&from, &to), kind, &mut left)?;
-    Ok(left)
-}
-
-fn move_library_entry(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    rule: &StartWalkRule,
-    (from, to): (&LibraryTarget, &LibraryTarget),
-    kind: NameKind,
-    left: &mut LeftLinks,
-) -> anyhow::Result<()> {
-    match kind {
-        NameKind::Folder => {
-            move_library_directory_in_context(data_dir, context, rule, from, to, left)
-        }
-        NameKind::Link => {
-            rule.file(&to.uri)?;
-            make_parent_folders(data_dir, &to.path)?;
-            left.links.push(from.uri.clone());
-            Ok(())
-        }
-        _ => move_library_file_in_context(data_dir, context, rule, from, to),
-    }
-}
-
-/// Copies the object. Links are left out; the answer says how many.
-fn copy_library_object_in_context(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    from_uri: &str,
-    to_uri: &str,
-) -> anyhow::Result<usize> {
-    let from = library_target_in_context(data_dir, context, from_uri)?;
-    let to = library_target_in_context(data_dir, context, to_uri)?;
-    let kind = object_kind(data_dir, &from)?;
-    if object_kind(data_dir, &to)?.is_some() {
-        bail!("library destination already exists");
-    }
-    let rule = StartWalkRule::new(data_dir, &to.localhost_root);
-    match kind {
-        None => bail!("library source object not found"),
-        Some(NameKind::Link) => Err(linked_object_refusal()),
-        Some(NameKind::Folder) => {
-            rule.tree(data_dir, &from.path, &to.uri)?;
-            copy_library_directory_in_context(data_dir, context, &rule, &from, &to)
-        }
-        Some(_) => copy_library_file_in_context(data_dir, context, &rule, &from, &to).map(|()| 0),
-    }
-}
-
-/// The copy and move writers check every path they create with `rule`, so a
-/// file or folder added to the source after `StartWalkRule::tree` cannot land
-/// deeper than Home starts with (#449).
-fn copy_library_directory_in_context(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    rule: &StartWalkRule,
-    from: &LibraryTarget,
-    to: &LibraryTarget,
-) -> anyhow::Result<usize> {
-    rule.folder(&to.uri)?;
-    make_folders(data_dir, &to.path)?;
-    let mut links = 0;
-    for (name, kind) in folder_entries(data_dir, from)? {
-        if kind == NameKind::Link {
-            links += 1;
-            continue;
-        }
-        let child_from_uri = format!("{}/{}", from.uri, name);
-        let child_to_uri = format!("{}/{}", to.uri, name);
-        let child_from = library_target_in_context(data_dir, context, &child_from_uri)?;
-        let child_to = library_target_in_context(data_dir, context, &child_to_uri)?;
-        if kind == NameKind::Folder {
-            links +=
-                copy_library_directory_in_context(data_dir, context, rule, &child_from, &child_to)?;
-        } else {
-            copy_library_file_in_context(data_dir, context, rule, &child_from, &child_to)?;
-        }
-    }
-    Ok(links)
-}
-
-fn copy_library_file_in_context(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    rule: &StartWalkRule,
-    from: &LibraryTarget,
-    to: &LibraryTarget,
-) -> anyhow::Result<()> {
-    rule.file(&to.uri)?;
-    let bytes = read_library_file_bytes_in_context(data_dir, context, from)?;
-    make_parent_folders(data_dir, &to.path)?;
-    context.write(data_dir, &to.uri, &to.path, &bytes, false)?;
-    Ok(())
-}
-
-fn move_library_directory_in_context(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    rule: &StartWalkRule,
-    from: &LibraryTarget,
-    to: &LibraryTarget,
-    left: &mut LeftLinks,
-) -> anyhow::Result<()> {
-    rule.folder(&to.uri)?;
-    make_folders(data_dir, &to.path)?;
-    let links_before = left.links.len();
-    for (name, kind) in folder_entries(data_dir, from)? {
-        let child_from_uri = format!("{}/{}", from.uri, name);
-        let child_to_uri = format!("{}/{}", to.uri, name);
-        let child_from = library_target_in_context(data_dir, context, &child_from_uri)?;
-        let child_to = library_target_in_context(data_dir, context, &child_to_uri)?;
-        let child = (&child_from, &child_to);
-        move_library_entry(data_dir, context, rule, child, kind, left)?;
-    }
-    if left.links.len() > links_before {
-        left.folders.push(from.uri.clone());
-        return Ok(());
-    }
-    held(data_dir, &from.path)?.remove_empty_folder()?;
-    Ok(())
-}
-
-/// A folder is deleted, moved and copied file by file. A file that Home cannot
-/// open stops that before the first one. A link is not followed and not opened:
-/// it goes along as it is. The answer is the place of each link, in the order of
-/// the move. `words` say what is done, as in "moved" and "move".
-fn every_file_opens_in_context(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    folder: &LibraryTarget,
-    words: (&str, &str),
-) -> anyhow::Result<Vec<String>> {
-    let mut links = Vec::new();
-    for (name, kind) in folder_entries(data_dir, folder)? {
-        let place = format!("/{name}");
-        let child = format!("{}{place}", folder.uri);
-        let child = library_target_in_context(data_dir, context, &child)?;
-        match kind {
-            NameKind::Link => links.push(place),
-            NameKind::Folder => links.extend(
-                every_file_opens_in_context(data_dir, context, &child, words)?
-                    .into_iter()
-                    .map(|below| format!("{place}{below}")),
-            ),
-            _ => {
-                read_library_file_bytes_in_context(data_dir, context, &child).with_context(
-                    || {
-                        let shown = child.uri[context.root().len()..].trim_start_matches('/');
-                        let (done, does) = words;
-                        format!(
-                            "Home cannot open {}, so nothing in this folder was {done}. You can \
-                             still {does} the other files one by one.",
-                            crate::auth::printable_text(shown)
-                        )
-                    },
-                )?;
-            }
-        }
-    }
-    Ok(links)
-}
-
-fn move_library_file_in_context(
-    data_dir: &Path,
-    context: &LibraryContext<'_>,
-    rule: &StartWalkRule,
-    from: &LibraryTarget,
-    to: &LibraryTarget,
-) -> anyhow::Result<()> {
-    move_publish_record_in_context(data_dir, context, &from.uri, &to.uri, || {
-        copy_library_file_in_context(data_dir, context, rule, from, to)?;
-        held(data_dir, &from.path)?.remove()?;
-        Ok(())
-    })
-}
-
 fn check_revision_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -11454,7 +11290,7 @@ fn check_revision_in_context(
     };
     let object = library_object_in_context(data_dir, context, uri)?;
     if object.revision != expected {
-        bail!("library object revision precondition failed");
+        return Err(changed_meanwhile());
     }
     Ok(())
 }
@@ -11597,18 +11433,45 @@ fn read_trash_record_in_context(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// The note of what lies at `item` in Trash, or `None` when it has none. An error
+/// says that there is one and Home cannot read it.
+fn trash_note(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    item: &str,
+) -> anyhow::Result<Option<LibraryTrashRecord>> {
+    let read = read_trash_record_in_context(data_dir, context, item);
+    if read.is_err() {
+        let note = trash_record_uri(context.root(), item);
+        let note = library_target_from_root(data_dir, context.root(), &note)?;
+        if object_kind(data_dir, &note)?.is_none() {
+            return Ok(None);
+        }
+    }
+    read.map(Some)
+}
+
 fn write_trash_record_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
     record: &LibraryTrashRecord,
 ) -> anyhow::Result<()> {
-    let root = context.root().to_string();
-    let record_uri = trash_record_uri(&root, &record.trash_uri);
+    let (uri, path, bytes) = trash_record_file(data_dir, context, record)?;
+    context.write(data_dir, &uri, &path, &bytes, false)
+}
+
+/// Where this note is kept, and what is saved there.
+fn trash_record_file(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    record: &LibraryTrashRecord,
+) -> anyhow::Result<(String, PathBuf, Vec<u8>)> {
+    let record_uri = trash_record_uri(context.root(), &record.trash_uri);
     let record_path = rooted_localhost_fs_path(data_dir, &record_uri)
         .ok_or_else(|| anyhow!("invalid library Trash record path"))?;
     make_parent_folders(data_dir, &record_path)?;
     let bytes = serde_json::to_vec_pretty(record)?;
-    context.write(data_dir, &record_uri, &record_path, &bytes, false)
+    Ok((record_uri, record_path, bytes))
 }
 
 fn remove_trash_record_in_context(
@@ -12332,13 +12195,20 @@ fn move_publish_record_in_context(
 thread_local! {
     /// How many more times Library may reach for a file before Home "stops".
     static STOP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Only that one step fails, and Home goes on.
+    static STOP_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Once stopped, nothing more is done until the test takes the stop away.
 #[cfg(test)]
 fn stop_here_when_armed() -> anyhow::Result<()> {
     STOP_AFTER.with(|left| match left.get() {
-        Some(0) => bail!("Home stopped here"),
+        Some(0) => {
+            if STOP_ONCE.get() {
+                left.set(None);
+            }
+            bail!("Home stopped here")
+        }
         some => {
             left.set(some.map(|left| left - 1));
             Ok(())
@@ -12602,16 +12472,30 @@ fn uri_matches_filter(uri: &str, filter: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn directory_revision(data_dir: &Path, path: &Path, uri: &str) -> anyhow::Result<String> {
+fn directory_revision(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    target: &LibraryTarget,
+) -> anyhow::Result<String> {
+    let LibraryTarget { path, uri, .. } = target;
     let mut hasher = Sha256::new();
     hasher.update(uri.as_bytes());
+    let is_trash = is_trash_root_uri(&target.localhost_root, uri);
     if path.exists() {
         #[cfg(test)]
         crate::auth::principal_object_io::record_raw_read(path);
         for entry in held(data_dir, path)?.entries()? {
             hasher.update(entry.name.to_string_lossy().as_bytes());
+            // A disk may call a later item in Trash the same. Its note does not.
+            if is_trash {
+                let item = format!("{uri}/{}", entry.name.to_string_lossy());
+                hasher.update(numbered_in_trash(data_dir, context, &item, String::new()));
+            }
             hasher.update(entry.size.to_be_bytes());
-            if let Some(modified) = entry.modified {
+            // Seconds do not tell a later item from an earlier one with its name.
+            if let Some((number, _, (seconds, nanos))) = entry.mark.map(|mark| mark.written()) {
+                hasher.update(format!(":{number}:{seconds}:{nanos}").as_bytes());
+            } else if let Some(modified) = entry.modified {
                 hasher.update(modified.to_be_bytes());
             }
         }
@@ -12775,13 +12659,13 @@ pub(crate) use crate::protected_content_runtime::ENABLED_CONFIG_KEY as PROTECT_H
 /// The helper's roots are `ElastOS/System`, `Users`, `UsersAI`, and
 /// `ElastOS/SystemServices/Library` (the published-CID index only). It does not
 /// receive `components.json`, `capsules`, or `config.toml`. The Runtime reads
-/// those three and writes only these fields. Every other `LibraryObject`
-/// field stays the helper's: `schema`, `uri`, `name`, `kind`, `mime`, `size`,
-/// `created_at`, `modified_at`, `revision`, `thumbnail_uri`, `availability`,
-/// `blocked_reason`, `content_cid`, `published_cid`, `metadata`, `published`,
-/// `publication`, `shared`, and the capabilities the helper already computed.
+/// those three and writes only these fields. It also takes `publish` away where the release
+/// has nobody to share with. Every other `LibraryObject` field stays the helper's: `schema`, `uri`,
+/// `name`, `kind`, `mime`, `size`, `created_at`, `modified_at`, `revision`, `thumbnail_uri`, `availability`,
+/// `blocked_reason`, `content_cid`, `published_cid`, `metadata`, `published`, `publication` and `shared`.
 pub fn fill_fenced_library_fields(data_dir: &Path, value: &mut Value) {
     fill_fenced_fields(&HomeOffers::new(data_dir), value);
+    crate::release_left_out::without_sharing(data_dir, value);
 }
 
 fn fill_fenced_fields(offers: &HomeOffers<'_>, value: &mut Value) {
@@ -12956,77 +12840,6 @@ fn provider_error_from(code: &str, error: &anyhow::Error) -> Value {
     response
 }
 
-/// For every request. It does not name Trash: what a person restores is there.
-const FULL_DISK_MESSAGE: &str = "The disk of this Home is full. Make room on it, then try again.";
-
-/// What goes to Trash is saved there anew before the old file is removed.
-const TRASH_ON_A_FULL_DISK_MESSAGE: &str = "The disk of this Home is full. Moving something to \
-     Trash needs room for it too. Empty Trash or delete smaller files first, then try again.";
-
-fn is_full_disk(error: &anyhow::Error) -> bool {
-    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
-    let mut causes = error.chain().filter_map(|cause| cause.downcast_ref());
-    causes.any(|io: &std::io::Error| matches!(io.kind(), StorageFull | QuotaExceeded))
-}
-
-/// Whether the outermost error is itself a file system or parse error, whose
-/// text is OS or parser output rather than a sentence for the caller.
-pub(crate) fn is_raw_fault(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .next()
-        .is_some_and(|outer| outer.is::<std::io::Error>() || outer.is::<serde_json::Error>())
-}
-
-/// Whether an error text must be replaced by a fixed sentence before it
-/// reaches a caller: it names an absolute local path.
-pub(crate) fn hides_a_local_path(text: &str) -> bool {
-    text_names_a_local_path(text)
-}
-
-/// Whether `text` names an absolute local path: a `/` that starts a word
-/// (after a space, quote or bracket) and is followed by a name, or a Windows
-/// drive path such as `C:\`. A URI such as `localhost://Users/x` and a
-/// relative name such as `Documents/a.txt` do not count.
-fn text_names_a_local_path(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.iter().enumerate().any(|(at, &byte)| {
-        let before = at.checked_sub(1).map(|i| bytes[i]);
-        let after = bytes.get(at + 1).copied();
-        let starts_word = matches!(
-            before,
-            None | Some(
-                b' ' | b'"'
-                    | b'\''
-                    | b'('
-                    | b'['
-                    | b'{'
-                    | b'<'
-                    | b'|'
-                    | b'@'
-                    | b'`'
-                    | b'='
-                    | b':'
-                    | b','
-                    | b';'
-                    | b'\t'
-                    | b'\n'
-            )
-        );
-        let file_uri_path =
-            bytes[..at].ends_with(b"file://") || bytes[..at].ends_with(b"file://localhost");
-        let unix = byte == b'/'
-            && (starts_word || file_uri_path)
-            && after.is_some_and(|next| {
-                next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'~')
-            });
-        let windows = byte == b':'
-            && after == Some(b'\\')
-            && before.is_some_and(|letter| letter.is_ascii_alphabetic());
-        unix || windows
-    })
-}
-
 #[cfg(test)]
 pub(crate) fn provider_error_from_for_test(error: &anyhow::Error) -> Value {
     provider_error_from("library_error", error)
@@ -13035,7 +12848,7 @@ pub(crate) fn provider_error_from_for_test(error: &anyhow::Error) -> Value {
 fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
     // The typed error's own sentence. It is product text for the caller.
     // A generic cause chain stays in the Runtime log.
-    let mut typed_sentence = None;
+    let mut typed_sentence = quorum_listing::attach_handoff_recovery(response, error);
     if let Some(blocked) =
         error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorMintBlocked>()
     {
@@ -13048,6 +12861,9 @@ fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
         error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>()
     {
         response["attempt_conflict"] = conflict.as_json();
+        if let Some(failure) = conflict.media_failure() {
+            response["media_preparation"] = json!({"reason": failure.code()});
+        }
         typed_sentence = Some(conflict.to_string());
     }
     if let Some(unusable) = error
@@ -13174,7 +12990,11 @@ fn provider_error_with_detail(code: &str, error: &anyhow::Error, detail: String)
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
     if hidden || error.chain().nth(1).is_some() {
-        tracing::warn!("Library request failed: {error:#}");
+        if crate::protected_content_runtime::is_expected_wait(error) {
+            tracing::debug!("Library request is waiting: {error:#}");
+        } else {
+            tracing::warn!("Library request failed: {error:#}");
+        }
     }
     let message = if hidden {
         LIBRARY_INTERNAL_ERROR_MESSAGE
@@ -13201,45 +13021,6 @@ fn marketplace_buy_error_from(marketplace_buy: bool, error: &anyhow::Error) -> V
     let mut response = provider_error_with_detail("library_error", error, detail);
     redact_account_addresses(&mut response);
     response
-}
-
-/// D14 for a Marketplace buy (R31): the page never learns this Home's account.
-/// A node's own sentence can name it ("insufficient funds ... address 0x…"),
-/// and `detail` carries such sentences, so every `0x` + 40-hex run in `message`
-/// and `detail` becomes `0x…`. Typed fields (`code`, `current`,
-/// `buy_progress`) are left exactly as they are: they are built to carry no
-/// account, and `current` names a seller the page was already shown.
-fn redact_account_addresses(response: &mut Value) {
-    for key in ["message", "detail"] {
-        if let Some(Value::String(text)) = response.get_mut(key) {
-            *text = redact_evm_address_runs(text);
-        }
-    }
-}
-
-/// Replace every `0x` followed by at least 40 hex digits with `0x…`.
-fn redact_evm_address_runs(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let is_prefix = bytes[index] == b'0' && matches!(bytes.get(index + 1), Some(b'x' | b'X'));
-        if is_prefix {
-            let digits = bytes[index + 2..]
-                .iter()
-                .take_while(|byte| byte.is_ascii_hexdigit())
-                .count();
-            if digits >= 40 {
-                out.push_str("0x\u{2026}");
-                index += 2 + digits;
-                continue;
-            }
-        }
-        let ch = text[index..].chars().next().unwrap_or('\u{fffd}');
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
 }
 
 /// The cause chain beneath the outermost error, outermost first.
@@ -13798,6 +13579,11 @@ mod tests {
                 "dispatch_uncertain",
                 "Runtime custody mint requires cleanup reconciliation",
             ),
+            (
+                RuntimeCustodyAttemptConflictReason::MediaPreparationFailed,
+                "media_preparation_failed",
+                "Runtime custody media preparation failed",
+            ),
         ] {
             let value = super::provider_error_from(
                 "library_error",
@@ -13941,6 +13727,57 @@ mod tests {
     /// over the old shared sentence is `awaits_person`: one of these needs the
     /// creator to go and approve something, and the other needs them to do
     /// nothing at all.
+    /// A failed media preparation answers with its fixed reason code and the
+    /// sentence for it, never with the generic "could not protect" text.
+    #[test]
+    fn provider_error_from_carries_the_media_preparation_reason() {
+        use crate::protected_content_runtime::{
+            RuntimeCustodyAttemptConflict, RuntimeMediaPreparationFailure,
+        };
+        let failure = RuntimeMediaPreparationFailure::ToolsUnavailable;
+        let value = super::provider_error_from(
+            "library_error",
+            &RuntimeCustodyAttemptConflict::media_preparation_failed(Some(failure)),
+        );
+        assert_eq!(value["media_preparation"]["reason"], "tools_unavailable");
+        assert_eq!(
+            value["attempt_conflict"]["reason"],
+            "media_preparation_failed"
+        );
+        assert_eq!(value["message"], failure.sentence());
+        // Without a known reason: the conflict alone, with the plain sentence.
+        let value = super::provider_error_from(
+            "library_error",
+            &RuntimeCustodyAttemptConflict::media_preparation_failed(None),
+        );
+        assert!(value.get("media_preparation").is_none());
+        assert_eq!(
+            value["attempt_conflict"]["reason"],
+            "media_preparation_failed"
+        );
+        assert_eq!(value["message"], "Runtime custody media preparation failed");
+    }
+
+    /// Waiting for a wallet or for finality is the expected state of a mint,
+    /// not a fault: it is told apart so the log keeps WARN for real failures.
+    #[test]
+    fn an_expected_wait_is_told_apart_from_a_failure() {
+        use crate::protected_content_runtime::{
+            is_expected_wait, provider_refusal_is_expected_wait, RuntimeCustodyEffectPending,
+        };
+        let pending = anyhow::Error::new(RuntimeCustodyEffectPending::awaiting_finality(1))
+            .context("Runtime custody creator mint is pending exact Wallet or Chain settlement");
+        assert!(is_expected_wait(&pending));
+        assert!(!is_expected_wait(&anyhow::anyhow!(
+            "chain provider is unavailable"
+        )));
+        assert!(provider_refusal_is_expected_wait("item_binding_not_final"));
+        assert!(provider_refusal_is_expected_wait(
+            "protected_content_mint_receipt_pending"
+        ));
+        assert!(!provider_refusal_is_expected_wait("internal_error"));
+    }
+
     #[test]
     fn provider_error_from_carries_the_typed_effect_pending_state() {
         let external =
@@ -13990,6 +13827,29 @@ mod tests {
         assert_eq!(value["effect_pending"]["awaits_person"], false);
         assert!(value["effect_pending"].get("external_signer").is_none());
         assert!(value["effect_pending"].get("connector_id").is_none());
+        assert!(value["effect_pending"].get("wait").is_none());
+        assert!(value["effect_pending"].get("ready_at").is_none());
+
+        // A confirmed transaction waiting for finality says so, with when to
+        // expect it, and its sentence no longer claims it is unconfirmed.
+        let finality =
+            crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_finality(
+                1_796_934_178,
+            );
+        assert!(!finality.awaits_person());
+        assert_eq!(finality.reason_label(), "chain_settlement");
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(finality));
+        assert_eq!(value["effect_pending"]["reason"], "chain_settlement");
+        assert_eq!(value["effect_pending"]["wait"], "finality");
+        assert_eq!(value["effect_pending"]["ready_at"], 1_796_934_178_u64);
+        let sentence =
+            crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_finality(1)
+                .to_string();
+        assert!(sentence.contains("confirmed"), "{sentence}");
+        assert!(
+            !sentence.contains("waiting for the network to confirm"),
+            "{sentence}"
+        );
 
         let plain = super::provider_error_from("library_error", &anyhow!("only"));
         assert!(plain.get("effect_pending").is_none());
@@ -15530,12 +15390,12 @@ mod tests {
         Trash { principal_id: at(), uri: at(), if_revision: maybe() },
         Restore { principal_id: at(), uri: at(), target_uri: maybe(), if_revision: maybe() },
         DeletePermanently { principal_id: at(), uri: at(), if_revision: maybe() },
-        EmptyTrash { principal_id: at() },
+        EmptyTrash { principal_id: at(), if_revision: maybe(), stays: vec![at()] },
         Status { principal_id: at(), uri: at() },
         Sync { principal_id: at(), uri: at() },
         Events { principal_id: at(), uri: maybe(), since: None, limit: None },
         Publish { principal_id: at(), uri: at(), if_revision: maybe(), protection: terms() },
-        PublishProgress { principal_id: at(), uri: at() },
+        PublishProgress { principal_id: at(), uri: at(), custody_mint_id: maybe() },
         Unpublish { principal_id: at(), uri: at(), if_revision: maybe() },
         Repair { principal_id: at(), uri: at() },
         DiscardProtection { principal_id: at(), uri: at() },
@@ -15801,11 +15661,14 @@ mod tests {
         save(format!("{tour}/first.txt"));
         let target = library_target(dir.path(), principal_id, &tour).unwrap();
         let context = LibraryContext::existing(dir.path(), principal_id).unwrap();
-        let note = folder_move_note(dir.path(), &context, &target).unwrap();
+        let note = move_note(dir.path(), &context, &target).unwrap();
         rename().unwrap();
         // As a stop leaves it when only the note was not taken away yet.
         let mut note = note.unwrap();
         note.restored_to = Some(format!("{root}/Documents/tour 2025"));
+        let there = format!("{root}/Documents/tour 2025");
+        let there = library_target(dir.path(), principal_id, &there).unwrap();
+        note.put_there = moving::what_is_at(dir.path(), &there).unwrap();
         write_trash_record(dir.path(), principal_id, &note).unwrap();
 
         save(format!("{tour}/second.txt"));
@@ -15896,9 +15759,11 @@ mod tests {
             let in_trash = trashed["object"]["uri"].as_str().unwrap();
             let mut record = read_trash_record(dir.path(), principal_id, in_trash).unwrap();
             record.restored_to = Some(tour.clone());
-            write_trash_record(dir.path(), principal_id, &record).unwrap();
             let at = place("Documents/tour/photo.txt");
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            let there = library_target(dir.path(), principal_id, &tour).unwrap();
+            record.put_there = moving::what_is_at(dir.path(), &there).unwrap();
+            write_trash_record(dir.path(), principal_id, &record).unwrap();
             match index {
                 0 => std::fs::write(&at, b"newer").unwrap(),
                 1 => std::fs::create_dir(&at).unwrap(),
@@ -16942,6 +16807,7 @@ pub(crate) mod publish_tests {
                 receipt: json!({}),
                 availability: json!({ "status": "local_pinned" }),
                 listing_uri: Some("elastos://bafylisting".to_string()),
+                quorum_listing_confirmation: None,
                 revision: None,
                 publication_id: None,
                 stored_root: None,
@@ -17016,6 +16882,7 @@ pub(crate) mod publish_tests {
                 receipt: json!({}),
                 availability: json!({ "status": "local_pinned" }),
                 listing_uri: Some(format!("elastos://{LISTING_CID}")),
+                quorum_listing_confirmation: None,
                 revision: None,
                 publication_id: None,
                 stored_root: None,
@@ -17024,6 +16891,74 @@ pub(crate) mod publish_tests {
         )
         .unwrap();
         uri
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quorum_listing_confirmation_reopens_and_binds_exact_mint_listing_and_operation() {
+        use elastos_protected_content_contracts::Digest32;
+        let home = home("did:key:z6MkQuorumListingConfirmed").await;
+        let uri = minted_film(&home).await;
+        let mint = Digest32::new([0x4d; 32]);
+        let operation = Digest32::new([0x81; 32]);
+        let listing = format!("elastos://{LISTING_CID}");
+        assert!(listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            &listing
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
+        let mut record = read_publish_record(home.dir.path(), home.principal, &uri).unwrap();
+        record.quorum_listing_confirmation = Some(QuorumListingConfirmationV1 {
+            mint_id: hex::encode(mint.as_bytes()),
+            listing_uri: listing.clone(),
+            provisioning_id: hex::encode(operation.as_bytes()),
+        });
+        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        // Each query reopens the saved Library record, rather than a live cache.
+        assert!(quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            Digest32::new([0x4e; 32]),
+            &listing,
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            "elastos://another-listing",
+            operation
+        ));
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            Digest32::new([0x82; 32])
+        ));
+        record.content_security["mint_id"] = json!(hex::encode([0x4e; 32]));
+        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        assert!(!quorum_listing_publication_recorded(
+            home.dir.path(),
+            home.principal,
+            mint,
+            &listing,
+            operation
+        ));
     }
 
     /// Whether a peer that is no contact of anyone here may read `cid`.
@@ -18789,6 +18724,8 @@ mod r5a_tests {
             agent.path(),
             ObjectProviderRequest::EmptyTrash {
                 principal_id: r4_fixture::AGENT_ID.into(),
+                if_revision: None,
+                stays: Vec::new(),
             },
         );
         assert!(!agent_path.exists(), "agent Trash was not emptied");
@@ -18817,6 +18754,8 @@ mod r5a_tests {
             human.path(),
             ObjectProviderRequest::EmptyTrash {
                 principal_id: r4_fixture::ID.into(),
+                if_revision: None,
+                stays: Vec::new(),
             },
         )
         .unwrap();
@@ -18831,6 +18770,8 @@ mod r5a_tests {
             absent.path(),
             ObjectProviderRequest::EmptyTrash {
                 principal_id: r4_fixture::ID.into(),
+                if_revision: None,
+                stays: Vec::new(),
             },
         );
         assert!(
@@ -18864,6 +18805,8 @@ mod r5a_tests {
                 trashed_at: 1,
                 left_links: Vec::new(),
                 restored_to: None,
+                put_there: None,
+                stopped_in: BTreeSet::new(),
                 folder: None,
             },
         )
@@ -18891,6 +18834,8 @@ mod r5a_tests {
             agent.path(),
             ObjectProviderRequest::EmptyTrash {
                 principal_id: r4_fixture::AGENT_ID.into(),
+                if_revision: None,
+                stays: Vec::new(),
             },
         );
         assert!(
@@ -18929,6 +18874,8 @@ mod r5a_tests {
                 trashed_at: 1,
                 left_links: Vec::new(),
                 restored_to: None,
+                put_there: None,
+                stopped_in: BTreeSet::new(),
                 folder: None,
             },
         )
@@ -18942,6 +18889,8 @@ mod r5a_tests {
             clear.path(),
             ObjectProviderRequest::EmptyTrash {
                 principal_id: r4_fixture::AGENT_ID.into(),
+                if_revision: None,
+                stays: Vec::new(),
             },
         )
         .unwrap();
@@ -19117,6 +19066,8 @@ mod r5a_tests {
             trashed_at: 1,
             left_links: Vec::new(),
             restored_to: None,
+            put_there: None,
+            stopped_in: BTreeSet::new(),
             folder: None,
         }
     }
@@ -19835,6 +19786,8 @@ mod r5a_tests {
                 dir,
                 ObjectProviderRequest::EmptyTrash {
                     principal_id: principal(),
+                    if_revision: None,
+                    stays: Vec::new(),
                 },
             )
             .map(|_| ()),
@@ -21234,3 +21187,6 @@ mod windows_published_index_refusal {
 
 #[cfg(all(test, unix))]
 pub(crate) mod context_tests;
+
+#[cfg(all(test, unix))]
+mod two_windows_tests;

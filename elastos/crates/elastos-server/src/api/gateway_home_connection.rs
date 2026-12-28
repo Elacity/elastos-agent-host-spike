@@ -41,6 +41,13 @@ pub(super) async fn read(State(state): State<GatewayState>, headers: HeaderMap) 
     if !owner(&state.data_dir, &headers) {
         return refuse(StatusCode::FORBIDDEN, "admin passkey required");
     }
+    // System hides the whole section then: there is no other Home to reach.
+    if crate::release_left_out::leaves_out(&state.data_dir, crate::release_left_out::PEOPLE) {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            "This version of Home does not connect to other people's Homes.",
+        );
+    }
     shown(&state.data_dir)
 }
 

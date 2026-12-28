@@ -591,6 +591,7 @@ async fn build_home_summary(
         site: home_state.site,
         room: home_state.room,
         people: home_state.people,
+        other_homes: state.collaboration_discovery_service.is_some(),
         services: home_state.services,
         notifications,
         desktop_objects,
@@ -626,8 +627,7 @@ pub(super) async fn people_summary(
 pub(super) struct PeopleFound {
     /// Without this computer's own identity.
     pub(super) identity: HomeIdentitySummary,
-    /// The local Profile DID, so People can show it and copy it. It is
-    /// deliberately not part of `identity`, which never carries DIDs.
+    /// The local Profile DID, for People to show and copy. `identity` never carries DIDs.
     pub(super) profile_id: Option<String>,
     pub(super) people: HomePeopleSummary,
     pub(super) discovery: HomePeopleDiscoverySummary,
@@ -873,11 +873,11 @@ pub(super) async fn people_contact_remove_for(
         ));
     };
     let remote_did = match authority.store.snapshot().map(|snapshot| {
-        snapshot
-            .contacts()
-            .iter()
-            .find(|contact| home_people_contact_id(contact.remote_profile_did()) == contact_id)
-            .map(|contact| contact.remote_profile_did().to_string())
+        // Whom another window has removed before is found, and stays removed.
+        let known = snapshot.contacts().iter().map(|it| it.remote_profile_did());
+        let known = known.chain(snapshot.removed().iter().map(|it| it.remote_profile_did()));
+        let mut same = known.filter(|did| home_people_contact_id(did) == contact_id);
+        same.next().map(str::to_string)
     }) {
         Ok(Some(remote_did)) => remote_did,
         Ok(None) => {
@@ -4146,6 +4146,12 @@ pub(super) fn people_profile_update_for(
         Err(err) => return home_error_response(err),
     };
     if existing_profile.is_none() {
+        let person = home_browser_principal_id(&context);
+        if let Some(why) =
+            crate::api::recovery_note::refuses_a_new_profile(&state.data_dir, &person)
+        {
+            return (StatusCode::CONFLICT, why).into_response();
+        }
         let initialized = (|| {
             let principal = crate::auth::load_principal_for_proof_binding(
                 &state.data_dir,
@@ -4167,10 +4173,7 @@ pub(super) fn people_profile_update_for(
         }
         // Return the identity just established; a retried first-create must not
         // manufacture another Profile revision.
-        refresh_runtime_owned_contexts_after_profile_change(
-            &state.data_dir,
-            state.collaboration_discovery_service.as_ref(),
-        );
+        super::take_up_changed_profile(state, &context);
         return match load_gateway_identity_summary_for_context(&state.data_dir, &context) {
             Ok(identity) => Json(identity.without_device_identity()).into_response(),
             Err(err) => home_error_response(err),
@@ -4187,10 +4190,7 @@ pub(super) fn people_profile_update_for(
     }
     match update_profile_for_context(&state.data_dir, &context, display_name) {
         Ok(identity) => {
-            refresh_runtime_owned_contexts_after_profile_change(
-                &state.data_dir,
-                state.collaboration_discovery_service.as_ref(),
-            );
+            super::take_up_changed_profile(state, &context);
             Json(identity.without_device_identity()).into_response()
         }
         Err(err) => home_error_response(err),
@@ -10117,37 +10117,39 @@ pub(super) async fn system_summary(
     // reload must not meet Home's second start. system.js knows this sentence.
     #[cfg(unix)]
     if crate::update_controller::home_update_unsettled(&state.data_dir) {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Home is finishing the update.",
-        )
-            .into_response();
+        let finishing = "Home is finishing the update.";
+        return (StatusCode::SERVICE_UNAVAILABLE, finishing).into_response();
     }
-    let context = authority.home_launch_context();
+    match build_system_summary(&state, &authority).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => system_error_response(err),
+    }
+}
 
+async fn build_system_summary(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+) -> anyhow::Result<SystemSummaryResponse> {
+    let context = authority.home_launch_context();
     let host_log_allowed = acts_for_host(&state.data_dir, context.proof_binding_id());
-    let (runtime, wallet_accounts, wallet_approvals, runtime_log, runtime_update) = tokio::join!(
+    let (runtime, wallet_accounts, wallet_approvals, runtime_log, runtime_update, public_ipfs) = tokio::join!(
         home_runtime_summary(&state.data_dir),
-        system_wallet_accounts_summary(&state, &authority),
-        system_wallet_approvals_summary(&state, &authority, false),
+        system_wallet_accounts_summary(state, authority),
+        system_wallet_approvals_summary(state, authority, false),
         async {
-            // The Runtime audit log covers the whole host (#404).
             if host_log_allowed {
-                system_runtime_log(&state.data_dir).await
-            } else {
-                SystemRuntimeLogSummary {
-                    note: Some("Only an admin can see Home activity.".to_string()),
-                    ..SystemRuntimeLogSummary::default()
-                }
+                return system_runtime_log(&state.data_dir).await;
+            }
+            SystemRuntimeLogSummary {
+                note: Some("Only an admin can see Home activity.".to_string()),
+                ..SystemRuntimeLogSummary::default()
             }
         },
-        system_runtime_update_summary(&state.data_dir, &context)
+        system_runtime_update_summary(&state.data_dir, &context),
+        super::gateway_public_ipfs::system_public_ipfs_summary(state)
     );
-    Json(SystemSummaryResponse {
-        identity: match load_gateway_identity_summary_for_context(&state.data_dir, &context) {
-            Ok(identity) => identity,
-            Err(err) => return system_error_response(err),
-        },
+    Ok(SystemSummaryResponse {
+        identity: load_gateway_identity_summary_for_context(&state.data_dir, &context)?,
         authority: home_authority_summary(&context),
         access: system_access_summary(&state.data_dir, &context),
         home: HomeCapsuleIdentity {
@@ -10158,18 +10160,16 @@ pub(super) async fn system_summary(
             id: SYSTEM_CAPSULE_ID.to_string(),
             route: SYSTEM_ROUTE.to_string(),
         },
-        appearance: match home_appearance_summary(&state.data_dir, &context) {
-            Ok(appearance) => appearance,
-            Err(err) => return system_error_response(err),
-        },
+        appearance: home_appearance_summary(&state.data_dir, &context)?,
         source: system_source_summary(&state.data_dir, &runtime),
         runtime_update,
         runtime,
         wallet_accounts,
         wallet_approvals,
         runtime_log,
+        public_ipfs,
+        left_out: crate::release_left_out::left_out(&state.data_dir),
     })
-    .into_response()
 }
 
 fn system_source_summary(

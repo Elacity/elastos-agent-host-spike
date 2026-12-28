@@ -25,19 +25,37 @@ export function postShellLayout(frameWindow, layout) {
   }
 }
 
+// A window that is dragged changes its place with every movement. What lies
+// over what is looked at once in this time.
+const COVER_LOOK_MS = 200;
+
+// Whether a person can see what the frame shows: another window or a panel lies
+// over less than half of it. Chat and Inbox call a message read by this.
+function mostlyUncovered(frame, rect, doc) {
+  let seen = 0;
+  for (const across of [1, 3, 5]) {
+    for (const down of [1, 3, 5]) {
+      const top = doc.elementFromPoint(rect.left + rect.width * across / 6, rect.top + rect.height * down / 6);
+      if (top && (top === frame || frame.parentElement?.contains(top))) seen += 1;
+    }
+  }
+  return seen > 4;
+}
+
 // Home owns frame presentation. Child documents cannot observe an ancestor's
 // visibility:hidden state through document.hidden or ordinary intersection.
 export function capsuleFrameVisible(frame, doc = document, view = window) {
   if (doc.hidden || !frame.isConnected) return false;
   for (let node = frame; node; node = node.parentElement) {
-    if (node.hidden || node.dataset?.spaceVisible === "false") return false;
+    if (node.hidden || node.dataset?.spaceVisible === "false" || node.dataset?.covered === "true") return false;
     const style = view.getComputedStyle(node);
     if (style.display === "none" || style.visibility === "hidden"
       || style.visibility === "collapse" || Number(style.opacity) === 0) return false;
   }
   const rect = frame.getBoundingClientRect();
   return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0
-    && rect.top < view.innerHeight && rect.left < view.innerWidth;
+    && rect.top < view.innerHeight && rect.left < view.innerWidth
+    && mostlyUncovered(frame, rect, doc);
 }
 
 function sameLayout(left, right) {
@@ -59,6 +77,13 @@ export function bindCapsuleLayout(doc = document, view = window) {
   const postToAllFrames = () => {
     for (const frame of doc.querySelectorAll("iframe")) postFrame(frame);
   };
+  let coverLook = 0;
+  const lookAgain = () => {
+    coverLook ||= view.setTimeout(() => {
+      coverLook = 0;
+      postToAllFrames();
+    }, COVER_LOOK_MS);
+  };
   const handleFrameLoad = (event) => {
     if (event.target instanceof view.HTMLIFrameElement) postFrame(event.target, true);
   };
@@ -66,6 +91,8 @@ export function bindCapsuleLayout(doc = document, view = window) {
     for (const frame of doc.querySelectorAll("iframe")) {
       if (records.some(record => record.target === frame || record.target.contains(frame))) postFrame(frame);
     }
+    // Another window may lie over a frame now, or no longer.
+    lookAgain();
   };
   const handleLayoutRequest = (event) => {
     if (event.data?.type !== SHELL_LAYOUT_MESSAGE || event.data.request !== true) return;
@@ -77,7 +104,7 @@ export function bindCapsuleLayout(doc = document, view = window) {
   const observer = new view.MutationObserver(handlePresentationChange);
   observer.observe(doc.documentElement, {
     subtree: true, childList: true, attributes: true,
-    attributeFilter: ["class", "style", "hidden", "data-space-visible", "data-stage-active", "data-fullscreen-stage", "data-active-stage", "data-stage-kind", "data-space-sliding", "data-space-closing"],
+    attributeFilter: ["class", "style", "hidden", "data-space-visible", "data-stage-active", "data-fullscreen-stage", "data-active-stage", "data-stage-kind", "data-space-sliding", "data-space-closing", "data-covered"],
   });
   doc.addEventListener("load", handleFrameLoad, true);
   doc.addEventListener("visibilitychange", postToAllFrames);
@@ -89,6 +116,7 @@ export function bindCapsuleLayout(doc = document, view = window) {
   postToAllFrames();
   return () => {
     observer.disconnect();
+    view.clearTimeout(coverLook);
     doc.removeEventListener("load", handleFrameLoad, true);
     doc.removeEventListener("visibilitychange", postToAllFrames);
     doc.removeEventListener("transitionend", handleMotionEnd, true);

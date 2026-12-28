@@ -67,7 +67,7 @@ fn render_line_dashboard(snapshot: &HomeSnapshot) -> Result<()> {
     }
 
     println!();
-    for line in dashboard_command_hint_lines() {
+    for line in offered_help(dashboard_command_hint_lines(), snapshot) {
         println!("{line}");
     }
 
@@ -91,14 +91,14 @@ fn print_cli_page_header(snapshot: &HomeSnapshot, title: &str) {
     print!("{}", cli_page_header(snapshot, title));
 }
 
-fn print_line_help() -> Result<()> {
-    print_cli_help_topic("");
+fn print_line_help(snapshot: &HomeSnapshot) -> Result<()> {
+    print_cli_help_topic("", snapshot);
     wait_for_enter()
 }
 
-fn print_cli_help_topic(topic: &str) {
+fn print_cli_help_topic(topic: &str, snapshot: &HomeSnapshot) {
     println!();
-    for line in help_lines(topic) {
+    for line in offered_help(help_lines(topic), snapshot) {
         println!("{line}");
     }
 }
@@ -356,12 +356,9 @@ fn handle_shared_line_command(input: &str, snapshot: &HomeSnapshot) -> Result<bo
         "inbox" => {
             print_cli_inbox(snapshot);
         }
-        "people" => {
-            print_cli_people(snapshot);
-        }
-        "wallet" => {
-            print_cli_wallet(snapshot);
-        }
+        "people" | "exits" if !has_people(snapshot) => println!("{NO_PEOPLE_TEXT}"),
+        "people" => print_cli_people(snapshot),
+        "wallet" => print_cli_wallet(snapshot),
         "exits" => {
             print_cli_exits(snapshot);
         }
@@ -375,7 +372,7 @@ fn handle_shared_line_command(input: &str, snapshot: &HomeSnapshot) -> Result<bo
             print_cli_debug(snapshot, &arg);
         }
         "help" => {
-            print_cli_help_topic(&arg);
+            print_cli_help_topic(&arg, snapshot);
         }
         _ => return Ok(false),
     }

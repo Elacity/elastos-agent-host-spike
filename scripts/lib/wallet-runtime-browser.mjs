@@ -34,6 +34,8 @@ export async function runtimeView(t, app, state = {}) {
   if (app === "wallet") state.accounts = state.accounts.map(a => ({ linked_at:Math.floor(Date.now()/1000), signing_available:true,
     signing_status:a.proof_type?.startsWith("managed_") ? "managed_key_available" : "external_connector_available", ...a }));
   state.permission ||= "off";
+  // What Home keeps of how Wallet looks: null when it cannot be read.
+  if (state.view === undefined) state.view = { currency: "usd", hidden: false };
   state.cleanup ??= state.permission === "cleanup";
   state.question ||= "consent:current";
   state.issuedAt ||= Math.floor(Date.now() / 1000);
@@ -65,9 +67,9 @@ export async function runtimeView(t, app, state = {}) {
         return json(snapshot);
       }
       if (url.pathname === "/api/apps/wallet/wallet/inventory") return json({schema:'elastos.wallet.inventory/v1',principal_id:'fixture-account',account_name:'Alex',entries:state.accounts.map(account=>({inventory_id:`${account.chain_namespace}:${account.address.toLowerCase()}`,address:account.address,chain_namespace:account.chain_namespace,accounts:[account],sign_in:null}))});
-      if (url.pathname === "/api/apps/wallet/wallet/summary" && (state.approvalsUnavailable || state.decisionComplete && state.summaryFailureAfterDecision === "unavailable")) return json({ wallet_accounts:{available:true, accounts:state.accounts, default_accounts:[]}, wallet_approvals:{available:false, pending_count:0, approval_requests:[], note:"Wallet requests are unavailable."}, approval_methods:{} });
+      if (url.pathname === "/api/apps/wallet/wallet/summary" && (state.approvalsUnavailable || state.decisionComplete && state.summaryFailureAfterDecision === "unavailable")) return json({ view: state.view, wallet_accounts:{available:true, accounts:state.accounts, default_accounts:[]}, wallet_approvals:{available:false, pending_count:0, approval_requests:[], note:"Wallet requests are unavailable."}, approval_methods:{} });
       if (url.pathname === "/api/apps/wallet/wallet/summary" && state.decisionComplete && state.summaryFailureAfterDecision) return route.abort("failed");
-      if (url.pathname === "/api/apps/wallet/wallet/summary") return json({ wallet_accounts: { available:true, accounts: state.accounts, default_accounts: [] }, wallet_approvals: { available:true, pending_count:state.approvals.filter(r => r.status === "pending").length, approval_requests: state.approvals }, approval_methods: { walletconnect: { available: true } } });
+      if (url.pathname === "/api/apps/wallet/wallet/summary") return json({ view: state.view, wallet_accounts: { available:true, accounts: state.accounts, default_accounts: [] }, wallet_approvals: { available:true, pending_count:state.approvals.filter(r => r.status === "pending").length, approval_requests: state.approvals }, approval_methods: { walletconnect: { available: true } } });
       if (url.pathname === "/api/apps/wallet-walletconnect/internet") {
         if (input?.action === "request") {
           if (state.cleanup) return plain("Finish clearing the previous WalletConnect session in Inbox first.", 500);
@@ -135,6 +137,7 @@ export async function runtimeView(t, app, state = {}) {
           ...(dismissed ? { receipt_status:"dismissed", note:"Request dismissed. This does not cancel the transaction in your wallet. Check your wallet before making a new request." } : {}) });
       }
       if (url.pathname === "/api/apps/wallet/wallet/activity/check") return json({});
+      if (url.pathname === "/api/apps/wallet/view") return json(Object.assign(state.view ||= { currency: "usd", hidden: true }, input));
       if (url.pathname === "/api/apps/wallet/web-access") return json({ needs: [], can_allow: true });
       if (url.pathname === "/api/wallet/prices") return json({ prices: {}, unavailable: true });
       if (url.pathname === "/api/provider/chain/balance") return json(state.balance ? { status:"ok", data:{balance_hex:"0xde0b6b3a7640000"} } : { status: "unavailable" });

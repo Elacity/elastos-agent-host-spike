@@ -18,8 +18,9 @@ have separate identities. [Install/update acceptance](https://github.com/elastos
 owns publication-parity evidence. The normal Home path does not need a separate `elastos serve` process.
 
 The current default Home exposes Assistant, Chat (Community), System, People,
-Wallet, Documents, Library, Marketplace, and Inbox. On Apple Silicon
-Macs it also exposes Browser. On some Linux ARM64 computers you can
+Wallet, Library, Marketplace, Creator, and Inbox. Documents has no icon: it
+shows a text that you open in Library. On Apple Silicon Macs it also exposes
+Browser. On some Linux ARM64 computers you can
 [turn Browser on](INSTALL.md#jetson); on Linux x86-64 there is none.
 
 The first page asks for your name and your passkey. Then Home offers a strong
@@ -43,8 +44,8 @@ elastos home --status
 elastos update --check
 ```
 
-Open Documents or Library from Home to work with your files. The source Home
-profile includes these apps and their content backend. For an installed release,
+Open Library from Home to work with your files. The source Home profile
+includes Library, Documents and their content backend. For an installed release,
 its signed manifest determines the available components.
 
 Library can lose a save when the same file is saved from two places at

@@ -652,6 +652,11 @@ for installed in \
     "${DATA_DIR}/bin/webspace-provider" \
     "${DATA_DIR}/bin/wallet-provider" \
     "${DATA_DIR}/bin/object-provider" \
+    "${DATA_DIR}/bin/media-provider" \
+    "${DATA_DIR}/bin/protected-content-protect-provider" \
+    "${DATA_DIR}/bin/protected-content-decrypt-provider" \
+    "${DATA_DIR}/tools/media-tools/bin/ffmpeg" \
+    "${DATA_DIR}/tools/media-tools/bin/ffprobe" \
     "${DATA_DIR}/capsules/home-cli/capsule.json" \
     "${DATA_DIR}/capsules/home/browser/index.html" \
     "${DATA_DIR}/capsules/home-cli/home-cli.component.wasm" \
@@ -671,6 +676,7 @@ for installed in \
     "${DATA_DIR}/capsules/library/browser/library.css" \
     "${DATA_DIR}/capsules/library/browser/src/app.js" \
     "${DATA_DIR}/capsules/library/browser/icons/folder.svg" \
+    "${DATA_DIR}/capsules/elacity-player/browser/index.html" \
     "${DATA_DIR}/capsules/marketplace/browser/index.html" \
     "${DATA_DIR}/capsules/marketplace/browser/marketplace.css" \
     "${DATA_DIR}/capsules/marketplace/browser/marketplace.js" \
@@ -688,12 +694,7 @@ do
 done
 # Optional components are installed through `setup --with`.
 for absent in \
-    "${DATA_DIR}/bin/content-block-graph-provider" \
-    "${DATA_DIR}/bin/media-provider" \
-    "${DATA_DIR}/bin/protected-content-protect-provider" \
-    "${DATA_DIR}/bin/protected-content-decrypt-provider" \
-    "${DATA_DIR}/tools/media-tools" \
-    "${DATA_DIR}/capsules/elacity-player"
+    "${DATA_DIR}/bin/content-block-graph-provider"
 do
     if [[ -e "${absent}" ]]; then
         echo "hidden component installed by the Home profile: ${absent}" >&2

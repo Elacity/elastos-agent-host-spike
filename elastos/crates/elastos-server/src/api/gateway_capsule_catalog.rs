@@ -49,6 +49,13 @@ pub(super) async fn capsule_catalog(
             }? == context,
             "catalog authority changed"
         );
+        let mut catalog = serde_json::to_value(catalog)?;
+        let marketplace = [MARKETPLACE_CAPSULE_ID];
+        if require_home_launch_token_for_any_context(&state.data_dir, &headers, &marketplace)
+            .is_ok()
+        {
+            name_custody_degradation(&state.data_dir, &mut catalog);
+        }
         Ok::<_, anyhow::Error>(catalog)
     }
     .await;
@@ -59,6 +66,56 @@ pub(super) async fn capsule_catalog(
             Json(serde_json::json!({ "error": gateway_error_text("catalog", &err) })),
         )
             .into_response(),
+    }
+}
+
+/// Marketplace is told when the configured default pool cannot be used, and what
+/// to do. The read changes nothing.
+fn name_custody_degradation(data_dir: &std::path::Path, catalog: &mut serde_json::Value) {
+    let configured =
+        std::env::var(crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV).ok();
+    if let Some((reason, remediation)) =
+        marketplace_catalog_custody_degradation(data_dir, configured.as_deref())
+    {
+        catalog["degraded"] = true.into();
+        catalog["degradedReason"] = reason.into();
+        catalog["remediation"] = remediation.into();
+    }
+}
+
+fn marketplace_catalog_custody_degradation(
+    data_dir: &std::path::Path,
+    configured: Option<&str>,
+) -> Option<(String, &'static str)> {
+    if !crate::protected_content_runtime::protected_content_enabled(data_dir) {
+        return None;
+    }
+    let configured = configured
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let remediation = "Open Custody and repair or add the configured pool setup.";
+    if crate::custody_pool_descriptor::parse_pool_address(configured).is_err() {
+        return Some((
+            "The configured default Custody pool address is invalid.".to_string(),
+            remediation,
+        ));
+    }
+    match crate::protected_content_config::custom_custody_pool_configured(data_dir) {
+        Ok(true) => None,
+        Ok(false) => Some((
+            "The configured default Custody pool is not pinned.".to_string(),
+            remediation,
+        )),
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "Custody state cannot be read while building the Marketplace catalog"
+            );
+            Some((
+                "Custody pool state cannot be read.".to_string(),
+                remediation,
+            ))
+        }
     }
 }
 
@@ -1886,6 +1943,12 @@ mod tests {
         assert!(!catalog_names.contains(WALLET_WALLETCONNECT_CAPSULE_ID));
         assert!(active_names.contains(SERVICES_CAPSULE_ID));
         assert!(!catalog_names.contains(SERVICES_CAPSULE_ID));
+        // Nobody has set anything in this Home, so nothing about paid content is shown.
+        assert!(!catalog.policy.protected_content);
+        let paid =
+            |name: &&&str| crate::protected_content_runtime::is_protected_content_capsule(name);
+        assert_eq!(active_names.iter().filter(paid).count(), 4);
+        assert_eq!(catalog_names.iter().filter(paid).count(), 0);
         assert!(!catalog_names.contains("bus-v1-conformance"));
 
         let catalog_interface_count = catalog

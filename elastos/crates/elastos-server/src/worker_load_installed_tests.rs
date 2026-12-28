@@ -989,6 +989,37 @@ async fn only_the_program_made_from_an_app_opens_it() {
     }
 }
 
+/// On a slow computer an app can be made in time and not opened in time. The next
+/// press opens the program that was made, and does not make it again.
+#[tokio::test]
+async fn an_app_that_was_made_late_opens_at_the_next_press() {
+    let (_home, workers, provider) = workers().await;
+    let ended = std::cell::Cell::new(false);
+    let opening = async {
+        let opened = open(&provider, parked_guest()).await;
+        ended.set(true);
+        opened
+    };
+    let time_goes_by = async {
+        while workers.kept.lock().unwrap().is_empty() && !ended.get() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        // It is made, and its own process begins only now.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        tokio::time::resume();
+    };
+    let (opened, ()) = tokio::join!(opening, time_goes_by);
+    opened.unwrap_err();
+    let made = {
+        let kept = workers.kept.lock().unwrap();
+        assert_eq!(kept.len(), 1, "it would be made again, and be late again");
+        kept[0].1.clone()
+    };
+    open(&provider, parked_guest()).await.unwrap();
+    assert!(Arc::ptr_eq(&workers.kept.lock().unwrap()[0].1, &made));
+}
+
 /// An app opened before it was prepared is compiled once: the preparing takes
 /// the program that the press left. While the app runs, nothing else in this
 /// process holds its program.

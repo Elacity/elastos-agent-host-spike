@@ -166,14 +166,14 @@ pub(crate) async fn fetch_file_from_trusted_source_to_bound(
     bind_addr: Option<std::net::SocketAddr>,
 ) -> Result<()> {
     let peer = super::source_transport_endpoint_id(source)?
-        .context("trusted source has no usable Carrier node id")?;
+        .context("trusted source has no usable address")?;
     let mut candidates = super::decode_ticket_endpoints(&source.connect_ticket);
     candidates.extend(super::relay_only_ticket_endpoints(source));
     ensure!(
         candidates
             .iter()
             .all(|address| address.id.to_string() == peer),
-        "trusted source file routes do not match the configured Carrier identity"
+        "trusted source file routes do not match its configured key"
     );
     let mut errors = Vec::new();
     for candidate in candidates
@@ -499,7 +499,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("identity"));
+        assert!(error
+            .to_string()
+            .contains("do not match its configured key"));
         endpoint.close().await;
         super::super::CarrierRuntimeService::new(node)
             .shutdown()

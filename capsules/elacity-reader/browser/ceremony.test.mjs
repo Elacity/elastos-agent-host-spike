@@ -11,12 +11,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  EARLY_READ_RETRIES,
   OBJECT_CHUNK_BYTES,
   OPEN_PROGRESS_SCHEMA,
+  POOL_READ_UNAVAILABLE,
   POOL_SESSION_RENEWAL_REQUIRED,
+  buyerFacingReaderMessage,
   createReaderController,
   readOpenProgress,
   singleFlight,
+  terminalOpenDetail,
   waitingMessage,
 } from "./reader.js";
 
@@ -74,6 +78,16 @@ test("the typed open state is read from the answer, never from its sentence", ()
     progressPayload({ stage: "denied", resumable: false, awaits_person: false }),
   );
   assert.equal(denied.resumable, false);
+
+  const poolUpgrade = readOpenProgress(
+    progressPayload({
+      stage: "pool_home_update_required",
+      resumable: false,
+      awaits_person: false,
+    }),
+  );
+  assert.equal(poolUpgrade.resumable, false);
+  assert.equal(terminalOpenDetail(poolUpgrade), "This pool's Home needs an update.");
 });
 
 test("the waiting sentence names where to go, and is this reader's own wording", () => {
@@ -364,15 +378,39 @@ test("the page going away stops the waiting and leaves nothing ticking", async (
   assert.equal(world.requests.length, 1, "a disposed page asks for nothing more");
 });
 
+function directLaunchElements() {
+  const directLaunch = element("reader-direct-launch");
+  directLaunch.hidden = true;
+  const copy = element("reader-direct-launch-copy");
+  directLaunch.appendChild(copy);
+  const openLibrary = element("reader-open-library");
+  directLaunch.appendChild(openLibrary);
+  const stage = element("reader-stage");
+  return new Map([
+    ["reader-direct-launch", directLaunch],
+    ["reader-direct-launch-copy", copy],
+    ["reader-open-library", openLibrary],
+    ["reader-stage", stage],
+    ["reader-status", element("reader-status")],
+    ["reader-kind", element("reader-kind")],
+    ["reader-controls", element("reader-controls")],
+    ["reader-previous", element("reader-previous")],
+    ["reader-next", element("reader-next")],
+    ["reader-position", element("reader-position")],
+    ["reader-page", element("reader-page")],
+  ]);
+}
+
 test("a launch with nothing chosen explains where files come from, once", async () => {
-  const world = harness({ replies: [] });
+  const elements = directLaunchElements();
+  const posts = [];
   const empty = createReaderController({
     documentObject: {
-      getElementById: (id) => world.elements.get(id),
+      getElementById: (id) => elements.get(id),
       createElement: (tag) => element(`created-${tag}`),
     },
-    windowObject: { addEventListener() {} },
-    locationObject: { search: "", hash: `#home_token=${TOKEN}` },
+    windowObject: { addEventListener() {}, top: { postMessage: (...args) => posts.push(args) } },
+    locationObject: { origin: "https://home.example", search: "?home_origin=https%3A%2F%2Fhome.example", hash: `#home_token=${TOKEN}` },
     fetchImpl: async () => {
       throw new Error("nothing should be asked for");
     },
@@ -381,12 +419,16 @@ test("a launch with nothing chosen explains where files come from, once", async 
 
   await empty.open();
 
-  assert.match(world.statusText(), /Library/);
-  assert.doesNotMatch(world.statusText(), /unavailable/i);
+  assert.match(elements.get("reader-direct-launch-copy").textContent, /Library/);
+  assert.equal(elements.get("reader-direct-launch").hidden, false);
+  assert.equal(elements.get("reader-status").hidden, true);
+  empty.setHomeToken("renewed-token");
+  elements.get("reader-open-library").listeners.click[0]();
+  assert.deepEqual(posts, [[{ type: "home:open-target", target: "library", homeToken: "renewed-token" }, "https://home.example"]]);
   assert.equal(empty.getState().failed, false);
 });
 
-test("a copy awaiting chain finality is waited through, with an estimate and no wallet ask", () => {
+test("a copy being prepared is waited through, with an estimate and no wallet ask", () => {
   const now = 1_000_000;
   const finalizing = readOpenProgress(
     progressPayload({
@@ -402,7 +444,8 @@ test("a copy awaiting chain finality is waited through, with an estimate and no 
   assert.equal(finalizing.resumable, true);
   assert.equal(finalizing.readyAt, now + 7 * 60 + 5);
   const message = waitingMessage(finalizing, now);
-  assert.match(message, /finalized/);
+  assert.doesNotMatch(message, /finalized|chain/i);
+  assert.match(message, /ready/);
   assert.match(message, /about 8 min/);
   assert.match(message, /opens on its own/);
   assert.doesNotMatch(message, /Approve|Runtime|custody|release/i);
@@ -488,29 +531,43 @@ function sizedPartReply(index, bytes) {
   return reply;
 }
 
-test("a file of more than sixty-four parts is read whole and handed to the renderer", async () => {
-  const chunkCount = 70;
-  const replies = [sizedOpenReply(chunkCount, 5)];
-  for (let index = 0; index < chunkCount; index += 1) {
-    replies.push(sizedPartReply(index, index === chunkCount - 1 ? 5 : OBJECT_CHUNK_BYTES));
+test("a 100 MiB protected file reaches the renderer in chunk order", async () => {
+  const chunkCount = 100;
+  const replies = [sizedOpenReply(chunkCount, OBJECT_CHUNK_BYTES)];
+  const fullPart = sizedPartReply(0, OBJECT_CHUNK_BYTES).payload.data.data;
+  for (let index = 0; index < chunkCount - 1; index += 1) {
+    const reply = partReply();
+    reply.payload.data.chunk_index = index;
+    reply.payload.data.data = fullPart;
+    replies.push(reply);
   }
-  let seen = null;
+  replies.push(sizedPartReply(chunkCount - 1, OBJECT_CHUNK_BYTES));
+  let seenSize = 0;
   const world = harness({
     replies,
     render: () => async ({ bytes }) => {
-      seen = bytes;
+      seenSize = bytes.byteLength;
+      assert.equal(bytes[0], 1);
+      assert.equal(bytes.at(-1), chunkCount);
       return { release() {} };
     },
   });
-
   await world.controller.open();
-
   assert.equal(world.controller.getState().failed, false);
-  assert.equal(seen.length, 69 * OBJECT_CHUNK_BYTES + 5);
-  for (const index of [0, 1, 63, 64, 68, 69]) {
-    assert.equal(seen[index * OBJECT_CHUNK_BYTES], (index % 250) + 1, `part ${index} starts in place`);
-  }
-  assert.equal(seen[69 * OBJECT_CHUNK_BYTES + 4], (69 % 250) + 1);
+  assert.equal(seenSize, 100 * OBJECT_CHUNK_BYTES);
+  const reads = world.requests.filter((request) => request.url.endsWith("read_viewer"));
+  assert.deepEqual(reads.map((request) => request.body.chunk_index),
+    Array.from({ length: chunkCount }, (_, index) => index));
+});
+
+test("a file above 100 MiB is refused before any part is read", async () => {
+  const world = harness({
+    replies: [sizedOpenReply(101, 1), { payload: { status: "ok", data: {} } }],
+  });
+  await world.controller.open();
+  assert.equal(world.controller.getState().failed, true);
+  assert.deepEqual(world.requests.map((request) => request.url.split("/").pop()), ["open_viewer", "close_viewer"]);
+  assert.match(world.statusText(), /too large/i);
 });
 
 test("a device that cannot hold the file says it is too large, with nothing to press", async () => {
@@ -589,6 +646,41 @@ const opensOf = (world) => world.requests.filter((request) => request.url.endsWi
 const settle = async (count = 16) => {
   for (let turn = 0; turn < count; turn += 1) await new Promise((r) => setImmediate(r));
 };
+
+test("renewal_required_at_chunk_two_reopens_once_and_completes_read", async () => {
+  let seen = null;
+  const world = harness({
+    replies: [
+      sizedOpenReply(3, 5),
+      sizedPartReply(0, OBJECT_CHUNK_BYTES),
+      sizedPartReply(1, OBJECT_CHUNK_BYTES),
+      renewalRequired(),
+      renewedOpenReply(3, 5),
+      renewedPartReply(2, 5),
+    ],
+    render: () => async ({ bytes }) => {
+      seen = bytes;
+      return { release() {} };
+    },
+  });
+
+  await world.controller.open();
+
+  assert.equal(world.controller.getState().failed, false);
+  assert.equal(opensOf(world).length, 2, "one open for the session, one at rights expiry");
+  const reads = world.requests.filter((request) => request.url.endsWith("read_viewer"));
+  assert.deepEqual(
+    reads.map((request) => [request.body.chunk_index, request.body.viewer_session_handle]),
+    [
+      [0, HANDLE],
+      [1, HANDLE],
+      [2, HANDLE],
+      [2, RENEWED],
+    ],
+    "chunk two is retried on the new handle after one reopen",
+  );
+  assert.equal(seen.length, 2 * OBJECT_CHUNK_BYTES + 5);
+});
 
 test("renewal_required_reopens_and_resumes_at_the_same_position", async () => {
   let seen = null;
@@ -717,6 +809,17 @@ function serverLost() {
       status: "error",
       code: "library_error",
       message: "Runtime custody decrypt provider is unavailable",
+    },
+  };
+}
+
+function poolReadLost() {
+  return {
+    ok: false,
+    payload: {
+      status: "error",
+      code: POOL_READ_UNAVAILABLE,
+      message: "This file isn't available from the pool right now. Try again later.",
     },
   };
 }
@@ -1019,6 +1122,132 @@ const POOL_CONTENT_UNAVAILABLE = {
   },
 };
 
+const POOL_HOME_UPDATE_REQUIRED = {
+  ok: false,
+  payload: {
+    status: "error",
+    code: "library_error",
+    message: "Could not open this item right now. Try again shortly.",
+    detail: "This pool's Home needs an update.",
+    open_progress: {
+      schema: OPEN_PROGRESS_SCHEMA,
+      stage: "pool_home_update_required",
+      resumable: false,
+      awaits_person: false,
+    },
+  },
+};
+
+test("a dropped read is re-asked on its own a few times within seconds, then stalls until the expiry", async () => {
+  let seen = null;
+  const world = harness({
+    replies: [
+      expiringOpenReply(3, 5),
+      sizedPartReply(0, OBJECT_CHUNK_BYTES),
+      poolReadLost(),
+      poolReadLost(),
+      poolReadLost(),
+      poolReadLost(),
+      sizedPartReply(1, OBJECT_CHUNK_BYTES),
+      sizedPartReply(2, 5),
+    ],
+    render: () => async ({ bytes }) => {
+      seen = bytes;
+      return { release() {} };
+    },
+  });
+
+  const opening = world.controller.open();
+  await settle();
+  assert.equal(world.controller.getState().retryOffered, true, "Try again is offered during the backoff");
+  for (let wake = 0; wake < EARLY_READ_RETRIES; wake += 1) {
+    assert.equal(world.pendingTimers(), 1, `an automatic wake is queued (${wake})`);
+    await world.tick();
+  }
+  assert.deepEqual(readsOf(world), [
+    [0, HANDLE],
+    [1, HANDLE],
+    [1, HANDLE],
+    [1, HANDLE],
+    [1, HANDLE],
+  ]);
+  assert.equal(opensOf(world).length, 1, "no Wallet call before the expiry");
+  assert.equal(closesOf(world).length, 0);
+  assert.equal(world.controller.getState().retryOffered, true);
+  assert.equal(world.pendingTimers(), 1, "the wake at the rights expiry");
+  pressRetry(world);
+  await opening;
+  assert.equal(seen.length, 2 * OBJECT_CHUNK_BYTES + 5);
+  assert.equal(world.controller.getState().failed, false);
+  assert.equal(world.statusText(), "", "error status clears after a part succeeds");
+});
+
+test("buyer copy shows reconnecting only while host retries are still scheduled", () => {
+  const fallback = "Could not open this item right now. Try again shortly.";
+  const poolMessage = "This file isn't available from its hosting pool right now. Try again later.";
+  assert.equal(
+    buyerFacingReaderMessage(poolMessage, fallback, { code: POOL_READ_UNAVAILABLE, hostRetryActive: true }),
+    "Reconnecting to another custody Home...",
+  );
+  assert.equal(
+    buyerFacingReaderMessage(poolMessage, fallback, { code: POOL_READ_UNAVAILABLE, hostRetryActive: false }),
+    fallback,
+  );
+  assert.doesNotMatch(
+    buyerFacingReaderMessage(poolMessage, fallback, { code: POOL_READ_UNAVAILABLE, hostRetryActive: false }),
+    /Reconnecting/i,
+  );
+});
+
+test("after early pool retries exhaust the stall copy is terminal, not reconnecting", async () => {
+  const world = harness({
+    replies: [
+      expiringOpenReply(2, 5),
+      sizedPartReply(0, OBJECT_CHUNK_BYTES),
+      poolReadLost(),
+      poolReadLost(),
+      poolReadLost(),
+      poolReadLost(),
+    ],
+  });
+
+  const opening = world.controller.open();
+  await settle();
+  for (let wake = 0; wake < EARLY_READ_RETRIES; wake += 1) {
+    await world.tick();
+  }
+  assert.equal(world.pendingTimers(), 1, "rights-expiry wake remains");
+  assert.doesNotMatch(world.statusText(), /Reconnecting/i);
+  assert.equal(world.statusText(), "Part of this file is unavailable.");
+  world.controller.dispose();
+  try {
+    await opening;
+  } catch {
+    // dispose ends the open
+  }
+});
+
+test("a pool home upgrade ends the open with terminal copy and no auto-resume", async () => {
+  const world = harness({ replies: [POOL_HOME_UPDATE_REQUIRED, openReply(), partReply()] });
+
+  await world.controller.open();
+
+  const state = world.controller.getState();
+  assert.equal(state.failed, true);
+  assert.equal(state.retryOffered, false);
+  assert.equal(state.waiting, false);
+  assert.match(world.statusText(), /needs an update/i);
+  assert.doesNotMatch(world.statusText(), /Try again shortly/i);
+  assert.equal(world.pendingTimers(), 0);
+  await world.tick();
+  await world.tick();
+  assert.deepEqual(
+    world.requests.map((request) => request.url),
+    ["/api/provider/object/open_viewer"],
+    "no second open_viewer without Retry",
+  );
+});
+
 test("a pool refusal after the approval shows Try again and opens nothing on its own", async () => {
   const world = harness({ replies: [POOL_CONTENT_UNAVAILABLE, openReply(), partReply()] });
 
@@ -1027,7 +1256,14 @@ test("a pool refusal after the approval shows Try again and opens nothing on its
   const state = world.controller.getState();
   assert.equal(state.failed, true);
   assert.equal(state.retryOffered, true);
-  assert.equal(world.statusText(), POOL_CONTENT_UNAVAILABLE.payload.message);
+  assert.equal(
+    world.statusText(),
+    buyerFacingReaderMessage(
+      POOL_CONTENT_UNAVAILABLE.payload.message,
+      "Could not open this item right now. Try again shortly.",
+      { code: POOL_CONTENT_UNAVAILABLE.payload.code },
+    ),
+  );
   assert.equal(world.pendingTimers(), 0, "nothing is scheduled");
   await world.tick();
   await world.tick();
@@ -1053,6 +1289,8 @@ async function openPages(count, damaged) {
   const world = harness({
     replies: [sizedOpenReply(1, 5), sizedPartReply(0, 5)],
     render: () => async ({ stage }) => {
+      // Every real view begins with an empty stage (render.js).
+      while (stage.firstChild) stage.removeChild(stage.firstChild);
       stage.appendChild({ hidden: false, childNodes: [], textContent: "sheet" });
       return {
         pager: {

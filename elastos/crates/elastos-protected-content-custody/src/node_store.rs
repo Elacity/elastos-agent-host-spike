@@ -1,3 +1,6 @@
+mod entry_codec;
+use entry_codec::{decode_entry, encode_entry};
+
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -14,8 +17,9 @@ use elastos_protected_content_contracts::{
     CanonicalContract, ContentAccessIdV1, CustodyNodeProvisioningRecordIdentityV1,
     CustodyNodeProvisioningRecordV1, Digest32, KeyEnvelopeIdentityV1, NodePublicKey, PoolDidV1,
     RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1, RuntimeOperationIssuerKeyV1,
-    SealCompletedV1, SignedPoolMintShareV1, SignedRuntimeCustodyProvisioningV1,
-    MAX_KEY_ENVELOPE_BYTES, MAX_REMOTE_SHARE_ADMISSION_BYTES_V1,
+    SealCompletedV1, SignedPoolMintHandoffV1, SignedPoolMintShareAnyV1,
+    SignedRuntimeCustodyProvisioningV1, MAX_KEY_ENVELOPE_BYTES,
+    MAX_REMOTE_SHARE_ADMISSION_BYTES_V1,
 };
 
 use crate::{NodeCustodySecretKeyV1, NodeLocalStoredShareV1};
@@ -25,6 +29,7 @@ const STORE_MAGIC: &[u8; 8] = b"epc-ns01";
 /// signed share statement after the provisioning statement (ADV-02).
 const POOL_STORE_MAGIC: &[u8; 8] = b"epc-ns02";
 const REMOTE_STORE_MAGIC: &[u8; 8] = b"epc-ns03";
+const HANDOFF_STORE_MAGIC: &[u8; 8] = b"epc-ns04";
 const STORE_DIGEST_DOMAIN: &[u8] = b"elastos/protected-content/node-share-store/state/v1";
 const SLOT_DIGEST_DOMAIN: &[u8] = b"elastos/protected-content/node-share-store/slot/v1";
 /// POOL-MINT (PM-F1): a pool share's file is its (minting Home, KID) slot.
@@ -340,8 +345,9 @@ impl NodeLocalShareStoreV1 {
     /// Write-once (C6, ADV-16, PM-F1): the share file is the (minting Home,
     /// KID) slot on this node, so each Home's KIDs are its own. On an
     /// occupied slot the KID and the incoming minter are compared first, then
-    /// the record bytes; only that minter's identical share is an exact retry
-    /// and answers with the stored receipt. A record whose key envelope this
+    /// the record bytes and provisioning ID. A retry can refresh the signed
+    /// time window for that same effect and still gets the stored receipt.
+    /// A record whose key envelope this
     /// root already holds (as a V1 share or in another slot) is refused, so
     /// no Home takes another Home's record. The host storage maximum is the
     /// Runtime's (across every pool); there is no per-creator quota. Nothing
@@ -350,7 +356,7 @@ impl NodeLocalShareStoreV1 {
         &self,
         record: &CustodyNodeProvisioningRecordV1,
         signed_provisioning: &SignedRuntimeCustodyProvisioningV1,
-        mint_share: &SignedPoolMintShareV1,
+        mint_share: &SignedPoolMintShareAnyV1,
         node_custody_secret: &NodeCustodySecretKeyV1,
         now: u64,
     ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
@@ -366,6 +372,68 @@ impl NodeLocalShareStoreV1 {
         self.commit_pool_share(prepared, node_custody_secret)
     }
 
+    /// The full encoded share file charge when Runtime plans a handoff write.
+    pub fn handoff_storage_bytes(
+        handoff: &SignedPoolMintHandoffV1,
+    ) -> Result<u64, crate::CustodyError> {
+        let statement = handoff.statement();
+        let record_bytes = canonical_record_bytes(statement.record())?.len();
+        let provisioning_bytes =
+            canonical_signed_provisioning_bytes(statement.original_provisioning())?.len();
+        let proof_bytes = handoff.canonical_bytes()?.len();
+        let total = POOL_STORE_HEADER_BYTES
+            + STORE_DIGEST_BYTES
+            + record_bytes
+            + provisioning_bytes
+            + proof_bytes;
+        if total > MAX_STORE_FILE_BYTES {
+            return Err(NodeLocalShareStoreErrorV1::Unavailable.into());
+        }
+        Ok(total as u64)
+    }
+
+    /// Accept a sealed delivery after Runtime has admitted the authenticated
+    /// holder, current consent, descriptor/epoch, final listing and host quota.
+    /// The independent handoff authorizes delayed acceptance; its original
+    /// short-lived provisioning is checked at its original issuance only.
+    pub fn provision_handoff_share_classified(
+        &self,
+        handoff: &SignedPoolMintHandoffV1,
+        node_custody_secret: &NodeCustodySecretKeyV1,
+        now: u64,
+    ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
+        let prepare = || {
+            let statement = handoff
+                .verify_at(now)
+                .map_err(|_| crate::CustodyError::BindingMismatch("pool_mint_handoff"))?;
+            let bytes = handoff.canonical_bytes()?;
+            if bytes.len() > MAX_REMOTE_SHARE_ADMISSION_BYTES_V1 {
+                return Err(NodeLocalShareStoreErrorV1::Unavailable.into());
+            }
+            let share = SignedPoolMintShareAnyV1::from(statement.mint_share().clone());
+            let binding = mint_share_binding(&share, statement.record())?;
+            let mut prepared = self.prepare_node_share(
+                statement.record(),
+                statement.original_provisioning(),
+                binding.minter,
+                node_custody_secret,
+                statement.original_provisioning().statement().issued_at(),
+            )?;
+            prepared.entry.accepted_at = now;
+            prepared.receipt = receipt_for(
+                prepared.entry.slot_hash,
+                prepared.receipt.record_identity(),
+                prepared.receipt.provisioning_id(),
+                prepared.receipt.provisioning_operation_hash(),
+                self.node_public_key,
+                now,
+            );
+            Ok(self.bind_pool_slot(prepared, binding, ShareAuthority::Handoff(bytes)))
+        };
+        let prepared = prepare().map_err(NodeShareProvisionErrorV1::RefusedBeforeWrite)?;
+        self.commit_pool_share(prepared, node_custody_secret)
+    }
+
     /// The caller admits the current descriptor and this node's serving
     /// state before provisioning. The store independently verifies the
     /// signed request, sealer authorization and exact record before writing.
@@ -378,25 +446,16 @@ impl NodeLocalShareStoreV1 {
         node_custody_secret: &NodeCustodySecretKeyV1,
         now: u64,
     ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
-        let prepare = || {
-            if admission.descriptor.pool() != &expected_pool {
-                return Err(crate::CustodyError::BindingMismatch("remote_share_pool"));
-            }
-            let binding = remote_share_binding(admission, record, now)?;
-            let prepared = self.prepare_node_share(
+        let prepared = self
+            .prepare_remote_node_share(
                 record,
                 signed_provisioning,
-                binding.signing_issuer,
+                admission,
+                expected_pool,
                 node_custody_secret,
                 now,
-            )?;
-            let bytes = admission.canonical_bytes()?;
-            if bytes.len() > MAX_REMOTE_SHARE_ADMISSION_BYTES_V1 {
-                return Err(NodeLocalShareStoreErrorV1::Unavailable.into());
-            }
-            Ok(self.bind_pool_slot(prepared, binding, ShareAuthority::Remote(bytes)))
-        };
-        let prepared = prepare().map_err(NodeShareProvisionErrorV1::RefusedBeforeWrite)?;
+            )
+            .map_err(NodeShareProvisionErrorV1::RefusedBeforeWrite)?;
         self.commit_pool_share(prepared, node_custody_secret)
     }
 
@@ -405,41 +464,117 @@ impl NodeLocalShareStoreV1 {
         prepared: PreparedNodeShareV1,
         node_custody_secret: &NodeCustodySecretKeyV1,
     ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
+        let admits_new_entry = prepared.node_share.bound_rights_origin().is_some();
+        self.commit_pool_share_with_admission(prepared, node_custody_secret, admits_new_entry)
+    }
+
+    fn commit_pool_share_with_admission(
+        &self,
+        prepared: PreparedNodeShareV1,
+        node_custody_secret: &NodeCustodySecretKeyV1,
+        admits_new_entry: bool,
+    ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
         self.ensure_root_dir()
             .map_err(|error| NodeShareProvisionErrorV1::StoreUncertain(error.into()))?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path)
             .map_err(|error| NodeShareProvisionErrorV1::StoreUncertain(error.into()))?;
         self.cleanup_stale_temps()
             .map_err(|error| NodeShareProvisionErrorV1::StoreUncertain(error.into()))?;
-        self.write_once_pool_entry(prepared, node_custody_secret)
+        self.write_once_pool_entry(prepared, node_custody_secret, admits_new_entry)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_legacy_pool_share(
+        &self,
+        record: &CustodyNodeProvisioningRecordV1,
+        signed_provisioning: &SignedRuntimeCustodyProvisioningV1,
+        mint_share: &SignedPoolMintShareAnyV1,
+        node_custody_secret: &NodeCustodySecretKeyV1,
+        now: u64,
+    ) -> PoolProvisionedNodeShareV1 {
+        assert!(matches!(mint_share, SignedPoolMintShareAnyV1::V1(_)));
+        let prepared = self
+            .prepare_pool_node_share(
+                record,
+                signed_provisioning,
+                mint_share,
+                node_custody_secret,
+                now,
+            )
+            .unwrap();
+        self.commit_pool_share_with_admission(prepared, node_custody_secret, true)
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_legacy_remote_share(
+        &self,
+        record: &CustodyNodeProvisioningRecordV1,
+        signed_provisioning: &SignedRuntimeCustodyProvisioningV1,
+        admission: &RemoteShareAdmissionV1,
+        expected_pool: PoolDidV1,
+        node_custody_secret: &NodeCustodySecretKeyV1,
+        now: u64,
+    ) -> PoolProvisionedNodeShareV1 {
+        let prepared = self
+            .prepare_remote_node_share(
+                record,
+                signed_provisioning,
+                admission,
+                expected_pool,
+                node_custody_secret,
+                now,
+            )
+            .unwrap();
+        self.commit_pool_share_with_admission(prepared, node_custody_secret, true)
+            .unwrap()
+    }
+
+    fn prepare_remote_node_share(
+        &self,
+        record: &CustodyNodeProvisioningRecordV1,
+        signed_provisioning: &SignedRuntimeCustodyProvisioningV1,
+        admission: &RemoteShareAdmissionV1,
+        expected_pool: PoolDidV1,
+        node_custody_secret: &NodeCustodySecretKeyV1,
+        now: u64,
+    ) -> Result<PreparedNodeShareV1, crate::CustodyError> {
+        if admission.descriptor.pool() != &expected_pool {
+            return Err(crate::CustodyError::BindingMismatch("remote_share_pool"));
+        }
+        let binding = remote_share_binding(admission, record, now)?;
+        let prepared = self.prepare_node_share(
+            record,
+            signed_provisioning,
+            binding.signing_issuer,
+            node_custody_secret,
+            now,
+        )?;
+        let bytes = admission.canonical_bytes()?;
+        if bytes.len() > MAX_REMOTE_SHARE_ADMISSION_BYTES_V1 {
+            return Err(NodeLocalShareStoreErrorV1::Unavailable.into());
+        }
+        Ok(self.bind_pool_slot(prepared, binding, ShareAuthority::Remote(bytes)))
     }
 
     fn prepare_pool_node_share(
         &self,
         record: &CustodyNodeProvisioningRecordV1,
         signed_provisioning: &SignedRuntimeCustodyProvisioningV1,
-        mint_share: &SignedPoolMintShareV1,
+        mint_share: &SignedPoolMintShareAnyV1,
         node_custody_secret: &NodeCustodySecretKeyV1,
         now: u64,
     ) -> Result<PreparedNodeShareV1, crate::CustodyError> {
-        let (minter, content_access_id) = mint_share_binding(mint_share, record)?;
+        let binding = mint_share_binding(mint_share, record)?;
         let prepared = self.prepare_node_share(
             record,
             signed_provisioning,
-            minter,
+            binding.minter,
             node_custody_secret,
             now,
         )?;
         let authority = ShareAuthority::PoolMint(canonical_pool_mint_share_bytes(mint_share)?);
-        Ok(self.bind_pool_slot(
-            prepared,
-            PoolShareBinding {
-                minter,
-                signing_issuer: minter,
-                content_access_id,
-            },
-            authority,
-        ))
+        Ok(self.bind_pool_slot(prepared, binding, authority))
     }
 
     fn bind_pool_slot(
@@ -449,7 +584,9 @@ impl NodeLocalShareStoreV1 {
         authority: ShareAuthority,
     ) -> PreparedNodeShareV1 {
         prepared.entry.authority = authority;
-        prepared.node_share = prepared.node_share.bound_to(binding.content_access_id);
+        prepared.node_share = prepared
+            .node_share
+            .bound_to(binding.content_access_id, binding.rights_origin);
         // PM-F1: the file is the (minting Home, KID) slot, and the receipt
         // names that slot.
         let slot_hash = pool_slot_hash_for(
@@ -475,6 +612,7 @@ impl NodeLocalShareStoreV1 {
         &self,
         prepared: PreparedNodeShareV1,
         node_custody_secret: &NodeCustodySecretKeyV1,
+        admits_new_entry: bool,
     ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
         let PreparedNodeShareV1 {
             entry,
@@ -514,6 +652,7 @@ impl NodeLocalShareStoreV1 {
                 .map_err(uncertain)?;
                 if stored.node_share().bound_content_access_id()
                     != node_share.bound_content_access_id()
+                    || stored.receipt().provisioning_id() != receipt.provisioning_id()
                     || existing.record_bytes != entry.record_bytes
                 {
                     return Err(refused(NodeLocalShareStoreErrorV1::Conflict.into()));
@@ -527,6 +666,11 @@ impl NodeLocalShareStoreV1 {
             Err(_) => {
                 return Err(uncertain(NodeLocalShareStoreErrorV1::Unavailable.into()));
             }
+        }
+        // New slots require a bound rights origin (chain id and rights contract);
+        // an existing slot may still answer an exact retry above.
+        if !admits_new_entry {
+            return Err(refused(NodeLocalShareStoreErrorV1::Conflict.into()));
         }
         // An item is held once: a record a V1 share or another slot already
         // holds for this key envelope is refused, so no Home takes another
@@ -878,21 +1022,32 @@ impl NodeLocalShareStoreV1 {
         &self,
         minter: RuntimeOperationIssuerKeyV1,
         content_access_id: elastos_protected_content_contracts::ContentAccessIdV1,
-    ) -> Result<Option<SignedPoolMintShareV1>, crate::CustodyError> {
+    ) -> Result<Option<SignedPoolMintShareAnyV1>, crate::CustodyError> {
         let slot_hash = pool_slot_hash_for(minter, content_access_id, self.node_public_key);
         if !self.slot_held(slot_hash)? {
             return Ok(None);
         }
         let entry = self.read_entry_for_slot(slot_hash)?;
-        let ShareAuthority::PoolMint(bytes) = entry.authority else {
-            return Ok(None);
+        let share = match &entry.authority {
+            ShareAuthority::PoolMint(bytes) => {
+                SignedPoolMintShareAnyV1::from_canonical_bytes(bytes)?
+            }
+            ShareAuthority::Handoff(bytes) => {
+                let handoff = SignedPoolMintHandoffV1::from_canonical_bytes(bytes)?;
+                let statement = handoff
+                    .verify_at(entry.accepted_at)
+                    .map_err(|_| NodeLocalShareStoreErrorV1::Unavailable)?;
+                let record =
+                    CustodyNodeProvisioningRecordV1::from_canonical_bytes(&entry.record_bytes)?;
+                entry.authority.binding(&record, entry.accepted_at)?;
+                statement.mint_share().clone().into()
+            }
+            _ => return Ok(None),
         };
-        let share = SignedPoolMintShareV1::from_canonical_bytes(&bytes)?;
-        let statement = share
+        share
             .verify_signature()
             .map_err(|_| NodeLocalShareStoreErrorV1::Unavailable)?;
-        if statement.minter_runtime_issuer() != minter
-            || statement.content_access_id() != content_access_id
+        if share.minter_runtime_issuer() != minter || share.content_access_id() != content_access_id
         {
             return Err(NodeLocalShareStoreErrorV1::Unavailable.into());
         }
@@ -1102,12 +1257,14 @@ enum ShareAuthority {
     Root,
     PoolMint(Vec<u8>),
     Remote(Vec<u8>),
+    Handoff(Vec<u8>),
 }
 
 struct PoolShareBinding {
     minter: RuntimeOperationIssuerKeyV1,
     signing_issuer: RuntimeOperationIssuerKeyV1,
     content_access_id: ContentAccessIdV1,
+    rights_origin: Option<(u64, [u8; 20])>,
 }
 
 impl ShareAuthority {
@@ -1119,13 +1276,18 @@ impl ShareAuthority {
         match self {
             Self::Root => Ok(None),
             Self::PoolMint(bytes) => {
-                let share = SignedPoolMintShareV1::from_canonical_bytes(bytes)?;
-                let (minter, content_access_id) = mint_share_binding(&share, record)?;
-                Ok(Some(PoolShareBinding {
-                    minter,
-                    signing_issuer: minter,
-                    content_access_id,
-                }))
+                let share = SignedPoolMintShareAnyV1::from_canonical_bytes(bytes)?;
+                mint_share_binding(&share, record).map(Some)
+            }
+            Self::Handoff(bytes) => {
+                let handoff = SignedPoolMintHandoffV1::from_canonical_bytes(bytes)?;
+                let statement = handoff
+                    .verify_at(accepted_at)
+                    .map_err(|_| crate::CustodyError::BindingMismatch("pool_mint_handoff"))?;
+                if statement.record() != record {
+                    return Err(crate::CustodyError::BindingMismatch("handoff_record"));
+                }
+                mint_share_binding(&statement.mint_share().clone().into(), record).map(Some)
             }
             Self::Remote(bytes) => {
                 let admission = RemoteShareAdmissionV1::from_canonical_bytes(bytes)?;
@@ -1134,9 +1296,24 @@ impl ShareAuthority {
         }
     }
 
+    fn mint_share_bytes(&self) -> Result<Vec<u8>, crate::CustodyError> {
+        match self {
+            Self::PoolMint(bytes) => Ok(bytes.clone()),
+            Self::Handoff(bytes) => {
+                let handoff = SignedPoolMintHandoffV1::from_canonical_bytes(bytes)?;
+                Ok(handoff.statement().mint_share().canonical_bytes()?)
+            }
+            _ => Err(NodeLocalShareStoreErrorV1::Conflict.into()),
+        }
+    }
+
     fn matches_pool_retry(&self, incoming: &Self) -> Result<bool, crate::CustodyError> {
+        if matches!(self, Self::PoolMint(_) | Self::Handoff(_))
+            && matches!(incoming, Self::PoolMint(_) | Self::Handoff(_))
+        {
+            return Ok(self.mint_share_bytes()? == incoming.mint_share_bytes()?);
+        }
         match (self, incoming) {
-            (Self::PoolMint(_), Self::PoolMint(_)) => Ok(true),
             (Self::Remote(stored), Self::Remote(incoming)) => {
                 // The request stays fixed even when authorization is renewed.
                 // Both admissions are verified separately at their own times.
@@ -1171,35 +1348,33 @@ fn remote_share_binding(
         minter,
         signing_issuer: statement.sealer_runtime_issuer,
         content_access_id: statement.content_access_id,
+        rights_origin: None,
     })
 }
 
 /// The issuer and KID a pool entry's share statement binds (no clock, S1 rev 3
 /// F1): its minter signature verifies and its key envelope is the record's.
 fn mint_share_binding(
-    mint_share: &SignedPoolMintShareV1,
+    mint_share: &SignedPoolMintShareAnyV1,
     record: &CustodyNodeProvisioningRecordV1,
-) -> Result<
-    (
-        RuntimeOperationIssuerKeyV1,
-        elastos_protected_content_contracts::ContentAccessIdV1,
-    ),
-    crate::CustodyError,
-> {
-    let statement = mint_share
+) -> Result<PoolShareBinding, crate::CustodyError> {
+    mint_share
         .verify_signature()
         .map_err(|_| crate::CustodyError::BindingMismatch("pool_mint_share"))?;
-    if statement.key_envelope() != record.key_envelope_identity() {
+    if mint_share.key_envelope() != record.key_envelope_identity() {
         return Err(crate::CustodyError::BindingMismatch("key_envelope"));
     }
-    Ok((
-        statement.minter_runtime_issuer(),
-        statement.content_access_id(),
-    ))
+    let minter = mint_share.minter_runtime_issuer();
+    Ok(PoolShareBinding {
+        minter,
+        signing_issuer: minter,
+        content_access_id: mint_share.content_access_id(),
+        rights_origin: mint_share.origin(),
+    })
 }
 
 fn canonical_pool_mint_share_bytes(
-    mint_share: &SignedPoolMintShareV1,
+    mint_share: &SignedPoolMintShareAnyV1,
 ) -> Result<Vec<u8>, crate::CustodyError> {
     let bytes = mint_share.canonical_bytes()?;
     if bytes.is_empty() || bytes.len() > MAX_POOL_MINT_SHARE_BYTES {
@@ -1245,7 +1420,16 @@ fn validate_loaded_entry(
     if slot_hash != entry.slot_hash {
         return Err(NodeLocalShareStoreErrorV1::Corrupt.into());
     }
-    let authenticated = signed.verify_for_record(&record, issuer, entry.accepted_at)?;
+    let verified_at = if let ShareAuthority::Handoff(bytes) = &entry.authority {
+        let handoff = SignedPoolMintHandoffV1::from_canonical_bytes(bytes)?;
+        if handoff.statement().original_provisioning() != &signed {
+            return Err(NodeLocalShareStoreErrorV1::Corrupt.into());
+        }
+        signed.statement().issued_at()
+    } else {
+        entry.accepted_at
+    };
+    let authenticated = signed.verify_for_record(&record, issuer, verified_at)?;
     let mut node_share = NodeLocalStoredShareV1::from_authenticated_provisioning(
         &record,
         &authenticated,
@@ -1253,7 +1437,7 @@ fn validate_loaded_entry(
         node_custody_secret,
     )?;
     if let Some(binding) = binding {
-        node_share = node_share.bound_to(binding.content_access_id);
+        node_share = node_share.bound_to(binding.content_access_id, binding.rights_origin);
     }
     let receipt = receipt_for(
         entry.slot_hash,
@@ -1362,170 +1546,6 @@ fn receipt_hash_for(
     hasher.update(selected_node_public_key.as_bytes());
     hasher.update(accepted_at.to_be_bytes());
     Digest32::new(hasher.finalize().into())
-}
-
-fn encode_entry(
-    node_public_key: NodePublicKey,
-    entry: &StoreEntryV1,
-) -> Result<Vec<u8>, NodeLocalShareStoreErrorV1> {
-    if entry.record_bytes.is_empty() || entry.record_bytes.len() > MAX_RECORD_BYTES {
-        return Err(NodeLocalShareStoreErrorV1::Unavailable);
-    }
-    if entry.signed_provisioning_bytes.is_empty()
-        || entry.signed_provisioning_bytes.len() > MAX_SIGNED_PROVISIONING_BYTES
-    {
-        return Err(NodeLocalShareStoreErrorV1::Unavailable);
-    }
-    let record_len = u32::try_from(entry.record_bytes.len())
-        .map_err(|_| NodeLocalShareStoreErrorV1::Unavailable)?;
-    let signed_len = u32::try_from(entry.signed_provisioning_bytes.len())
-        .map_err(|_| NodeLocalShareStoreErrorV1::Unavailable)?;
-    let (magic, proof, proof_limit) = match &entry.authority {
-        ShareAuthority::Root => (STORE_MAGIC, None, 0),
-        ShareAuthority::PoolMint(bytes) => {
-            (POOL_STORE_MAGIC, Some(bytes), MAX_POOL_MINT_SHARE_BYTES)
-        }
-        ShareAuthority::Remote(bytes) => (
-            REMOTE_STORE_MAGIC,
-            Some(bytes),
-            MAX_REMOTE_SHARE_ADMISSION_BYTES_V1,
-        ),
-    };
-    if proof.is_some_and(|bytes| bytes.is_empty() || bytes.len() > proof_limit) {
-        return Err(NodeLocalShareStoreErrorV1::Unavailable);
-    }
-    let mut payload = Vec::with_capacity(
-        POOL_STORE_HEADER_BYTES
-            + entry.record_bytes.len()
-            + entry.signed_provisioning_bytes.len()
-            + proof.map_or(0, Vec::len),
-    );
-    payload.extend_from_slice(magic);
-    payload.extend_from_slice(node_public_key.as_bytes());
-    payload.extend_from_slice(entry.slot_hash.as_bytes());
-    payload.extend_from_slice(&entry.accepted_at.to_be_bytes());
-    payload.extend_from_slice(&record_len.to_be_bytes());
-    payload.extend_from_slice(&signed_len.to_be_bytes());
-    payload.extend_from_slice(entry.receipt_hash.as_bytes());
-    if let Some(proof) = proof {
-        let proof_len =
-            u32::try_from(proof.len()).map_err(|_| NodeLocalShareStoreErrorV1::Unavailable)?;
-        payload.extend_from_slice(&proof_len.to_be_bytes());
-    }
-    payload.extend_from_slice(&entry.record_bytes);
-    payload.extend_from_slice(&entry.signed_provisioning_bytes);
-    if let Some(proof) = proof {
-        payload.extend_from_slice(proof);
-    }
-    if payload.len() + STORE_DIGEST_BYTES > MAX_STORE_FILE_BYTES {
-        return Err(NodeLocalShareStoreErrorV1::Unavailable);
-    }
-    let digest = store_integrity_digest(&payload);
-    let mut bytes = payload;
-    bytes.extend_from_slice(&digest);
-    Ok(bytes)
-}
-
-fn decode_entry(
-    bytes: &[u8],
-    expected_slot_hash: Digest32,
-    expected_node_public_key: NodePublicKey,
-) -> Result<StoreEntryV1, NodeLocalShareStoreErrorV1> {
-    if bytes.len() < STORE_HEADER_BYTES + STORE_DIGEST_BYTES || bytes.len() > MAX_STORE_FILE_BYTES {
-        return Err(NodeLocalShareStoreErrorV1::Corrupt);
-    }
-    let (payload, digest) = bytes.split_at(bytes.len() - STORE_DIGEST_BYTES);
-    let magic = &payload[..8];
-    let proof_limit = match magic {
-        magic if magic == STORE_MAGIC => 0,
-        magic if magic == POOL_STORE_MAGIC => MAX_POOL_MINT_SHARE_BYTES,
-        magic if magic == REMOTE_STORE_MAGIC => MAX_REMOTE_SHARE_ADMISSION_BYTES_V1,
-        _ => return Err(NodeLocalShareStoreErrorV1::Corrupt),
-    };
-    if store_integrity_digest(payload) != digest {
-        return Err(NodeLocalShareStoreErrorV1::Corrupt);
-    }
-    if payload[8..40] != *expected_node_public_key.as_bytes() {
-        return Err(NodeLocalShareStoreErrorV1::Corrupt);
-    }
-    let slot_hash = Digest32::new(
-        payload[40..72]
-            .try_into()
-            .map_err(|_| NodeLocalShareStoreErrorV1::Corrupt)?,
-    );
-    if slot_hash != expected_slot_hash {
-        return Err(NodeLocalShareStoreErrorV1::Corrupt);
-    }
-    let accepted_at = u64::from_be_bytes(
-        payload[72..80]
-            .try_into()
-            .map_err(|_| NodeLocalShareStoreErrorV1::Corrupt)?,
-    );
-    let record_len = u32::from_be_bytes(
-        payload[80..84]
-            .try_into()
-            .map_err(|_| NodeLocalShareStoreErrorV1::Corrupt)?,
-    ) as usize;
-    let signed_len = u32::from_be_bytes(
-        payload[84..88]
-            .try_into()
-            .map_err(|_| NodeLocalShareStoreErrorV1::Corrupt)?,
-    ) as usize;
-    let receipt_hash = Digest32::new(
-        payload[88..120]
-            .try_into()
-            .map_err(|_| NodeLocalShareStoreErrorV1::Corrupt)?,
-    );
-    if record_len == 0 || record_len > MAX_RECORD_BYTES {
-        return Err(NodeLocalShareStoreErrorV1::Corrupt);
-    }
-    if signed_len == 0 || signed_len > MAX_SIGNED_PROVISIONING_BYTES {
-        return Err(NodeLocalShareStoreErrorV1::Corrupt);
-    }
-    let (header_len, proof_len) = if proof_limit > 0 {
-        if payload.len() < POOL_STORE_HEADER_BYTES {
-            return Err(NodeLocalShareStoreErrorV1::Corrupt);
-        }
-        let length = u32::from_be_bytes(
-            payload[STORE_HEADER_BYTES..POOL_STORE_HEADER_BYTES]
-                .try_into()
-                .map_err(|_| NodeLocalShareStoreErrorV1::Corrupt)?,
-        ) as usize;
-        if length == 0 || length > proof_limit {
-            return Err(NodeLocalShareStoreErrorV1::Corrupt);
-        }
-        (POOL_STORE_HEADER_BYTES, length)
-    } else {
-        (STORE_HEADER_BYTES, 0)
-    };
-    let expected_len = header_len
-        .checked_add(record_len)
-        .and_then(|value| value.checked_add(signed_len))
-        .and_then(|value| value.checked_add(proof_len))
-        .ok_or(NodeLocalShareStoreErrorV1::Corrupt)?;
-    if payload.len() != expected_len {
-        return Err(NodeLocalShareStoreErrorV1::Corrupt);
-    }
-    let record_start = header_len;
-    let signed_start = record_start + record_len;
-    let proof_start = signed_start + signed_len;
-    let authority = match magic {
-        magic if magic == POOL_STORE_MAGIC => {
-            ShareAuthority::PoolMint(payload[proof_start..].to_vec())
-        }
-        magic if magic == REMOTE_STORE_MAGIC => {
-            ShareAuthority::Remote(payload[proof_start..].to_vec())
-        }
-        _ => ShareAuthority::Root,
-    };
-    Ok(StoreEntryV1 {
-        slot_hash,
-        accepted_at,
-        record_bytes: payload[record_start..signed_start].to_vec(),
-        signed_provisioning_bytes: payload[signed_start..proof_start].to_vec(),
-        authority,
-        receipt_hash,
-    })
 }
 
 fn read_entry_from_path(
@@ -2109,9 +2129,20 @@ mod tests {
         assert!(persist(&admission, POOL_AUTHORITY_SEED, NOW)
             .unwrap_err()
             .proves_not_stored());
+        // Fresh unbound remote-seal share admission is refused before writing a new slot.
+        assert!(persist(&admission, 0x55, NOW)
+            .unwrap_err()
+            .proves_not_stored());
         assert_eq!(store.count().unwrap(), 0);
-        let accepted = persist(&admission, 0x55, NOW).unwrap();
-        assert!(!accepted.already_stored());
+        // Existing stored records stay readable and accept valid retries.
+        let accepted = store.seed_legacy_remote_share(
+            &record,
+            &signed_provisioning(&record, 0x55, 0x63, NOW, NOW + 60),
+            &admission,
+            pool_did(),
+            &secret,
+            NOW,
+        );
         let slot = accepted.provisioned().receipt().slot_hash();
         let original_bytes = std::fs::read(store.record_path(slot)).unwrap();
         assert!(original_bytes.starts_with(REMOTE_STORE_MAGIC));

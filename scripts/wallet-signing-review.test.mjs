@@ -63,6 +63,21 @@ test("on Base the fee says that Base adds a charge", () => {
   assert.ok(labels(20).includes("Highest fee"));
 });
 
+test("Send says how much more Base takes, and says so when that is not known", () => {
+  const shown = extra => {
+    const { text } = card({ kind: "payment", transaction: { ...transaction, chain_id: 8453 }, ...extra });
+    return text;
+  };
+  const known = shown({ extra_fee: "0x2540be400" });
+  assert.match(known, /^Highest fee, with Base's extra charge\n0\.00002101 ETH$/m);
+  assert.match(known, /^Base's extra charge\n0\.00000001 ETH \(twice of what Base asks now, because it changes\)$/m);
+  const unknown = shown({ extra_fee: null });
+  assert.match(unknown, /^Highest fee, without Base's extra charge\n0\.000021 ETH$/m);
+  assert.match(unknown, /^Base's extra charge\nNot known\. Home could not look it up, so this payment can cost more than the fee above\.$/m);
+  // Nobody asked Base for a site's request.
+  assert.doesNotMatch(shown({}), /^Base's extra charge$/m);
+});
+
 test("an instruction to a contract is not called a payment, and stands open under its warning", () => {
   const data = "0xa9059cbb" + "00".repeat(64);
   const { root, text } = card({ kind: "payment", transaction: { ...transaction, value: "0x0", data } });
@@ -178,7 +193,7 @@ test("without a complete review there is no approval", () => {
 test("Send shows Home's prepared payment and signs only that one", async () => {
   const { createWalletSendFlow } = await import("../capsules/wallet/browser/wallet-send-flow.js");
   const to = transaction.to, calls = [], passkeys = [], modals = [];
-  const account = { name: "Main", account_id: "a", chain_namespace: "eip155:20", proof_type: "managed_evm", signing_available: true, assets: [{ symbol: "ELA" }] };
+  const account = { name: "Main", account_id: "a", address: "0x1111111111111111111111111111111111111111", chain_namespace: "eip155:20", proof_type: "managed_evm", signing_available: true, assets: [{ symbol: "ELA" }, { symbol: "ETH" }] };
   const make = (tag, text) => Object.assign(new Element(tag), { textContent: text, isConnected: true });
   globalThis.FormData = class { get(name) { return { amount: "1.0", to }[name]; } };
   let submit;

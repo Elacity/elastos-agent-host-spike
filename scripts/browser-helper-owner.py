@@ -8,6 +8,10 @@ import sys
 reader, writer = os.pipe()
 stat = os.fstat(reader)
 env = dict(os.environ, ELASTOS_UPDATE_PARENT_PIPE=f"{reader}:{stat.st_dev}:{stat.st_ino}")
+# A shell starts its background jobs with SIGINT ignored, and children inherit that.
+# This owner passes SIGINT on, so the command has to hear it.
+if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
 try:
     child = subprocess.Popen(sys.argv[1:], env=env, pass_fds=(reader,))
     os.close(reader)

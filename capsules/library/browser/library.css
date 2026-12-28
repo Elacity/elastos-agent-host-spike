@@ -3,17 +3,13 @@
       --bg: var(--el-bg);
       --sidebar-bg: rgba(22, 24, 29, 0.78);
       --panel: var(--el-surface-raised);
-      --panel-strong: var(--el-surface-raised);
       --panel-soft: var(--el-inset);
       --line: var(--el-hairline);
       --line-strong: var(--el-hairline-strong);
       --ink: var(--el-text);
       --muted: var(--el-muted);
-      --brand: var(--el-brand);
-      --brand-soft: rgba(246, 146, 26, 0.16);
       --accent: var(--el-accent);
       --accent-soft: var(--el-accent-soft);
-      --accent-deep: var(--el-accent-strong);
       --good: var(--el-ok);
       --warn: var(--el-brand-strong);
       --danger: var(--el-danger);
@@ -251,8 +247,7 @@
       letter-spacing: 0;
     }
 
-    .subtitle,
-    .muted {
+    .subtitle {
       color: var(--ink);
       line-height: 1.45;
     }
@@ -279,6 +274,8 @@
     .btn:hover {
       border-color: var(--line-strong);
     }
+
+    .btn:disabled { opacity: 0.5; }
 
     .btn-primary {
       border-color: transparent;
@@ -619,13 +616,6 @@
       user-select: none;
     }
 
-    .view-controls {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-      justify-content: flex-end;
-    }
-
     .select {
       border: 1px solid var(--line);
       border-radius: 7px;
@@ -963,7 +953,6 @@
       font-weight: 500;
     }
 
-    .item-meta,
     .item-size,
     .item-date,
     .item-type {
@@ -1590,8 +1579,7 @@
       gap: 4px;
     }
 
-    .dialog-hint,
-    .dialog-error {
+    .dialog-hint {
       color: var(--muted);
       line-height: 1.4;
     }
@@ -1622,11 +1610,6 @@
     .dialog-field input:focus {
       border-color: rgba(0, 122, 255, 0.45);
       box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.1);
-    }
-
-    .dialog-error {
-      color: var(--danger);
-      font-weight: 700;
     }
 
     .protect-and-list-summary {
@@ -1726,10 +1709,6 @@
         order: 10;
         width: 100%;
         flex-basis: 100%;
-      }
-
-      .view-controls {
-        justify-content: flex-start;
       }
 
       .content[data-view="grid"] {

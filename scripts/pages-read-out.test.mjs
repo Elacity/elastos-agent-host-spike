@@ -87,6 +87,49 @@ async function openChat(objects, people = { Ben: [direct(1, "Ben wrote this befo
   };
 }
 
+test("until its program runs, Chat calls a private chat that is opening by no other name", async () => {
+  const page = await pages.browser.newPage(), started = Promise.withResolvers();
+  // A slow computer: the page stands there, and its program is still on the way.
+  await page.route("**/chat_room_ui_bg.wasm*", async (route) => { await started.promise; await route.abort(); });
+  await page.goto(`${pages.origin}/apps/chat-room/?home_origin=${encodeURIComponent(pages.origin)}&conversation_id=direct:ben#home_token=fixture`,
+    { waitUntil: "commit" });
+  const head = page.locator(".active-conversation-copy");
+  await head.waitFor();
+  assert.deepEqual((await head.innerText()).split("\n").filter(Boolean), ["Chat", "Opening"]);
+  started.resolve();
+  await page.close();
+});
+
+test("while Chat opens a private chat, nothing on its screen says that Community is open", async () => {
+  const page = await pages.browser.newPage(), list = Promise.withResolvers();
+  let answer = [200, { conversations: [{ conversation_id: "direct:ben", display_name: "Ben", removed: false, unread: false }] }];
+  await page.route("**/api/apps/chat-room/**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/messages")) return json(route, { conversation_id: "direct:ben", messages: [direct(1, "Ben wrote this")] });
+    if (!pathname.endsWith("/direct/conversations")) return json(route, {}, 503);
+    await list.promise;
+    return json(route, answer[1], answer[0]);
+  });
+  const open = () => page.goto(`${pages.origin}/apps/chat-room/?home_origin=${encodeURIComponent(pages.origin)}&conversation_id=direct:ben#home_token=fixture`);
+  const head = async () => (await page.locator(".active-conversation").innerText()).split("\n").filter(Boolean);
+  const community = page.locator('[data-conversation-choice="shared"]');
+  await open();
+  // The program has drawn its list, and the names of the chats are still on the way.
+  await community.waitFor({ state: "attached" });
+  assert.deepEqual(await head(), ["Chat", "Opening"]);
+  assert.equal(await community.getAttribute("aria-current"), "false");
+  list.resolve();
+  await page.locator("#message-list").filter({ hasText: "Ben wrote this" }).waitFor();
+  assert.deepEqual(await head(), ["B", "Ben"]);
+  // A look that failed says so, and does not call the chat Community either.
+  answer = [503, {}];
+  await page.reload();
+  await page.locator("#reconnect-button").waitFor();
+  assert.deepEqual(await head(), ["Chat"]);
+  assert.equal(await community.getAttribute("aria-current"), "false");
+  await page.close();
+});
+
 test("Chat reads out a new message once, and neither the old ones nor the person's own", async () => {
   const objects = [community(1, "an old message"), community(2, "a second old message")];
   const { page, said, shown, updates } = await openChat(objects);

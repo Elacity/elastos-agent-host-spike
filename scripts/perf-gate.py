@@ -33,6 +33,8 @@ MIB = 1024 * 1024
 SETTLE_SECONDS = 5
 HELPER = "elastos-component-worker"
 TERMINAL = "home-cli"
+# Home starts these only when its owner turned paid content on (protected_content_enabled). Nobody did in a new Home.
+PAID_CONTENT = {"media-provider", "protected-content-protect-provider", "protected-content-decrypt-provider"}
 GATE = "scripts/perf-gate.py"
 PARTS = ("scripts/perf-gate-home.mjs", "elastos/perf-budgets.json")
 ROUNDS = 5
@@ -211,7 +213,7 @@ def installed_providers(data):
     """The helpers an ordinary Home keeps running. One that failed to start
     would make Home look smaller than it is."""
     profile = json.loads((ROOT / "components.json").read_text())["profiles"]["home"]["components"]
-    return {name for name in profile if name.endswith("-provider") and (data / "bin" / name).is_file()}
+    return {name for name in profile if name.endswith("-provider") and (data / "bin" / name).is_file()} - PAID_CONTENT
 
 
 def app_runtime(data):

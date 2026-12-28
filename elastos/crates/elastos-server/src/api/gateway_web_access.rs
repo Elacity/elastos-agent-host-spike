@@ -5,7 +5,7 @@ use crate::carrier::web_gateway_policy::{gateways_on, TooManyGateways};
 use crate::carrier_www::{allow_hosts_if, allows_host, can_list, was_saved, InvalidPolicy};
 use crate::chain_web_access::ADDRESSES_OP;
 
-const OPERATION: &str = "web-access.allow";
+pub(super) const OPERATION: &str = "web-access.allow";
 const NOTICE_FILE: &str = "web-access-notice.json";
 pub(super) const NOTICE_ID: &str = "web-access-notice";
 /// The networks Wallet shows balances for (`BALANCE_NETWORKS` in Wallet).

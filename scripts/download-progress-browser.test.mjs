@@ -196,6 +196,26 @@ test("System, model and Library transfer states stay accessible in light and dar
       await page.locator("html").evaluate(node => node.setAttribute("data-el-form-factor", "phone"));
       assert.equal(await page.locator("#upload-progress").evaluate(node => node.scrollWidth <= node.clientWidth), true);
       await screenshot(`library-upload-phone-${theme}`);
+      // A file that waits for room on the disk: two buttons, and a row beside it that
+      // moves on takes the keyboard from neither.
+      await page.evaluate(async () => {
+        const { createLibraryUploads } = await import("./src/uploads.js");
+        window.answers = [];
+        const row = (id, more) => ({ id, name: `${id}.mp4`, completed_bytes: 0, total_bytes: 10, ...more });
+        const state = { uploads: [row("next", { status: "Uploading" }), row("film", { answer: (again) => window.answers.push(again),
+          status: "Not saved yet. There is not enough free space on this computer. Make room, then choose Save again." })] };
+        window.uploads = createLibraryUploads({ container: document.querySelector("#upload-progress"), perf: { uploadRenderCount: 0 }, state });
+        window.uploads.renderUploads();
+      });
+      const again = page.getByRole("button", { name: "Save again", exact: true });
+      await again.focus();
+      await page.evaluate(() => window.uploads.renderUploads());
+      assert.equal(await again.evaluate((button) => button === document.activeElement), true);
+      await page.keyboard.press("Enter");
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      assert.deepEqual(await page.evaluate(() => window.answers), [true, false]);
+      assert.equal(await page.locator("#upload-progress").evaluate(node => node.scrollWidth <= node.clientWidth), true);
+      await screenshot(`library-upload-waits-phone-${theme}`);
       await page.setViewportSize({ width: 1100, height: 800 });
       assistantView = true;
       await page.goto(`${fixture.baseUrl}/assistant-fixture`);

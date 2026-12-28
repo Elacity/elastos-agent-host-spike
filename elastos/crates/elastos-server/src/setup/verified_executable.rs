@@ -38,6 +38,17 @@ impl VerifiedExecutable {
         Self::hold(path, Some(checksum), true)
     }
 
+    /// [`Self::prepare`], or the installed file in its place when the disk has no
+    /// room for a private copy. Home and its updater start on a full disk too.
+    pub(crate) fn prepare_with_any_room(path: &Path, checksum: &str) -> Result<Self> {
+        match Self::prepare(path, checksum) {
+            Err(error) if crate::update_controller::controller_space_error(&error) => {
+                Self::prepare_in_place(path, checksum)
+            }
+            prepared => prepared,
+        }
+    }
+
     /// Older releases admit a recovery start only at their installed path.
     pub(crate) fn prepare_in_place(path: &Path, checksum: &str) -> Result<Self> {
         #[cfg(not(target_os = "macos"))]
@@ -159,6 +170,8 @@ impl VerifiedExecutable {
                 .mode(0o600)
                 .open(&exec_path)?;
             file.seek(SeekFrom::Start(0))?;
+            #[cfg(test)]
+            crate::install_transaction::room_for(&exec_path)?;
             std::io::copy(&mut file, &mut copy)?;
             // A version probe drops this copy when the check returns. Syncing
             // it here is a second fsync in front of binary activation.
@@ -700,6 +713,26 @@ mod tests {
             let held = starts_held(&mut command);
             assert!(!held, "macOS still had to check it, boxed: {boxed}");
         }
+    }
+
+    /// Without room for a private copy the installed file runs, and still only
+    /// with the signed bytes.
+    #[test]
+    fn a_full_disk_starts_the_installed_file_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("elastos");
+        fs::write(&path, b"signed").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = sha256_hex(&mut File::open(&path).unwrap()).unwrap();
+        let checksum = format!("sha256:{digest}");
+        let _full = crate::install_transaction::FullDisk::when(|path| {
+            path.file_name().is_some_and(|name| name == "executable")
+        });
+        assert!(VerifiedExecutable::prepare(&path, &checksum).is_err());
+        let held = VerifiedExecutable::prepare_with_any_room(&path, &checksum).unwrap();
+        assert_eq!(held.exec_path(), path);
+        fs::write(&path, b"changed").unwrap();
+        assert!(VerifiedExecutable::prepare_with_any_room(&path, &checksum).is_err());
     }
 
     #[test]

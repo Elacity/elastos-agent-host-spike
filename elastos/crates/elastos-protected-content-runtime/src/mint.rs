@@ -13,11 +13,12 @@ use elastos_protected_content_contracts::{
     validate_custody_epoch_against_pool_at, CanonicalContract, ContentAccessIdV1, ContractError,
     CustodyCommitteeAuthorizationIdentityV1, CustodyEnvelopeV1, CustodyEpochIssuerKeyV1,
     CustodyNodeProvisioningRecordV1, Digest32, NodeCustodyPublicKeyV1, NodePublicKey,
-    PoolMintShareStatementV1, RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1,
+    PoolMintShareStatementV2, RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1,
     RuntimeCustodyProvisioningStatementV1, RuntimeOperationIssuerKeyV1,
     SignedCustodyCommitteeAuthorizationV1, SignedCustodyEpochV1, SignedCustodyPoolV1,
-    SignedPoolDescriptorAnyV1, SignedPoolMintShareV1, SignedRuntimeCustodyProvisioningV1,
-    MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS, PQ_HYBRID_SEALED_SHARE_MIN_BYTES,
+    SignedPoolDescriptorAnyV1, SignedPoolMintShareAnyV1, SignedPoolMintShareV2,
+    SignedRuntimeCustodyProvisioningV1, MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS,
+    PQ_HYBRID_SEALED_SHARE_MIN_BYTES,
 };
 use elastos_protected_content_provider_contracts::{
     CustodyProviderRequestV1, PoolCustodyRequestV1, RemoteShareProvisionRequestV1,
@@ -87,6 +88,7 @@ impl From<ContractError> for RuntimeMintCoordinatorError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeMintNonterminalReason {
     ProviderEffectAlreadyStarted,
+    CustodyProvisioningPending,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -339,6 +341,31 @@ pub struct RuntimeMintCoordinator<'a> {
     pool: Option<RuntimeMintPoolProvisioning>,
 }
 
+/// Two recipient-only tickets prepared from retained exact provisioning receipts.
+/// This value is preparation evidence. Durable copy acknowledgements and journal
+/// completion remain the server's responsibility.
+#[derive(Debug, Clone)]
+pub struct RuntimeMintHandoffPair {
+    mint_id: Digest32,
+    tickets: [elastos_protected_content_contracts::SignedPoolMintHandoffV1; 2],
+}
+impl RuntimeMintHandoffPair {
+    pub const fn mint_id(&self) -> Digest32 {
+        self.mint_id
+    }
+    pub fn tickets(&self) -> &[elastos_protected_content_contracts::SignedPoolMintHandoffV1; 2] {
+        &self.tickets
+    }
+}
+
+/// Result of the explicit fresh deferred-pool path. Pending shares need
+/// durable server copy evidence before any terminal journal transition.
+#[derive(Debug, Clone)]
+pub enum RuntimeMintDeferredPoolOutcome {
+    Strict(RuntimeMintCoordinatorOutcome),
+    HandoffPending { pair: Box<RuntimeMintHandoffPair> },
+}
+
 /// Plan B POOL-MINT: a Home provisions into a pool it uses but does not own.
 /// Each node gets `provision_pool_node_share` with this Runtime's signed share
 /// statement and the pool's descriptor; the V1 abort-on-node-failure
@@ -346,18 +373,12 @@ pub struct RuntimeMintCoordinator<'a> {
 #[derive(Debug, Clone)]
 pub struct RuntimeMintPoolProvisioning {
     descriptor: SignedPoolDescriptorAnyV1,
-    content_access_id: ContentAccessIdV1,
+    share: SignedPoolMintShareAnyV1,
 }
 
 impl RuntimeMintPoolProvisioning {
-    pub fn new(
-        descriptor: SignedPoolDescriptorAnyV1,
-        content_access_id: ContentAccessIdV1,
-    ) -> Self {
-        Self {
-            descriptor,
-            content_access_id,
-        }
+    pub fn new(descriptor: SignedPoolDescriptorAnyV1, share: SignedPoolMintShareAnyV1) -> Self {
+        Self { descriptor, share }
     }
 
     pub fn descriptor(&self) -> &SignedPoolDescriptorAnyV1 {
@@ -372,21 +393,25 @@ pub fn sign_pool_mint_share(
     descriptor: &SignedPoolDescriptorAnyV1,
     key_envelope: &elastos_protected_content_contracts::KeyEnvelopeIdentityV1,
     content_access_id: ContentAccessIdV1,
+    origin_chain_id: u64,
+    rights_contract: [u8; 20],
     issuer: RuntimeOperationIssuerKeyV1,
     sign_statement: &(dyn Fn(&[u8]) -> [u8; 64] + Send + Sync),
-) -> Result<SignedPoolMintShareV1, RuntimeMintCoordinatorError> {
-    let statement = PoolMintShareStatementV1::new(
+) -> Result<SignedPoolMintShareAnyV1, RuntimeMintCoordinatorError> {
+    let statement = PoolMintShareStatementV2::new(
         *descriptor.pool(),
         issuer,
         key_envelope.clone(),
         content_access_id,
+        origin_chain_id,
+        rights_contract,
     )?;
     let signature = sign_statement(
         &statement
             .canonical_bytes()
             .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?,
     );
-    Ok(SignedPoolMintShareV1::new(statement, signature.to_vec())?)
+    Ok(SignedPoolMintShareV2::new(statement, signature.to_vec())?.into())
 }
 
 impl fmt::Debug for RuntimeMintCoordinator<'_> {
@@ -415,13 +440,9 @@ impl<'a> RuntimeMintCoordinator<'a> {
             return Err(RuntimeMintCoordinatorError::ProviderSelection);
         }
         let mut keys = BTreeSet::new();
-        let mut operators = BTreeSet::new();
-        let mut domains = BTreeSet::new();
         let mut roots = BTreeSet::new();
         for node in &selected {
             if !keys.insert(node.binding.node_public_key())
-                || !operators.insert(node.binding.operator_id())
-                || !domains.insert(node.binding.failure_domain_id())
                 || !roots.insert(node.binding.owner_state_root())
             {
                 return Err(RuntimeMintCoordinatorError::ProviderSelection);
@@ -473,22 +494,142 @@ impl<'a> RuntimeMintCoordinator<'a> {
         envelope: &CustodyEnvelopeV1,
         now_unix_seconds: u64,
     ) -> Result<RuntimeMintCoordinatorOutcome, RuntimeMintCoordinatorError> {
-        self.require_selected_match_draft(draft)?;
-        match self.journal.load(draft.mint_id()) {
-            Ok(existing) => {
-                if let Some(outcome) = self.outcome_from_persisted(&existing)? {
-                    return Ok(outcome);
-                }
+        match self
+            .provision_inner(draft, envelope, now_unix_seconds, None, false)
+            .await?
+        {
+            RuntimeMintDeferredPoolOutcome::Strict(outcome) => Ok(outcome),
+            RuntimeMintDeferredPoolOutcome::HandoffPending { .. } => {
+                Err(RuntimeMintCoordinatorError::Conflict)
             }
-            Err(RuntimeMintJournalError::NotFound) => {}
+        }
+    }
+
+    /// Opt in to recipient-only handoff preparation for one unresolved member.
+    /// Resume the same sealed records and provisioning IDs after interruption.
+    pub async fn provision_deferred_pool(
+        &self,
+        draft: &RuntimeMintDraft,
+        envelope: &CustodyEnvelopeV1,
+        now_unix_seconds: u64,
+        policy_expires_at: u64,
+    ) -> Result<RuntimeMintDeferredPoolOutcome, RuntimeMintCoordinatorError> {
+        self.validate_deferred_pool(draft, now_unix_seconds, policy_expires_at)?;
+        self.provision_inner(
+            draft,
+            envelope,
+            now_unix_seconds,
+            Some(policy_expires_at),
+            false,
+        )
+        .await
+    }
+
+    /// After verified placement fails, recheck the already-receipted operations
+    /// to identify a missing member before issuing any copy-recovery tickets.
+    pub async fn recheck_pool_after_copy_failure(
+        &self,
+        draft: &RuntimeMintDraft,
+        envelope: &CustodyEnvelopeV1,
+        now_unix_seconds: u64,
+        policy_expires_at: u64,
+    ) -> Result<RuntimeMintDeferredPoolOutcome, RuntimeMintCoordinatorError> {
+        self.validate_deferred_pool(draft, now_unix_seconds, policy_expires_at)?;
+        self.provision_inner(
+            draft,
+            envelope,
+            now_unix_seconds,
+            Some(policy_expires_at),
+            true,
+        )
+        .await
+    }
+
+    fn validate_deferred_pool(
+        &self,
+        draft: &RuntimeMintDraft,
+        now_unix_seconds: u64,
+        policy_expires_at: u64,
+    ) -> Result<(), RuntimeMintCoordinatorError> {
+        let pool = self
+            .pool
+            .as_ref()
+            .ok_or(RuntimeMintCoordinatorError::OperationAuthority)?;
+        if !matches!(pool.share, SignedPoolMintShareAnyV1::V2(_)) {
+            return Err(RuntimeMintCoordinatorError::OperationAuthority);
+        }
+        // Validate launch authority before a fresh provider effect.
+        let now = self.dispatch_now(now_unix_seconds);
+        let descriptor = pool
+            .descriptor
+            .verify(now)
+            .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+        descriptor
+            .admits_new_release()
+            .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+        descriptor
+            .epoch_for_provisioning(draft.key_envelope(), now)
+            .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+        if policy_expires_at <= now {
+            return Err(RuntimeMintCoordinatorError::OperationAuthority);
+        }
+        Ok(())
+    }
+
+    async fn provision_inner(
+        &self,
+        draft: &RuntimeMintDraft,
+        envelope: &CustodyEnvelopeV1,
+        now_unix_seconds: u64,
+        deferred_policy_expiry: Option<u64>,
+        recheck_placement: bool,
+    ) -> Result<RuntimeMintDeferredPoolOutcome, RuntimeMintCoordinatorError> {
+        self.require_selected_match_draft(draft)?;
+        if let Some(pool) = &self.pool {
+            if pool.share.pool() != pool.descriptor.pool()
+                || pool.share.minter_runtime_issuer() != self.expected_runtime_issuer
+            {
+                return Err(RuntimeMintCoordinatorError::OperationAuthority);
+            }
+            pool.share
+                .verify_for_item(draft.key_envelope(), draft.content_access_id())
+                .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+        }
+        let resume_pool = deferred_policy_expiry.is_some();
+        let persisted = match self.journal.load(draft.mint_id()) {
+            Ok(existing) => existing,
+            Err(RuntimeMintJournalError::NotFound) if !recheck_placement => {
+                validate_pq_hybrid_envelope(draft, envelope)?;
+                self.journal.persist_bound(draft)?
+            }
             Err(error) => return Err(error.into()),
+        };
+        if persisted.draft() != draft {
+            return Err(RuntimeMintCoordinatorError::Conflict);
+        }
+        // A member may go offline after it accepted its share and before it
+        // copied the ciphertext. A saved WCI attempt can recheck the same
+        // provisioning operations while content placement is still open.
+        if recheck_placement && !persisted.awaiting_full_pool_placement() {
+            return Err(RuntimeMintCoordinatorError::Conflict);
+        }
+        if !recheck_placement {
+            if let Some(outcome) = self.outcome_from_persisted(&persisted, resume_pool)? {
+                return Ok(RuntimeMintDeferredPoolOutcome::Strict(outcome));
+            }
         }
         validate_pq_hybrid_envelope(draft, envelope)?;
-        let persisted = self.journal.persist_bound(draft)?;
-        if let Some(outcome) = self.outcome_from_persisted(&persisted)? {
-            return Ok(outcome);
-        }
+        let receipts = persisted.accepted_orphans();
+        let mut absent = Vec::new();
+        let mut refused = false;
         for node in draft.nodes() {
+            let retained = receipts
+                .iter()
+                .copied()
+                .find(|receipt| receipt.node_public_key() == node.node_public_key());
+            if retained.is_some() && !recheck_placement {
+                continue;
+            }
             let selected = self.selected_for(node.node_public_key())?;
             let dispatched_at = self.dispatch_now(now_unix_seconds);
             // Build before marking: signing the statement is local and cannot
@@ -500,37 +641,212 @@ impl<'a> RuntimeMintCoordinator<'a> {
                         .await?
                 }
                 Some(pool) => {
-                    self.provision_pool_node(draft, envelope, node, selected, pool, dispatched_at)
-                        .await?
+                    self.provision_pool_node(
+                        draft,
+                        envelope,
+                        selected,
+                        pool,
+                        dispatched_at,
+                        retained,
+                    )
+                    .await?
                 }
             };
             match result {
                 Ok(receipt) => {
-                    self.journal.mark_node_receipt(draft.mint_id(), receipt)?;
+                    if let Some(original) = retained {
+                        if original != &receipt {
+                            return Err(RuntimeMintCoordinatorError::Conflict);
+                        }
+                    } else {
+                        self.journal.mark_node_receipt(draft.mint_id(), receipt)?;
+                    }
                 }
-                // Either way the fan-out is over: the envelope these shares
-                // were sealed against lives only for this request, so nothing
-                // can continue it afterwards. What differs is what was left
-                // behind, and that is recorded per node before the record is
-                // closed -- a node that says it refused before writing strands
-                // nothing, and is no longer counted among those that might.
                 Err(error) => {
-                    if error.proves_no_effect() {
+                    if retained.is_none() && error.proves_no_effect() {
                         self.journal.mark_node_refused_without_effect(
                             draft.mint_id(),
                             node.node_public_key(),
                         )?;
                     }
+                    if resume_pool {
+                        if error == crate::RuntimeProviderCallError::NoExactResult {
+                            absent.push(node);
+                        } else {
+                            refused = true;
+                        }
+                        continue;
+                    }
                     let aborted = self
                         .journal
                         .mark_aborted_partial_provision(draft.mint_id())?;
-                    return Ok(abort_outcome(&aborted));
+                    return Ok(RuntimeMintDeferredPoolOutcome::Strict(abort_outcome(
+                        &aborted,
+                    )));
                 }
             }
         }
+        if refused || absent.len() > 1 {
+            return Ok(RuntimeMintDeferredPoolOutcome::Strict(
+                RuntimeMintCoordinatorOutcome::Nonterminal {
+                    mint_id: draft.mint_id(),
+                    reason: RuntimeMintNonterminalReason::CustodyProvisioningPending,
+                },
+            ));
+        }
+        if let [absent] = absent.as_slice() {
+            let prepared_at = self.dispatch_now(now_unix_seconds);
+            let (_, fresh_original) = signed_provision_parts(
+                draft,
+                envelope,
+                absent,
+                self.expected_runtime_issuer,
+                self.sign_statement.as_ref(),
+                prepared_at,
+            )?;
+            let pair = self.prepare_pool_mint_handoff_pair(
+                draft,
+                envelope,
+                &fresh_original,
+                prepared_at,
+                deferred_policy_expiry.ok_or(RuntimeMintCoordinatorError::OperationAuthority)?,
+            )?;
+            return Ok(RuntimeMintDeferredPoolOutcome::HandoffPending {
+                pair: Box::new(pair),
+            });
+        }
         let provisioned = self.journal.mark_custody_provisioned(draft.mint_id())?;
-        Ok(RuntimeMintCoordinatorOutcome::CustodyProvisioned {
-            mint_id: provisioned.draft().mint_id(),
+        Ok(RuntimeMintDeferredPoolOutcome::Strict(
+            RuntimeMintCoordinatorOutcome::CustodyProvisioned {
+                mint_id: provisioned.draft().mint_id(),
+            },
+        ))
+    }
+
+    /// Prepare tickets for two confirmed holders. The remaining member can
+    /// need either its original share and copy or just the copy. This performs no provider calls and changes no journal
+    /// state. The caller retains the original absent-node authorization so its
+    /// operation hash survives delivery. A partial mint cannot become published
+    /// through this preparation API.
+    pub fn prepare_pool_mint_handoff_pair(
+        &self,
+        draft: &RuntimeMintDraft,
+        envelope: &CustodyEnvelopeV1,
+        original_provisioning: &SignedRuntimeCustodyProvisioningV1,
+        now: u64,
+        policy_expires_at: u64,
+    ) -> Result<RuntimeMintHandoffPair, RuntimeMintCoordinatorError> {
+        use elastos_protected_content_contracts::{
+            PoolMintHandoffStatementV1, SignedPoolMintHandoffV1,
+            MAX_POOL_MINT_HANDOFF_LIFETIME_SECS,
+        };
+        self.require_selected_match_draft(draft)?;
+        validate_pq_hybrid_envelope(draft, envelope)?;
+        let pool = self
+            .pool
+            .as_ref()
+            .ok_or(RuntimeMintCoordinatorError::OperationAuthority)?;
+        let SignedPoolMintShareAnyV1::V2(mint_share) = &pool.share else {
+            return Err(RuntimeMintCoordinatorError::OperationAuthority);
+        };
+        if pool.share.pool() != pool.descriptor.pool()
+            || pool.share.minter_runtime_issuer() != self.expected_runtime_issuer
+        {
+            return Err(RuntimeMintCoordinatorError::OperationAuthority);
+        }
+        pool.share
+            .verify_for_item(draft.key_envelope(), draft.content_access_id())
+            .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+        let descriptor = pool
+            .descriptor
+            .verify(now)
+            .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+        descriptor
+            .admits_new_release()
+            .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+        descriptor
+            .epoch_for_provisioning(draft.key_envelope(), now)
+            .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+        for node in draft.nodes() {
+            if !descriptor
+                .member(node.node_public_key())
+                .is_some_and(|member| member.roles().hold)
+            {
+                return Err(RuntimeMintCoordinatorError::ProviderSelection);
+            }
+        }
+        let persisted = self.journal.load(draft.mint_id())?;
+        if persisted.draft() != draft {
+            return Err(RuntimeMintCoordinatorError::Conflict);
+        }
+        let receipts = persisted.accepted_orphans();
+        let partial = persisted.custody_terminal().is_none()
+            && receipts.len() == 2
+            && persisted.uncertain_node_count() == 1;
+        if !partial && !persisted.awaiting_full_pool_placement() {
+            return Err(RuntimeMintCoordinatorError::Conflict);
+        }
+        let recipient_operation = original_provisioning.statement().provisioning_id();
+        let mut holders = BTreeSet::new();
+        for receipt in &receipts {
+            let node = draft
+                .nodes()
+                .iter()
+                .find(|node| node.node_public_key() == receipt.node_public_key())
+                .ok_or(RuntimeMintCoordinatorError::ProviderResult)?;
+            let record = provisioning_record_for_node(draft, envelope, node)?;
+            if receipt.owner_state_root() != node.owner_state_root()
+                || receipt.record_identity() != record.record_identity()?
+                || receipt.provisioning_id()
+                    != mint_node_provisioning_id(draft.mint_id(), node.node_public_key())?
+            {
+                return Err(RuntimeMintCoordinatorError::ProviderResult);
+            }
+            if receipt.provisioning_id() != recipient_operation {
+                holders.insert(receipt.node_public_key());
+            }
+        }
+        if holders.len() != 2 {
+            return Err(RuntimeMintCoordinatorError::ProviderSelection);
+        }
+        let absent = draft
+            .nodes()
+            .iter()
+            .find(|node| !holders.contains(&node.node_public_key()))
+            .ok_or(RuntimeMintCoordinatorError::ProviderSelection)?;
+        let record = provisioning_record_for_node(draft, envelope, absent)?;
+        if original_provisioning.statement().provisioning_id()
+            != mint_node_provisioning_id(draft.mint_id(), absent.node_public_key())?
+        {
+            return Err(RuntimeMintCoordinatorError::OperationAuthority);
+        }
+        let expires_at = now
+            .checked_add(MAX_POOL_MINT_HANDOFF_LIFETIME_SECS)
+            .ok_or(RuntimeMintCoordinatorError::OperationAuthority)?
+            .min(policy_expires_at)
+            .min(descriptor.expires_at());
+        let mut tickets = Vec::with_capacity(2);
+        for holder in holders {
+            let statement = PoolMintHandoffStatementV1::new(
+                mint_share.clone(),
+                record.clone(),
+                original_provisioning.clone(),
+                holder,
+                now,
+                expires_at,
+            )?;
+            let signature = (self.sign_statement)(&statement.canonical_bytes()?);
+            let ticket = SignedPoolMintHandoffV1::new(statement, signature.to_vec())?;
+            ticket
+                .verify_at(now)
+                .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+            tickets.push(ticket);
+        }
+        Ok(RuntimeMintHandoffPair {
+            mint_id: draft.mint_id(),
+            tickets: tickets
+                .try_into()
+                .map_err(|_| RuntimeMintCoordinatorError::ProviderSelection)?,
         })
     }
 
@@ -606,15 +922,16 @@ impl RuntimeMintCoordinator<'_> {
         &self,
         draft: &RuntimeMintDraft,
         envelope: &CustodyEnvelopeV1,
-        node: &RuntimeMintNodeBinding,
         selected: &RuntimeMintSelectedNode<'_>,
         pool: &RuntimeMintPoolProvisioning,
         dispatched_at: u64,
+        retained: Option<&RuntimeMintNodeReceipt>,
     ) -> Result<
         Result<RuntimeMintNodeReceipt, crate::RuntimeProviderCallError>,
         RuntimeMintCoordinatorError,
     > {
-        let (record, statement) = signed_provision_parts(
+        let node = &selected.binding;
+        let (record, mut statement) = signed_provision_parts(
             draft,
             envelope,
             node,
@@ -622,34 +939,57 @@ impl RuntimeMintCoordinator<'_> {
             self.sign_statement.as_ref(),
             dispatched_at,
         )?;
-        let mint_share = sign_pool_mint_share(
-            &pool.descriptor,
-            draft.key_envelope(),
-            pool.content_access_id,
-            self.expected_runtime_issuer,
-            self.sign_statement.as_ref(),
-        )?;
         let request = PoolCustodyRequestV1::new_provision_pool_node_share(
             &record,
             &statement,
-            &mint_share,
+            &pool.share,
             &pool.descriptor,
         )
         .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
-        self.journal
-            .mark_node_effect_started(draft.mint_id(), node.node_public_key())?;
+        if let Some(receipt) = retained {
+            if receipt.provisioning_id() != statement.statement().provisioning_id()
+                || receipt.record_identity() != record.record_identity()?
+                || receipt.owner_state_root() != node.owner_state_root()
+            {
+                return Err(RuntimeMintCoordinatorError::Conflict);
+            }
+        } else {
+            self.journal
+                .mark_node_effect_started(draft.mint_id(), node.node_public_key())?;
+        }
         let mut answer = selected.custody.provision_pool_node_share(&request).await;
-        // STAB-14: a lost reply leaves the node's effect unknown. The identical
-        // request is sent once more while its statement is still valid: a node
-        // that stored the share answers an exact repeat with its stored
-        // receipt. A second loss aborts as before.
-        let statement_valid_until =
-            dispatched_at.saturating_add(MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS);
-        if matches!(answer, Err(crate::RuntimeProviderCallError::NoExactResult))
-            && self.dispatch_now(dispatched_at) < statement_valid_until
-        {
-            tracing::debug!("runtime pool mint: resending one lost pool node provisioning");
-            answer = selected.custody.provision_pool_node_share(&request).await;
+        // A lost reply leaves the node's effect unknown. Retry the same share
+        // and effect once. Keep the request byte-identical while it is live.
+        // For V2, a fresh statement can authorize that same effect after the
+        // original expires, within the current descriptor's window.
+        if matches!(answer, Err(crate::RuntimeProviderCallError::NoExactResult)) {
+            let retry_at = self.dispatch_now(dispatched_at);
+            let descriptor_expires = pool.descriptor.expires_at();
+            if retry_at < descriptor_expires {
+                if retry_at < statement.statement().expires_at() {
+                    answer = selected.custody.provision_pool_node_share(&request).await;
+                } else if pool.share.origin().is_some() {
+                    let retry_expiry = retry_at
+                        .saturating_add(MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS)
+                        .min(descriptor_expires);
+                    statement = sign_node_provisioning(
+                        &record,
+                        draft.mint_id(),
+                        self.expected_runtime_issuer,
+                        self.sign_statement.as_ref(),
+                        retry_at,
+                        retry_expiry,
+                    )?;
+                    let retry = PoolCustodyRequestV1::new_provision_pool_node_share(
+                        &record,
+                        &statement,
+                        &pool.share,
+                        &pool.descriptor,
+                    )
+                    .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+                    answer = selected.custody.provision_pool_node_share(&retry).await;
+                }
+            }
         }
         match answer {
             Ok(response) => {
@@ -700,6 +1040,7 @@ impl RuntimeMintCoordinator<'_> {
     fn outcome_from_persisted(
         &self,
         persisted: &PersistedRuntimeMint,
+        resume_pool: bool,
     ) -> Result<Option<RuntimeMintCoordinatorOutcome>, RuntimeMintCoordinatorError> {
         match persisted.custody_terminal() {
             Some(RuntimeCustodyTerminalKind::CustodyProvisioned) => {
@@ -716,7 +1057,15 @@ impl RuntimeMintCoordinator<'_> {
             Some(RuntimeCustodyTerminalKind::AbortedPartialProvision) => {
                 Ok(Some(abort_outcome(persisted)))
             }
-            None if persisted.any_effect_uncertain() => {
+            Some(RuntimeCustodyTerminalKind::QuorumProvisioned) => {
+                if !persisted.custody_ready_for_publish() {
+                    return Err(RuntimeMintCoordinatorError::Conflict);
+                }
+                Ok(Some(RuntimeMintCoordinatorOutcome::ContentAvailable {
+                    mint_id: persisted.draft().mint_id(),
+                }))
+            }
+            None if !resume_pool && persisted.any_effect_uncertain() => {
                 Ok(Some(RuntimeMintCoordinatorOutcome::Nonterminal {
                     mint_id: persisted.draft().mint_id(),
                     reason: RuntimeMintNonterminalReason::ProviderEffectAlreadyStarted,
@@ -796,16 +1145,7 @@ fn signed_provision_parts(
     ),
     RuntimeMintCoordinatorError,
 > {
-    let sealed_share = envelope
-        .stored_share_for_node(node.node_public_key())
-        .ok_or(RuntimeMintCoordinatorError::ProviderSelection)?
-        .clone();
-    let record = CustodyNodeProvisioningRecordV1::new(
-        draft.key_envelope().clone(),
-        envelope.manifest().clone(),
-        node.node_public_key(),
-        sealed_share,
-    )?;
+    let record = provisioning_record_for_node(draft, envelope, node)?;
     let expires_at = now_unix_seconds
         .checked_add(MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS)
         .ok_or(RuntimeMintCoordinatorError::OperationAuthority)?;
@@ -818,6 +1158,22 @@ fn signed_provision_parts(
         expires_at,
     )?;
     Ok((record, signed))
+}
+
+fn provisioning_record_for_node(
+    draft: &RuntimeMintDraft,
+    envelope: &CustodyEnvelopeV1,
+    node: &RuntimeMintNodeBinding,
+) -> Result<CustodyNodeProvisioningRecordV1, RuntimeMintCoordinatorError> {
+    let sealed_share = envelope
+        .stored_share_for_node(node.node_public_key())
+        .ok_or(RuntimeMintCoordinatorError::ProviderSelection)?;
+    Ok(CustodyNodeProvisioningRecordV1::new(
+        draft.key_envelope().clone(),
+        envelope.manifest().clone(),
+        node.node_public_key(),
+        sealed_share.clone(),
+    )?)
 }
 
 /// Build the private request for one exact recipient in a remotely sealed
@@ -889,7 +1245,7 @@ fn sign_node_provisioning(
     )?)
 }
 
-fn mint_node_provisioning_id(
+pub(crate) fn mint_node_provisioning_id(
     mint_id: Digest32,
     node_public_key: NodePublicKey,
 ) -> Result<RuntimeCustodyProvisioningIdV1, RuntimeMintCoordinatorError> {
@@ -1393,33 +1749,51 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_operator_or_failure_domain_is_rejected() {
+    fn duplicate_operator_and_failure_domain_are_allowed() {
         let mut nodes = vec![binding(1), binding(2), binding(3)];
         nodes[2] = RuntimeMintNodeBinding::new(
             node_public_key(3),
             binding(1).operator_id(),
-            binding(3).failure_domain_id(),
+            binding(1).failure_domain_id(),
             binding(3).owner_state_root(),
         )
         .unwrap();
         let envelope = envelope();
         let (init_segment, encrypted_segments, mime_type, codecs) = media_components();
-        assert_eq!(
-            RuntimeMintDraft::new(
-                &init_segment,
-                &encrypted_segments,
-                mime_type,
-                codecs,
-                content_access_id(0x41),
-                envelope.key_envelope_identity().unwrap(),
-                RightsPolicyIdentityV1::new(digest(0x44), 384).unwrap(),
-                envelope.manifest().content_key_commitment(),
-                envelope.manifest().threshold(),
-                nodes,
+        let draft = RuntimeMintDraft::new(
+            &init_segment,
+            &encrypted_segments,
+            mime_type,
+            codecs,
+            content_access_id(0x41),
+            envelope.key_envelope_identity().unwrap(),
+            RightsPolicyIdentityV1::new(digest(0x44), 384).unwrap(),
+            envelope.manifest().content_key_commitment(),
+            envelope.manifest().threshold(),
+            nodes.clone(),
+        )
+        .unwrap();
+        let temp = tempdir().unwrap();
+        let journal_root = owner_only_journal_root(&temp);
+        let providers = [1u8, 2, 3].map(|seed| {
+            FakeMintCustody::new(
+                node_public_key(seed),
+                false,
+                journal_root.clone(),
+                draft.mint_id(),
             )
-            .unwrap_err(),
-            RuntimeMintJournalError::InvalidSelection
-        );
+        });
+        assert!(RuntimeMintCoordinator::new(
+            RuntimeMintJournal::new(journal_root),
+            runtime_issuer(),
+            sign_statement,
+            nodes
+                .into_iter()
+                .zip(&providers)
+                .map(|(binding, provider)| RuntimeMintSelectedNode::new(binding, provider))
+                .collect(),
+        )
+        .is_ok());
     }
 
     #[tokio::test]
@@ -1587,7 +1961,7 @@ mod tests {
         }
     }
 
-    fn pool_provisioning(kid: ContentAccessIdV1) -> RuntimeMintPoolProvisioning {
+    fn pool_provisioning(draft: &RuntimeMintDraft) -> RuntimeMintPoolProvisioning {
         use elastos_protected_content_contracts::test_fixtures::{
             pool_bundle, pool_descriptor_signed_by, POOL_AUTHORITY_SEED,
         };
@@ -1600,8 +1974,65 @@ mod tests {
             secret.encapsulation_key().to_bytes().into()
         }
         let bundle = pool_bundle(xwing, NOW);
-        let descriptor = pool_descriptor_signed_by(&bundle, 3, NOW, POOL_AUTHORITY_SEED);
-        RuntimeMintPoolProvisioning::new(descriptor.into(), kid)
+        let descriptor = pool_descriptor_signed_by(&bundle, 3, NOW, POOL_AUTHORITY_SEED).into();
+        let share = sign_pool_mint_share(
+            &descriptor,
+            draft.key_envelope(),
+            draft.content_access_id(),
+            8453,
+            [0x11; 20],
+            runtime_issuer(),
+            &sign_statement,
+        )
+        .unwrap();
+        RuntimeMintPoolProvisioning::new(descriptor, share)
+    }
+
+    #[tokio::test]
+    async fn interrupted_pool_mint_sends_exact_restored_v1_bytes_to_each_member() {
+        use elastos_protected_content_contracts::{
+            PoolMintShareStatementV1, SignedPoolMintShareV1,
+        };
+        let temp = tempdir().unwrap();
+        let journal_root = owner_only_journal_root(&temp);
+        let envelope = envelope();
+        let draft = draft_for(&envelope);
+        let mut pool = pool_provisioning(&draft);
+        let legacy = PoolMintShareStatementV1::new(
+            *pool.descriptor.pool(),
+            runtime_issuer(),
+            draft.key_envelope().clone(),
+            draft.content_access_id(),
+        )
+        .unwrap();
+        let signature = sign_statement(&legacy.canonical_bytes().unwrap());
+        pool.share = SignedPoolMintShareV1::new(legacy, signature.to_vec())
+            .unwrap()
+            .into();
+        let expected = pool.share.canonical_bytes().unwrap();
+        let nodes = [1u8, 2, 3].map(|seed| FakePoolNode::new(seed, false));
+        let selected = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| RuntimeMintSelectedNode::new(binding(u8::try_from(i + 1).unwrap()), n))
+            .collect();
+        let coordinator = coordinator_with(RuntimeMintJournal::new(&journal_root), selected)
+            .with_pool_provisioning(pool);
+        for _ in 0..2 {
+            assert!(matches!(
+                coordinator
+                    .provision(&draft, &envelope, NOW + 10)
+                    .await
+                    .unwrap(),
+                RuntimeMintCoordinatorOutcome::CustodyProvisioned { .. }
+            ));
+        }
+        for node in nodes {
+            let requests = node.requests();
+            assert_eq!(requests.len(), 1);
+            let (_, _, saved) = requests[0].provision_contents().unwrap();
+            assert_eq!(saved.canonical_bytes().unwrap(), expected);
+        }
     }
 
     #[tokio::test]
@@ -1611,7 +2042,7 @@ mod tests {
         let envelope = envelope();
         let draft = draft_for(&envelope);
         let nodes = [1u8, 2, 3].map(|seed| FakePoolNode::new(seed, false));
-        let pool = pool_provisioning(draft.content_access_id());
+        let pool = pool_provisioning(&draft);
         let coordinator = coordinator_with(
             RuntimeMintJournal::new(&journal_root),
             vec![
@@ -1643,10 +2074,21 @@ mod tests {
                 statement.statement().runtime_operation_issuer(),
                 runtime_issuer()
             );
+            let decoded = elastos_protected_content_contracts::SignedPoolMintShareAnyV1::from_canonical_bytes(
+                &mint_share.canonical_bytes().unwrap(),
+            )
+            .unwrap();
+            let elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V2(mint_share) =
+                decoded
+            else {
+                panic!("new pool mint share was not V2");
+            };
             let signed = mint_share.verify_signature().unwrap();
             assert_eq!(signed.minter_runtime_issuer(), runtime_issuer());
             assert_eq!(signed.content_access_id(), draft.content_access_id());
             assert_eq!(signed.key_envelope(), draft.key_envelope());
+            assert_eq!(signed.origin_chain_id(), 8453);
+            assert_eq!(signed.rights_contract(), &[0x11; 20]);
         }
         let loaded = RuntimeMintJournal::new(&journal_root)
             .load(draft.mint_id())
@@ -1670,7 +2112,7 @@ mod tests {
                 RuntimeMintSelectedNode::new(binding(3), &nodes[2]),
             ],
         )
-        .with_pool_provisioning(pool_provisioning(draft.content_access_id()));
+        .with_pool_provisioning(pool_provisioning(&draft));
         assert_eq!(
             coordinator
                 .provision(&draft, &envelope, NOW + 10)
@@ -2395,4 +2837,7 @@ mod tests {
 
     // AUDIT-REPRO J1 (red tests, no fix).
     mod audit_j1_mint_retry;
+    mod handoff_pair_tests {
+        include!("mint/tests/handoff_pair.rs");
+    }
 }

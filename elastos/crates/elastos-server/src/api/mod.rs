@@ -7,6 +7,7 @@
 
 pub(crate) mod agent_plane;
 pub mod auth_gateway;
+pub mod auth_recovery_local;
 pub mod browser_capsules;
 pub mod browser_engine_protocol;
 #[cfg(unix)]
@@ -26,6 +27,8 @@ pub mod gateway;
 #[cfg(unix)]
 pub(crate) use gateway::people_app;
 pub(crate) mod gateway_local_control;
+pub(crate) mod gateway_public_web_viewer;
+pub(crate) mod gateway_public_web_viewer_item;
 pub mod handlers;
 #[cfg(unix)]
 pub mod home_door;
@@ -54,6 +57,7 @@ pub(crate) use model_provider_config::{
 pub(crate) use model_provider_egress_decision::{approved_for_owner, plant_offer_approval};
 #[cfg(unix)]
 pub(crate) mod opened_archives;
+mod recovery_kit_password;
 mod recovery_note;
 pub mod routes;
 pub mod server;

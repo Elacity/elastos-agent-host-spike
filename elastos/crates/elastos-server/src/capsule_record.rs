@@ -517,6 +517,10 @@ impl Admission {
         }
     }
 
+    pub(crate) fn is_signed(&self) -> bool {
+        self.signed
+    }
+
     pub(crate) fn records(&self) -> Option<&CapsuleRecords> {
         self.records.as_ref()
     }
@@ -1309,6 +1313,32 @@ mod tests {
         CapsuleRecords::from_release(&release["payload"], &[did])
             .unwrap()
             .unwrap();
+    }
+
+    /// The public release of 2.1.0-rc.4, as its publisher signed it: its records are
+    /// in order, and they are the earlier kind. So Undo from this version to it says
+    /// that it cannot go back, and never that the release is damaged.
+    #[test]
+    fn the_release_of_2_1_is_one_that_undo_cannot_go_back_to() {
+        use std::io::Read as _;
+        let packed = &include_bytes!("../tests/fixtures/release-2.1.0-rc.4.json.gz")[..];
+        let mut release = Vec::new();
+        flate2::read::GzDecoder::new(packed)
+            .read_to_end(&mut release)
+            .unwrap();
+        let publisher = ["did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe".to_owned()];
+        let (release, _) = crate::crypto::verify_release_envelope_against_dids(
+            &release,
+            "elastos.release.v1",
+            &publisher,
+        )
+        .unwrap();
+        let payload = &release["payload"];
+        assert_eq!(payload["version"], "2.1.0-rc.4");
+        assert!(!payload["capsule_records"].as_array().unwrap().is_empty());
+        validate_rollback_archive_records(payload, &publisher).unwrap();
+        let refused = CapsuleRecords::from_release(payload, &publisher).unwrap_err();
+        assert!(refused.is::<UpdateRequired>(), "{refused:#}");
     }
 
     #[test]

@@ -25,14 +25,72 @@ pub(in crate::api::gateway) fn browser_chain_namespace_network(
     }
 }
 
+/// What Home says a site wants to send. Only an amount without an instruction is
+/// a payment: an instruction can give a contract the right to take tokens, with
+/// no amount in it.
+pub(super) fn browser_transaction_reason(value: &str, data: &str, network: &str) -> String {
+    let what = match (data, value.trim_start_matches("0x").trim_matches('0')) {
+        ("0x" | "", "") => "a transaction without an amount",
+        ("0x" | "", _) => "a payment",
+        _ => "an instruction to a contract",
+    };
+    let chain = match network {
+        "esc-mainnet" => "Elastos Smart Chain",
+        "base-mainnet" => "Base",
+        _ => "the selected network",
+    };
+    format!("Browser asks you to send {what} on {chain}.")
+}
+
+/// What a site wants, in one sentence for the list of requests. Inbox shows the
+/// site itself below it, and no other list may name it. The request keeps the
+/// words that it was made with.
+pub(in crate::api::gateway) fn site_request_sentence(
+    request: &SystemWalletApprovalSummary,
+) -> Option<String> {
+    if request.capsule_id != BROWSER_CAPSULE_ID {
+        return None;
+    }
+    let wants = match request.intent.as_str() {
+        "browser_account_access" => " asks to see your wallet address.",
+        _ => request.reason.strip_prefix("Browser")?,
+    };
+    Some(format!("A site in Browser{wants}"))
+}
+
+/// What a wallet request is for. The desktop has its own words for each, so
+/// its notice shows no word that a site or an app chose. A summary that is not
+/// for Wallet names the kind in the place of the review.
+pub(in crate::api::gateway) fn wallet_request_asks(request: &SystemWalletApprovalSummary) -> &str {
+    let review = request.review.as_ref();
+    if let Some(asks) = review.and_then(|review| review["asks"].as_str()) {
+        return asks;
+    }
+    let field = |name: &str| review.and_then(|review| review["transaction"][name].as_str());
+    let step = review.and_then(|review| review["purchase"]["step"].as_str());
+    match request.intent.as_str() {
+        "browser_account_access" => "address",
+        "browser_personal_sign" => "message",
+        "browser_typed_data_sign" => "data",
+        // Home wrote a purchase itself. Else only an amount without an instruction is a payment.
+        "transaction_intent" => match (field("data"), field("value")) {
+            _ if step == Some("buy") => "payment",
+            _ if step.is_some() => "allowance",
+            (Some("0x"), Some(value)) if !value.trim_matches(['0', 'x']).is_empty() => "payment",
+            (Some(data), _) if data != "0x" => "instruction",
+            _ => "transaction",
+        },
+        _ => "other",
+    }
+}
+
+/// Wallet-provider lets a site see only an address that Home itself signs for.
+/// The other wallets are not offered here, also when one is the default.
 fn browser_wallet_account_is_selectable_evm(account: &SystemWalletAccountSummary) -> bool {
-    if !account.chain_namespace.starts_with("eip155:") {
-        return false;
-    }
-    if is_managed_wallet_proof_type(&account.proof_type) {
-        return account.signing_available && !browser_wallet_account_has_connector(account);
-    }
-    browser_wallet_account_has_connector(account)
+    account.chain_namespace.starts_with("eip155:")
+        && is_managed_wallet_proof_type(&account.proof_type)
+        && account.signing_available
+        && !browser_wallet_account_has_connector(account)
 }
 
 fn browser_default_evm_account(
@@ -368,6 +426,103 @@ mod browser_wallet_bridge_tests {
         );
     }
 
+    fn asked(intent: &str, reason: &str) -> SystemWalletApprovalSummary {
+        SystemWalletApprovalSummary {
+            wallet_outcome: None,
+            requesting_app_name: Some("Browser".to_string()),
+            requesting_origin: Some("https://shop.example:8443".to_string()),
+            request_id: "request:1".to_string(),
+            status: "pending".to_string(),
+            intent: intent.to_string(),
+            capsule_id: BROWSER_CAPSULE_ID.to_string(),
+            resource: "elastos://wallet/sign".to_string(),
+            reason: reason.to_string(),
+            account_id: "account:1".to_string(),
+            chain_namespace: "eip155:20".to_string(),
+            address: "0x1111111111111111111111111111111111111111".to_string(),
+            proof_type: "managed_evm".to_string(),
+            connector_id: None,
+            review: None,
+            review_hash: None,
+            created_at: 1,
+            expires_at: 2,
+            completed_at: None,
+            approved_at: None,
+            transaction_hash: None,
+            signed_transaction_hash: None,
+        }
+    }
+
+    #[test]
+    fn a_request_of_a_site_is_one_sentence_without_the_site() {
+        let message = "Browser asks you to sign a message.";
+        let access = "Browser origin https://shop.example:8443 requests access on Runtime-supported EVM networks: eip155:20";
+        for (intent, reason, says) in [
+            (
+                "browser_personal_sign",
+                message,
+                "A site in Browser asks you to sign a message.",
+            ),
+            (
+                "browser_account_access",
+                access,
+                "A site in Browser asks to see your wallet address.",
+            ),
+        ] {
+            let request = asked(intent, reason);
+            assert_eq!(site_request_sentence(&request).as_deref(), Some(says));
+        }
+        // The words of an app stay with the app.
+        let app = SystemWalletApprovalSummary {
+            capsule_id: "marketplace".to_string(),
+            ..asked("transaction_intent", "Buy protected content")
+        };
+        assert_eq!(site_request_sentence(&app), None);
+    }
+
+    #[test]
+    fn only_an_amount_without_an_instruction_and_a_purchase_are_a_payment() {
+        let sent = |value: &str, data: &str| serde_json::json!({"kind": "payment", "transaction": {"value": value, "data": data}});
+        let bought = |step: &str| serde_json::json!({"kind": "payment", "transaction": {"value": "0x1", "data": "0xf758"}, "purchase": {"step": step}});
+        for (intent, review, asks) in [
+            ("browser_account_access", None, "address"),
+            ("browser_personal_sign", None, "message"),
+            ("browser_typed_data_sign", None, "data"),
+            (
+                "transaction_intent",
+                Some(sent("0xde0b6b3a7640000", "0x")),
+                "payment",
+            ),
+            ("transaction_intent", Some(sent("0x0", "0x")), "transaction"),
+            (
+                "transaction_intent",
+                Some(sent("0x00", "0x")),
+                "transaction",
+            ),
+            (
+                "transaction_intent",
+                Some(sent("0x0", "0x095ea7b3")),
+                "instruction",
+            ),
+            (
+                "transaction_intent",
+                Some(sent("0x1", "0x095ea7b3")),
+                "instruction",
+            ),
+            ("transaction_intent", Some(bought("buy")), "payment"),
+            ("transaction_intent", Some(bought("allow")), "allowance"),
+            // Another wallet shows it, and Home does not read it here.
+            ("transaction_intent", None, "transaction"),
+            ("credential", None, "other"),
+        ] {
+            let request = SystemWalletApprovalSummary {
+                review: review.clone(),
+                ..asked(intent, "")
+            };
+            assert_eq!(wallet_request_asks(&request), asks, "{intent} {review:?}");
+        }
+    }
+
     #[test]
     fn browser_wallet_bridge_origin_rewrites_localhost_for_runtime_exit() {
         assert_eq!(
@@ -501,30 +656,36 @@ mod browser_wallet_bridge_tests {
     }
 
     #[test]
-    fn browser_account_access_honors_selected_connector_when_managed_account_is_also_present() {
+    fn browser_account_access_offers_the_managed_account_when_another_wallet_is_the_default() {
         let managed = account("eip155:20", "wallet:eip155:20:0x111");
         let connector = connector_account("eip155:20", "wallet:eip155:20:0x333");
-        let summary = SystemWalletAccountsSummary {
-            available: true,
-            linked_count: 2,
-            accounts: vec![managed.clone(), connector.clone()],
-            default_accounts: vec![default_account(
-                "eip155:20",
-                "wallet:eip155:20:0x333",
-                "browser_connect",
-            )],
-            note: None,
-        };
+        for intent in ["browser_connect", "transaction_intent"] {
+            let summary = SystemWalletAccountsSummary {
+                available: true,
+                linked_count: 2,
+                accounts: vec![connector.clone(), managed.clone()],
+                default_accounts: vec![default_account(
+                    "eip155:20",
+                    "wallet:eip155:20:0x333",
+                    intent,
+                )],
+                note: None,
+            };
 
-        let selected = browser_account_access_account(&summary, "eip155:20")
-            .expect("selected connector account");
-        assert_eq!(selected.account_id, connector.account_id);
-        assert_eq!(selected.connector_id.as_deref(), Some("wallet-metamask"));
-        assert!(!selected.signing_available);
-        assert_eq!(
-            browser_default_account_id(&summary).as_deref(),
-            Some("wallet:eip155:20:0x333")
-        );
+            for chain in ["eip155:20", "eip155:8453"] {
+                let selected = browser_account_access_account(&summary, chain)
+                    .expect("the account a site may use");
+                assert_eq!(selected.account_id, managed.account_id);
+                assert!(selected.signing_available && selected.connector_id.is_none());
+            }
+            assert_eq!(
+                browser_default_account_id(&summary).as_deref(),
+                Some("wallet:eip155:20:0x111")
+            );
+            assert!(browser_projected_evm_accounts(&summary)
+                .iter()
+                .all(|account| account.connector_id.is_none()));
+        }
     }
 
     #[test]
@@ -551,7 +712,7 @@ mod browser_wallet_bridge_tests {
     }
 
     #[test]
-    fn browser_account_access_skips_unsignable_managed_default_for_selected_connector() {
+    fn browser_account_access_offers_nothing_without_an_account_that_a_site_may_use() {
         let summary = SystemWalletAccountsSummary {
             available: true,
             linked_count: 2,
@@ -567,18 +728,14 @@ mod browser_wallet_bridge_tests {
             note: None,
         };
 
-        let selected = browser_account_access_account(&summary, "eip155:20")
-            .expect("connector remains selectable");
-        assert_eq!(selected.account_id, "wallet:eip155:20:0x333");
-        assert_eq!(selected.connector_id.as_deref(), Some("wallet-metamask"));
-        assert_eq!(
-            browser_default_account_id(&summary).as_deref(),
-            Some("wallet:eip155:20:0x333")
-        );
+        assert!(browser_account_access_account(&summary, "eip155:20").is_none());
+        assert_eq!(browser_default_account_id(&summary), None);
+        assert_eq!(browser_default_chain_namespace(&summary), None);
+        assert!(browser_projected_evm_accounts(&summary).is_empty());
     }
 
-    /// A contract account exists only on the chain it was deployed to, so
-    /// Browser offers it there and nowhere else, even as the default.
+    /// A contract account exists only on the chain it was deployed to, and Home
+    /// does not sign for it: a site gets the managed account, on both chains.
     #[test]
     fn browser_never_projects_a_contract_account_onto_another_chain() {
         let managed = account("eip155:20", "wallet:eip155:20:0x111");
@@ -599,19 +756,15 @@ mod browser_wallet_bridge_tests {
         };
 
         let projected = browser_projected_evm_accounts(&summary);
-        assert!(projected
-            .iter()
-            .any(|account| account.account_id == contract.account_id
-                && account.chain_namespace == "eip155:20"));
+        assert_eq!(projected.len(), 2);
         assert!(!projected
             .iter()
-            .any(|account| account.account_id == contract.account_id
-                && account.chain_namespace == "eip155:8453"));
+            .any(|account| account.account_id == contract.account_id));
         assert_eq!(
             browser_account_access_account(&summary, "eip155:20")
-                .expect("the contract serves its own chain")
+                .expect("the managed account serves its own chain")
                 .account_id,
-            contract.account_id
+            managed.account_id
         );
         let base = browser_account_access_account(&summary, "eip155:8453")
             .expect("an externally owned account serves Base");

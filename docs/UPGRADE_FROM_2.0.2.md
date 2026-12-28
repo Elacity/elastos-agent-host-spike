@@ -12,8 +12,9 @@ itself. After `elastos update` in a terminal nothing comes back by itself: files
 Wallet and apps stay closed until this computer has a newer Linux.
 
 1. **Save a Recovery Kit.** Open **System > Security** and choose **Download
-   Recovery Kit**. Each person with an account on this Home does this. Your
-   documents and photos are not in it, so back them up separately.
+   Recovery Kit**. Each person with an account on this Home does this. The kit also
+   opens a new Home of 3.0. Your documents and photos are not in it, so back them up
+   separately.
 2. **Let your own apps save their files again.** Did you write an app for 2.0.2?
    Files it saved in its own folder, outside Documents, stay on the disk, but 3.0
    does not open them. Open the app in 2.0.2 now and let it save a copy in
@@ -33,8 +34,12 @@ Wallet and apps stay closed until this computer has a newer Linux.
 
 ## The update
 
+**Have at least 5 GB free when the copy is made**, or 10 GB if you use Browser: it
+loads a new engine afterwards.
+
 4. Start Home with `elastos home --browser`. Open **System > About** and choose
-   **Update and restart Home**. Confirm with your passkey.
+   **Update and restart Home**. Confirm with your passkey. **Keep the computer
+   powered and do not close it until Home is back.**
 5. **Reload the page that is still open.** It is still the old page.
 6. Home asks the owner for a passphrase. Set one, or choose **Later**. Nobody can
    reset it. Without a Recovery Kit, a forgotten passphrase means that your
@@ -54,8 +59,9 @@ more time than 2.0.2 gives it. Home keeps what already arrived, so choose **Upda
 and restart Home** again. Or stop Home and update in a terminal, which has no such
 limit: run `elastos update`, then `elastos home --browser`.
 
-Did the update stop halfway? Run `elastos home --browser`. If it tells you to run
-`elastos update`, do that, then run `elastos home --browser` again.
+Did the update stop halfway? If the disk is full, make room first. Nothing is
+lost. Run `elastos home --browser`. If it tells you to run `elastos update`, do
+that, then run `elastos home --browser` again.
 
 ## Go back to 2.0.2
 

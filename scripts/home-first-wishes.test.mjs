@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after, before, describe } from "node:test";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { DESK, NEVER, PHONE, RESTARTED, fits, openDoor, words } from "./lib/home-door-fixture.mjs";
+
+// Each case has this limit for itself. One limit for all of them together ended whichever case a busy machine had reached.
+const CASE = { timeout: 120_000 };
 
 // The first desktop asks what the person would like to do first. One press
 // ends the question for good. The Recovery Kit is a reminder of its own.
@@ -10,12 +13,13 @@ const sheetOf = (desktop) => desktop.getByRole("dialog", { name: "What would you
 const ready = (desktop) => desktop.locator('body[data-home-status="ready"]').waitFor();
 const told = (desktop) => desktop.locator(".notification-center-item-title").allTextContents();
 
-test("What would you like to do first?", { timeout: 180_000 }, async (t) => {
-  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
-  t.after(() => browser.close());
+describe("What would you like to do first?", () => {
+  let browser;
+  before(async () => { browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() }); }, CASE);
+  after(() => browser?.close());
 
   for (const [size, options] of [["computer", DESK], ["phone", PHONE]]) {
-    await t.test(`${size}: three wishes and a way past them`, async (t) => {
+    test(`${size}: three wishes and a way past them`, CASE, async (t) => {
       const { page, desktop, errors } = await openDoor(t, browser, FIRST, options);
       const sheet = sheetOf(desktop);
       await sheet.waitFor();
@@ -37,7 +41,7 @@ test("What would you like to do first?", { timeout: 180_000 }, async (t) => {
   }
 
   for (const [name, target] of [["Invite a friend", "people"], ["Bring in photos and files", "library"], ["Just look around", ""]]) {
-    await t.test(`"${name}" ends the question for good`, async (t) => {
+    test(`"${name}" ends the question for good`, CASE, async (t) => {
       const { home, page, desktop, errors } = await openDoor(t, browser, FIRST);
       const sheet = sheetOf(desktop);
       await sheet.getByRole("button", { name: new RegExp(`^${name}`) }).click();
@@ -57,19 +61,33 @@ test("What would you like to do first?", { timeout: 180_000 }, async (t) => {
       await ready(desktop);
       await page.waitForLoadState("networkidle");
       assert.equal(await sheet.isVisible(), false);
-      assert.deepEqual(home.launched.map(([launched]) => launched).filter((launched) => launched !== target), []);
+      // The desktop loads Wallet ahead when it has been open for two seconds, and shows nothing of it.
+      assert.equal(await desktop.locator("#wallet-rail").isVisible(), false);
+      assert.equal(await desktop.locator('section.window[data-target="wallet"]').count(), 0);
+      assert.deepEqual(home.launched.map(([launched]) => launched).filter((launched) => ![target, "wallet"].includes(launched)), []);
       assert.deepEqual(errors, []);
     });
   }
 
-  await t.test("the Assistant opens in its own room", async (t) => {
+  test("the Assistant opens in its own room", CASE, async (t) => {
     const { desktop } = await openDoor(t, browser, FIRST);
     await sheetOf(desktop).getByRole("button", { name: /^Ask the Assistant/ }).click();
     await desktop.locator("#assistant-space").waitFor();
     assert.equal(await sheetOf(desktop).isVisible(), false);
   });
 
-  await t.test("Escape looks around, and a wish without its app is not there", async (t) => {
+  test("a Home without other Homes and without models of its own promises neither", CASE, async (t) => {
+    const { desktop, errors } = await openDoor(t, browser, { ...FIRST, summary: { other_homes: false,
+      capsule_catalog: { schema: "elastos.capsules.catalog/v1", model_catalog_state: "unconfigured", capsules: [], counts: {}, policy: {} } } });
+    const sheet = sheetOf(desktop);
+    await sheet.getByRole("button", { name: /^Bring in photos/ }).and(desktop.locator(":focus")).waitFor();
+    const said = await sheet.innerText();
+    assert.doesNotMatch(said, /Invite a friend|stays on the computer/);
+    assert.match(said, /Ask the Assistant\s+With an online model and a key of your own/);
+    assert.deepEqual(errors, []);
+  });
+
+  test("Escape looks around, and a wish without its app is not there", CASE, async (t) => {
     const { home, page, desktop } = await openDoor(t, browser, { ...FIRST, targets: [{ target: "library", title: "Library", description: "Library", role: "app", target_kind: "app", attach_kind: "iframe" }] });
     const sheet = sheetOf(desktop);
     await sheet.getByRole("button", { name: /^Bring in photos/ }).and(desktop.locator(":focus")).waitFor();
@@ -79,7 +97,7 @@ test("What would you like to do first?", { timeout: 180_000 }, async (t) => {
     await expectSaved(home, false);
   });
 
-  await t.test("a Home that somebody already uses is not asked", async (t) => {
+  test("a Home that somebody already uses is not asked", CASE, async (t) => {
     const layout = { taskbar: [], desktop: {}, desktopLabels: {}, desktopHidden: [], desktopIconsVisible: true };
     const { page, desktop } = await openDoor(t, browser, { ...FIRST, layout });
     await ready(desktop);
@@ -87,7 +105,7 @@ test("What would you like to do first?", { timeout: 180_000 }, async (t) => {
     assert.equal(await sheetOf(desktop).isVisible(), false);
   });
 
-  await t.test("a kit that was not saved comes back as a reminder, each time the desktop opens, until it is saved", async (t) => {
+  test("a kit that was not saved comes back as a reminder, each time the desktop opens, until it is saved", CASE, async (t) => {
     const { home, page, desktop } = await openDoor(t, browser, { ...FIRST, kit: false });
     await sheetOf(desktop).getByRole("button", { name: "Just look around" }).click();
     const notice = desktop.locator("#home-notification-toast");

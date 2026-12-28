@@ -20,8 +20,10 @@ use zeroize::Zeroizing;
 
 use crate::auth_state_files::{
     check_secret_key_metadata, ensure_regular_auth_parent, home_key, home_mutex,
-    open_auth_directory, write_secret_json_atomic, HomeMutexes,
+    open_auth_directory, remove_files, sync_parent_directory, write_secret_json_atomic,
+    HomeMutexes,
 };
+use crate::home_key_custody::CHANGE_UNSURE;
 use crate::home_key_custody::{HomeKeyVault, Key, WrappedHomeKeyEnvelopeV1};
 
 const PURPOSE: &str = "wallet-storage";
@@ -30,6 +32,10 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 /// After this a lock counts as unfinished, and a sign-out is answered.
 pub(crate) const STOP_WAIT: Duration = Duration::from_secs(2);
+const WALLET_WAITS: &str =
+    "Wallet has to finish moving its key first. Lock Home, unlock it, and then change the passphrase.";
+const WALLET_UNREAD: &str =
+    "Home cannot read the key of your Wallet, so your passphrase stays as it is.";
 const LEGACY_KEY: &str = "the wallet key file is not a 32-byte hex key";
 const KEY_REFUSED: &str = "The wallet provider could not verify the wallet key.";
 const MISMATCH: &str = "the wallet key does not match the wrapped key";
@@ -459,6 +465,91 @@ fn settle_wallet(
     note_closed(dir, reason);
 }
 
+/// Both keys get another passphrase as one step. `file` is what Home's own file
+/// becomes when `switch` writes it. The wallet's next file waits under a name
+/// made from it, so it belongs to this change and to no other, and a stop
+/// between the two leaves nothing half changed.
+pub(crate) fn with_next_key(
+    dir: &Path,
+    did: &str,
+    (kek, next): (&Key, &Key),
+    file: &WrappedHomeKeyEnvelopeV1,
+    switch: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let _guard = home_mutex(&MIGRATIONS, dir)
+        .lock()
+        .map_err(|_| anyhow!("Home key vault lock poisoned"))?;
+    let (plain, enc) = wallet_paths(dir)?;
+    let _directory = wallet_directory(&enc)?;
+    let archive = || WrappedHomeKeyEnvelopeV1::read(&archive_envelope_path(dir)?, ARCHIVE_PURPOSE);
+    settle_next(&enc, &archive()?)?;
+    ensure!(!present_wallet_key(&plain)?, WALLET_WAITS);
+    let changed = present_wallet_key(&enc)
+        .and_then(|there| {
+            if there {
+                let key = WrappedHomeKeyEnvelopeV1::read(&enc, PURPOSE)
+                    .and_then(|wallet| wallet.open(did, kek))
+                    .map_err(|_| anyhow!(WALLET_UNREAD))?;
+                store_key(
+                    &enc.with_file_name(next_name(file)?),
+                    file.salt,
+                    did,
+                    next,
+                    &key,
+                )?;
+            }
+            #[cfg(test)]
+            crate::auth::archive_custody::stop::here("next wallet key");
+            Ok(())
+        })
+        .and_then(|()| switch());
+    // Nobody knows which file counts then, so both stay for the next unlock.
+    let unsure = |error: &anyhow::Error| error.to_string() == CHANGE_UNSURE;
+    if !changed.as_ref().is_err_and(unsure) {
+        if let Err(error) = archive().and_then(|archive| settle_next(&enc, &archive)) {
+            tracing::warn!(%error, "the wallet key file changes at the next unlock");
+        }
+    }
+    changed
+}
+
+/// The name of the wallet's file that belongs to this file of Home.
+fn next_name(archive: &WrappedHomeKeyEnvelopeV1) -> Result<String> {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(archive)?);
+    Ok(format!("wallet-key.{}.enc", hex::encode(&digest[..16])))
+}
+
+/// `archive` is Home's own file. The wallet's file that was made with it takes
+/// its place, if it holds the same key, and what other changes left goes. The
+/// caller holds the wallet's folder.
+fn settle_next(enc: &Path, archive: &WrappedHomeKeyEnvelopeV1) -> Result<()> {
+    let name = next_name(archive)?;
+    let next = enc.with_file_name(&name);
+    remove_files(enc, |found| {
+        found.starts_with(".wallet-key.") && found.ends_with(".tmp")
+            || found.len() == name.len() && found.starts_with("wallet-key.") && found != name
+    })?;
+    if !present_wallet_key(&next)? {
+        return Ok(());
+    }
+    let read = |path: &Path| WrappedHomeKeyEnvelopeV1::read(path, PURPOSE);
+    ensure!(read(enc)?.same_key(&read(&next)?), "{MISMATCH}");
+    std::fs::rename(&next, enc)?;
+    sync_parent_directory(enc)
+}
+
+/// A program that starts at this moment shares every open lock until it runs,
+/// so a lock just let go can look taken for some milliseconds.
+fn wallet_directory(enc: &Path) -> Result<crate::host_lock::FileLock> {
+    let directory = open_auth_directory(enc.parent().expect("wallet directory"))?;
+    crate::host_lock::FileLock::exclusive_within(directory, LOCK_WAIT).map_err(|err| {
+        match err.kind() {
+            std::io::ErrorKind::WouldBlock => anyhow!(BUSY),
+            _ => err.into(),
+        }
+    })
+}
+
 fn open_apps(dir: &Path) -> Result<()> {
     tokio::runtime::Handle::current().block_on(crate::api::home_lock_gateway::open_managed(dir))
 }
@@ -641,21 +732,17 @@ fn wallet_key_with_kek(
         .lock()
         .map_err(|_| anyhow!("Home key vault lock poisoned"))?;
     let (hex_path, enc_path) = wallet_paths(dir)?;
-    let directory = open_auth_directory(enc_path.parent().expect("wallet directory"))?;
-    // A program that starts at this moment shares every open lock until it
-    // runs, so a lock just let go can look taken for some milliseconds.
-    let _directory = crate::host_lock::FileLock::exclusive_within(directory, LOCK_WAIT).map_err(
-        |err| match err.kind() {
-            std::io::ErrorKind::WouldBlock => anyhow!(BUSY),
-            _ => err.into(),
-        },
-    )?;
+    let _directory = wallet_directory(&enc_path)?;
     let did = elastos_identity::load_existing_did(dir)?.1;
     let archive = WrappedHomeKeyEnvelopeV1::read(&archive_envelope_path(dir)?, ARCHIVE_PURPOSE)?;
     ensure!(
         expected_archive.ct_eq(&archive.open(&did, &kek)?),
         "The replacement archive uses a different key."
     );
+    if let Err(error) = settle_next(&enc_path, &archive) {
+        // Whether the wallet opens is decided by its own file below.
+        tracing::warn!(%error, "an earlier change of the passphrase is not finished");
+    }
     let mut legacy = open_legacy(&hex_path)?;
     let key = if present_wallet_key(&enc_path)? {
         let envelope = WrappedHomeKeyEnvelopeV1::read(&enc_path, PURPOSE)?;
@@ -1020,6 +1107,8 @@ pub(crate) fn is_wallet_refusal(text: &str) -> bool {
     matches!(
         text,
         MIGRATION
+            | WALLET_WAITS
+            | WALLET_UNREAD
             | CHANGED
             | PERMISSIONS
             | KEY_REFUSED

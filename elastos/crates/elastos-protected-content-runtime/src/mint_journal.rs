@@ -7,6 +7,9 @@
 //! bounded retention: accepted shares stay unreachable until a separately
 //! reviewed retirement operation exists.
 
+mod record_codec;
+use record_codec::{decode_record, encode_record};
+
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -50,6 +53,8 @@ const STORE_DIGEST_DOMAIN: &[u8] = b"elastos/protected-content/runtime-mint-jour
 // Only remote mints use v7. Their record refers to the exact stored remote
 // request and signed completion rather than claiming local node receipts.
 const STORE_MAGIC_REMOTE: &[u8; 8] = b"epc-mj07";
+const STORE_MAGIC_QUORUM: &[u8; 8] = b"epc-mj08";
+const STORE_DIGEST_DOMAIN_QUORUM: &[u8] = b"elastos/protected-content/runtime-mint-journal/v8";
 const STORE_DIGEST_DOMAIN_REMOTE: &[u8] = b"elastos/protected-content/runtime-mint-journal/v7";
 // v2 is the pre-Task-12b intent format: a positional (no discriminant) media
 // declaration (mime_type/codecs/clear_init_sha256/clear_segment_sha256) is
@@ -132,6 +137,7 @@ pub enum RuntimeMintJournalError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeCustodyTerminalKind {
     CustodyProvisioned,
+    QuorumProvisioned,
     AbortedPartialProvision,
 }
 
@@ -1154,6 +1160,7 @@ enum RuntimeMintIntentProtectSettlement {
     Cancelled,
     Closed,
     AlreadyAbsent,
+    ClosedWithRetainedPackage,
 }
 
 impl fmt::Debug for RuntimeMintIntent {
@@ -1486,15 +1493,9 @@ impl RuntimeMintIntent {
             .canonical_bytes()
             .map_err(|_| RuntimeMintJournalError::InvalidSelection)?;
         let mut node_keys = std::collections::BTreeSet::new();
-        let mut operators = std::collections::BTreeSet::new();
-        let mut domains = std::collections::BTreeSet::new();
         let mut roots = std::collections::BTreeSet::new();
         for node in &self.nodes {
-            if !node_keys.insert(node.node_public_key)
-                || !operators.insert(node.operator_id)
-                || !domains.insert(node.failure_domain_id)
-                || !roots.insert(node.owner_state_root)
-            {
+            if !node_keys.insert(node.node_public_key) || !roots.insert(node.owner_state_root) {
                 return Err(RuntimeMintJournalError::InvalidSelection);
             }
         }
@@ -1595,6 +1596,16 @@ impl RuntimeMintIntent {
             self.protect_state,
             RuntimeMintIntentProtectState::SettledBeforeDraft(
                 RuntimeMintIntentProtectSettlement::Closed
+                    | RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage
+            )
+        )
+    }
+
+    pub const fn protect_requires_retained_package(&self) -> bool {
+        matches!(
+            self.protect_state,
+            RuntimeMintIntentProtectState::SettledBeforeDraft(
+                RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage
             )
         )
     }
@@ -1633,7 +1644,8 @@ impl RuntimeMintIntent {
                 RuntimeMintIntentProtectSettlement::Cancelled,
             ) => Some("cancelled"),
             RuntimeMintIntentProtectState::SettledBeforeDraft(
-                RuntimeMintIntentProtectSettlement::Closed,
+                RuntimeMintIntentProtectSettlement::Closed
+                | RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage,
             ) => Some("closed"),
             RuntimeMintIntentProtectState::SettledBeforeDraft(
                 RuntimeMintIntentProtectSettlement::AlreadyAbsent,
@@ -1761,6 +1773,8 @@ impl RuntimeMintNodeReceipt {
         self.owner_state_root
     }
 }
+
+pub use crate::mint_quorum::{RuntimeMintVerifiedHandoffCopy, RuntimeMintVerifiedQuorumEvidence};
 
 /// The content a mint draft binds to: either fMP4/CENC media or a
 /// chunked-payload object (any non-media file, sealed as EPC1 framed
@@ -1962,15 +1976,9 @@ impl RuntimeMintDraft {
             return Err(RuntimeMintJournalError::InvalidSelection);
         }
         let mut node_keys = std::collections::BTreeSet::new();
-        let mut operators = std::collections::BTreeSet::new();
-        let mut domains = std::collections::BTreeSet::new();
         let mut roots = std::collections::BTreeSet::new();
         for node in &nodes {
-            if !node_keys.insert(node.node_public_key)
-                || !operators.insert(node.operator_id)
-                || !domains.insert(node.failure_domain_id)
-                || !roots.insert(node.owner_state_root)
-            {
+            if !node_keys.insert(node.node_public_key) || !roots.insert(node.owner_state_root) {
                 return Err(RuntimeMintJournalError::InvalidSelection);
             }
         }
@@ -2373,10 +2381,11 @@ impl RuntimeMintCreatorDesiredTerms {
         if !self.pay_token.is_empty() {
             validate_intent_evm_address(&self.pay_token)?;
         }
-        // A free mint sells nothing, so terms that describe a sale are terms
-        // the chain call will not carry. Recording them would describe a
-        // payout that cannot happen.
-        if !self.access_method.is_paid() && (self.price != "0x0" || !self.royalties.is_empty()) {
+        // A free mint sells nothing, so zero copies/price and empty royalties
+        // are required before any approval or chain call.
+        if !self.access_method.is_paid()
+            && (self.copies != "0x0" || self.price != "0x0" || !self.royalties.is_empty())
+        {
             return Err(RuntimeMintJournalError::InvalidSelection);
         }
         // Absent is the chain default and always allowed. Present must be
@@ -2573,7 +2582,7 @@ impl RuntimeMintCreatorTerminalEvidence {
         validate_intent_text(&self.ledger)?;
         validate_intent_text(&self.token_id)?;
         validate_intent_text(&self.operative)?;
-        validate_canonical_intent_hex_quantity(&self.quantity)?;
+        validate_canonical_intent_hex_quantity_allowing_zero(&self.quantity)?;
         validate_intent_text(&self.price)?;
         validate_intent_text(&self.pay_token)?;
         validate_intent_text(&self.transaction_hash)?;
@@ -2712,6 +2721,20 @@ impl RuntimeMintCreatorState {
         }
         if let Some(terminal) = &self.terminal {
             terminal.validate()?;
+            if self.desired_terms.access_method().is_paid() {
+                validate_canonical_intent_hex_quantity(&terminal.quantity)?;
+            } else if terminal.quantity != "0x0"
+                || terminal.price != "0x0"
+                || !terminal
+                    .operative
+                    .eq_ignore_ascii_case("0x0000000000000000000000000000000000000000")
+                || !terminal
+                    .pay_token
+                    .eq_ignore_ascii_case("0x0000000000000000000000000000000000000000")
+                || terminal.payment_processor.is_some()
+            {
+                return Err(RuntimeMintJournalError::InvalidSelection);
+            }
             if terminal.metadata_cid != self.metadata_cid || terminal.token_uri != self.token_uri {
                 return Err(RuntimeMintJournalError::InvalidSelection);
             }
@@ -2810,6 +2833,7 @@ pub struct PersistedRuntimeMint {
     custody_terminal: Option<RuntimeCustodyTerminalKind>,
     content_availability: Option<RuntimeVerifiedContentAvailability>,
     creator_state: Option<RuntimeMintCreatorState>,
+    quorum_evidence: Option<RuntimeMintVerifiedQuorumEvidence>,
 }
 
 impl fmt::Debug for PersistedRuntimeMint {
@@ -2847,6 +2871,91 @@ impl PersistedRuntimeMint {
 
     pub fn creator_state(&self) -> Option<&RuntimeMintCreatorState> {
         self.creator_state.as_ref()
+    }
+
+    pub fn quorum_evidence(&self) -> Option<&RuntimeMintVerifiedQuorumEvidence> {
+        self.quorum_evidence.as_ref()
+    }
+
+    /// A quorum keeps its actual receipt count distinct from full provisioning.
+    pub fn custody_ready_for_publish(&self) -> bool {
+        match self.custody_terminal {
+            Some(RuntimeCustodyTerminalKind::CustodyProvisioned) => true,
+            Some(RuntimeCustodyTerminalKind::QuorumProvisioned) => self.validate_quorum().is_ok(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn awaiting_full_pool_placement(&self) -> bool {
+        self.custody_terminal == Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
+            && self.all_receipts_present()
+            && self.content_availability.is_none()
+            && self.creator_state.is_none()
+            && self.remote_request_id.is_none()
+    }
+
+    fn validate_quorum(&self) -> Result<(), RuntimeMintJournalError> {
+        let proof = self
+            .quorum_evidence
+            .as_ref()
+            .ok_or(RuntimeMintJournalError::Corrupt)?;
+        proof
+            .validate_shape()
+            .map_err(|_| RuntimeMintJournalError::Corrupt)?;
+        let availability = self
+            .content_availability
+            .as_ref()
+            .ok_or(RuntimeMintJournalError::Corrupt)?;
+        if self.remote_request_id.is_some()
+            || self.custody_terminal != Some(RuntimeCustodyTerminalKind::QuorumProvisioned)
+            || self.draft.threshold.required() != 2
+            || self.draft.threshold.total() != 3
+            || self.node_states.len() != 3
+            || availability.receipt_digest() != proof.content_receipt_digest()
+            || !availability.matches_draft(&self.draft)
+            || crate::mint::mint_node_provisioning_id(self.draft.mint_id, proof.missing_recipient())
+                .map_err(|_| RuntimeMintJournalError::Corrupt)?
+                != proof.provisioning_id()
+        {
+            return Err(RuntimeMintJournalError::Corrupt);
+        }
+        let missing = self
+            .node_states
+            .iter()
+            .find(|node| node.binding.node_public_key == proof.missing_recipient())
+            .ok_or(RuntimeMintJournalError::Corrupt)?;
+        if missing.effect != RuntimeMintNodeEffectV1::Uncertain
+            || missing.receipt.as_ref().is_some_and(|receipt| {
+                receipt.record_identity() != proof.record_identity()
+                    || receipt.provisioning_id() != proof.provisioning_id()
+                    || receipt.owner_state_root() != missing.binding.owner_state_root
+                    || receipt.node_public_key() != proof.missing_recipient()
+            })
+        {
+            return Err(RuntimeMintJournalError::Corrupt);
+        }
+        for copy in proof.copies() {
+            let node = self
+                .node_states
+                .iter()
+                .find(|node| {
+                    node.binding.node_public_key == copy.holder_receipt().node_public_key()
+                })
+                .ok_or(RuntimeMintJournalError::Corrupt)?;
+            if node.receipt.as_ref() != Some(copy.holder_receipt())
+                || node.effect != RuntimeMintNodeEffectV1::Uncertain
+                || node.binding.owner_state_root != copy.holder_receipt().owner_state_root()
+                || crate::mint::mint_node_provisioning_id(
+                    self.draft.mint_id,
+                    node.binding.node_public_key,
+                )
+                .map_err(|_| RuntimeMintJournalError::Corrupt)?
+                    != copy.holder_receipt().provisioning_id()
+            {
+                return Err(RuntimeMintJournalError::Corrupt);
+            }
+        }
+        Ok(())
     }
 
     pub fn accepted_orphans(&self) -> Vec<&RuntimeMintNodeReceipt> {
@@ -2921,6 +3030,7 @@ impl RuntimeMintJournal {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         self.write_or_replay(&record)
     }
@@ -2976,6 +3086,7 @@ impl RuntimeMintJournal {
             custody_terminal: Some(RuntimeCustodyTerminalKind::CustodyProvisioned),
             content_availability: Some(evidence),
             creator_state: None,
+            quorum_evidence: None,
         };
         if verified.identity() != draft.content_identity()
             || !record_matches_intent(&record, &intent)
@@ -3582,6 +3693,27 @@ impl RuntimeMintJournal {
         )
     }
 
+    /// Record that this attempt must reuse its saved package on Resume. The
+    /// caller installs and syncs the encrypted package before this transition.
+    pub fn mark_intent_protect_package_retained(
+        &self,
+        request_id: Digest32,
+    ) -> Result<(), RuntimeMintJournalError> {
+        let _lock = ExclusiveFileLock::acquire(&self.lock_path)?;
+        self.ensure_root_dir()?;
+        let mut intent = self.read_intent(request_id)?;
+        if intent.protect_requires_retained_package() {
+            return Ok(());
+        }
+        if !intent.protect_settled_closed_before_draft() {
+            return Err(RuntimeMintJournalError::Conflict);
+        }
+        intent.protect_state = RuntimeMintIntentProtectState::SettledBeforeDraft(
+            RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage,
+        );
+        self.write_replace_intent(&intent)
+    }
+
     pub fn mark_intent_protect_already_absent_before_draft(
         &self,
         request_id: Digest32,
@@ -3758,6 +3890,50 @@ impl RuntimeMintJournal {
         Ok(record)
     }
 
+    /// Commit vetted holder copies, quorum authority and content availability
+    /// in one durable replacement. An error authorizes no subsequent effect;
+    /// a caller may resume only from a fresh, successfully validated load.
+    pub fn commit_quorum_provisioned(
+        &self,
+        mint_id: Digest32,
+        requirement: &RuntimeContentAvailabilityRequirement,
+        availability: RuntimeVerifiedContentAvailability,
+        evidence: RuntimeMintVerifiedQuorumEvidence,
+    ) -> Result<PersistedRuntimeMint, RuntimeMintJournalError> {
+        let _lock = ExclusiveFileLock::acquire(&self.lock_path)?;
+        self.ensure_root_dir()?;
+        let mut record = self.read_record(mint_id)?;
+        if !availability.matches_requirement(requirement)
+            || !availability.matches_draft(&record.draft)
+        {
+            return Err(RuntimeMintJournalError::Conflict);
+        }
+        if record.custody_terminal == Some(RuntimeCustodyTerminalKind::QuorumProvisioned)
+            && record.quorum_evidence.as_ref() == Some(&evidence)
+            && record.content_availability.as_ref() == Some(&availability)
+        {
+            record.validate_quorum()?;
+            sync_directory(&self.root_dir)?;
+            return Ok(record);
+        }
+        let partial = record.custody_terminal.is_none() && record.accepted_orphans().len() == 2;
+        if (!partial && !record.awaiting_full_pool_placement())
+            || record.quorum_evidence.is_some()
+            || record.content_availability.is_some()
+            || record.creator_state.is_some()
+        {
+            return Err(RuntimeMintJournalError::Conflict);
+        }
+        record.custody_terminal = Some(RuntimeCustodyTerminalKind::QuorumProvisioned);
+        record.content_availability = Some(availability);
+        record.quorum_evidence = Some(evidence);
+        record
+            .validate_quorum()
+            .map_err(|_| RuntimeMintJournalError::Conflict)?;
+        self.write_replace(&record)?;
+        Ok(record)
+    }
+
     pub fn mark_aborted_partial_provision(
         &self,
         mint_id: Digest32,
@@ -3784,7 +3960,7 @@ impl RuntimeMintJournal {
         let _lock = ExclusiveFileLock::acquire(&self.lock_path)?;
         self.ensure_root_dir()?;
         let mut record = self.read_record(mint_id)?;
-        if record.custody_terminal != Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
+        if !record.custody_ready_for_publish()
             || !evidence.matches_requirement(requirement)
             || !evidence.matches_draft(&record.draft)
         {
@@ -3808,9 +3984,7 @@ impl RuntimeMintJournal {
         let _lock = ExclusiveFileLock::acquire(&self.lock_path)?;
         self.ensure_root_dir()?;
         let mut record = self.read_record(mint_id)?;
-        if record.content_availability.is_none()
-            || record.custody_terminal != Some(RuntimeCustodyTerminalKind::CustodyProvisioned)
-        {
+        if record.content_availability.is_none() || !record.custody_ready_for_publish() {
             return Err(RuntimeMintJournalError::Conflict);
         }
         match &record.creator_state {
@@ -4646,127 +4820,6 @@ impl RuntimeMintJournal {
     }
 }
 
-fn encode_record(record: &PersistedRuntimeMint) -> Result<Vec<u8>, RuntimeMintJournalError> {
-    let mut payload = Vec::new();
-    push_digest(&mut payload, record.draft.mint_id);
-    // v6 record framing: kind byte ‖ nested canonical bytes, unlike the
-    // mint-id preimage above (see `compute_mint_id`'s comment). The encoder
-    // only ever writes v6.
-    push_nested(
-        &mut payload,
-        &record.draft.content_identity.canonical_bytes()?,
-    )?;
-    payload.extend_from_slice(record.draft.content_access_id.as_bytes());
-    push_nested(
-        &mut payload,
-        &record
-            .draft
-            .key_envelope
-            .canonical_bytes()
-            .map_err(|_| RuntimeMintJournalError::Corrupt)?,
-    )?;
-    push_nested(
-        &mut payload,
-        &record
-            .draft
-            .policy
-            .canonical_bytes()
-            .map_err(|_| RuntimeMintJournalError::Corrupt)?,
-    )?;
-    push_digest(&mut payload, record.draft.content_key_commitment);
-    payload.push(record.draft.threshold.required());
-    payload.push(record.draft.threshold.total());
-    payload.push(
-        u8::try_from(record.node_states.len()).map_err(|_| RuntimeMintJournalError::Corrupt)?,
-    );
-    for state in &record.node_states {
-        payload.extend_from_slice(state.binding.node_public_key.as_bytes());
-        payload.extend_from_slice(state.binding.operator_id.as_bytes());
-        payload.extend_from_slice(state.binding.failure_domain_id.as_bytes());
-        payload.extend_from_slice(state.binding.owner_state_root.as_bytes());
-        payload.push(state.effect.wire_byte());
-        match &state.receipt {
-            None => payload.push(0),
-            Some(receipt) => {
-                payload.push(1);
-                payload.extend_from_slice(receipt.provisioning_id.digest().as_bytes());
-                payload.extend_from_slice(receipt.record_identity.record_sha256().as_bytes());
-                payload.extend_from_slice(&receipt.record_identity.record_bytes().to_be_bytes());
-            }
-        }
-    }
-    payload.push(match record.custody_terminal {
-        None => 0,
-        Some(RuntimeCustodyTerminalKind::CustodyProvisioned) => 1,
-        Some(RuntimeCustodyTerminalKind::AbortedPartialProvision) => 2,
-    });
-    match &record.content_availability {
-        None => payload.push(0),
-        Some(evidence) => {
-            payload.push(1);
-            push_availability_text(&mut payload, &evidence.content_cid)?;
-            push_availability_text(&mut payload, &evidence.object_identity)?;
-            push_availability_text(&mut payload, &evidence.publisher_identity)?;
-            push_availability_text(&mut payload, &evidence.expected_provider_did)?;
-            push_availability_text(&mut payload, &evidence.policy)?;
-            payload.extend_from_slice(&evidence.required_replicas.to_be_bytes());
-            payload.extend_from_slice(&evidence.observed_replicas.to_be_bytes());
-            payload.extend_from_slice(&evidence.checked_at.to_be_bytes());
-            payload.extend_from_slice(evidence.receipt_digest.as_bytes());
-            push_nested(
-                &mut payload,
-                &evidence
-                    .encrypted_content
-                    .canonical_bytes()
-                    .map_err(|_| RuntimeMintJournalError::Corrupt)?,
-            )?;
-            // v6 framing: kind byte ‖ root digest, mirroring the top-level
-            // content identity's own framing (the encoder only ever writes
-            // v6).
-            match evidence.content_identity_root {
-                RuntimeVerifiedContentIdentityRootV1::Media(root) => {
-                    payload.push(CONTENT_IDENTITY_KIND_MEDIA);
-                    push_digest(&mut payload, root);
-                }
-                RuntimeVerifiedContentIdentityRootV1::Object(root) => {
-                    payload.push(CONTENT_IDENTITY_KIND_OBJECT);
-                    push_digest(&mut payload, root);
-                }
-                RuntimeVerifiedContentIdentityRootV1::MediaDash(root) => {
-                    payload.push(CONTENT_IDENTITY_KIND_MEDIA_DASH);
-                    push_digest(&mut payload, root);
-                }
-            }
-        }
-    }
-    match &record.creator_state {
-        None => payload.push(0),
-        Some(creator_state) => {
-            payload.push(1);
-            let bytes =
-                serde_json::to_vec(creator_state).map_err(|_| RuntimeMintJournalError::Corrupt)?;
-            push_nested(&mut payload, &bytes)?;
-        }
-    }
-    let (magic, domain) = if let Some(request_id) = record.remote_request_id {
-        push_digest(&mut payload, request_id);
-        (STORE_MAGIC_REMOTE, STORE_DIGEST_DOMAIN_REMOTE)
-    } else {
-        (STORE_MAGIC, STORE_DIGEST_DOMAIN)
-    };
-    let digest = {
-        let mut hasher = Sha256::new();
-        hasher.update(domain);
-        hasher.update(&payload);
-        hasher.finalize()
-    };
-    let mut out = Vec::with_capacity(8 + 32 + payload.len());
-    out.extend_from_slice(magic);
-    out.extend_from_slice(&digest);
-    out.extend_from_slice(&payload);
-    Ok(out)
-}
-
 fn mint_id_from_record_file_name(name: &std::ffi::OsStr) -> Option<Digest32> {
     // Record files are exactly the canonical lowercase hex of the mint id;
     // intent-/prepare-/tmp/lock files never match this shape.
@@ -4947,196 +5000,6 @@ fn content_matches_intent(
     }
 }
 
-fn decode_record(bytes: &[u8]) -> Result<PersistedRuntimeMint, RuntimeMintJournalError> {
-    if bytes.len() < 8 + 32 {
-        return Err(RuntimeMintJournalError::Corrupt);
-    }
-    // v5 records (pre-Task-12) carry a positional, media-only identity with
-    // no kind byte; v6 records carry a `RuntimeContentIdentityV1` (kind byte
-    // ‖ nested canonical bytes). Everything after the identity field is
-    // identical between the two versions.
-    let is_v5 = &bytes[..8] == STORE_MAGIC_V5;
-    let is_remote = &bytes[..8] == STORE_MAGIC_REMOTE;
-    let digest_domain = if is_v5 {
-        STORE_DIGEST_DOMAIN_V5
-    } else if is_remote {
-        STORE_DIGEST_DOMAIN_REMOTE
-    } else if &bytes[..8] == STORE_MAGIC {
-        STORE_DIGEST_DOMAIN
-    } else {
-        return Err(RuntimeMintJournalError::Corrupt);
-    };
-    let expected = &bytes[8..40];
-    let payload = &bytes[40..];
-    let mut hasher = Sha256::new();
-    hasher.update(digest_domain);
-    hasher.update(payload);
-    if hasher.finalize().as_slice() != expected {
-        return Err(RuntimeMintJournalError::Corrupt);
-    }
-    let mut off = 0;
-    let mint_id = read_digest(payload, &mut off)?;
-    let content_identity = if is_v5 {
-        RuntimeContentIdentityV1::Media(
-            CencFmp4MediaIdentityV1::from_canonical_bytes(&read_nested(payload, &mut off)?)
-                .map_err(|_| RuntimeMintJournalError::Corrupt)?,
-        )
-    } else {
-        RuntimeContentIdentityV1::from_canonical_bytes(&read_nested(payload, &mut off)?)?
-    };
-    let content_access_id = ContentAccessIdV1::new(read_len16(payload, &mut off)?)
-        .map_err(|_| RuntimeMintJournalError::Corrupt)?;
-    let key_envelope =
-        KeyEnvelopeIdentityV1::from_canonical_bytes(&read_nested(payload, &mut off)?)
-            .map_err(|_| RuntimeMintJournalError::Corrupt)?;
-    let policy = RightsPolicyIdentityV1::from_canonical_bytes(&read_nested(payload, &mut off)?)
-        .map_err(|_| RuntimeMintJournalError::Corrupt)?;
-    let content_key_commitment = read_digest(payload, &mut off)?;
-    let required = read_u8(payload, &mut off)?;
-    let total = read_u8(payload, &mut off)?;
-    let threshold =
-        ThresholdV1::new(required, total).map_err(|_| RuntimeMintJournalError::Corrupt)?;
-    let node_count = usize::from(read_u8(payload, &mut off)?);
-    let mut node_states = Vec::with_capacity(node_count);
-    let mut nodes = Vec::with_capacity(node_count);
-    for _ in 0..node_count {
-        let node_public_key = NodePublicKey::new(read_fixed(payload, &mut off)?)
-            .map_err(|_| RuntimeMintJournalError::Corrupt)?;
-        let operator_id = CustodyPoolOperatorIdV1::new(read_fixed(payload, &mut off)?);
-        let failure_domain_id = CustodyPoolFailureDomainIdV1::new(read_fixed(payload, &mut off)?);
-        let owner_state_root = Digest32::new(read_fixed(payload, &mut off)?);
-        let binding = RuntimeMintNodeBinding::new(
-            node_public_key,
-            operator_id,
-            failure_domain_id,
-            owner_state_root,
-        )?;
-        let effect = RuntimeMintNodeEffectV1::from_wire_byte(read_u8(payload, &mut off)?);
-        let has_receipt = read_u8(payload, &mut off)? != 0;
-        let receipt = if has_receipt {
-            let provisioning_id =
-                RuntimeCustodyProvisioningIdV1::new(Digest32::new(read_fixed(payload, &mut off)?))
-                    .map_err(|_| RuntimeMintJournalError::Corrupt)?;
-            let record_sha = Digest32::new(read_fixed(payload, &mut off)?);
-            let record_bytes = u32::from_be_bytes(read_len4(payload, &mut off)?);
-            Some(RuntimeMintNodeReceipt::new(
-                node_public_key,
-                provisioning_id,
-                CustodyNodeProvisioningRecordIdentityV1::new(record_sha, record_bytes)
-                    .map_err(|_| RuntimeMintJournalError::Corrupt)?,
-                owner_state_root,
-            )?)
-        } else {
-            None
-        };
-        nodes.push(binding.clone());
-        node_states.push(MintNodeState {
-            binding,
-            effect,
-            receipt,
-        });
-    }
-    let custody_terminal = match read_u8(payload, &mut off)? {
-        0 => None,
-        1 => Some(RuntimeCustodyTerminalKind::CustodyProvisioned),
-        2 => Some(RuntimeCustodyTerminalKind::AbortedPartialProvision),
-        _ => return Err(RuntimeMintJournalError::Corrupt),
-    };
-    let content_availability = match read_u8(payload, &mut off)? {
-        0 => None,
-        1 => {
-            let content_cid = read_availability_text(payload, &mut off)?;
-            let object_identity = read_availability_text(payload, &mut off)?;
-            let publisher_identity = read_availability_text(payload, &mut off)?;
-            let expected_provider_did = read_availability_text(payload, &mut off)?;
-            let policy = read_availability_text(payload, &mut off)?;
-            let required_replicas = read_u32(payload, &mut off)?;
-            let observed_replicas = read_u32(payload, &mut off)?;
-            let checked_at = read_u64(payload, &mut off)?;
-            let receipt_digest = read_digest(payload, &mut off)?;
-            let encrypted_content =
-                EncryptedContentIdentityV1::from_canonical_bytes(&read_nested(payload, &mut off)?)
-                    .map_err(|_| RuntimeMintJournalError::Corrupt)?;
-            // v5 records carry a positional, media-only root (no kind
-            // byte); v6 records carry a kind byte ‖ root digest, mirroring
-            // the top-level content identity's own v5/v6 split.
-            let content_identity_root = if is_v5 {
-                RuntimeVerifiedContentIdentityRootV1::Media(read_digest(payload, &mut off)?)
-            } else {
-                match read_u8(payload, &mut off)? {
-                    CONTENT_IDENTITY_KIND_MEDIA => {
-                        RuntimeVerifiedContentIdentityRootV1::Media(read_digest(payload, &mut off)?)
-                    }
-                    CONTENT_IDENTITY_KIND_OBJECT => RuntimeVerifiedContentIdentityRootV1::Object(
-                        read_digest(payload, &mut off)?,
-                    ),
-                    CONTENT_IDENTITY_KIND_MEDIA_DASH => {
-                        RuntimeVerifiedContentIdentityRootV1::MediaDash(read_digest(
-                            payload, &mut off,
-                        )?)
-                    }
-                    _ => return Err(RuntimeMintJournalError::Corrupt),
-                }
-            };
-            let evidence = RuntimeVerifiedContentAvailability {
-                content_cid,
-                object_identity,
-                publisher_identity,
-                expected_provider_did,
-                policy,
-                required_replicas,
-                observed_replicas,
-                checked_at,
-                receipt_digest,
-                encrypted_content,
-                content_identity_root,
-            };
-            evidence.validate()?;
-            Some(evidence)
-        }
-        _ => return Err(RuntimeMintJournalError::Corrupt),
-    };
-    let creator_state = match read_u8(payload, &mut off)? {
-        0 => None,
-        1 => {
-            let bytes = read_nested(payload, &mut off)?;
-            let creator_state: RuntimeMintCreatorState =
-                serde_json::from_slice(&bytes).map_err(|_| RuntimeMintJournalError::Corrupt)?;
-            creator_state.validate()?;
-            Some(creator_state)
-        }
-        _ => return Err(RuntimeMintJournalError::Corrupt),
-    };
-    let remote_request_id = if is_remote {
-        Some(read_digest(payload, &mut off)?)
-    } else {
-        None
-    };
-    if off != payload.len() {
-        return Err(RuntimeMintJournalError::Corrupt);
-    }
-    let draft = RuntimeMintDraft::new_from_identity(
-        content_identity,
-        content_access_id,
-        key_envelope,
-        policy,
-        content_key_commitment,
-        threshold,
-        nodes,
-    )?;
-    if draft.mint_id != mint_id {
-        return Err(RuntimeMintJournalError::Corrupt);
-    }
-    Ok(PersistedRuntimeMint {
-        draft,
-        node_states,
-        remote_request_id,
-        custody_terminal,
-        content_availability,
-        creator_state,
-    })
-}
-
 fn encode_intent(intent: &RuntimeMintIntent) -> Result<Vec<u8>, RuntimeMintJournalError> {
     let mut payload = Vec::new();
     push_digest(&mut payload, intent.request_id);
@@ -5213,6 +5076,9 @@ fn encode_intent(intent: &RuntimeMintIntent) -> Result<Vec<u8>, RuntimeMintJourn
         RuntimeMintIntentProtectState::SettledBeforeDraft(
             RuntimeMintIntentProtectSettlement::AlreadyAbsent,
         ) => payload.push(6),
+        RuntimeMintIntentProtectState::SettledBeforeDraft(
+            RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage,
+        ) => payload.push(9),
         RuntimeMintIntentProtectState::Completed(mint_id) => {
             payload.push(7);
             push_digest(&mut payload, mint_id);
@@ -5445,6 +5311,9 @@ fn decode_intent(bytes: &[u8]) -> Result<RuntimeMintIntent, RuntimeMintJournalEr
             RuntimeMintIntentProtectSettlement::AlreadyAbsent,
         ),
         7 => RuntimeMintIntentProtectState::Completed(read_digest(payload, &mut off)?),
+        9 if !is_v2 => RuntimeMintIntentProtectState::SettledBeforeDraft(
+            RuntimeMintIntentProtectSettlement::ClosedWithRetainedPackage,
+        ),
         8 if !is_v2 => {
             RuntimeMintIntentProtectState::RemoteSeal(Box::new(RuntimeRemoteSealRequestV1 {
                 request: SignedMintRequestV1::from_canonical_bytes(&read_nested(
@@ -6105,6 +5974,10 @@ fn windows_refuses_secure_store_before_creating_files() {
 
 #[cfg(all(test, unix))]
 mod tests {
+    mod quorum {
+        use super::*;
+        include!("mint_journal_quorum_tests.rs");
+    }
     use std::fs;
     use std::path::PathBuf;
 
@@ -6337,6 +6210,37 @@ mod tests {
             nodes(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn mint_intent_allows_shared_operator_and_failure_domain() {
+        let (init_segment, clear_segments, mime_type, codecs) = test_media::media_components(0x41);
+        let mut shared_labels = nodes();
+        shared_labels[2] = RuntimeMintNodeBinding::new(
+            shared_labels[2].node_public_key(),
+            shared_labels[0].operator_id(),
+            shared_labels[0].failure_domain_id(),
+            shared_labels[2].owner_state_root(),
+        )
+        .unwrap();
+        assert!(RuntimeMintIntent::new(
+            "person:local:runtime-mint-intent-shared-labels",
+            "localhost://Users/test/Documents/protected-clear-media",
+            "plain_localhost_root",
+            "wallet-account-1",
+            "0x1111111111111111111111111111111111111111",
+            digest(0x53),
+            mime_type,
+            codecs,
+            &init_segment,
+            &clear_segments,
+            content_access_id(0x52),
+            CustodyPoolIdentityV1::new(digest(0x35), 512).unwrap(),
+            CustodyEpochIdentityV1::new(digest(0x33), 512).unwrap(),
+            CustodyCommitteeAuthorizationIdentityV1::new(digest(0x36), 512).unwrap(),
+            shared_labels,
+        )
+        .is_ok());
     }
 
     fn receipt(node: &RuntimeMintNodeBinding, seed: u8) -> RuntimeMintNodeReceipt {
@@ -7392,6 +7296,26 @@ mod tests {
     }
 
     #[test]
+    fn closed_intent_reopens_with_its_saved_package_requirement() {
+        let temp = tempdir().unwrap();
+        let root = owner_only_journal_root(&temp);
+        let journal = RuntimeMintJournal::new(&root);
+        let settled = settled_closed_intent(&journal);
+        let request_id = settled.request_id();
+        assert!(!settled.protect_requires_retained_package());
+        journal
+            .mark_intent_protect_package_retained(request_id)
+            .unwrap();
+        let journal = RuntimeMintJournal::new(&root);
+        let saved = journal.load_intent(request_id).unwrap();
+        assert!(saved.protect_settled_closed_before_draft());
+        assert!(saved.protect_requires_retained_package());
+        journal
+            .mark_intent_protect_package_retained(request_id)
+            .unwrap();
+    }
+
+    #[test]
     fn find_mint_record_for_intent_links_settled_intent_to_its_record() {
         let temp = tempdir().unwrap();
         let journal = RuntimeMintJournal::new(owner_only_journal_root(&temp));
@@ -8350,10 +8274,10 @@ mod tests {
     /// recorded rather than when it is encoded.
     #[test]
     fn creator_terms_reject_an_access_method_the_chain_cannot_carry() {
-        let terms = |method, cut, price, royalties| {
+        let terms = |method, cut, copies, price, royalties| {
             RuntimeMintCreatorDesiredTerms::new(
                 "wallet-account-1",
-                "0x2",
+                copies,
                 price,
                 royalties,
                 method,
@@ -8367,6 +8291,7 @@ mod tests {
         assert!(terms(
             RuntimeMintAccessMethod::BuyAndResell,
             Some(900),
+            "0x2",
             "0x5",
             Vec::new()
         )
@@ -8374,6 +8299,7 @@ mod tests {
         assert!(terms(
             RuntimeMintAccessMethod::BuyAndResell,
             None,
+            "0x2",
             "0x5",
             Vec::new()
         )
@@ -8381,6 +8307,7 @@ mod tests {
         assert!(terms(
             RuntimeMintAccessMethod::BuyOnce,
             Some(900),
+            "0x2",
             "0x5",
             Vec::new()
         )
@@ -8389,22 +8316,128 @@ mod tests {
         assert!(terms(
             RuntimeMintAccessMethod::BuyAndResell,
             Some(RUNTIME_MINT_RESELLER_CUT_MAX + 1),
+            "0x2",
             "0x5",
             Vec::new()
         )
         .is_err());
-        // A free mint creates no operative, so it has no sale to price and no
-        // royalty share to split. Recording either would describe a payout
-        // that cannot happen.
-        assert!(terms(RuntimeMintAccessMethod::Free, None, "0x0", Vec::new()).is_ok());
-        assert!(terms(RuntimeMintAccessMethod::Free, None, "0x5", Vec::new()).is_err());
+        // A free mint creates no operative, so it has no copies, no sale to
+        // price, and no royalty share to split.
         assert!(terms(
             RuntimeMintAccessMethod::Free,
             None,
             "0x0",
+            "0x0",
+            Vec::new()
+        )
+        .is_ok());
+        assert!(terms(
+            RuntimeMintAccessMethod::Free,
+            None,
+            "0x2",
+            "0x0",
+            Vec::new()
+        )
+        .is_err());
+        assert!(terms(
+            RuntimeMintAccessMethod::Free,
+            None,
+            "0x0",
+            "0x5",
+            Vec::new()
+        )
+        .is_err());
+        assert!(terms(
+            RuntimeMintAccessMethod::Free,
+            None,
+            "0x0",
+            "0x0",
             vec![payee(0xab, 950)]
         )
         .is_err());
+    }
+
+    #[test]
+    fn creator_state_enforces_complete_free_terminal_invariant() {
+        let free_terms = RuntimeMintCreatorDesiredTerms::new(
+            "wallet-account-1",
+            "0x0",
+            "0x0",
+            Vec::new(),
+            RuntimeMintAccessMethod::Free,
+            None,
+            String::new(),
+            String::new(),
+        )
+        .unwrap();
+        let state = RuntimeMintCreatorState::new(
+            free_terms,
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/metadata.json",
+        )
+        .unwrap();
+        let zero = "0x0000000000000000000000000000000000000000";
+        let mk_terminal =
+            |quantity: &str, price: &str, operative: &str, pay_token: &str, proc: Option<&str>| {
+                RuntimeMintCreatorTerminalEvidence::new(
+                "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+                "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/metadata.json",
+                "0x1111111111111111111111111111111111111111",
+                "eip155:8453",
+                "base-mainnet",
+                "0x2222222222222222222222222222222222222222",
+                "0x7",
+                operative,
+                quantity,
+                price,
+                pay_token,
+                proc.map(str::to_string),
+                "0x52e8698d4ec43f9cb12305290cbb80249f19cc25cec450a4b4630ded6fba15ac",
+                1_797_439_359,
+            )
+            .unwrap()
+            };
+        assert!(state
+            .clone()
+            .with_terminal(mk_terminal("0x0", "0x0", zero, zero, None))
+            .is_ok());
+        assert!(state
+            .clone()
+            .with_terminal(mk_terminal("0x1", "0x0", zero, zero, None))
+            .is_err());
+        assert!(state
+            .clone()
+            .with_terminal(mk_terminal("0x0", "0x1", zero, zero, None))
+            .is_err());
+        assert!(state
+            .clone()
+            .with_terminal(mk_terminal(
+                "0x0",
+                "0x0",
+                "0x3333333333333333333333333333333333333333",
+                zero,
+                None
+            ))
+            .is_err());
+        assert!(state
+            .clone()
+            .with_terminal(mk_terminal(
+                "0x0",
+                "0x0",
+                zero,
+                "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                None
+            ))
+            .is_err());
+        assert!(state
+            .with_terminal(mk_terminal(
+                "0x0",
+                "0x0",
+                zero,
+                zero,
+                Some("0x4444444444444444444444444444444444444444")
+            ))
+            .is_err());
     }
 
     /// A record written before creators could choose meant buy once, and must
@@ -8529,6 +8562,7 @@ mod tests {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         let encoded = encode_record(&record).unwrap();
         let payload = &encoded[40..];
@@ -8784,6 +8818,7 @@ mod tests {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         let mut encoded = encode_record(&record).unwrap();
         // Layout: MAGIC(8) ++ record digest(32) ++ payload, where payload is
@@ -9150,6 +9185,7 @@ mod tests {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         let encoded = encode_record(&record).unwrap();
         assert_eq!(encoded[8 + 32 + 32 + 4], CONTENT_IDENTITY_KIND_MEDIA_DASH);
@@ -9178,6 +9214,7 @@ mod tests {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         assert!(encode_record(&big_record).unwrap().len() <= MAX_STORE_FILE_BYTES);
     }
@@ -9447,6 +9484,7 @@ mod tests {
             remote_request_id: None,
             content_availability: None,
             creator_state: None,
+            quorum_evidence: None,
         };
         let intent_for = |kid: u8, renditions: Vec<RuntimeMintIntentRenditionV2>| {
             RuntimeMintIntent::new_media_dash(

@@ -4,6 +4,43 @@ const HOME_PRESENCE_HEARTBEAT_MS: u64 = 15_000;
 const HOME_PRESENCE_REQUEST_ID_DOMAIN: &[u8] = b"elastos.home.presence-heartbeat.v1";
 const PEOPLE_PRESENCE_SNAPSHOT_SCHEMA: &str = "elastos.people.presence.snapshot/v1";
 
+/// Chat's list of conversations. A Home that never had a network has none, and its page says why: that is
+/// no fault that passes. Whoever has a record of a contact or a message still gets the refusal.
+pub(super) async fn chat_conversations_of_this_home(
+    state: State<GatewayState>,
+    headers: HeaderMap,
+    options: Query<ChatDirectConversationReadOptions>,
+) -> Response {
+    if state.collaboration_discovery_service.is_none()
+        && require_home_launch_token_context(&state.data_dir, &headers, CHAT_ROOM_CAPSULE_ID)
+            .is_ok_and(|context| never_had_a_conversation(&state.data_dir, &context))
+    {
+        return Json(serde_json::json!({"conversations": [], "community_unread": false}))
+            .into_response();
+    }
+    chat_direct_conversations(state, headers, options).await
+}
+
+/// A record that cannot be looked at is never called a missing one.
+fn never_had_a_conversation(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> bool {
+    [
+        "People/contact-state.json",
+        "People/profile-contact-state.json",
+        "Chat/direct-messages.json",
+    ]
+    .iter()
+    .all(|record| {
+        let uri = format!(
+            "{}/.AppData/ElastOS/{record}",
+            context.root().localhost_root()
+        );
+        elastos_common::localhost::rooted_localhost_fs_path(data_dir, &uri).is_some_and(|path| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+    })
+}
+
 #[derive(Serialize)]
 struct HomeCollaborationPresenceResult {
     configured: bool,
@@ -327,6 +364,49 @@ fn presence_subject<'a>(
     )))
 }
 
+/// Home's worker sends what waits, and looks for requests, for the people it was
+/// told about. Opening an app tells it. A Chat that stayed open while Home
+/// started again is not opened again, so its questions tell the worker too.
+pub(super) fn keep_contact_sync(
+    service: &crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+    context: &HomeLaunchTokenContext,
+    authority: &gateway_home_system::ConfiguredContactAuthority,
+) {
+    if !service.has_sync_context(authority.store.as_ref()) {
+        tell_contact_sync(service, context, authority);
+    }
+}
+
+/// The same for a Profile that was made or renamed while People is open.
+pub(super) fn take_up_changed_profile(state: &GatewayState, context: &HomeLaunchTokenContext) {
+    let service = state.collaboration_discovery_service.as_ref();
+    let home = &state.data_dir;
+    gateway_home_system::refresh_runtime_owned_contexts_after_profile_change(home, service);
+    match gateway_home_system::load_configured_contact_authority_for_context(home, context, service)
+    {
+        Ok(Some(authority)) => {
+            service.inspect(|service| tell_contact_sync(service, context, &authority));
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!("Home saved a Profile without contact sync: {error:#}"),
+    }
+}
+
+fn tell_contact_sync(
+    service: &crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+    context: &HomeLaunchTokenContext,
+    authority: &gateway_home_system::ConfiguredContactAuthority,
+) {
+    if let Err(error) = gateway_home_system::register_configured_contact_sync_for_context(
+        service,
+        context,
+        authority,
+        now_ts(),
+    ) {
+        tracing::warn!("Home goes on without contact sync: {error:#}");
+    }
+}
+
 /// The caller's presence state for Chat and System: `requested`,
 /// `deferred`, `refused`, `hidden`, `always`, `while_open`, or none. The
 /// mode only; the token never leaves the Runtime.
@@ -355,7 +435,7 @@ pub(super) fn community_question_is_open(
 
 /// Chat asks on Community open (`asked_by_person` false), or when the person
 /// presses "Join" after "Just look". It never grants anything.
-pub(super) fn request_community_presence(
+pub(super) async fn request_community_presence(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
     asked_by_person: bool,
@@ -373,6 +453,7 @@ pub(super) fn request_community_presence(
         asked_by_person,
         now_ts(),
     )
+    .await
 }
 
 /// Chat's "Join" button in Community: opens the question again.
@@ -385,7 +466,7 @@ pub(super) async fn chat_room_community_presence_request(
             Ok(context) => context,
             Err(error) => return home_error_response(error),
         };
-    if let Err(error) = request_community_presence(&state, &context, true) {
+    if let Err(error) = request_community_presence(&state, &context, true).await {
         return home_error_response(error);
     }
     community_presence_response(&state, &context)
@@ -456,6 +537,17 @@ async fn set_community_presence(
     let authority = port
         .presence_authority()
         .ok_or_else(|| anyhow::anyhow!("Community presence is not available on this Home."))?;
+    let shows = matches!(
+        decision,
+        crate::collaboration_presence_grant::PresenceDecision::Always
+            | crate::collaboration_presence_grant::PresenceDecision::WhileOpen
+    );
+    // A yes from now would show the person as soon as somebody rejoins.
+    if shows && !port.community_joined() {
+        anyhow::bail!(
+            "This Home has left Community. An owner can choose Rejoin Community in System first."
+        );
+    }
     crate::collaboration_presence_grant::set_presence_grant(
         authority,
         &state.data_dir,
@@ -539,7 +631,10 @@ pub(super) fn community_presence_request_notification(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
 ) -> Option<HomeNotificationEntrySummary> {
-    let (_, _, scope) = presence_subject(state, context).ok()??;
+    let (port, _, scope) = presence_subject(state, context).ok()??;
+    if !port.community_joined() {
+        return None;
+    }
     let issued_at = crate::collaboration_presence_grant::open_request_at(
         &state.data_dir,
         context.principal_id(),

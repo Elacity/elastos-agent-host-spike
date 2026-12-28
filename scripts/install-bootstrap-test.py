@@ -33,6 +33,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from contextlib import nullcontext
 
 
 timeout_spec = importlib.util.spec_from_file_location(
@@ -832,7 +833,7 @@ class CompletionTests(unittest.TestCase):
         self.assertNotIn("Home is installed", output)
         self.assertIn("Home setup did not finish. ElastOS is installed, so you do not need to run the whole "
                       "install again.", output)
-        self.assertIn("a network that blocks UDP port 4433", output)
+        self.assertIn("a place that blocks UDP port 4433", output)
         self.assertRegex(output, r"Then run: /\S*/installed\\ runtime/elastos setup\n")
 
     def test_install_only_skips_both_setup_and_home(self):
@@ -957,13 +958,14 @@ class PermissionRepairTests(unittest.TestCase):
     def repair(self):
         PERMISSIONS["repair_permissions"](str(self.home), str(self.data), str(self.binary))
 
-    def root_owned(self, path):
+    def root_owned(self, path, uid=0):
         original = os.stat
         def metadata(name, *args, **kwargs):
             found = original(name, *args, **kwargs)
-            if str(name) == path.name and kwargs.get("dir_fd") is not None:
+            if (str(name) == path.name and kwargs.get("dir_fd") is not None
+                    and os.fstat(kwargs["dir_fd"]).st_ino == path.parent.stat().st_ino):
                 values = list(found)
-                values[4] = 0
+                values[4] = uid
                 return os.stat_result(values)
             return found
         return mock.patch.object(os, "stat", side_effect=metadata)
@@ -1077,6 +1079,369 @@ class PermissionRepairTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, mode, path)
             self.assertEqual((path.stat().st_dev, path.stat().st_ino, path.read_bytes()), before[path])
 
+    def component_link(self, name="helper", relative="libexec/helper/bin/helper"):
+        target = self.data / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"component executable")
+        target.chmod(0o755)
+        (self.data / "bin").mkdir(exist_ok=True)
+        link = self.data / "bin" / name
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target)
+        return link, target
+
+    @unittest.skipIf(os.geteuid() == 0, "ownership repair requires an ordinary user")
+    def test_component_link_root_owned_paths_report_recovery(self):
+        for case in ("manifest", "bundle-directory", "target", "link", "root-outside-link"):
+            with self.subTest(case=case):
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                link, target = fixture.component_link()
+                if case == "root-outside-link":
+                    # Even if a previous sudo run wrote a link pointing outside libexec,
+                    # a root-owned entry under Home must report the ownership recovery hint.
+                    link.unlink()
+                    link.symlink_to(fixture.home / "outside")
+                path = {"manifest": fixture.components, "bundle-directory": target.parent.parent,
+                        "target": target, "link": link, "root-outside-link": link}[case]
+                expected_link = str(fixture.home / "outside") if case == "root-outside-link" else str(target)
+                with fixture.root_owned(path), mock.patch.object(os, "fchmod") as changes:
+                    with self.assertRaisesRegex(ValueError, "Restore ownership") as raised:
+                        fixture.repair()
+                    changes.assert_not_called()
+                self.assertEqual(shlex.split(str(raised.exception).split(": ", 1)[1]),
+                                 ["sudo", "chown", "-R", getpass.getuser() + ":", str(fixture.data)])
+                self.assertNotIn("Unsafe installation path", str(raised.exception))
+                self.assertEqual(os.readlink(link), expected_link)
+                self.assertEqual(target.read_bytes(), b"component executable")
+
+    def test_repo_components_bundle_links_live_under_libexec_and_pass(self):
+        manifest = json.loads((INSTALLER.parent.parent / "components.json").read_text(encoding="utf-8"))
+        bundle_rows = []
+        for name, comp in sorted(manifest.get("external", {}).items()):
+            for plat, info in sorted((comp.get("platforms") or {}).items()):
+                if isinstance(info, dict) and info.get("binary_path"):
+                    install_path = info.get("install_path") or ""
+                    self.assertTrue(
+                        install_path.startswith("libexec/"),
+                        f"component {name} ({plat}) binary_path install_path must live under libexec/: {install_path!r}",
+                    )
+                    bundle_rows.append((name, plat, f"{install_path}/{info['binary_path']}"))
+        self.assertTrue(bundle_rows, "components.json must list bundled binary_path components")
+        for name, plat, relative in bundle_rows:
+            with self.subTest(name=name, platform=plat):
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                link, target = fixture.component_link(name=name, relative=relative)
+                target.chmod(0o775)
+                before = (target.stat().st_ino, target.read_bytes(), os.readlink(link))
+                fixture.repair()
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual((target.stat().st_ino, target.read_bytes(), os.readlink(link)), before)
+        # setup/browser_vm_image.rs also links bin/vmlinux and bin/initrd into
+        # browser-vm/image-set/ on darwin-arm64.
+        for name in ("vmlinux", "initrd"):
+            with self.subTest(name=name, platform="darwin-arm64"):
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                link, target = fixture.component_link(name=name, relative=f"browser-vm/image-set/{name}")
+                target.chmod(0o664)
+                before = (target.stat().st_ino, target.read_bytes(), os.readlink(link))
+                fixture.repair()
+                self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual((target.stat().st_ino, target.read_bytes(), os.readlink(link)), before)
+
+    def test_component_links_survive_version_drift_or_missing_manifest(self):
+        # An upgraded or interrupted components.json may name a newer libexec version
+        # before lazy/optional components refresh their bin/ symlinks.
+        for case in ("stale-version", "missing-manifest", "invalid-manifest"):
+            with self.subTest(case=case):
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                link, target = fixture.component_link(
+                    name="crosvm",
+                    relative="libexec/browser/crosvm/0.1.0-old/linux-arm64/bin/crosvm",
+                )
+                target.chmod(0o775)
+                if case == "stale-version":
+                    fixture.components.write_text(json.dumps({
+                        "external": {
+                            "crosvm": {
+                                "platforms": {
+                                    "linux-arm64": {
+                                        "install_path": "libexec/browser/crosvm/0.1.0-new/linux-arm64",
+                                        "binary_path": "bin/crosvm",
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                elif case == "missing-manifest":
+                    fixture.components.unlink()
+                elif case == "invalid-manifest":
+                    fixture.components.write_text("{")
+                fixture.repair()
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(os.readlink(link), str(target))
+
+    def test_component_intermediate_directory_modes_and_owner(self):
+        for case in ("world", "group", "foreign"):
+            with self.subTest(case=case):
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                _, target = fixture.component_link()
+                # Cover every directory strictly between data and the file.
+                for directory in (target.parent, target.parent.parent, target.parent.parent.parent):
+                    with self.subTest(directory=directory.relative_to(fixture.data)):
+                        directory.chmod(0o777 if case == "world" else 0o775)
+                        original = os.stat
+                        def foreign(name, *args, **kwargs):
+                            found = original(name, *args, **kwargs)
+                            if (str(name) == directory.name and kwargs.get("dir_fd") is not None
+                                    and os.fstat(kwargs["dir_fd"]).st_ino == directory.parent.stat().st_ino):
+                                values = list(found)
+                                values[4] = os.geteuid() + 1000
+                                return os.stat_result(values)
+                            return found
+                        with (mock.patch.object(os, "stat", side_effect=foreign) if case == "foreign" else nullcontext()):
+                            if case == "group":
+                                fixture.repair()
+                                self.assertEqual(directory.stat().st_mode & 0o777, 0o755)
+                            else:
+                                with mock.patch.object(os, "fchmod") as changes:
+                                    with self.assertRaisesRegex(ValueError, "world-writable" if case == "world" else "not owned by you"):
+                                        fixture.repair()
+                                    changes.assert_not_called()
+                        directory.chmod(0o755)
+
+    def test_component_link_text_is_literal_absolute_path(self):
+        link, target = self.component_link()
+        existing = target.parent / "existing"
+        existing.mkdir()
+        for raw in ("../libexec/helper/bin/helper", str(existing) + "/../helper",
+                    str(target.parent) + "/./helper", str(target.parent) + "//helper",
+                    str(target) + "/", str(self.data / "libexec"), str(self.data / "libexec") + "/"):
+            with self.subTest(raw=raw):
+                link.unlink()
+                link.symlink_to(raw)
+                with mock.patch.object(os, "fchmod") as changes:
+                    with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
+                        self.repair()
+                    changes.assert_not_called()
+
+    def test_component_links_through_logical_storage_ancestor(self):
+        link, target = self.component_link()
+        storage = self.home / "storage"
+        storage.mkdir()
+        self.data.rename(storage / "data")
+        ancestor = self.home / "logical"
+        ancestor.symlink_to(storage, target_is_directory=True)
+        logical = ancestor / "data"
+        self.data = storage / "data"
+        link = self.data / "bin/helper"
+        target = self.data / "libexec/helper/bin/helper"
+        target.chmod(0o775)
+        for raw in (logical / "libexec/helper/bin/helper", target):
+            with self.subTest(raw=raw):
+                link.unlink()
+                link.symlink_to(raw)
+                PERMISSIONS["repair_permissions"](str(self.home), str(self.data), str(self.binary), str(logical))
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(os.readlink(link), str(raw))
+        wrong = self.home / "wrong"
+        wrong.mkdir()
+        link.unlink()
+        link.symlink_to(wrong / "libexec/helper/bin/helper")
+        with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
+            PERMISSIONS["repair_permissions"](str(self.home), str(self.data), str(self.binary), str(wrong))
+
+    def test_shell_preflight_passes_logical_data_dir(self):
+        # Exercise the real shell caller without downloading or starting Runtime.
+        local = self.home / ".local"
+        local.mkdir()
+        storage = self.home / "storage"
+        storage.mkdir()
+        self.data.rename(storage / "elastos")
+        (local / "share").symlink_to(storage, target_is_directory=True)
+        self.data = local / "share/elastos"
+        self.components = self.data / "components.json"
+        link, target = self.component_link()
+        target.chmod(0o775)
+        result = subprocess.run([OPTIONS.bash, "-c", HELPERS + '\ninstaller_repair_existing_permissions'],
+                                env=dict(os.environ, HOME=str(self.home), DATA_DIR=str(self.data),
+                                         INSTALL_DIR=str(self.binary.parent)), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(os.readlink(link), str(target))
+
+    def test_cached_directory_cannot_be_component_file(self):
+        link, target = self.component_link()
+        # Cache the directory by opening another valid component first.
+        (self.data / "bin/aaa").symlink_to(target)
+        link.unlink()
+        link.symlink_to(target.parent)
+        with mock.patch.object(os, "fchmod") as changes:
+            with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
+                self.repair()
+            changes.assert_not_called()
+
+    def test_non_libexec_targets_inside_data_are_refused(self):
+        # Even inside <data>, bin/ symlinks must stay strictly under libexec/.
+        # Private state, manifests, and tools/ must never be targeted through bin/.
+        private = self.data / "installation/release.json"
+        private.parent.mkdir()
+        private.write_bytes(b"private release")
+        private.chmod(0o660)
+        tool = self.data / "tools/helper/bin/helper"
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b"tool executable")
+        tool.chmod(0o755)
+        sibling = self.data / "bin/regular-bin"
+        sibling.parent.mkdir(exist_ok=True)
+        sibling.write_bytes(b"regular")
+        sibling.chmod(0o755)
+        outside_image_set = self.data / "browser-vm/other"
+        outside_image_set.parent.mkdir(exist_ok=True)
+        outside_image_set.write_bytes(b"other")
+        outside_image_set.chmod(0o644)
+        for destination in (private, self.components, tool, sibling, outside_image_set):
+            with self.subTest(destination=destination.relative_to(self.data)):
+                link = self.data / "bin/helper"
+                if link.is_symlink() or link.exists():
+                    link.unlink()
+                link.symlink_to(destination)
+                with mock.patch.object(os, "fchmod") as changes:
+                    with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
+                        self.repair()
+                    changes.assert_not_called()
+        self.assertEqual(private.stat().st_mode & 0o777, 0o660)
+
+    def test_component_link_text_change_same_identity_is_refused_before_chmod(self):
+        # Serve the pre-swap stat identity on re-check (matching inode reuse on ext4
+        # and proving the readlink re-check catches a link swap even when stat matches).
+        link, target = self.component_link()
+        target.chmod(0o775)
+        original_stat = os.stat
+        original_open = os.open
+        link_parent = link.parent.lstat().st_ino
+        target_parent = target.parent.lstat().st_ino
+        original_inode = link.lstat().st_ino
+        state = {"metadata": None, "served": 0, "swapped": False}
+
+        def observed_stat(name, *args, **kwargs):
+            found = original_stat(name, *args, **kwargs)
+            directory = kwargs.get("dir_fd")
+            if directory is None or str(name) != link.name or os.fstat(directory).st_ino != link_parent:
+                return found
+            if state["metadata"] is None:
+                state["metadata"] = found
+                return found
+            state["served"] += 1
+            return state["metadata"]
+
+        def swap_link(name, flags, *args, **kwargs):
+            directory = kwargs.get("dir_fd")
+            if (not state["swapped"] and directory is not None and str(name) == target.name
+                    and os.fstat(directory).st_ino == target_parent):
+                state["swapped"] = True
+                link.unlink()
+                link.symlink_to(self.binary)
+            return original_open(name, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "stat", side_effect=observed_stat), \
+                mock.patch.object(os, "open", side_effect=swap_link), \
+                mock.patch.object(os, "fchmod") as changes:
+            with self.assertRaisesRegex(ValueError, "Installation path changed"):
+                self.repair()
+            changes.assert_not_called()
+        self.assertTrue(state["swapped"])
+        self.assertGreaterEqual(state["served"], 1)
+        self.assertEqual(state["metadata"].st_ino, original_inode)
+        self.assertEqual(os.readlink(link), str(self.binary))
+        self.assertEqual(target.read_bytes(), b"component executable")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o775)
+
+    def test_component_bin_link_replaced_before_repair_is_refused(self):
+        link, target = self.component_link()
+        original = os.open
+        def swapped(name, flags, *args, **kwargs):
+            if name == target.name and kwargs.get("dir_fd") is not None:
+                link.unlink()
+                link.symlink_to(self.binary)
+            return original(name, flags, *args, **kwargs)
+        with mock.patch.object(os, "open", side_effect=swapped), mock.patch.object(os, "fchmod") as changes:
+            with self.assertRaisesRegex(ValueError, "Installation path changed"):
+                self.repair()
+            changes.assert_not_called()
+
+    def test_component_bin_link_refusals(self):
+        cases = ("outside", "world-writable", "foreign-link", "dangling",
+                 "target-chain", "parent-chain", "readlink-escape", "foreign-target",
+                 "hardlink", "setuid", "setgid")
+        for case in cases:
+            with self.subTest(case=case):
+                # Each row owns its filesystem, including links and unsafe modes.
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                link, target = fixture.component_link()
+                if case == "outside":
+                    destination = fixture.home / "outside"
+                    destination.write_bytes(b"outside")
+                    link.unlink()
+                    link.symlink_to(destination)
+                elif case == "world-writable":
+                    target.chmod(0o777)
+                elif case == "dangling":
+                    target.unlink()
+                elif case == "target-chain":
+                    destination = target.with_name("real")
+                    target.rename(destination)
+                    target.symlink_to(destination)
+                elif case == "parent-chain":
+                    directory = target.parent
+                    directory.rename(directory.with_name("real-bin"))
+                    directory.symlink_to(directory.with_name("real-bin"))
+                elif case == "readlink-escape":
+                    outside = fixture.home / "outside/nested"
+                    outside.mkdir(parents=True)
+                    redirect = fixture.data / "libexec/redirect"
+                    redirect.symlink_to(outside)
+                    link.unlink()
+                    link.symlink_to(str(redirect) + "/../helper/bin/helper")
+                elif case == "hardlink":
+                    os.link(target, target.with_name("alias"))
+                elif case in ("setuid", "setgid"):
+                    target.chmod(0o4755 if case == "setuid" else 0o2755)
+                    if not target.stat().st_mode & 0o6000:
+                        # Some test volumes clear these bits, even after chmod.
+                        self.skipTest("test volume clears setuid/setgid mode bits")
+                owned = fixture.root_owned(link if case == "foreign-link" else target, os.geteuid() + 1000)
+                original_fstat = os.fstat
+                target_inode = target.stat().st_ino if case == "foreign-target" else None
+                def foreign_fstat(descriptor):
+                    found = original_fstat(descriptor)
+                    if found.st_ino == target_inode:
+                        values = list(found)
+                        values[4] = os.geteuid() + 1000
+                        return os.stat_result(values)
+                    return found
+                with (owned if case in ("foreign-link", "foreign-target") else nullcontext()), \
+                        (mock.patch.object(os, "fstat", side_effect=foreign_fstat) if case == "foreign-target" else nullcontext()), \
+                        mock.patch.object(os, "fchmod") as changes:
+                    message = "world-writable" if case == "world-writable" else "Unsafe installation"
+                    with self.assertRaisesRegex((ValueError, OSError), message):
+                        fixture.repair()
+                    changes.assert_not_called()
+
     def test_linked_component_or_journal_preserves_outside_file_and_all_modes(self):
         outside = self.home / "outside"
         outside.write_bytes(b"outside file")
@@ -1121,6 +1486,33 @@ class InstallationTests(unittest.TestCase):
             for path in [*paths, publisher]:
                 self.assertFalse(path.stat().st_mode & 0o022, path)
                 self.assertIn("Repaired permissions: " + shlex.quote(str(path)), result.stdout)
+
+    def test_reinstall_accepts_existing_libexec_bundle_bin_symlinks(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.existing_installation(sandbox)
+            (sandbox.data / "bin").mkdir(exist_ok=True)
+            links = []
+            for name, rel in (
+                ("crosvm", "libexec/browser/crosvm/0.1.0-2ac141082d17.elastos.2/linux-arm64/bin/crosvm"),
+                ("llama-server", "libexec/llama.cpp/b10516/darwin-arm64/llama-server"),
+                ("vmlinux", "browser-vm/image-set/vmlinux"),
+                ("initrd", "browser-vm/image-set/initrd"),
+            ):
+                target = sandbox.data / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"bundle executable")
+                target.chmod(0o775)
+                link = sandbox.data / "bin" / name
+                link.symlink_to(target)
+                links.append((link, target))
+            sandbox.respond("binary", RUNTIME_STUB)
+            result, _ = sandbox.run("--install-only")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for link, target in links:
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(os.readlink(link), str(target))
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755)
 
     def test_symlinked_storage_ancestors_install_and_repair(self):
         did, head, release = installable_fixture()
@@ -1205,14 +1597,14 @@ class InstallationTests(unittest.TestCase):
 
     def test_installer_refuses_a_maintainer_did_with_control_text_before_printing_it(self):
         did, head, release = installable_fixture()
-        for bad in (did + "\x1b]0;owned\x07", did + "\nMaintainer DID: did:key:zOther", did + " ",
+        for bad in (did + "\x1b]0;owned\x07", did + "\nMaintainer key: did:key:zOther", did + " ",
                     "did:web:example.com"):
             with self.subTest(bad=bad), InstallerSandbox(head, release, bad) as sandbox:
                 result, requests = sandbox.run("--install-only")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(requests, [])
                 self.assertIn("MAINTAINER_DID must be a did:key value", result.stderr)
-                self.assertNotIn("Maintainer DID:", result.stdout)
+                self.assertNotIn("Maintainer key:", result.stdout)
                 self.assertNotIn("\x1b]", result.stdout + result.stderr)
 
     def test_installer_prints_the_selected_maintainer_did_before_verification(self):
@@ -1221,7 +1613,7 @@ class InstallationTests(unittest.TestCase):
             result, _ = sandbox.run("--install-only")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("artifact-request-blocked", result.stderr)
-            label = f"Maintainer DID: {did}"
+            label = f"Maintainer key: {did}"
             self.assertIn(label, result.stdout)
             self.assertLess(result.stdout.index(label), result.stdout.index("Fetching release head"))
 
@@ -1407,6 +1799,56 @@ class InstallationTests(unittest.TestCase):
         with InstallerSandbox(head, release, did, "Darwin", "arm64") as sandbox:
             _, requests = sandbox.run("--install-only", env=("MOCK_LINUX=5.4.0",))
             self.assertTrue(requests[0].endswith("/release-head.json"), requests)
+
+    def test_a_linux_that_started_without_landlock_is_refused_before_any_download_or_change(self):
+        did, head, release = installable_fixture()
+        for system, machine, parts, refused in [
+            ("Linux", "x86_64", "lockdown,capability,yama,apparmor", True),
+            ("Linux", "aarch64", "capability", True),
+            ("Linux", "x86_64", "capability,landlock_old", True),
+            ("Linux", "x86_64", "lockdown,capability,landlock,yama", False),
+            ("Linux", "x86_64", "landlock", False),
+            # Nobody can read the list, or it is empty: that is not a no.
+            ("Linux", "x86_64", None, False),
+            ("Linux", "x86_64", "", False),
+            ("Darwin", "arm64", "capability", False),
+        ]:
+            with self.subTest(system=system, parts=parts), InstallerSandbox(head, release, did, system, machine) as sandbox:
+                mock = sandbox.root / "mocks" / "cat"
+                answer = "exit 1" if parts is None else f"printf %s {shlex.quote(parts)}; exit 0"
+                mock.write_text(f'#!/bin/sh\n[ "$*" != /sys/kernel/security/lsm ] || {{ {answer}; }}\nexec /bin/cat "$@"\n')
+                mock.chmod(0o755)
+                self.existing_installation(sandbox)
+                before = sandbox.home_state()
+                result, requests = sandbox.run("--install-only")
+                if not refused:
+                    self.assertTrue(requests[0].endswith("/release-head.json"), requests)
+                    continue
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ElastOS needs Landlock, and Linux on this computer started without it. Nothing was changed.",
+                              result.stderr)
+                self.assertEqual(requests, [])
+                self.assertEqual(sandbox.home_state(), before)
+
+    def test_install_only_does_not_forget_that_home_stays_out_of_community(self):
+        did, head, release = installable_fixture()
+        for options, env in [(("--install-only", "--isolated"), ()), (("--isolated", "--install-only"), ()),
+                             (("--isolated",), ("ELASTOS_INSTALL_ONLY=1",))]:
+            with self.subTest(options=options), InstallerSandbox(head, release, did) as sandbox:
+                self.existing_installation(sandbox)
+                sandbox.respond("binary", RUNTIME_STUB)
+                before = sandbox.home_state()
+                result, requests = sandbox.run(*options, env=env)
+                self.assertNotEqual(result.returncode, 0, "a person who asked to stay out would join later")
+                self.assertIn("Nothing was changed.", result.stderr)
+                self.assertIn("then: elastos setup --isolated", result.stderr)
+                self.assertEqual(requests, [])
+                self.assertEqual(sandbox.home_state(), before)
+        with InstallerSandbox(head, release, did) as sandbox:
+            sandbox.respond("binary", RUNTIME_STUB)
+            result, _ = sandbox.run("--isolated")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(sandbox.runtime_calls()[-1], "setup --isolated")
 
     def test_python3_that_cannot_run_stops_before_any_download_with_one_next_step(self):
         did, head, release = installable_fixture()
@@ -2056,8 +2498,11 @@ class UninstallTests(unittest.TestCase):
             self.assertEqual((requests, sandbox.runtime_calls()), ([], calls))
             self.assertIn("Stopping this installation's verified Runtime processes", result.stdout)
             self.assertNotIn("Recovery Kit", result.stdout + result.stderr)
-            # Binary, components, sources and the writer lock are gone; data is byte-identical.
-            self.assertEqual(self.files(sandbox), kept)
+            # Future writers use the same lock inode. The user data stays byte-identical.
+            lock = sandbox.binary.parent / ".elastos.install.lock"
+            lock_name = str(lock.relative_to(sandbox.home))
+            lock_inode = lock.stat().st_ino
+            self.assertEqual(self.files(sandbox), {**kept, lock_name: b""})
 
             sandbox.respond("binary", RUNTIME_STUB)
             result, _ = sandbox.run("--install-only")
@@ -2073,10 +2518,51 @@ class UninstallTests(unittest.TestCase):
             self.assertIn("It does not contain your files, nor the publisher key if you publish apps.", result.stdout + result.stderr)
             # Uninstall never edits the profile; it names the install's PATH line to delete.
             line = b'export PATH="$HOME/.local/bin:$PATH" # Added by the ElastOS installer\n'
-            self.assertEqual(self.files(sandbox), {".profile": line})
+            self.assertEqual(self.files(sandbox), {".profile": line, lock_name: b""})
+            self.assertEqual(lock.stat().st_ino, lock_inode)
             self.assertIn("To finish, delete this line from ~/.profile", result.stdout)
             self.assertFalse(sandbox.data.exists())
             self.assertFalse(sandbox.binary.exists())
+
+    def test_custom_binary_directory_in_release_tree_keeps_the_writer_inode(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            binary_dir = sandbox.data / "bin/custom"
+            binary_dir.mkdir()
+            sandbox.binary.rename(binary_dir / "elastos")
+            lock = binary_dir / ".elastos.install.lock"
+            lock.touch(mode=0o600)
+            identity = lock.stat().st_ino
+            result, _ = sandbox.run("--uninstall", "--remove-data", "--install-dir", str(binary_dir))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(lock.stat().st_ino, identity)
+            self.assertEqual([p for p in sandbox.data.rglob("*") if p.is_file()], [lock])
+
+    def test_uninstall_claims_the_writer_when_only_data_remains(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            sandbox.binary.unlink()
+            sandbox.binary.parent.rmdir()
+            result, _ = sandbox.run("--uninstall")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((sandbox.binary.parent / ".elastos.install.lock").is_file())
+            self.assertFalse((sandbox.data / "libexec").exists())
+            self.assertEqual((sandbox.data / "identity/device.key").read_bytes(), self.DATA["identity/device.key"])
+
+    def test_uninstall_removes_sealed_engine_directories(self):
+        did, head, release = installable_fixture()
+        for options in [[], ["--remove-data"]]:
+            with self.subTest(options=options), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                engine = sandbox.data / "libexec/llama.cpp/b1"
+                (engine / "llama-server").chmod(0o500)
+                engine.chmod(0o500)
+                result, _ = sandbox.run("--uninstall", *options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(engine.exists())
+                self.assertEqual((sandbox.data / "identity/device.key").exists(), not options)
 
     def test_remove_data_needs_uninstall_and_a_busy_or_interrupted_writer_removes_nothing(self):
         did, head, release = installable_fixture()
@@ -2284,6 +2770,11 @@ printf '%s\\n' "$PLATFORM"
                     script = 'umask "$1"\nDATA_DIR="$2"\n' + block
                     result = shell(script, mask, data)
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(data.stat().st_mode & 0o777, 0o700)
+                    # A Home that still ran can leave folders behind it, open to others.
+                    (data / "managed-runtimes").mkdir()
+                    data.chmod(0o775)
+                    self.assertEqual(shell(script, mask, data).returncode, 0)
                     self.assertEqual(data.stat().st_mode & 0o777, 0o700)
                     retained = data / "retained"
                     retained.write_bytes(b"existing installation")
@@ -2534,10 +3025,62 @@ class NativeProcessTests(unittest.TestCase):
 
     def uninstall(self, remove_data):
         (self.data / "components.json").write_bytes(b"{}\n")
-        (self.data / "identity").mkdir()
+        (self.data / "identity").mkdir(exist_ok=True)
         (self.data / "identity/device.key").write_bytes(b"device identity\n")
         return shell('HOME="$1"\nXDG_DATA_HOME="$1/xdg-data"\nuninstall_installation "$1/.local/bin" "$2"\n',
                      self.home, remove_data)
+
+    def test_uninstall_with_install_lock_keeps_runtime_alive(self):
+        lock = self.binary.parent / ".elastos.install.lock"
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            before = PROCESSES["process_snapshot"](self.child.pid)
+            result = self.uninstall("false")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("an install or update is running", result.stderr)
+            self.assertNotIn("Stopping", result.stdout)
+            self.assertEqual(PROCESSES["process_snapshot"](self.child.pid), before)
+        journal = self.binary.parent / ".elastos.update-journal.json"
+        journal.write_text("{}")
+        before = PROCESSES["process_snapshot"](self.child.pid)
+        result = self.uninstall("false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run install.sh again to restore it", result.stderr)
+        self.assertNotIn("Stopping", result.stdout)
+        self.assertEqual(PROCESSES["process_snapshot"](self.child.pid), before)
+
+    def test_uninstall_holds_install_lock_during_runtime_stop(self):
+        (self.data / "components.json").write_bytes(b"{}\n")
+        probe = self.home / "lock-state.txt"
+        result = shell(
+            'HOME="$1"\n'
+            'XDG_DATA_HOME="$1/xdg-data"\n'
+            'real_stop="$(declare -f installer_runtime_control)"\n'
+            'eval "${real_stop/installer_runtime_control ()/real_installer_runtime_control ()}"\n'
+            'export -f real_installer_runtime_control\n'
+            'installer_runtime_control() {\n'
+            '  python3 - "$1" "$2" "$3" >"$LOCK_PROBE" <<\'PY\'\n'
+            'import fcntl, os, sys\n'
+            'from pathlib import Path\n'
+            'lock = Path(sys.argv[2]).parent / ".elastos.install.lock"\n'
+            'fd = os.open(lock, os.O_RDWR)\n'
+            'try:\n'
+            '    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+            '    print("UNLOCKED")\n'
+            'except BlockingIOError:\n'
+            '    print("LOCKED")\n'
+            'finally:\n'
+            '    os.close(fd)\n'
+            'PY\n'
+            '  real_installer_runtime_control "$@"\n'
+            '}\n'
+            'LOCK_PROBE="$2" uninstall_installation "$1/.local/bin" false\n',
+            self.home,
+            probe,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(probe.read_text().strip(), "LOCKED")
+        self.child.wait(timeout=5)
 
     def test_uninstall_stops_the_recorded_runtime_before_removing_it(self):
         result = self.uninstall("false")

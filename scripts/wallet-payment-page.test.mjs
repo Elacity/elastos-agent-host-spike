@@ -65,3 +65,74 @@ test("with old prices the page says nothing about dollars, and the exact amounts
   assert.doesNotMatch(await flow.innerText(), /\$|Worth/);
   assert.deepEqual(await flow.locator(".wallet-review-first dd").allInnerTexts(), [to, "1 ELA", "0.000021 ELA"]);
 });
+
+// Wallet shows one address as the chosen one, and another one has to pay. Each
+// page says so at its top, before anything is typed or sent.
+const funded = `0x${"3".repeat(40)}`;
+for (const [place, viewport] of [["a computer", { width: 1040, height: 682 }], ["a phone", { width: 390, height: 732 }]]) {
+  for (const [name, chosen, balanceOf, says] of [
+    ["another wallet is the chosen one", { account_id: "own", chain_namespace: "eip155:20", address, proof_type: "siwe", connector_id: "wallet-metamask", wallet_display_name: "MetaMask", wallet_mark: "metamask" },
+      () => "0xde0b6b3a7640000", "MetaMask cannot be used here. You pay from Everyday."],
+    ["another wallet without a name is the chosen one", { account_id: "own", chain_namespace: "eip155:20", address, proof_type: "siwe", connector_id: "wallet-metamask" },
+      () => "0xde0b6b3a7640000", "MetaMask cannot be used here. You pay from Everyday."],
+    ["the chosen address is empty", { ...account, account_id: "empty", label: "New" },
+      from => from === funded ? "0xde0b6b3a7640000" : "0x0", "New has no ELA or ETH. You pay from Everyday."],
+    ["the chosen address could not be checked", { ...account, account_id: "empty", label: "New" },
+      from => from === funded ? "0xde0b6b3a7640000" : "", "Home could not check the balance of New. You pay from Everyday."],
+  ]) {
+    test(`Send names the address that pays when ${name}, on ${place}`, async t => {
+      const payer = "From Everyday · 0x3333…3333", transactionFrom = { ...transaction, from: funded };
+      let asked = null;
+      const view = await runtimeView(t, "wallet", { accounts: [chosen, { ...account, address: funded }], answer: (path, input) => {
+        if (path === "POST /api/provider/chain/balance") {
+          const balance_hex = balanceOf(input.address);
+          return { body: balance_hex ? { status: "ok", data: { balance_hex } } : { status: "unavailable" } };
+        }
+        if (path === "POST /api/apps/wallet/wallet/send/review") {
+          asked = input.account_id;
+          return { body: { address: funded, review_hash: HASH, review: { kind: "payment", transaction: transactionFrom } } };
+        }
+      } });
+      await view.page.setViewportSize(viewport);
+      const flow = view.frame.locator("#wallet-hero-back");
+      await view.frame.locator(".wallet-account .wallet-chip").first().waitFor();
+      await view.frame.getByRole("button", { name: "↗ Send", exact: true }).click();
+      // The line of the header, and the note right below it, in what the person sees.
+      const top = async (more, last) => {
+        const line = flow.locator(".wallet-modal-header .wallet-state");
+        await line.getByText(payer + more, { exact: true }).waitFor();
+        assert.equal(await flow.locator(".wallet-modal-body > :first-child").textContent(), says);
+        await flow.getByRole("button", { name: last }).waitFor();
+        await view.frame.locator(".wallet-hero.is-morph-back").waitFor();
+      };
+      await top(". Choose an asset.", /1 ELA/);
+      await flow.getByRole("button", { name: /1 ELA/ }).click();
+      await top(" · ELA", "Review");
+      await flow.getByLabel("Amount").fill("1");
+      await flow.getByLabel("To address").fill(to);
+      await flow.getByRole("button", { name: "Review", exact: true }).click();
+      await top("", "Send 1 ELA");
+      assert.equal(asked, "managed");
+      const seen = await flow.evaluate(page => [page.querySelector(".wallet-modal-header .wallet-state"), page.querySelector(".wallet-modal-body > :first-child")]
+        .map(node => { const box = node.getBoundingClientRect(); return box.height > 0 && box.top >= 0 && box.bottom <= innerHeight / 2; }));
+      assert.deepEqual(seen, [true, true], "both stand in the upper half of what the person sees");
+    });
+  }
+}
+
+test("Send says nothing about another address when the chosen one pays, and refuses a review for another", async t => {
+  const { flow } = await review(t, { prices: PRICES, viewport: { width: 1040, height: 682 } });
+  assert.equal(await flow.locator(".wallet-modal-header .wallet-state").textContent(), "From Everyday · 0x1111…1111");
+  assert.doesNotMatch(await flow.innerText(), /You pay from|cannot be used here/);
+  const view = await runtimeView(t, "wallet", { accounts: [account], balance: true, answer: path => path === "POST /api/apps/wallet/wallet/send/review"
+    ? { body: { address: funded, review_hash: HASH, review: { kind: "payment", transaction } } } : undefined });
+  const other = view.frame.locator("#wallet-hero-back");
+  await view.frame.locator(".wallet-account .wallet-chip").first().waitFor();
+  await view.frame.getByRole("button", { name: "↗ Send", exact: true }).click();
+  await other.getByRole("button", { name: /1 ELA/ }).click();
+  await other.getByLabel("Amount").fill("1");
+  await other.getByLabel("To address").fill(to);
+  await other.getByRole("button", { name: "Review", exact: true }).click();
+  await other.getByText("Wallet cannot show this payment, so it cannot be sent.", { exact: true }).waitFor();
+  assert.equal(await other.getByRole("button", { name: /^Send \d/ }).count(), 0);
+});

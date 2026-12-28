@@ -12,6 +12,7 @@
   const surface = document.querySelector(".conversation-surface");
   const start = byId("chat-start");
   const back = byId("conversation-back");
+  const community = byId("community-status");
   const params = new URLSearchParams(window.location.search);
   const homeOrigin = params.get("home_origin") || "";
   const token = () => globalThis.elastosChatHomeToken?.()
@@ -69,8 +70,10 @@
     if (open && body.dataset.chatView === "list") open.setAttribute("aria-current", "false");
     // With somebody in the list there is nothing to explain any more.
     const people = Boolean(list.querySelector('[data-conversation-choice]:not([data-conversation-choice="shared"])'));
-    byId("chat-start-title").textContent = people ? "Choose a chat" : "Your chats will be here";
+    const alone = community?.dataset.alone === "true";
+    byId("chat-start-title").textContent = people ? "Choose a chat" : alone ? community.textContent.replace(/\.$/, "") : "Your chats will be here";
     start.dataset.people = String(people);
+    for (const invites of [start.querySelector("p"), byId("chat-start-invite"), byId("chat-invite")]) invites.hidden = alone;
   }
 
   const invite = () => tellHome({ type: "home:open-target", target: "people", query: {} });
@@ -90,6 +93,7 @@
   byId("chat-invite").addEventListener("click", invite);
   byId("chat-start-invite").addEventListener("click", invite);
   new MutationObserver(syncList).observe(list, { childList: true });
+  if (community) new MutationObserver(syncList).observe(community, { attributeFilter: ["data-alone"] });
 
   // Home asks here, in the room, how Community may show this person. Chat only
   // says which part of its window is free for that. Inbox's own page stands
@@ -125,6 +129,24 @@
   new ResizeObserver(() => { if (covered) cover(true); place(); }).observe(thread);
   // "Join" asks again, also when the question is open already.
   byId("community-presence-request").addEventListener("click", () => { asked = ""; place(); });
+
+  // The page program tells what is written and not sent, first when it has
+  // started. Home remembers it for the time after this window, and gives this
+  // one what an earlier window left. Until that is here, nothing replaces it.
+  let written = [];
+  let given = false;
+  globalThis.elastosChatDrafts = (drafts) => {
+    written = JSON.parse(drafts);
+    tellHome({ type: "home:chat-drafts", drafts: given ? written : null });
+  };
+  window.addEventListener("message", (event) => {
+    if (event.origin !== homeOrigin || event.source !== window.top || event.data?.type !== "home:chat-drafts") return;
+    if (given || !Array.isArray(event.data.drafts)) return;
+    given = true;
+    window.dispatchEvent(new CustomEvent("elastos-chat-drafts", { detail: JSON.stringify(event.data.drafts) }));
+    // Also what was written while Home answered.
+    tellHome({ type: "home:chat-drafts", drafts: written });
+  });
 
   show(params.get("conversation_id") ? "talk" : "list");
 })();

@@ -9,9 +9,19 @@
 //! provider spawns it as its own child, proves that ownership in the coord from
 //! spawn on, and stops and reaps only that child.
 
+mod swarm_port;
+use swarm_port::bound_swarm_port_from_id;
+#[cfg(test)]
+pub(crate) use swarm_port::{
+    deterministic_fallback_port_slot, parse_multiaddr_swarm_port, select_public_swarm_port,
+};
+pub(crate) use swarm_port::{select_public_swarm_port_excluding, swarm_port_free};
+
+use super::kubo_runtime::{self, KuboRuntime, StartingChild, CHILD_POLL_INTERVAL, MIN_REAP_WAIT};
+use super::startup_lock::{try_flock_exclusive, StartupLock};
 use super::{
-    kubo_rpc_url, repo_lock_is_free, rewrite_kubo_config, try_flock_exclusive, IpfsProvider,
-    KuboState, Request, Response, StartupLock, BASE64, HEALTH_POLL_INTERVAL, PROVIDER_VERSION,
+    kubo_rpc_url, repo_lock_is_free, rewrite_kubo_config, IpfsProvider, KuboState, Request,
+    Response, BASE64, HEALTH_POLL_INTERVAL, PROVIDER_VERSION,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -26,6 +36,10 @@ use std::time::{Duration, Instant};
 pub(crate) const PUBLIC_REPO_DIR: &str = "ipfs-public/repo";
 pub(crate) const PUBLIC_COORD_FILE: &str = "ipfs-public/coords.json";
 pub(crate) const PUBLIC_LOCK_FILE: &str = "ipfs-public/startup.lock";
+pub(crate) const PUBLIC_FALLBACK_PORT_START: u16 = 4100;
+pub(crate) const PUBLIC_FALLBACK_PORT_COUNT: u16 = 800;
+/// Where 2.x keeps the coord, in the Home root.
+const LEGACY_COORD_FILE: &str = "ipfs-public-coords.json";
 /// The repo's store-mode marker file, beside Kubo's own files.
 pub(crate) const STORE_MODE_MARKER: &str = "elastos-store-mode";
 /// The identity of every public repo, coord and lock.
@@ -44,9 +58,6 @@ pub(crate) const PUBLIC_TERM_WAIT: Duration = Duration::from_secs(3);
 pub(crate) const PUBLIC_SHUTDOWN_BOUND: Duration = Duration::from_millis(4400);
 /// Time kept back from a failed start to kill and reap the child.
 const START_STOP_RESERVE: Duration = Duration::from_millis(1000);
-/// The least time a kill gets to reap, even past the deadline.
-const MIN_REAP_WAIT: Duration = Duration::from_millis(200);
-const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const HEALTH_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One public metadata CAR (cover plus folder) is at most this size.
@@ -188,9 +199,10 @@ pub(crate) fn public_daemon_args(api_port: u16) -> [String; 3] {
 pub(crate) fn apply_public_store_config(
     config: &mut Value,
     settings: &PublicInit,
+    swarm_port: u16,
     api_port: u16,
 ) -> Result<(), String> {
-    let port = settings.swarm_port;
+    let port = swarm_port;
     let mut peering: Vec<(String, Vec<String>)> = Vec::new();
     for address in &settings.peers {
         let id = p2p_peer_id(address).ok_or("Invalid public IPFS peer address")?;
@@ -483,6 +495,12 @@ pub(crate) struct PublicCoord {
     pub(crate) mode: String,
     pub(crate) pid: u32,
     pub(crate) identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) swarm_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preferred_swarm_port: Option<u16>,
+    #[serde(default)]
+    pub(crate) preferred_port_busy: bool,
 }
 
 /// The coord identity of an engine whose birth record the confinement plan
@@ -509,25 +527,50 @@ use process_identity as engine_identity;
 
 pub(crate) struct PublicStore {
     pub(crate) settings: PublicInit,
-    /// The flocked startup lock, held while this provider owns Kubo.
-    lock: Option<StartupLock>,
+    pub(crate) active_swarm_port: Option<u16>,
+    pub(crate) preferred_port_busy: bool,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_done: Option<mpsc::Receiver<()>>,
     /// Test-only config changes after the public settings, which keep a real
     /// Kubo test on loopback.
     #[cfg(test)]
     pub(crate) config_hook: Option<fn(&mut Value)>,
+    #[cfg(test)]
+    pub(crate) steal_first_swarm_port: Option<(StealListener, Arc<Mutex<HeldPortListeners>>)>,
+    #[cfg(test)]
+    pub(crate) observed_lock_held_on_retry: Option<Arc<Mutex<Option<bool>>>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StealListener {
+    Tcp4,
+    Udp4,
+    Tcp6,
+    Udp6,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct HeldPortListeners {
+    tcp: Vec<std::net::TcpListener>,
+    udp: Vec<std::net::UdpSocket>,
 }
 
 impl PublicStore {
     pub(crate) fn new(settings: PublicInit) -> Self {
         Self {
             settings,
-            lock: None,
+            active_swarm_port: None,
+            preferred_port_busy: false,
             stderr_tail: Arc::new(Mutex::new(Vec::new())),
             stderr_done: None,
             #[cfg(test)]
             config_hook: None,
+            #[cfg(test)]
+            steal_first_swarm_port: None,
+            #[cfg(test)]
+            observed_lock_held_on_retry: None,
         }
     }
 }
@@ -543,7 +586,7 @@ pub(crate) fn public_repo_dir(data_dir: &Path) -> PathBuf {
 
 pub(crate) fn public_coord_path(data_dir: &Path) -> PathBuf {
     if data_dir.join("ipfs-public-repo").is_dir() {
-        data_dir.join("ipfs-public-coords.json")
+        data_dir.join(LEGACY_COORD_FILE)
     } else {
         data_dir.join(PUBLIC_COORD_FILE)
     }
@@ -617,7 +660,7 @@ impl IpfsProvider {
     /// Whether the owned Kubo still runs. A child that exited is reaped here,
     /// with its coord, so the next EnsureStarted starts a new one.
     pub(crate) fn public_running(&mut self) -> bool {
-        let Some(child) = self.kubo_child.as_mut() else {
+        let Some(child) = self.runtime.child_mut() else {
             return false;
         };
         match child.try_wait() {
@@ -626,7 +669,6 @@ impl IpfsProvider {
                 let pid = child.id();
                 tracing::warn!(pid, %status, "public Kubo exited");
                 self.public_child_reaped(pid);
-                self.state = KuboState::Cold;
                 false
             }
             Err(error) => {
@@ -634,7 +676,6 @@ impl IpfsProvider {
                 let pid = child.id();
                 tracing::warn!(pid, %error, "public Kubo exit check failed");
                 self.public_child_reaped(pid);
-                self.state = KuboState::Cold;
                 false
             }
         }
@@ -642,7 +683,7 @@ impl IpfsProvider {
 
     /// Answers `not_ready` unless the owned Kubo runs and answered health.
     fn public_ready(&mut self) -> Result<(), Response> {
-        if self.public_running() && self.state == KuboState::Ready {
+        if self.public_running() && self.runtime.is_ready() {
             Ok(())
         } else {
             Err(not_ready("The public IPFS store is not started"))
@@ -650,31 +691,11 @@ impl IpfsProvider {
     }
 
     /// Forgets a reaped child. A legacy coord is emptied in place; any other
-    /// coord that still names this child is removed. The startup lock is released.
+    /// coord that still names this child is removed. The startup lock is released
+    /// by transitioning runtime to `Cold`.
     fn public_child_reaped(&mut self, pid: u32) {
-        self.kubo_child = None;
-        let path = public_coord_path(&self.data_dir);
-        let ours = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<PublicCoord>(&bytes).ok())
-            .is_some_and(|coord| coord.pid == pid);
-        if ours {
-            // The legacy coord is one inode in the Home root. Unlink needs a
-            // directory write, and that write would cover the device key.
-            if legacy_home_coord(&path, &self.data_dir) {
-                let _ = empty_legacy_coord(&path);
-            } else {
-                let _ = fs::remove_file(&path);
-            }
-        }
-        self.public_store().lock = None;
-    }
-
-    /// Kills a child that failed to start and reaps it by `deadline`, or
-    /// shortly after when the deadline has passed.
-    fn kill_failed_start(&mut self, deadline: Instant) {
-        self.stop_owned_kubo(Duration::ZERO, deadline.max(Instant::now() + MIN_REAP_WAIT));
-        self.state = KuboState::Error;
+        kubo_runtime::remove_owned_coord(&public_coord_path(&self.data_dir), true, pid);
+        self.runtime = KuboRuntime::cold();
     }
 
     /// Stops the owned child: SIGTERM and up to `term_wait` (when not zero),
@@ -682,35 +703,17 @@ impl IpfsProvider {
     /// let go where the confinement plan refuses a signal.
     /// Returns whether it was reaped.
     fn stop_owned_kubo(&mut self, term_wait: Duration, bound: Instant) -> bool {
-        let Some(child) = self.kubo_child.as_mut() else {
+        let Some(mut child) = self.runtime.take_child() else {
             return true;
         };
         let pid = child.id();
-        let exited = |child: &mut std::process::Child, until: Instant| loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return true,
-                Ok(None) if Instant::now() < until => std::thread::sleep(CHILD_POLL_INTERVAL),
-                _ => return false,
-            }
-        };
-        let mut reaped = false;
-        if !term_wait.is_zero() {
-            // A concurrent exit makes this fail; the poll still reaps it.
-            crate::ask_kubo_to_stop(pid);
-            reaped = exited(child, (Instant::now() + term_wait).min(bound));
-        }
-        if !reaped {
-            // A concurrent exit can make kill fail; the poll still reaps it.
-            if child.kill().is_err() {
-                crate::ask_kubo_to_stop(pid);
-            }
-            reaped = exited(child, bound);
-        }
+        let reaped = kubo_runtime::stop_and_reap_child(&mut child, term_wait, bound);
         if reaped {
             tracing::debug!(pid, "public Kubo stopped and reaped");
             self.public_child_reaped(pid);
         } else {
             tracing::warn!(pid, "public Kubo was not reaped in its bound; coord kept");
+            self.runtime.restore_unreaped_child(child, None, None);
         }
         reaped
     }
@@ -720,8 +723,8 @@ impl IpfsProvider {
     pub(crate) fn public_shutdown(&mut self) -> Response {
         let bound = Instant::now() + PUBLIC_SHUTDOWN_BOUND;
         let reaped = self.stop_owned_kubo(PUBLIC_TERM_WAIT, bound);
-        self.state = KuboState::Cold;
         if reaped {
+            self.runtime = KuboRuntime::cold();
             Response::ok(json!({"message": "ipfs-provider shutting down"}))
         } else {
             Response::error("stop_pending", "The public Kubo was not reaped in time")
@@ -730,21 +733,68 @@ impl IpfsProvider {
 
     pub(crate) fn public_ensure_started(&mut self, deadline: Instant) -> Response {
         if let Err(error) = self.public_start(deadline) {
+            if !self.runtime.is_unreaped() {
+                self.runtime = if self.runtime.wire_state() == KuboState::Error {
+                    KuboRuntime::error(error.clone())
+                } else {
+                    KuboRuntime::cold_with_error(error.clone())
+                };
+            }
             tracing::warn!(%error, "public IPFS store not ready");
             return not_ready(&error);
         }
         // The identity read shares the start's deadline.
-        let identity = public_rpc(self.api_port, "id", &[], None, deadline)
+        let identity = public_rpc(self.runtime.api_port(), "id", &[], None, deadline)
             .and_then(|response| read_json(response, deadline));
+        if let Ok(id) = identity.as_ref() {
+            if let Some(bound) = bound_swarm_port_from_id(id) {
+                self.record_bound_swarm_port(bound);
+            }
+        }
+        let (swarm_port, preferred_swarm_port, preferred_port_busy) = {
+            let store = self.public_store();
+            (
+                store.active_swarm_port,
+                Some(store.settings.swarm_port),
+                store.preferred_port_busy,
+            )
+        };
         match identity {
             Ok(id) if id["ID"].as_str().is_some_and(|id| !id.is_empty()) => Response::ok(json!({
-                "state": self.state,
+                "state": self.runtime.wire_state(),
                 "runtime_store_mode": "public",
                 "peer_id": id["ID"],
                 "swarm_addrs": id["Addresses"].as_array().cloned().unwrap_or_default(),
+                "swarm_port": swarm_port,
+                "preferred_swarm_port": preferred_swarm_port,
+                "preferred_port_busy": preferred_port_busy,
             })),
-            _ => not_ready("The public Kubo returned no peer identity"),
+            _ => {
+                // Identity failure must kill the spawned Kubo, remove its coord,
+                // and release the flock only if reaped cleanly.
+                let err = "The public Kubo returned no peer identity".to_string();
+                let _ = self.retire_to_error(
+                    deadline.max(Instant::now() + kubo_runtime::MIN_REAP_WAIT),
+                    Some(&err),
+                );
+                not_ready(&err)
+            }
         }
+    }
+
+    fn fail_starting_public(
+        &mut self,
+        mut starting: StartingChild,
+        lock: &mut Option<StartupLock>,
+        deadline: Instant,
+        err: String,
+    ) -> String {
+        if starting.kill_and_reap(deadline.max(Instant::now() + MIN_REAP_WAIT)) {
+            self.runtime = KuboRuntime::error(err.clone());
+        } else {
+            self.runtime = starting.into_unreaped(lock.take(), err.clone());
+        }
+        err
     }
 
     /// Starts the public Kubo as this provider's child, inside `deadline`.
@@ -752,7 +802,7 @@ impl IpfsProvider {
     /// on or stopped, and a repo another process holds is never opened.
     pub(crate) fn public_start(&mut self, deadline: Instant) -> Result<(), String> {
         if self.public_running() {
-            if self.state == KuboState::Ready {
+            if self.runtime.is_ready() {
                 return Ok(());
             }
             // An owned child that never became ready is replaced only once reaped.
@@ -760,12 +810,12 @@ impl IpfsProvider {
                 return Err("The previous public Kubo is not reaped yet".into());
             }
         }
-        self.state = KuboState::Cold;
+        self.runtime = KuboRuntime::cold();
         let binary = self
             .kubo_binary
             .clone()
             .ok_or("kubo not found. Run: elastos setup --with kubo")?;
-        let lock = open_public_lock(&self.data_dir)?;
+        let mut lock = Some(open_public_lock(&self.data_dir)?);
         let repo = public_repo_dir(&self.data_dir);
         let repo_exists = public_repo_marked(&repo)?;
         clear_stale_public_coord(&self.data_dir)?;
@@ -773,8 +823,6 @@ impl IpfsProvider {
             return Err("The public IPFS repo is locked by another process".into());
         }
         let settings = self.public_store().settings.clone();
-        swarm_port_free(settings.swarm_port)?;
-
         if !repo_exists {
             create_public_repo(&repo)?;
         }
@@ -782,104 +830,240 @@ impl IpfsProvider {
             tracing::info!(repo = %repo.display(), "initializing the public IPFS repo");
             init_public_repo(&binary, &repo, deadline)?;
         }
-        let api_port =
-            super::bind_free_port().map_err(|e| format!("Failed to bind API port: {e}"))?;
-        #[cfg(test)]
-        let hook = self.public_store().config_hook;
-        rewrite_kubo_config(&repo, |config| {
-            apply_public_store_config(config, &settings, api_port)?;
+
+        const MAX_PORT_RETRY_ATTEMPTS: usize = 4;
+        let mut excluded = std::collections::BTreeSet::new();
+        for attempt in 0..MAX_PORT_RETRY_ATTEMPTS {
             #[cfg(test)]
-            if let Some(hook) = hook {
-                hook(config);
+            if attempt > 0 {
+                if let Some(observed) = self.public_store().observed_lock_held_on_retry.clone() {
+                    *observed.lock().unwrap() = Some(open_public_lock(&self.data_dir).is_err());
+                }
             }
-            Ok(())
-        })?;
-
-        let mut command = Command::new(&binary);
-        command
-            .args(public_daemon_args(api_port))
-            .env("IPFS_PATH", &repo)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child =
-            crate::spawn_kubo(command).map_err(|e| format!("Failed to spawn kubo: {e}"))?;
-        let pid = child.id();
-        let (tail, done) = drain_stderr(child.stderr.take());
-        self.kubo_child = Some(child);
-        self.api_port = api_port;
-        self.gateway_port = 0;
-        self.state = KuboState::Starting;
-        let store = self.public_store();
-        store.lock = Some(lock);
-        store.stderr_tail = tail;
-        store.stderr_done = Some(done);
-
-        // The coord names the child before it takes the repo lock, so its
-        // ownership is provable from spawn on.
-        let identity = match engine_identity(pid) {
-            Ok(Some(identity)) => identity,
-            other => {
-                self.kill_failed_start(deadline);
-                return Err(format!(
-                    "public Kubo pid {pid} has no process identity: {other:?}"
-                ));
+            let (swarm_port, preferred_port_busy) =
+                select_public_swarm_port_excluding(settings.swarm_port, &repo, &excluded)?;
+            {
+                let store = self.public_store();
+                store.active_swarm_port = Some(swarm_port);
+                store.preferred_port_busy = preferred_port_busy;
             }
-        };
-        let coord = PublicCoord {
-            mode: PUBLIC_MARKER.into(),
-            pid,
-            identity,
-        };
-        if let Err(error) = write_public_coord(&self.data_dir, &coord) {
-            self.kill_failed_start(deadline);
-            return Err(error);
+            let api_port =
+                super::bind_free_port().map_err(|e| format!("Failed to bind API port: {e}"))?;
+            #[cfg(test)]
+            let hook = self.public_store().config_hook;
+            rewrite_kubo_config(&repo, |config| {
+                apply_public_store_config(config, &settings, swarm_port, api_port)?;
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    hook(config);
+                }
+                Ok(())
+            })?;
+
+            #[cfg(test)]
+            if attempt == 0 {
+                if let Some((listener, held)) = self.public_store().steal_first_swarm_port.take() {
+                    let mut guard = held.lock().unwrap();
+                    match listener {
+                        StealListener::Tcp4 => guard
+                            .tcp
+                            .push(std::net::TcpListener::bind(("0.0.0.0", swarm_port)).unwrap()),
+                        StealListener::Udp4 => guard
+                            .udp
+                            .push(std::net::UdpSocket::bind(("0.0.0.0", swarm_port)).unwrap()),
+                        StealListener::Tcp6 => guard
+                            .tcp
+                            .push(std::net::TcpListener::bind(("::", swarm_port)).unwrap()),
+                        StealListener::Udp6 => guard
+                            .udp
+                            .push(std::net::UdpSocket::bind(("::", swarm_port)).unwrap()),
+                    }
+                }
+            }
+
+            let mut command = Command::new(&binary);
+            command
+                .args(public_daemon_args(api_port))
+                .env("IPFS_PATH", &repo)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            let child =
+                crate::spawn_kubo(command).map_err(|e| format!("Failed to spawn kubo: {e}"))?;
+            let mut starting = StartingChild::new_public(child, &self.data_dir, api_port);
+            starting.set_reap_deadline(deadline);
+            let pid = starting.pid();
+            let (tail, done) = drain_stderr(starting.take_stderr());
+            {
+                let store = self.public_store();
+                store.stderr_tail = tail;
+                store.stderr_done = Some(done);
+            }
+
+            // The coord names the child before it takes the repo lock, so its
+            // ownership is provable from spawn on.
+            let identity = match engine_identity(pid) {
+                Ok(Some(identity)) => identity,
+                other => {
+                    let err = format!("public Kubo pid {pid} has no process identity: {other:?}");
+                    return Err(self.fail_starting_public(starting, &mut lock, deadline, err));
+                }
+            };
+            let coord = PublicCoord {
+                mode: PUBLIC_MARKER.into(),
+                pid,
+                identity,
+                swarm_port: Some(swarm_port),
+                preferred_swarm_port: Some(settings.swarm_port),
+                preferred_port_busy,
+            };
+            if let Err(error) = write_public_coord(&self.data_dir, &coord) {
+                return Err(self.fail_starting_public(starting, &mut lock, deadline, error));
+            }
+            tracing::info!(
+                pid,
+                api_port,
+                swarm_port,
+                preferred_swarm_port = settings.swarm_port,
+                preferred_port_busy,
+                "spawned public Kubo"
+            );
+            match self.public_await_health(&mut starting, swarm_port, deadline) {
+                Ok(()) => {
+                    self.runtime = starting.commit_ready(lock.take());
+                    return Ok(());
+                }
+                Err(err) => {
+                    let reaped =
+                        starting.kill_and_reap(deadline.max(Instant::now() + MIN_REAP_WAIT));
+                    if !reaped {
+                        self.runtime = starting.into_unreaped(lock.take(), err.clone());
+                        return Err(err);
+                    }
+                    let port_conflict = swarm_port_free(swarm_port).is_err()
+                        || err.contains(&format!("on swarm port {swarm_port}"))
+                        || (err.contains(&format!(":{swarm_port}:"))
+                            && (err.to_ascii_lowercase().contains("address already in use")
+                                || err.to_ascii_lowercase().contains("could not listen")));
+                    if attempt + 1 < MAX_PORT_RETRY_ATTEMPTS
+                        && port_conflict
+                        && deadline > Instant::now() + MIN_REAP_WAIT
+                    {
+                        tracing::warn!(
+                            swarm_port,
+                            error = %err,
+                            "public Kubo did not bind all swarm listeners; retrying next deterministic fallback slot"
+                        );
+                        excluded.insert(swarm_port);
+                        continue;
+                    }
+                    self.runtime = KuboRuntime::error(err.clone());
+                    return Err(err);
+                }
+            }
         }
-        tracing::info!(
-            pid,
-            api_port,
-            swarm_port = settings.swarm_port,
-            "spawned public Kubo"
-        );
-        self.public_await_health(pid, api_port, deadline)
+        let err =
+            "public Kubo failed to bind any public swarm port within startup retries".to_string();
+        self.runtime = KuboRuntime::error(err.clone());
+        Err(err)
+    }
+
+    fn fail_public_health(
+        &mut self,
+        starting: &mut StartingChild,
+        reap_bound: Instant,
+        err: String,
+    ) -> String {
+        if starting.kill_and_reap(reap_bound) {
+            self.runtime = KuboRuntime::error(err.clone());
+        }
+        err
     }
 
     fn public_await_health(
         &mut self,
-        pid: u32,
-        api_port: u16,
+        starting: &mut StartingChild,
+        swarm_port: u16,
         deadline: Instant,
     ) -> Result<(), String> {
+        let pid = starting.pid();
+        let api_port = starting.api_port();
+        let require_ipv6 = swarm_port::ipv6_swarm_available();
         let started = Instant::now();
         let health_deadline = deadline
             .checked_sub(START_STOP_RESERVE)
             .unwrap_or(deadline)
             .max(started);
         let health = kubo_rpc_url(api_port, "id", &[]);
+        let reap_bound = deadline.max(Instant::now() + MIN_REAP_WAIT);
         loop {
-            if !self.public_running() {
-                let tail = self.public_stderr_tail(deadline);
-                self.state = KuboState::Error;
-                return Err(format!("public Kubo exited during startup{tail}"));
+            match starting.try_wait_exited() {
+                Ok(None) => {}
+                Ok(Some(status)) => {
+                    tracing::warn!(pid, %status, "public Kubo exited");
+                    let tail = self.public_stderr_tail(deadline);
+                    return Err(self.fail_public_health(
+                        starting,
+                        reap_bound,
+                        format!("public Kubo exited during startup{tail}"),
+                    ));
+                }
+                Err(error) => {
+                    tracing::warn!(pid, %error, "public Kubo exit check failed");
+                    let tail = self.public_stderr_tail(deadline);
+                    return Err(self.fail_public_health(
+                        starting,
+                        reap_bound,
+                        format!("public Kubo exited during startup{tail}"),
+                    ));
+                }
             }
             let remaining = health_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                self.kill_failed_start(deadline);
-                return Err(format!(
-                    "public Kubo pid {pid} was not ready within the start deadline"
+                return Err(self.fail_public_health(
+                    starting,
+                    reap_bound,
+                    format!("public Kubo pid {pid} was not ready within the start deadline"),
                 ));
             }
-            if matches!(
-                ureq::post(&health).timeout(remaining.min(HEALTH_CALL_TIMEOUT)).call(),
-                Ok(response) if response.status() == 200
-            ) {
-                self.state = KuboState::Ready;
-                tracing::info!(
-                    pid,
-                    seconds = started.elapsed().as_secs_f64(),
-                    "public Kubo ready"
-                );
-                return Ok(());
+            match ureq::post(&health)
+                .timeout(remaining.min(HEALTH_CALL_TIMEOUT))
+                .call()
+            {
+                Ok(response) if response.status() == 200 => {
+                    let id = match response.into_json::<Value>() {
+                        Ok(id) => id,
+                        Err(err) => {
+                            return Err(self.fail_public_health(
+                                starting,
+                                reap_bound,
+                                format!("public Kubo /api/v0/id returned invalid JSON: {err}"),
+                            ));
+                        }
+                    };
+                    if let Some(missing) =
+                        swarm_port::missing_required_swarm_binding(&id, swarm_port, require_ipv6)
+                    {
+                        let err = if missing == "Addresses" {
+                            "public Kubo /api/v0/id returned no Addresses list".to_string()
+                        } else {
+                            format!(
+                                "public Kubo failed to bind {missing} on swarm port {swarm_port}"
+                            )
+                        };
+                        return Err(self.fail_public_health(starting, reap_bound, err));
+                    }
+                    if let Some(bound) = bound_swarm_port_from_id(&id) {
+                        self.record_bound_swarm_port(bound);
+                    }
+                    tracing::info!(
+                        pid,
+                        seconds = started.elapsed().as_secs_f64(),
+                        "public Kubo ready"
+                    );
+                    return Ok(());
+                }
+                _ => {}
             }
             let remaining = health_deadline.saturating_duration_since(Instant::now());
             std::thread::sleep(remaining.min(HEALTH_POLL_INTERVAL));
@@ -911,14 +1095,29 @@ impl IpfsProvider {
     fn public_status(&mut self) -> Response {
         let running = self.public_running();
         let identity = if running { self.kubo_identity() } else { None };
+        let (swarm_port, preferred_swarm_port, preferred_port_busy) =
+            if let Some(store) = self.public.as_ref() {
+                (
+                    store.active_swarm_port,
+                    Some(store.settings.swarm_port),
+                    store.preferred_port_busy,
+                )
+            } else {
+                (None, None, false)
+            };
+        let last_error = self.runtime.last_error().map(str::to_string);
         Response::ok(json!({
             "version": PROVIDER_VERSION,
-            "state": self.state,
+            "state": self.runtime.wire_state(),
             "runtime_store_mode": "public",
             "api_endpoint": if running { Some(self.api_url()) } else { None },
-            "kubo_pid": self.kubo_child.as_ref().map(std::process::Child::id),
+            "kubo_pid": self.runtime.child_pid(),
             "peer_id": identity.as_ref().map(|(id, _)| id.clone()),
             "swarm_addrs": identity.as_ref().map(|(_, addrs)| addrs.clone()),
+            "swarm_port": swarm_port,
+            "preferred_swarm_port": preferred_swarm_port,
+            "preferred_port_busy": preferred_port_busy,
+            "last_error": last_error,
         }))
     }
 
@@ -927,7 +1126,7 @@ impl IpfsProvider {
             return response;
         }
         let deadline = Instant::now() + PUBLIC_READ_DEADLINE;
-        let body = public_rpc(self.api_port, "swarm/peers", &[], None, deadline)
+        let body = public_rpc(self.runtime.api_port(), "swarm/peers", &[], None, deadline)
             .and_then(|response| read_json(response, deadline));
         match body {
             Ok(body) => {
@@ -973,7 +1172,7 @@ impl IpfsProvider {
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let content_type = format!("multipart/form-data; boundary={boundary}");
         let imported = public_rpc(
-            self.api_port,
+            self.runtime.api_port(),
             "dag/import",
             &[
                 ("pin-roots", "false"),
@@ -999,8 +1198,9 @@ impl IpfsProvider {
         if let Err(response) = self.public_ready() {
             return response;
         }
+        let api_port = self.runtime.api_port();
         let pinned = public_rpc(
-            self.api_port,
+            api_port,
             "pin/add",
             &[("arg", cid), ("recursive", "true"), ("offline", "true")],
             None,
@@ -1009,7 +1209,7 @@ impl IpfsProvider {
         .and_then(|response| read_json(response, deadline))
         .and_then(|_| {
             public_rpc(
-                self.api_port,
+                api_port,
                 "pin/ls",
                 &[("arg", cid), ("type", "recursive"), ("offline", "true")],
                 None,
@@ -1042,7 +1242,7 @@ impl IpfsProvider {
         }
         // Awaited to the end of Kubo's event stream.
         let provided = public_rpc(
-            self.api_port,
+            self.runtime.api_port(),
             "routing/provide",
             &[("arg", cid)],
             None,
@@ -1080,8 +1280,7 @@ pub(crate) fn open_public_lock(data_dir: &Path) -> Result<StartupLock, String> {
         .map(StartupLock)
         .map_err(|e| format!("Failed to open the public startup lock: {e}"))?;
     let mut marker = Vec::new();
-    (&mut file.0)
-        .take(64)
+    Read::take(&mut *file, 64)
         .read_to_end(&mut marker)
         .map_err(|e| format!("Failed to read the public startup lock: {e}"))?;
     // A zero-length lock is an interrupted creation of this lock (created,
@@ -1094,9 +1293,8 @@ pub(crate) fn open_public_lock(data_dir: &Path) -> Result<StartupLock, String> {
         return Err("Another process is starting the public IPFS store".into());
     }
     if marker.is_empty() {
-        file.0
-            .write_all(PUBLIC_MARKER.as_bytes())
-            .and_then(|()| file.0.sync_all())
+        file.write_all(PUBLIC_MARKER.as_bytes())
+            .and_then(|()| file.sync_all())
             .map_err(|e| format!("Failed to mark the public startup lock: {e}"))?;
     }
     Ok(file)
@@ -1222,6 +1420,17 @@ fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Drops a coord whose Kubo is gone.
+pub(crate) fn drop_public_coord(path: &Path) {
+    // The legacy coord is one inode in the Home root. Unlink needs a directory
+    // write, and that write would cover the device key.
+    let _ = if path.file_name() == Some(LEGACY_COORD_FILE.as_ref()) {
+        empty_legacy_coord(path)
+    } else {
+        fs::remove_file(path).map_err(|error| error.to_string())
+    };
+}
+
 fn legacy_home_coord(path: &Path, data_dir: &Path) -> bool {
     path.parent() == Some(data_dir)
 }
@@ -1271,13 +1480,21 @@ fn write_granted_file(path: &Path, body: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("Failed to write the public coord: {e}"))
 }
 
-/// Refuses a swarm port another process holds, so a second Home on this
-/// machine reads not-ready with the port named instead of a failing daemon.
-fn swarm_port_free(port: u16) -> Result<(), String> {
-    let tcp = std::net::TcpListener::bind(("0.0.0.0", port)).map(drop);
-    let udp = std::net::UdpSocket::bind(("0.0.0.0", port)).map(drop);
-    tcp.and(udp)
-        .map_err(|error| format!("The public IPFS swarm port {port} is in use ({error})"))
+impl IpfsProvider {
+    fn record_bound_swarm_port(&mut self, bound: u16) {
+        let store = self.public_store();
+        if store.active_swarm_port == Some(bound) {
+            return;
+        }
+        store.active_swarm_port = Some(bound);
+        let coord_path = public_coord_path(&self.data_dir);
+        if let Ok(bytes) = fs::read(&coord_path) {
+            if let Ok(mut coord) = serde_json::from_slice::<PublicCoord>(&bytes) {
+                coord.swarm_port = Some(bound);
+                let _ = write_public_coord(&self.data_dir, &coord);
+            }
+        }
+    }
 }
 
 /// Reads Kubo's stderr to its end on a thread, so a running daemon never
@@ -1411,16 +1628,226 @@ fn check_event_stream(response: ureq::Response, deadline: Instant) -> Result<(),
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::{write_public_coord, PublicCoord};
-    use std::os::unix::fs::PermissionsExt;
+    use super::*;
 
+    #[test]
+    #[ignore = "needs ELASTOS_TEST_KUBO"]
+    #[cfg(unix)]
+    fn public_start_retries_next_fallback_slot_when_probed_port_is_stolen() {
+        fn loopback_only(config: &mut Value) {
+            config["Swarm"]["AddrFilters"] = serde_json::json!([
+                "/ip4/0.0.0.0/ipcidr/2",
+                "/ip4/64.0.0.0/ipcidr/3",
+                "/ip4/96.0.0.0/ipcidr/4",
+                "/ip4/112.0.0.0/ipcidr/5",
+                "/ip4/120.0.0.0/ipcidr/6",
+                "/ip4/124.0.0.0/ipcidr/7",
+                "/ip4/126.0.0.0/ipcidr/8",
+                "/ip4/128.0.0.0/ipcidr/1",
+                "/ip6/::/ipcidr/0",
+            ]);
+            config["DNS"]["Resolvers"] = serde_json::json!({".": "https://127.0.0.1:9/dns-query"});
+        }
+
+        let kubo = PathBuf::from(std::env::var("ELASTOS_TEST_KUBO").expect("ELASTOS_TEST_KUBO"));
+        let require_ipv6 = swarm_port::ipv6_swarm_available();
+        for listener in [
+            StealListener::Tcp4,
+            StealListener::Udp4,
+            StealListener::Tcp6,
+            StealListener::Udp6,
+        ] {
+            if matches!(listener, StealListener::Tcp6 | StealListener::Udp6) && !require_ipv6 {
+                continue;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let preferred = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut provider = IpfsProvider::new();
+            let init = provider.init(serde_json::json!({
+                "base_path": root.path(),
+                "extra": {
+                    "runtime_store_mode": "public",
+                    "public_swarm_port": preferred,
+                    "public_peers": ["/ip4/127.0.0.1/udp/4001/quic-v1/p2p/12D3KooWNieM3HRBJdVqaQucZEJdqA3oWKrKf3Gx3hp2cmtR9GNK"],
+                    "public_bootstrap": [],
+                },
+            }));
+            assert!(matches!(init, Response::Ok { .. }), "{init:?}");
+            provider.kubo_binary = Some(kubo.clone());
+            let held = Arc::new(Mutex::new(HeldPortListeners::default()));
+            let lock_held_on_retry = Arc::new(Mutex::new(None));
+            let store = provider.public.as_mut().unwrap();
+            store.config_hook = Some(loopback_only);
+            store.steal_first_swarm_port = Some((listener, Arc::clone(&held)));
+            store.observed_lock_held_on_retry = Some(Arc::clone(&lock_held_on_retry));
+
+            let started = provider.public_start(Instant::now() + Duration::from_secs(30));
+            assert!(
+                started.is_ok(),
+                "{listener:?}: startup must recover on next slot: {started:?}"
+            );
+            assert_eq!(
+                *lock_held_on_retry.lock().unwrap(),
+                Some(true),
+                "{listener:?}: startup lock must remain held across retry"
+            );
+            assert_eq!(provider.runtime.wire_state(), KuboState::Ready);
+            let status = match provider.public_status() {
+                Response::Ok { data: Some(data) } => data,
+                other => panic!("{listener:?}: expected ok status: {other:?}"),
+            };
+            let actual_port = status["swarm_port"].as_u64().unwrap() as u16;
+            assert_ne!(actual_port, preferred, "{listener:?}");
+            assert_eq!(status["preferred_swarm_port"], preferred, "{listener:?}");
+            assert_eq!(status["preferred_port_busy"], true, "{listener:?}");
+            assert_eq!(
+                swarm_port::missing_required_swarm_binding(
+                    &serde_json::json!({ "Addresses": status["swarm_addrs"] }),
+                    actual_port,
+                    require_ipv6,
+                ),
+                None,
+                "{listener:?}: recovered node must bind all required addresses: {status}"
+            );
+            let _ = provider.public_shutdown();
+            drop(held);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn public_await_health_rejects_invalid_json_and_missing_addresses() {
+        for (label, body, expected_err) in [
+            ("invalid JSON", "not-json{", "invalid JSON"),
+            (
+                "missing Addresses",
+                r#"{"ID":"fixture-peer"}"#,
+                "no Addresses list",
+            ),
+            (
+                "non-array Addresses",
+                r#"{"ID":"fixture-peer","Addresses":"bad"}"#,
+                "no Addresses list",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let api_port = listener.local_addr().unwrap().port();
+            let body_str = body.to_string();
+            let server = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+
+            let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let mut provider = IpfsProvider::new();
+            let init = provider.init(serde_json::json!({
+                "base_path": root.path(),
+                "extra": {
+                    "runtime_store_mode": "public",
+                    "public_swarm_port": 4001,
+                    "public_peers": ["/ip4/127.0.0.1/udp/4001/quic-v1/p2p/12D3KooWNieM3HRBJdVqaQucZEJdqA3oWKrKf3Gx3hp2cmtR9GNK"],
+                    "public_bootstrap": [],
+                }
+            }));
+            assert!(matches!(init, Response::Ok { .. }), "{label}: {init:?}");
+            let mut starting = StartingChild::new_public(child, root.path(), api_port);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            starting.set_reap_deadline(deadline);
+
+            let err = provider
+                .public_await_health(&mut starting, 4001, deadline)
+                .expect_err(label);
+            assert!(err.contains(expected_err), "{label}: got {err}");
+            assert_eq!(provider.runtime.wire_state(), KuboState::Error, "{label}");
+            assert!(provider.runtime.child_pid().is_none(), "{label}");
+            assert!(!starting.has_child(), "{label}");
+            let _ = server.join();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn public_start_holds_lock_across_retry_without_kubo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let preferred = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let fake_kubo = root.path().join("fake-kubo.sh");
+        let script =
+            format!("#!/bin/sh\necho ':{preferred}: address already in use' >&2\nexit 1\n");
+        fs::write(&fake_kubo, script).unwrap();
+        let mut perms = fs::metadata(&fake_kubo).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_kubo, perms).unwrap();
+        let repo = root.path().join(PUBLIC_REPO_DIR);
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join(STORE_MODE_MARKER), PUBLIC_MARKER).unwrap();
+        fs::write(repo.join("config"), "{}").unwrap();
+
+        let mut provider = IpfsProvider::new();
+        let init = provider.init(serde_json::json!({
+            "base_path": root.path(),
+            "extra": {
+                "runtime_store_mode": "public",
+                "public_swarm_port": preferred,
+                "public_peers": ["/ip4/127.0.0.1/udp/4001/quic-v1/p2p/12D3KooWNieM3HRBJdVqaQucZEJdqA3oWKrKf3Gx3hp2cmtR9GNK"],
+                "public_bootstrap": [],
+            }
+        }));
+        assert!(matches!(init, Response::Ok { .. }), "{init:?}");
+        provider.kubo_binary = Some(fake_kubo);
+        let lock_held_on_retry = Arc::new(Mutex::new(None));
+        provider
+            .public
+            .as_mut()
+            .unwrap()
+            .observed_lock_held_on_retry = Some(Arc::clone(&lock_held_on_retry));
+
+        let err = provider
+            .public_start(Instant::now() + Duration::from_secs(10))
+            .expect_err("fake kubo should fail after retries");
+        assert!(
+            err.contains("address already in use") || err.contains("retries"),
+            "{err}"
+        );
+        assert_eq!(
+            *lock_held_on_retry.lock().unwrap(),
+            Some(true),
+            "startup lock must still be held when attempt 2 starts"
+        );
+        if let Err(err) = open_public_lock(root.path()) {
+            panic!("lock must be released after failure: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[cfg(unix)]
     struct RestoreMode {
         path: std::path::PathBuf,
         mode: u32,
     }
 
+    #[cfg(unix)]
     impl Drop for RestoreMode {
         fn drop(&mut self) {
             let _ =
@@ -1429,6 +1856,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn legacy_coord_is_rewritten_without_a_new_home_file() {
         let root = tempfile::tempdir().unwrap();
         let data = root.path();
@@ -1447,6 +1875,9 @@ mod tests {
                 mode: "public".to_string(),
                 pid: 7,
                 identity: "stub".to_string(),
+                swarm_port: None,
+                preferred_swarm_port: None,
+                preferred_port_busy: false,
             },
         );
         std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1458,6 +1889,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn current_public_coord_still_replaces_its_file_inside_the_store() {
         let root = tempfile::tempdir().unwrap();
         let data = root.path();
@@ -1467,6 +1899,9 @@ mod tests {
                 mode: "public".to_string(),
                 pid: 9,
                 identity: "stub".to_string(),
+                swarm_port: None,
+                preferred_swarm_port: None,
+                preferred_port_busy: false,
             },
         )
         .unwrap();

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after, before, describe } from "node:test";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { DESK, NEVER, PHONE, PHRASE, RESTARTED, fits, openDoor, words } from "./lib/home-door-fixture.mjs";
 
@@ -10,12 +10,16 @@ const WRONG = "seven maple lanternz";
 const NOT_IT = "That is not your passphrase. Look at what you typed and correct it.";
 const said = (page) => page.locator("#keys-said").getByText(NOT_IT, { exact: true });
 
-test("One wrong letter is one wrong letter", { timeout: 120_000 }, async (t) => {
-  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
-  t.after(() => browser.close());
+// Each case has this limit for itself. One limit for all of them together ended whichever case a busy machine had reached.
+const CASE = { timeout: 120_000 };
+
+describe("One wrong letter is one wrong letter", () => {
+  let browser;
+  before(async () => { browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() }); }, CASE);
+  after(() => browser?.close());
 
   for (const [size, options] of [["computer", DESK], ["phone", PHONE]]) {
-    await t.test(`${size}: look, correct one letter, and be in`, async (t) => {
+    test(`${size}: look, correct one letter, and be in`, CASE, async (t) => {
       const { home, page, desktop, errors } = await openDoor(t, browser, LOCKED, options);
       const field = page.getByRole("textbox", { name: "Home passphrase", exact: true });
       const eye = page.getByRole("button", { name: "Show the passphrase" });
@@ -51,7 +55,7 @@ test("One wrong letter is one wrong letter", { timeout: 120_000 }, async (t) => 
     });
   }
 
-  await t.test("Caps Lock is named while it is on", async (t) => {
+  test("Caps Lock is named while it is on", CASE, async (t) => {
     const { page } = await openDoor(t, browser, LOCKED);
     const field = page.locator("#keys-phrase"), reason = page.locator("#keys-reason");
     // The browser reports the state of the key with every other key.
@@ -70,7 +74,7 @@ test("One wrong letter is one wrong letter", { timeout: 120_000 }, async (t) => 
     assert.equal(await reason.innerText(), "Caps Lock is on");
   });
 
-  await t.test("a passphrase that is too short costs no try, and the pause after too many tries is told", async (t) => {
+  test("a passphrase that is too short costs no try, and the pause after too many tries is told", CASE, async (t) => {
     const pause = "Too many Home unlock attempts. Try again in 41 seconds.";
     const { home, page } = await openDoor(t, browser, LOCKED);
     const field = page.locator("#keys-phrase");
@@ -86,7 +90,7 @@ test("One wrong letter is one wrong letter", { timeout: 120_000 }, async (t) => 
     assert.equal(home.locked, true);
   });
 
-  await t.test("the hard case has its own door", async (t) => {
+  test("the hard case has its own door", CASE, async (t) => {
     const { page } = await openDoor(t, browser, LOCKED);
     const forgot = page.getByRole("button", { name: "Forgot the passphrase?" }), help = page.locator("#keys-lost");
     await forgot.waitFor();
@@ -100,7 +104,7 @@ test("One wrong letter is one wrong letter", { timeout: 120_000 }, async (t) => 
     assert.equal(await help.isVisible(), false);
   });
 
-  await t.test("what was typed goes with the page", async (t) => {
+  test("what was typed goes with the page", CASE, async (t) => {
     const { page } = await openDoor(t, browser, LOCKED);
     await page.locator("#keys-phrase").fill(WRONG);
     await page.evaluate(() => dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));

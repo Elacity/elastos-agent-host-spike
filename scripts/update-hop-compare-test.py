@@ -18,6 +18,7 @@ import resource
 import shlex
 import socket
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -900,10 +901,64 @@ class CliFixtureTests(unittest.TestCase):
                 observer.cli_state(self.manifest, home)
         self.assertEqual(observer.cli_coordination(home)["status"], "released")
 
+    def test_the_variable_names_another_start_and_the_update_job_never_sets_it(self):
+        stable = Path(observer.__file__).with_name("update-hop-stable-release.json")
+        self.assertEqual(observer.cli_previous_pin(stable)["version"], "2.0.2")
+        with patch.dict(os.environ, {observer.CLI_PIN_ENV: str(stable)}):
+            self.assertEqual(observer.cli_previous_pin(), observer.cli_previous_pin(stable))
+            # A path that somebody names goes first.
+            self.assertNotEqual(observer.cli_previous_pin(observer.CLI_PREVIOUS_PIN)["version"], "2.0.2")
+        for workflow in (Path(observer.__file__).resolve().parents[1] / ".github/workflows").glob("*.yml"):
+            for variable in (observer.CLI_PIN_ENV, observer.CLI_BROKEN_ONCE_ENV):
+                self.assertNotIn(variable, workflow.read_text(), workflow.name)
+
+    def test_a_release_from_source_is_built_once_and_counts_only_with_its_hash(self):
+        cache, work, built = self.root / "cache", self.root / "work", []
+
+        def build(folder, output, _kubo):
+            self.assertFalse(folder.exists())
+            built.append(folder)
+            output.mkdir()
+            (output / "pin.json").write_text(str(len(built)))
+        work.mkdir()  # a build that was stopped left it
+        with patch.object(observer, "cli_build_source_release", build):
+            def kept():
+                told = observer.cli_keep_source_release(cache, work, self.root / "kubo")
+                file = Path(told["folder"]) / "release.tar"
+                self.assertEqual((told["sha256"], file.parent.name), (observer.digest(file), observer.CLI_SOURCE_RELEASE["source"]["commit"]))
+                self.assertEqual(sorted(path.name for path in file.parent.iterdir()), ["release.sha256", "release.tar"])
+                self.assertTrue(os.access(file, os.X_OK))
+                with tarfile.open(file) as archive:
+                    return archive.extractfile("./pin.json").read(), file
+            self.assertEqual(kept()[0], b"1")
+            said, file = kept()
+            self.assertEqual((said, len(built)), (b"1", 1))
+            file.write_bytes(file.read_bytes() + b"x")
+            self.assertEqual(kept()[0], b"2")
+
+        def fail(folder, *_):
+            folder.mkdir()
+            raise ValueError("no crates here")
+        file.unlink()
+        with patch.object(observer, "cli_build_source_release", fail), self.assertRaisesRegex(ValueError, "no crates here"):
+            observer.cli_keep_source_release(cache, work, self.root / "kubo")
+        self.assertFalse(work.exists())
+        self.assertEqual([path.name for path in file.parent.iterdir()], ["release.sha256"])
+        # The real one starts with nothing that is there already.
+        with self.assertRaisesRegex(ValueError, "fresh work and output folders"):
+            observer.cli_build_source_release(self.root, self.root / "new", self.root / "kubo")
+        # Without node it does not begin to compile.
+        with patch.object(observer.shutil, "which", return_value=None), self.assertRaisesRegex(ValueError, "node is required"):
+            observer.cli_build_source_release(self.root / "work-2", self.root / "new", self.root / "kubo")
+        self.assertFalse((self.root / "work-2").exists())
+
     def test_coordination_refuses_malformed_metadata_and_unsafe_mode(self):
         home, lock = self.coordination_fixture()
         valid = {"pid": 12345, "role": "principal-root-upgrade", "addr": "offline"}
+        observer.write(lock, {**valid, "process_birth": "12345:987654"})
+        self.assertEqual(observer.cli_coordination(home)["status"], "released")
         malformed = [{**valid, "pid": value} for value in (True, 0, -1, "12345", 0x100000000)]
+        malformed += [{**valid, "process_birth": value} for value in ("", None, 123, True)]
         malformed += [{**valid, "role": "gateway"}, {**valid, "addr": "127.0.0.1:1"}, {**valid, "extra": True}, {"pid": 12345}]
         for metadata in malformed:
             with self.subTest(metadata=metadata), self.assertRaisesRegex(ValueError, "metadata differs"):
@@ -4193,6 +4248,11 @@ class CliFixtureTests(unittest.TestCase):
                 "user_data": {"before_update": sorted(["capsules/sentinel", "config", "fixture-tools", "state", *v3_data]),
                               "after_update": ["state/written-after-update", "capsules/by-cid/" + app]},
                 "account": {"written": {"theme": "light", "revision": 2}, "after_undo": {"theme": "light", "revision": 2, "same_account": True}}}}
+        # The lock of a Home that 2.0.2 set up does not say when its program was born, until the first update.
+        since_2_0_2 = ("m2-check", "m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop")
+        early = observer.cli_version_order(pinned) <= observer.cli_version_order("2.0.2")
+        born = lambda label: {} if early and (label in since_2_0_2 or not label.startswith(("m2-", "seed-", "ubuntu-"))) \
+            else {"process_birth": "linux:0b107-dd2a:24703471"}
         return {
             "schema": "elastos.update-hop.result/v1", "status": "passed", "platform": platform, **target, "mode": "cli-install-update",
             "proof_kind": "real-runtime", "proof_scope": "local-rehearsal" if rehearsal else "ci-rehearsal", "signer_did": "did:key:z6MksYrZzad7EnByyws8hXBqPEvE3apwtqpj15dwebAymbZd",
@@ -4212,7 +4272,7 @@ class CliFixtureTests(unittest.TestCase):
                       "new": {"version": new, "sha256": "b" * 64, "source": source, "version_environment": new},
                       "next": {"version": following, "sha256": "c" * 64, "source": source, "version_environment": following}},
             "setup": {label: reply(label, status="passed", release=release) for label, release in setups.items()},
-            "coordination": {**{label: {"addr": "offline", "pid": holders[label], "role": "principal-root-upgrade", "status": "released"} for label in locked},
+            "coordination": {**{label: {"addr": "offline", "pid": holders[label], "role": "principal-root-upgrade", "status": "released", **born(label)} for label in locked},
                              **{"m1-" + case: {"status": "absent"} for case in refused}},
             "transport": {"m2_http_fallback_requests": 0, "installer_bootstrap_closed": True, "bootstrap_errors": 0},
             "holder_output": [{"label": label, "clean": True, "stdout_sha256": "1" * 64, "stderr_sha256": "2" * 64} for label in ("holder-2", "holder-9")],
@@ -4255,15 +4315,39 @@ class CliFixtureTests(unittest.TestCase):
         home = result["paths"]["m1-install"]["checks"]["initial-home"]
         offer = home["system"]["stages"]["next-offer"]
         said = {**offer, "changes": "Fixture never-ready", "same_window": False, "status":
-                "The update could not start. Your previous release is ready. Check the update again."}
+                "The updated Home could not start. Your previous release is ready. Check the update again."}
         home["never_ready"] = {**home["post_update_rollback"], "elapsed_ms": 128_000, "system": said}
         home["never_ready_first"] = {"from": "3.0.1", "to": self.v3_start(), "elapsed_ms": 131_000, "authenticated_health": True, "preserved": True,
-                                     "system": {**said, "current_version": self.v3_start(), "installed_version": self.v3_start()}}
+                                     "system": {**said, "current_version": self.v3_start(), "installed_version": self.v3_start(),
+                                                "status": observer.cli_never_ready_status(self.v3_start())}}
         return result
+
+    def test_check_result_knows_which_locks_say_when_their_program_was_born(self):
+        stable = str(Path(observer.__file__).with_name("update-hop-stable-release.json"))
+        for pin, silent in (("", ()), (stable, ("m1-install", "m2-apply"))):
+            with self.subTest(pin), patch.dict(os.environ, {observer.CLI_PIN_ENV: pin}):
+                good = self.hop_result(self.v3_start(), "3.0.0", "3.0.1", platform="aarch64-linux", rehearsal=True)
+                observer.cli_check_result(good, "aarch64-linux")
+                for label in ("m1-install", "m2-apply", "seed-version-tampered-binary"):
+                    bad = copy.deepcopy(good)
+                    lock = bad["coordination"][label]
+                    self.assertEqual("process_birth" not in lock, label in silent)
+                    lock.pop("process_birth", None) or lock.update(process_birth="1:2")
+                    with self.assertRaisesRegex(ValueError, f"coordination.{label}.process_birth"):
+                        observer.cli_check_result(bad, "aarch64-linux")
 
     def test_check_result_holds_a_run_to_the_release_that_never_becomes_ready(self):
         good = self.never_ready_result()
         self.assertEqual(observer.cli_check_result(good, "aarch64-linux")["proof_scope"], "local-rehearsal")
+        # Without the second broken release a result is good only for whoever asked for one, and then it may not have two.
+        once = copy.deepcopy(good)
+        del once["paths"]["m1-install"]["checks"]["initial-home"]["never_ready"]
+        with self.assertRaisesRegex(ValueError, "never_ready"):
+            observer.cli_check_result(once, "aarch64-linux")
+        with patch.dict(os.environ, {observer.CLI_BROKEN_ONCE_ENV: "old"}):
+            observer.cli_check_result(once, "aarch64-linux")
+            with self.assertRaisesRegex(ValueError, "never_ready"):
+                observer.cli_check_result(good, "aarch64-linux")
         text = json.dumps(good)
         def home(result):
             return result["paths"]["m1-install"]["checks"]["initial-home"]
@@ -5627,7 +5711,8 @@ for (const next of [false, true]) {
     }
   }
 }
-const comesBack = "The update could not start. Your previous release is ready. Check the update again.";
+const olderSays = "The update could not start. Your previous release is ready. Check the update again.";
+const comesBack = olderSays + "\nThe updated Home could not start. Your previous release is ready. Check the update again.";
 for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesBack], ["system", "Another sentence."]]) {
   process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY = neverReady;
   returned = false;
@@ -5643,7 +5728,7 @@ for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesB
   const first = offer("new", "2.0.2", "3.0.0");
   const broken = version => {
     const seen = offer("never-ready", version);
-    return neverReady ? [seen, {...seen, installed_version: version, status: comesBack}] : [];
+    return neverReady ? [seen, {...seen, installed_version: version, status: comesBack.split("\n")[Number(version !== "2.0.2")]}] : [];
   };
   states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, ...Array(5).fill(first), ...broken("2.0.2"),
     ...(neverReady ? [first] : []), updated("3.0.0"), ...updaterStates(), offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"),

@@ -105,8 +105,9 @@ test("the update guide ends with what to do with the copy that opens without the
 });
 
 test("the update guide says what to do when a slow line sends Home back to 2.0.2", () => {
+  // The updater of 2.0.2 says it, so the words are those of the released program. This version's own say the same.
   const said = "The update could not start";
-  assert.ok(read(`${server}update_controller.rs`).includes(`"${said}. Your previous release is ready.`));
+  assert.ok(read(`${server}update_controller.rs`).includes('"The updated Home could not start. Your previous release is ready.'));
   // What arrived stays outside the folders that the updater puts back.
   assert.match(read(`${server}release_closure.rs`), /const ARRIVED: &str = "release-archives";/);
   const slow = entries(UPGRADE).find((text) => text.includes(`"${said}"`));
@@ -132,6 +133,60 @@ test("who saves a kit or a copy for 3.0 reads what the kit leaves out and what t
     entry(UPGRADE, "**Make a copy.**"),
   ]) {
     assert.match(text, /\bThe copy (?:opens|holds) .*without a passphrase\b.*(?:[Kk]eep it private|Protect it)/);
+  }
+});
+
+test("whoever updates from 2.0.2 reads before it to keep the computer on until Home is back", () => {
+  // System of 2.0.2 shows the bullets of the changelog above its button. Its updater can stop where only a command goes on.
+  for (const text of [
+    entry("elastos/CHANGELOG.md", "While this update runs"),
+    entry(RELEASE, "**Install it, or update.**"),
+    entry(UPGRADE, "Start Home with `elastos home --browser`. Open **System > About**"),
+    entry("docs/INSTALL.md", "Have at least 5 GB free"),
+  ]) {
+    assert.match(text, /[Kk]eep the computer powered and do not close it until Home is back/);
+  }
+  assert.match(entry(RELEASE, "**Install it, or update.**"), /UPGRADE_FROM_2\.0\.2\.md#the-update/);
+  assert.match(entry(UPGRADE, "Did the update stop halfway?"), /Run `elastos home --browser`/);
+});
+
+test("whoever updates from 2.0.2 reads before it how much room it needs", () => {
+  // Before Home loads Browser's engine it wants room for the download (1 GB), the unpacked engine and what it keeps free.
+  const number = (path, pattern) => read(path).match(pattern).slice(1).reduce((product, part) => product * Number(part), 1);
+  const engine = number(`${server}setup/browser_vm_image.rs`, /const UNPACKED_SET_BYTES: u64 = (\d+) \* (\d+) \* (\d+);/);
+  const kept = number("elastos/crates/elastos-common/src/free_space.rs", /pub const FREE_SPACE_RESERVE_BYTES: u64 = (\d+) \* GIB as u64;/) * 2 ** 30;
+  // The update itself adds less than 2 GB: it stays below 5 with what is kept free, and below 10 with the engine.
+  assert.ok(kept + 2e9 <= 5e9 && 1e9 + engine + kept + 2e9 <= 10e9);
+  for (const text of [
+    entry("elastos/CHANGELOG.md", "Have at least 5 GB free"),
+    entry(RELEASE, "**Install it, or update.**"),
+    entry(UPGRADE, "**Have at least 5 GB free when the copy is made**"),
+    entry("docs/INSTALL.md", "Have at least 5 GB free"),
+  ]) {
+    assert.match(text, /[Hh]ave at least 5 GB free.*, or 10 GB if you use Browser/);
+  }
+  for (const text of [entry("elastos/CHANGELOG.md", "Have at least 5 GB free"), entry(RELEASE, "**Install it, or update.**"),
+    entry(UPGRADE, "Did the update stop halfway?")]) {
+    assert.match(text, /make room.*Nothing is lost\./);
+  }
+});
+
+test("the changelog, the release note and the install guide say the same of a Home that ran 2.1", () => {
+  // These tests open what 2.1 itself wrote. Without them, read the three texts again.
+  assert.match(read(`${server}update.rs`), /fn installer_takes_a_home_that_ran_2_1_and_keeps_its_payments\(/);
+  assert.match(read(`${server}api/gateway_tests/recovery.rs`), /fn a_kit_of_2_1_brings_creators_keys_back\(/);
+  const news = entry("elastos/CHANGELOG.md", "A Home that ran the test version 2.1");
+  const guide = line(read("docs/INSTALL.md").split("\n### A Home that ran 2.1\n")[1].split("\n### ")[0]);
+  for (const text of [news, guide]) {
+    assert.match(text, /payments that are not finished/);
+    assert.match(text, /A Recovery Kit of 2\.1 also brings back the keys of what you published in Creator\./);
+  }
+  assert.match(entry(RELEASE, "**Install it, or update.**"), /3\.0 reads what 2\.1 saved/);
+  // No update stops because of what 2.1 wrote, and no kit of 2.1 leaves a part out.
+  const unreleased = read("elastos/CHANGELOG.md").split("\n## [Unreleased]\n")[1].split("\n## ")[0];
+  for (const text of [...unreleased.split("\n"), ...entries(RELEASE), ...entries("docs/INSTALL.md")]) {
+    if (!/(?<![\d.])2\.1(?!\.?\d)/.test(text)) continue;
+    assert.doesNotMatch(text, /cannot read|update stops|did not come back/);
   }
 });
 
@@ -413,6 +468,10 @@ test("README and the guides say what a Home passphrase protects on the disk and 
     assert.match(text, /A complete data-folder copy contains the keys needed to read the protected data\. Once a Home passphrase is set, these keys are encrypted with it, and a copy made since then needs that passphrase to open the protected data\. The passphrase does not protect the rest of the copy, such as your website sign-ins in Browser, your keys for online AI and the publisher key\. The (?:table above|\[storage table\]\(\.\.\/SECURITY\.md#stored-keys-and-recovery\)) says which data stays plain\./, path);
     assert.doesNotMatch(text, /opens only with (?:that|the|your) passphrase/, path);
   }
+  // The page says the same after a change (home-passphrase-change.test.mjs).
+  for (const path of ["SECURITY.md", "docs/INSTALL.md", "docs/RELEASE_3.0.md"]) {
+    assert.match(line(read(path)), /from before the change still opens with the old/, path);
+  }
   // The three that the sentence names are rows that the storage table marks as not encrypted.
   for (const name of ["Browser profile", "Model provider credentials", "Publisher key and app catalog"]) {
     assert.match(read("SECURITY.md"), new RegExp(`\\n\\| ${name}: [^|]+\\| No\\b`), name);
@@ -432,8 +491,13 @@ test("the first steps speak of this version and not of 2.0.0", () => {
   assert.doesNotMatch(text, /\b2\.0\.\d/);
   assert.match(text, /On some Linux ARM64 computers you can \[turn Browser on\]\(INSTALL\.md#jetson\); on Linux x86-64 there is none\./);
   assert.match(line(read("docs/INSTALL.md")), /## Jetson .*Home lists Browser on supported Linux ARM64 computers; .*Linux x86-64 keeps Browser hidden/);
+  // Both guides name the same apps, and Documents opens only a text that somebody chose in Library.
+  const apps = [text, line(read("docs/INSTALL.md"))].map((guide) => guide.match(/The current default Home exposes (.*?)\. On Apple Silicon Macs it also exposes Browser\./)?.[1]);
+  assert.equal(apps[0], apps[1]);
+  assert.match(apps[0], /, Library, .*\. Documents has no icon: it shows a text that you open in Library$/);
+  assert.doesNotMatch(text, /Open Documents\b/);
   // Home looks at the revision and then writes, with nothing held between, so the advice stays.
-  assert.match(read(`${server}library.rs`), /check_revision_in_context\(data_dir, context, &target\.uri, if_revision\)\?;[^{}]*context\.write\(/);
+  assert.match(read(`${server}library.rs`), /check_revision_in_context\(data_dir, context, &target\.uri, if_revision\)\?;[^{}]*match create_only \{[^{}]*false => context\.write\(/);
   assert.match(text, /Library can lose a save when the same file is saved from two places at once, or renamed, moved or deleted while it saves \(#480\)\./);
 });
 

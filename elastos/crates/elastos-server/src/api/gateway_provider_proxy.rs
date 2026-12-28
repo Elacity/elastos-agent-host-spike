@@ -203,13 +203,22 @@ macro_rules! creator_mint_unavailable_missing {
 
 #[path = "gateway_provider_proxy/creator_publish.rs"]
 mod creator_publish;
+#[path = "gateway_provider_proxy/creator_publish_reconcile.rs"]
+mod creator_publish_reconcile;
 #[path = "gateway_provider_proxy/custody_buy.rs"]
 mod custody_buy;
+#[path = "gateway_provider_proxy/custody_buy_reconcile.rs"]
+mod custody_buy_reconcile;
 #[path = "gateway_provider_proxy/library_transfer.rs"]
 mod library_transfer;
 
 pub(crate) use self::creator_publish::*;
+pub(crate) use self::creator_publish_reconcile::advance_aborted_escrow_for_resume;
 pub(crate) use self::custody_buy::*;
+pub(in crate::api::gateway) use self::custody_buy_reconcile::{
+    confirm_recorded_purchase_stage, purchase_receipt_has_mined_status,
+    retire_runtime_listing_attempt, runtime_listing_buy_reverted,
+};
 pub(crate) use self::library_transfer::end_library_uploads;
 pub(super) use self::library_transfer::*;
 
@@ -1134,14 +1143,8 @@ pub(crate) fn bus_model_provider_request(
         if matches!(op, "runs_create" | "runs_get")
             && object.get("request_id").and_then(serde_json::Value::as_str) == Some("")
         {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|err| ("invalid_model_request", err.to_string()))?
-                .as_millis();
-            object.insert(
-                "request_id".to_string(),
-                serde_json::json!(format!("model-v1:{now_ms}:{:032x}", rand::random::<u128>())),
-            );
+            let id = crate::model_runs::new_request_id();
+            object.insert("request_id".to_string(), serde_json::json!(id));
         }
     }
     let request = normalize_model_provider_request(op, &body, &context, capsule_id)

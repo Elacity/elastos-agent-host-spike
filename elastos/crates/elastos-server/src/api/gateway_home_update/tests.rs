@@ -599,6 +599,55 @@ fn system_update_completed_offer_is_bound_to_captured_source_fields_and_signers(
     assert!(check_matches_source(&source, &check));
 }
 
+#[test]
+fn system_update_queue_eligibility_uses_the_controller_phase_classification() {
+    let dir = tempfile::tempdir().unwrap();
+    let _state = test_state(dir.path());
+    let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    let context = HomeLaunchTokenContext::for_test(
+        owner.principal_id,
+        owner.session_id,
+        Some(owner.proof_binding_id),
+        owner.grant_id,
+        crate::auth::PrincipalKind::Human,
+    );
+    configure_update_summary(dir.path());
+    let source = crate::sources::load_trusted_sources(dir.path())
+        .unwrap()
+        .default_source()
+        .unwrap()
+        .clone();
+    let status_path = dir.path().join("update-controller/status.json");
+    let mut controller: crate::update_controller::UpdateStatus =
+        serde_json::from_slice(&std::fs::read(status_path).unwrap()).unwrap();
+    let check = cached_offer();
+    for (phase, expected) in [
+        ("ready", true),
+        ("updated", true),
+        ("restored", true),
+        ("failed", true),
+        ("staging", false),
+        ("downloading", false),
+        ("verifying", false),
+        ("restarting", false),
+        ("recovery_required", false),
+        ("idle", false),
+        ("unknown", false),
+    ] {
+        controller.phase = phase.into();
+        let summary = update_account_view(
+            dir.path(),
+            &context,
+            &controller,
+            &source,
+            Some(&check),
+            false,
+        )
+        .unwrap();
+        assert_eq!(summary["can_apply"], expected, "{phase}");
+    }
+}
+
 #[tokio::test]
 async fn system_offers_a_canary_home_its_signers_stable_release_and_binds_that_choice() {
     let dir = tempfile::tempdir().unwrap();
@@ -795,6 +844,56 @@ async fn system_update_summary_refuses_invalid_installed_version_with_local_repa
         .unwrap()
         .contains("Home's log has the repair steps"));
     assert_update_stays_unqueued(dir.path());
+}
+
+/// Such a release comes from a web address alone. System says how to get the next one, and asks nobody.
+#[tokio::test]
+async fn system_names_the_install_command_when_the_source_has_no_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let _app = gateway_router(test_state(dir.path()));
+    let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    let context = HomeLaunchTokenContext::for_test(
+        owner.principal_id,
+        owner.session_id,
+        Some(owner.proof_binding_id),
+        owner.grant_id,
+        crate::auth::PrincipalKind::Human,
+    );
+    configure_update_summary(dir.path());
+    let mut sources = crate::sources::load_trusted_sources(dir.path()).unwrap();
+    sources.sources[0].gateways = vec!["https://files.example/latest".into()];
+    let route = |ticket: &str, node: &str| {
+        let mut sources = sources.clone();
+        sources.sources[0].connect_ticket = ticket.into();
+        sources.sources[0].publisher_node_id = node.into();
+        crate::sources::save_trusted_sources(dir.path(), &sources).unwrap();
+    };
+    route("", "");
+    let cache = tokio::sync::Mutex::new(UpdateCheckCache::default());
+    let summary =
+        system_runtime_update_summary_with_cache(dir.path(), &context, &cache, |_, _, _| {
+            unexpected_check()
+        })
+        .await
+        .unwrap();
+    assert_eq!(summary["message"], format!("Home cannot look for a new version by itself. To get one, run this in a terminal on the computer that runs Home: curl -fsSL 'https://files.example/latest/install.sh' | bash -s -- --install-dir '{}'", dir.path().display()));
+    for what in ["checking", "available", "can_apply"] {
+        assert_eq!(summary[what], false, "{what}");
+    }
+    assert!(summary["background_checks"].is_null());
+    for (ticket, node) in [("a ticket", ""), ("", "a node")] {
+        route(ticket, node);
+        let asked = system_runtime_update_summary_with_cache(
+            dir.path(),
+            &context,
+            &cache,
+            |_, _, _| async { None },
+        )
+        .await
+        .unwrap();
+        assert_ne!(asked["message"], summary["message"]);
+        assert!(!asked["background_checks"].is_null());
+    }
 }
 
 #[tokio::test]
@@ -3021,13 +3120,14 @@ async fn update_notice_hung_close_deadline_releases_shared_worker() {
         let (_, source, key) = update_inputs(dir.path()).unwrap();
         let worker_cache = cache.clone();
         let (started, starting) = tokio::sync::oneshot::channel();
-        let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
         let worker = tokio::spawn(async move {
             UpdateCheckCache::check_and_store(&worker_cache, key, || async move {
                 let result = crate::carrier::update_check_close_fixture(async move {
                     let _lifetime = dropped;
                     let _ = started.send(());
-                    std::future::pending::<()>().await;
+                    let _ = wait_close.await;
                 })
                 .await;
                 super::super::gateway_home_update::checked_outcome(
@@ -3043,7 +3143,21 @@ async fn update_notice_hung_close_deadline_releases_shared_worker() {
             .await
             .expect("deadline frees background waiter")
             .unwrap();
-        assert!(stopped.await.is_err());
+        assert!(
+            matches!(
+                stopped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "timed-out close must stay running instead of aborting iroh endpoint shutdown"
+        );
+        let _ = release_close.send(());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), stopped)
+                .await
+                .unwrap()
+                .is_err(),
+            "retained close task must finish and release its endpoint handle once unblocked"
+        );
         assert_eq!(
             notice_list(&app, &inbox).await,
             first,

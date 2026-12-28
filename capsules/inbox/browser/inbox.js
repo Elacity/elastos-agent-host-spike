@@ -2,6 +2,8 @@
     const INBOX_SAFETY_REFRESH_MS = 5 * 60 * 1000;
     // As long as Home's link question waits before it takes a press.
     const MOVED_CARD_WAIT_MS = 500;
+    // After this Home may be asked again to note what was read.
+    const READ_WAIT_MS = 20_000;
     const launchParams = new URLSearchParams(window.location.search);
     const homeParentOrigin = launchParams.get("home_origin") || "";
     const requestedNotificationId = launchParams.get("notification_id") || "";
@@ -35,6 +37,7 @@
       walletAcknowledgement: null,
       focusWalletAcknowledgement: false,
       walletDecisions: new Set(),
+      markingRead: new Set(),
     };
 
     const elements = {
@@ -161,7 +164,7 @@
       const text = String(value || "").trim();
       const installErrors = {
         "provider install store is full": "This Home has reached its install approval limit.",
-        "provider install request is not pending": "This install request has changed. Refresh Inbox and review the current request.",
+        "provider install request is not pending": "This question is over.",
       };
       if (Object.hasOwn(installErrors, text)) return installErrors[text];
       // The publisher's own reason can contain any word. Show it as written.
@@ -532,17 +535,17 @@
         case "changed":
           return "This request changed after it was shown. Review it again, then approve.";
         case "expired":
-          return "This request has expired. Its owner can send it again.";
+          return "This question is over. Its owner can send it again.";
         case "not_pending":
           return detail === "approving"
             ? "This request is being approved. Finish approving it."
-            : "This request was already decided.";
+            : "This question is over.";
         case "messages_not_enabled":
           return "Enable custody messages in Custody before approving.";
         case "not_contact":
           return "This owner is no longer one of your contacts.";
         case "unknown_request":
-          return "This request is no longer available.";
+          return "This question is over.";
         case "already_serving":
           return "This Home already serves another owner. Decline this request.";
         case "not_offering":
@@ -748,7 +751,11 @@
         && actual.every((key, index) => key === expected[index]);
     }
 
-    async function inboxAction(actionId, fields = {}) {
+    async function inboxAction(actionId, fields = {}, signal) {
+      // Home changes only the entry that stands here, not a newer one in its place.
+      const id = /^notification-(?:read|dismiss):(.+)$/.exec(actionId)?.[1];
+      const shown = id && state.entries.find((entry) => entry?.id === id);
+      if (shown) fields = { ...fields, seen: shown.created_at };
       const positive = [
         "app-update-approve:", "app-update-deny:",
         "community-presence-always:", "community-presence-open:",
@@ -765,6 +772,7 @@
       }
       return api("/api/apps/inbox/actions", {
         method: "POST",
+        signal,
         body: JSON.stringify(Object.assign({ action_id: actionId }, fields)),
       });
     }
@@ -782,7 +790,7 @@
       state.walletSession = payload.wallet_session === true;
       state.walletconnectInternet = permission;
       renderInbox();
-      if (presentation !== "question") markVisibleRead();
+      markVisibleRead();
       notifyHome();
     }
 
@@ -855,6 +863,7 @@
       elements.listTitle.textContent = state.filter === "review" ? "Needs Review" : "All";
       if (!filteredEntries().some((entry) => entryId(entry) === state.selectedId)) state.selectedId = "";
       renderInbox();
+      markVisibleRead();
     }
 
     function pendingRequestEntries() {
@@ -863,18 +872,18 @@
 
     function requestCards() {
       return new Map([...document.querySelectorAll(".entry-actions[data-entry-id]")].map((actions) =>
-        [actions.dataset.entryId, { actions, top: actions.getBoundingClientRect().top, waitsUntil: Number(actions.dataset.waitsUntil) || 0 }]));
+        [actions.dataset.entryId, { actions, asks: actions.dataset.asks, top: actions.getBoundingClientRect().top, waitsUntil: Number(actions.dataset.waitsUntil) || 0 }]));
     }
 
     // A press belongs to the request that the person read. Cards move when a
-    // request arrives or ends, so the buttons of a card that appears or moves
-    // take no mouse or touch for a moment. A card drawn again in its place
-    // does. The keyboard needs no wait: its focus never goes to a new card.
+    // request arrives or ends, so the buttons of a card that appears, moves or
+    // says something newer take no mouse or touch for a moment. A card drawn
+    // again in its place does. The keyboard needs no wait: its focus never goes to a new card.
     function holdMovedCards(before) {
-      for (const [id, { actions, top }] of requestCards()) {
+      for (const [id, { actions, asks, top }] of requestCards()) {
         const now = performance.now();
         const earlier = before.get(id);
-        const waitsUntil = earlier?.top === top ? earlier.waitsUntil : now + MOVED_CARD_WAIT_MS;
+        const waitsUntil = earlier?.top === top && earlier.asks === asks ? earlier.waitsUntil : now + MOVED_CARD_WAIT_MS;
         if (waitsUntil <= now) continue;
         actions.dataset.waitsUntil = String(waitsUntil);
         actions.style.pointerEvents = "none";
@@ -1358,7 +1367,15 @@
         window.top.postMessage(walletconnect
           ? {type:"home:open-target",homeToken:state.homeToken,target:"wallet-walletconnect",query:{}}
           : {type:"home:focus-browser",homeToken:state.homeToken,requestId:current.request.request_id},homeParentOrigin);
+        closeAfterItsQuestion(`${service}-internet:permission`);
       } finally {setButtonsDisabled(false);}
+    }
+
+    // A window that an app opened for one question goes when that is answered.
+    // When the person has looked at anything else in it, it is theirs and stays.
+    function closeAfterItsQuestion(notification) {
+      if (presentation !== "window" || requestedNotificationId !== notification || state.requestedSelectionId !== notification) return;
+      window.top.postMessage({type:"home:close-self",homeToken:state.homeToken},homeParentOrigin);
     }
 
     function askedBy(button) {
@@ -1367,7 +1384,7 @@
     }
 
     function fillEntryActions(actions, entry) {
-      actions.dataset.asks = JSON.stringify([entry.id, entry.title, entry.body, entry.action_ref]);
+      actions.dataset.asks = JSON.stringify([entry.id, entry.title, entry.body, entry.action_ref, entry.created_at]);
       if (entry.localAcknowledgement) {
         const result = document.createElement("p");
         result.textContent = entry.localAcknowledgement;
@@ -1424,7 +1441,12 @@
           } finally { setButtonsDisabled(false); }
         };
         if (entry.kind === "walletconnect_internet_request" && actionId?.startsWith("walletconnect-internet-allow:")) {
-          actions.appendChild(createActionButton("Don't allow", actionId.replace("-allow:", "-deny:")));
+          const deny = createButton("Don't allow", async () => {
+            await runAction(deny.dataset.actionId);
+            closeAfterItsQuestion("walletconnect-internet:permission");
+          });
+          deny.dataset.actionId = actionId.replace("-allow:", "-deny:");
+          actions.appendChild(deny);
           actions.appendChild(createButton("Allow", () => allowInternet(actionId, "walletconnect"), "primary"));
         } else if (actionId?.startsWith("walletconnect-internet-turn-off:")) {
           const cleaning = state.walletconnectInternet?.status === "revoked";
@@ -2006,30 +2028,32 @@
     }
 
     function markVisibleRead() {
-      if (!state.onScreen) return;
-      const unreadIds = state.entries
-        .filter((entry) => entry && entry.id && !entry.read
+      // One question alone shows none of the other messages.
+      if (!state.onScreen || presentation === "question") return;
+      // What the filter hides was not seen.
+      const unread = filteredEntries()
+        .filter((entry) => entry && entry.id && !entry.read && !state.markingRead.has(shownEntry(entry))
           && entry.kind !== "wallet_approval_request"
           && entry.kind !== "app_update_request"
           && entry.kind !== "browser_internet_request"
           && entry.kind !== "walletconnect_internet_request"
           && entry.kind !== "contact_request" && entry.kind !== "service_access_request"
-          && !isCustodyRequest(entry))        .map((entry) => entry.id);
-      if (unreadIds.length === 0) {
-        return;
+          && !isCustodyRequest(entry));
+      for (const shown of unread) {
+        const key = shownEntry(shown);
+        state.markingRead.add(key);
+        inboxAction("notification-read:" + shown.id, {}, AbortSignal.timeout(READ_WAIT_MS)).then(() => {
+          for (const entry of state.entries) if (shownEntry(entry) === key) entry.read = true;
+          // Answers that come together are drawn once.
+          clearTimeout(state.readDrawing);
+          state.readDrawing = setTimeout(() => { renderInbox(); notifyHome(); }, 30);
+        }, () => {}).finally(() => state.markingRead.delete(key));
       }
-      Promise.all(
-        unreadIds.map((id) => inboxAction("notification-read:" + id).catch(() => null)),
-      ).then(() => {
-        const unreadIdSet = new Set(unreadIds);
-        for (const entry of state.entries) {
-          if (unreadIdSet.has(entry.id)) {
-            entry.read = true;
-          }
-        }
-        renderInbox();
-        notifyHome();
-      });
+    }
+
+    // A chat keeps one entry, and each new message gives it a later time.
+    function shownEntry(entry) {
+      return entry?.id + " " + entry?.created_at;
     }
 
     function formatInboxTime(createdAt, kind) {

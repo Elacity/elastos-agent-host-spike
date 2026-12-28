@@ -2,7 +2,7 @@
 //! acquisition, protection activation, parent policy and the mutation lock.
 use crate::auth::{self, PrincipalRootObjectExpectation, PrincipalRootObjectFileClass};
 use anyhow::{anyhow, Context};
-use elastos_common::held_path::HeldName;
+use elastos_common::held_path::{FileMark, HeldName};
 use elastos_common::localhost::rooted_localhost_fs_path;
 use rand::RngCore;
 use std::{fs::File, io::Read, path::Path};
@@ -13,6 +13,16 @@ pub(crate) struct LibraryContext<'a> {
     pub authority: crate::object_authority::ObjectAuthorityV1,
     pub store: &'a dyn LibraryObjectStore,
 }
+
+/// Runs when the bytes of a new file are saved and before the file has its name.
+/// It gets the mark of that file. When it fails, there is no new file.
+pub(crate) type BeforeItsName<'a> = &'a dyn Fn(FileMark) -> anyhow::Result<()>;
+
+/// Saves one more object, as part of the same step of the store.
+pub(crate) type SaveNote<'a> = &'a dyn Fn(&str, &Path, &[u8]) -> anyhow::Result<()>;
+
+/// The same with a way to save a note about the new file.
+pub(crate) type NoteOfNew<'a> = &'a dyn Fn(FileMark, SaveNote<'_>) -> anyhow::Result<()>;
 
 /// `Send + Sync` so an admitted context can be held across a coordinator's
 /// awaits (publish, unpublish, repair, Chat attach).
@@ -44,6 +54,7 @@ pub(crate) trait LibraryObjectStore: Send + Sync {
         uri: &str,
         path: &Path,
     ) -> anyhow::Result<Vec<u8>>;
+    /// Replaces what is there, or saves only a `new` file.
     fn write(
         &self,
         data_dir: &Path,
@@ -51,7 +62,7 @@ pub(crate) trait LibraryObjectStore: Send + Sync {
         uri: &str,
         path: &Path,
         bytes: &[u8],
-        create_only: bool,
+        new: Option<NoteOfNew<'_>>,
     ) -> anyhow::Result<()>;
     /// The root's protection key id, or none when the root is unprotected.
     fn protection_key_id(
@@ -112,8 +123,24 @@ impl LibraryContext<'_> {
         bytes: &[u8],
         create_only: bool,
     ) -> anyhow::Result<()> {
+        let new: Option<NoteOfNew<'_>> = match create_only {
+            true => Some(&|_, _| Ok(())),
+            false => None,
+        };
         self.store
-            .write(data_dir, &self.authority, uri, path, bytes, create_only)
+            .write(data_dir, &self.authority, uri, path, bytes, new)
+    }
+    /// A new file, with a `note` that is saved before the file has its name.
+    pub(crate) fn create_noted(
+        &self,
+        data_dir: &Path,
+        uri: &str,
+        path: &Path,
+        bytes: &[u8],
+        note: NoteOfNew<'_>,
+    ) -> anyhow::Result<()> {
+        self.store
+            .write(data_dir, &self.authority, uri, path, bytes, Some(note))
     }
     pub(crate) fn protection_key_id(&self, data_dir: &Path) -> anyhow::Result<Option<String>> {
         self.store.protection_key_id(data_dir, &self.authority)
@@ -200,21 +227,15 @@ impl LibraryObjectStore for ExistingLibraryStore {
         uri: &str,
         path: &Path,
         bytes: &[u8],
-        create_only: bool,
+        new: Option<NoteOfNew<'_>>,
     ) -> anyhow::Result<()> {
-        let write = if create_only {
-            auth::create_principal_root_object
-        } else {
-            auth::write_principal_root_object
-        };
-        write(
-            data_dir,
-            authority.principal_id(),
-            authority.root(),
-            uri,
-            path,
-            bytes,
-        )
+        let (person, root) = (authority.principal_id(), authority.root());
+        match new {
+            Some(note) => {
+                auth::create_principal_root_object(data_dir, person, root, uri, path, bytes, note)
+            }
+            None => auth::write_principal_root_object(data_dir, person, root, uri, path, bytes),
+        }
     }
     fn protection_key_id(
         &self,
@@ -364,7 +385,7 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         uri: &str,
         path: &Path,
         bytes: &[u8],
-        create_only: bool,
+        new: Option<NoteOfNew<'_>>,
     ) -> anyhow::Result<()> {
         let key = self.admit_content(authority)?;
         let store = ObjectStore {
@@ -373,10 +394,13 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
             expected: Self::expected(authority, uri),
         };
         let write = store.prepare_write(key, bytes)?;
-        if create_only {
-            write.create()
-        } else {
-            write.replace()
+        match new {
+            Some(note) => write.create(&|mark| {
+                note(mark, &|uri, path, bytes| {
+                    self.write(data_dir, authority, uri, path, bytes, None)
+                })
+            }),
+            None => write.replace(),
         }
     }
 
@@ -821,8 +845,15 @@ impl ObjectWrite<'_> {
         )?)
     }
 
-    pub(crate) fn create(self) -> anyhow::Result<()> {
-        Ok(self.hold()?.create_file(&self.bytes)?)
+    pub(crate) fn create(self, ready: BeforeItsName<'_>) -> anyhow::Result<()> {
+        let held = self.hold()?;
+        #[cfg(all(test, unix))]
+        auth::run_object_commit_test_hook(self.store.path);
+        // A full disk still says so when only the note did not fit.
+        let ready = |mark| {
+            ready(mark).map_err(|error| error.downcast().unwrap_or_else(std::io::Error::other))
+        };
+        Ok(held.create_noted_file(&self.bytes, ready)?)
     }
 
     pub(crate) fn replace(self) -> anyhow::Result<()> {

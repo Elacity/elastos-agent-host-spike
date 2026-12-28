@@ -1,0 +1,70 @@
+diff --git a/elastos/crates/elastos-server/src/api/gateway_tests/recovery.rs b/elastos/crates/elastos-server/src/api/gateway_tests/recovery.rs
+index ed54f27423..bac64bfba7 100644
+--- a/elastos/crates/elastos-server/src/api/gateway_tests/recovery.rs
++++ b/elastos/crates/elastos-server/src/api/gateway_tests/recovery.rs
+@@ -1780,6 +1780,65 @@ async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
+     );
+ }
+ 
++/// Prints the two files that this version gives a person: without a password, and with one.
++#[tokio::test]
++async fn write_the_kits_of_this_version() {
++    let dir = tempfile::tempdir().unwrap();
++    let (state, _provider) = wallet_chain_test_state_with_observer(dir.path()).await;
++    let app = gateway_router(state);
++    let authority = passkey_authority_with_name(dir.path(), Some("original"));
++    let principal =
++        crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
++            .unwrap();
++    let _ = elastos_identity::load_or_create_did(dir.path()).unwrap();
++    let (status, _) = super::home_system::home_test_post_json(
++        &app,
++        "/api/apps/people/profile",
++        &authority.people_token,
++        "null",
++        json!({"display_name": "Person of 2.0.2"}),
++    )
++    .await;
++    assert_eq!(status, StatusCode::OK);
++    let plain =
++        create_and_export_raw_full_recovery_bundle(&app, dir.path(), &authority, &principal).await;
++    let intent = json!({
++        "principal_id": authority.principal_id,
++        "localhost_root": principal.localhost_root,
++        "label": "Recovery test",
++        "download_password": "a password of 2.0.2",
++    });
++    let step_up = step_up_token_for_app_context(
++        dir.path(),
++        SYSTEM_CAPSULE_ID,
++        &authority.system_token,
++        "auth.full-recovery-bundle.export",
++        &intent,
++    );
++    let mut request = intent;
++    request["schema"] = json!("elastos.full-recovery-bundle.export.request/v1");
++    request["step_up_token"] = json!(step_up);
++    let locked = app
++        .clone()
++        .oneshot(
++            test_browser_request("localhost:61180", "null")
++                .method("POST")
++                .uri("/api/auth/recovery/full-export")
++                .header("x-elastos-home-token", authority.system_token.as_str())
++                .header(CONTENT_TYPE, "application/json")
++                .body(Body::from(request.to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(locked.status(), StatusCode::OK);
++    let locked = axum::body::to_bytes(locked.into_body(), usize::MAX)
++        .await
++        .unwrap();
++    println!("KIT-PLAIN {plain}");
++    println!("KIT-LOCKED {}", String::from_utf8(locked.to_vec()).unwrap());
++}
++
+ struct MalformedFullRecoveryWalletProvider;
+ 
+ #[async_trait::async_trait]

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, recoveryKitKind } from "../capsules/home/browser/recovery-kit-file.js";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const system = read("capsules/system/browser/system.js");
@@ -15,9 +16,10 @@ const input = { value: "", focus() { this.focused = true; } };
 const panel = { hidden: true };
 const calls = [];
 const context = vm.createContext({
+  LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, recoveryKitKind, recoverySaveLocalButton: {},
   recoveryProfileName: input, recoveryProfileSetup: panel,
   recoveryProfileRequired: false, recoveryProfileDraftInitialized: false,
-  recoveryProfileStatus: "unavailable",
+  recoveryProfileStatus: "unavailable", recoveryStatusSnapshot: null,
   recoveryExportBusy: false,
   readText: (value) => typeof value === "string" ? value.trim() : "",
   recoveryDownloadPassword: () => "",
@@ -25,7 +27,7 @@ const context = vm.createContext({
   requestPasskeyStepUp: async (scope, intent) => { calls.push({ scope, intent }); return "step-up"; },
   fetchJson: async (url, init) => { calls.push({ url, request: JSON.parse(init.body) }); return {}; },
 });
-vm.runInContext(functionSource(system, "renderRecoveryProfileSetup") + "\n" + functionSource(system, "exportFullRecoveryBundle"), context);
+vm.runInContext(["renderRecoveryProfileSetup", "recoveryUnfinished", "showRecoveryProfileSetup", "exportFullRecoveryBundle"].map((name) => functionSource(system, name)).join("\n"), context);
 const identity = { profile_readiness: { schema: "elastos.profile.readiness/v1", status: "setup_required" }, profile_setup_display_name: "Suggested" };
 context.renderRecoveryProfileSetup(identity);
 assert.equal(input.value, "Suggested");
@@ -61,6 +63,8 @@ const outcomes = [];
 context.renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
 Object.assign(context, {
   hasShellAccess: () => true, recoveryDownloadButton: { textContent: "Download" },
+  recoveryStatusSnapshot: null, setRecoveryStatus: () => {}, recoveryImportBusy: false,
+  publicSystemError: (error, fallback) => error?.message || fallback,
   clearRecoveryPending: () => {}, setRecoveryButton: () => {},
   showRecoveryStatus: (text, kind) => outcomes.push({ text, kind }),
   showRecoveryNote: (text, kind) => outcomes.push({ text, kind }),
@@ -72,7 +76,7 @@ Object.assign(context, {
   recoveryKitGiven: null, recoverySavingNode: { hidden: true }, recoverySavingTextNode: { textContent: "" },
   recoveryHaveFileButton: { disabled: false },
 });
-vm.runInContext(["recoveryRefusal", "onRecoveryDownload", "askForRecoveryKitFile", "onRecoveryKitSaved"].map((name) => functionSource(system, name)).join("\n"), context);
+vm.runInContext(["recoveryRefusal", "recoveryKitTooLarge", "freshRecoveryStatus", "onRecoveryDownload", "askForRecoveryKitFile", "onRecoveryKitSaved"].map((name) => functionSource(system, name)).join("\n"), context);
 vm.runInContext(functionSource(system, "recoveryKitFileName"), context);
 const longPrincipal = "did:elastos:iqTKjH4ZKXbM4hnZtYV8M2pnf6Ag7Lqb9zW";
 assert.equal(context.recoveryKitFileName({ principal_id: longPrincipal }),
@@ -86,7 +90,7 @@ assert(outcomes.includes("refresh-home"));
 assert(!outcomes.some((outcome) => outcome.kind === "error"));
 const kitFile = "elastos-recovery-did-elastos-iqTKjH4ZKXbM4hnZtYV8M2pnf6Ag7Lqb9zW.json";
 assert.equal(context.recoverySavingTextNode.textContent,
-  `Your browser is saving ${kitFile}. Do you have the file? Until you say so, Home keeps asking for a kit.`);
+  `Home asked your browser to save ${kitFile}. Do you have the file? Until you say so, Home keeps asking for a kit.`);
 assert.equal(context.recoverySavingNode.hidden, false);
 assert(!outcomes.some((outcome) => outcome.kind === "success"), "a page cannot know that the file was saved");
 // Home does not know this kit any more: nothing counts, and the question stays.
@@ -189,6 +193,59 @@ assert.equal(home.holdHomeSetupAct("chat-room"), false);
 assert(system.includes("renderRecoveryProfileSetup(identity);"));
 assert(system.includes("notifyHomeSummaryChanged();"));
 
+// The operator capability and the user's explicit choice are both needed.
+context.renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
+vm.runInContext(functionSource(system, "exportFullRecoveryBundle"), context);
+const local = { ...status, local_archive_export_available: true };
+const ref = { schema: LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, has_profile: false, kind: "bundle", ...status,
+  bytes: 90_000_000, sha256: "a".repeat(64), capability: "c".repeat(64), filename: "a".repeat(64) + ".json" };
+let approved;
+let posted;
+context.requestPasskeyStepUp = async (operation, intent) => {
+  assert.equal(operation, "auth.full-recovery-bundle.export");
+  approved = intent;
+  return "proof";
+};
+context.fetchJson = async (url, options) => {
+  if (url === "/api/auth/recovery/status?include_local_archive=true") return local;
+  assert.equal(url, "/api/auth/recovery/full-export");
+  posted = JSON.parse(options.body);
+  return ref;
+};
+await assert.rejects(context.exportFullRecoveryBundle(status, () => true, true), /unavailable/);
+assert.equal(approved, undefined);
+await context.exportFullRecoveryBundle(local);
+assert(!Object.hasOwn(approved, "save_to_home"));
+assert(!Object.hasOwn(posted, "save_to_home"));
+context.refreshSystemSummary = async () => {};
+outcomes.length = 0;
+assert.equal(await context.onRecoveryDownload({ saveToHome: true }), true);
+assert.equal(approved.save_to_home, true);
+assert.equal(posted.save_to_home, true);
+assert.equal(posted.step_up_token, "proof");
+assert(!outcomes.includes("download"));
+const receipt = outcomes.find(outcome => outcome.kind === "success" && outcome.text)?.text;
+assert(receipt.includes("recovery-kit-transfer/" + ref.filename));
+assert(receipt.includes("stage --file"));
+assert(!receipt.includes(ref.capability));
+outcomes.length = 0;
+assert.equal(await context.onRecoveryDownload(), false, "a local reference is never downloaded as a kit");
+assert(!outcomes.includes("download"));
+
+context.exportFullRecoveryBundle = async () => {
+  const error = new Error("request failed");
+  error.detail = "Recovery Kit exceeds the available file size limit.";
+  throw error;
+};
+for (const [saveToHome, hidden, expected] of [
+  [true, false, "Free memory"], [false, false, "Choose Save kit on Home computer"], [false, true, "enable-export"],
+]) {
+  context.recoverySaveLocalButton.hidden = hidden;
+  outcomes.length = 0;
+  assert.equal(await context.onRecoveryDownload({ saveToHome }), false);
+  assert(outcomes.some(outcome => outcome.kind === "error" && outcome.text?.includes(expected)));
+}
+
 // Independent Save acknowledgement/cancellation cases adapted from
 // 6972e165:scripts/recovery-profile-setup-smoke.mjs; keep Profile creation above.
 context.renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
@@ -200,7 +257,7 @@ context.requestPasskeyStepUp = async () => {
   return "step-up";
 };
 context.fetchJson = async (url) => {
-  if (url === "/api/auth/recovery/status") return status;
+  if (url === "/api/auth/recovery/status?include_local_archive=true") return status;
   assert.equal(url, "/api/auth/recovery/full-export");
   dispatchedExports += 1;
   return { included: { people_identity: true } };

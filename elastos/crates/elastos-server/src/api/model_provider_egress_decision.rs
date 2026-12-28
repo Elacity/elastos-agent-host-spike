@@ -420,11 +420,10 @@ pub(super) fn approve(data_dir: &Path, id: &str, proof: &str) -> anyhow::Result<
         Some(_) => false,
     };
     anyhow::ensure!(
-        decision.status == DecisionStatus::Pending
-            && decision.expires_at_ms > now
-            && requested_matches,
+        decision.status == DecisionStatus::Pending && decision.expires_at_ms > now,
         "hosted egress request is no longer pending"
     );
+    anyhow::ensure!(requested_matches, crate::api::gateway::NO_ANSWER_NOW);
     validate_scope(&decision.scope)?;
     decision.status = DecisionStatus::Approved;
     decision.owner_proof_binding_id = Some(proof.to_string());

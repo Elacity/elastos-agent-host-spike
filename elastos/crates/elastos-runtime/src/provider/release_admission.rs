@@ -68,7 +68,7 @@ fn verify_envelope(bytes: &[u8], source: &Value, domain: &[u8]) -> Result<Value>
         .context("Missing signer_did in envelope")?;
     ensure!(
         pins.iter().any(|pin| pin.as_str() == Some(signer)),
-        "Signer DID mismatch: release signer differs from the installed publisher pins"
+        "Signer key mismatch: release signer differs from the installed publisher pins"
     );
     let key = elastos_identity::decode_did_key(signer)?;
     let signature = ed25519_dalek::Signature::from_slice(&hex::decode(

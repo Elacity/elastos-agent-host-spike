@@ -1,7 +1,7 @@
 use super::*;
 use crate::auth::{r4_fixture, PrincipalKind, PrincipalRootObjectExpectation};
 use crate::object_authority::ObjectAuthorityV1;
-use crate::object_store::{LibraryObjectStore, ObjectStore};
+use crate::object_store::{LibraryObjectStore, NoteOfNew, ObjectStore};
 
 struct ExplicitStore;
 
@@ -52,7 +52,7 @@ impl LibraryObjectStore for ExplicitStore {
         uri: &str,
         path: &Path,
         bytes: &[u8],
-        create_only: bool,
+        new: Option<NoteOfNew<'_>>,
     ) -> anyhow::Result<()> {
         authority.content_access(None)?;
         let store = ObjectStore {
@@ -66,10 +66,13 @@ impl LibraryObjectStore for ExplicitStore {
             },
         };
         let write = store.prepare_write(None, bytes)?;
-        if create_only {
-            write.create()
-        } else {
-            write.replace()
+        match new {
+            Some(note) => write.create(&|mark| {
+                note(mark, &|uri, path, bytes| {
+                    self.write(data_dir, authority, uri, path, bytes, None)
+                })
+            }),
+            None => write.replace(),
         }
     }
 
@@ -134,7 +137,7 @@ impl LibraryObjectStore for GuardRefusingStore {
         _: &str,
         _: &Path,
         _: &[u8],
-        _: bool,
+        _: Option<NoteOfNew<'_>>,
     ) -> anyhow::Result<()> {
         bail!("content was written")
     }
@@ -615,7 +618,7 @@ fn content_errors(
             .map(|_| ())
             .unwrap_err(),
         store
-            .write(data_dir, &context.authority, uri, path, b"changed", false)
+            .write(data_dir, &context.authority, uri, path, b"changed", None)
             .unwrap_err(),
         store
             .content_bound(data_dir, &context.authority, uri, path, None)
@@ -658,7 +661,7 @@ fn row_e_metadata_authority_refuses_content_io() {
             &new_uri,
             &new_path,
             b"x",
-            true
+            Some(&|_, _| Ok(()))
         )
         .is_err());
     assert_eq!(snapshot(dir.path()), before);
@@ -728,6 +731,8 @@ fn seed_mutation_targets(data_dir: &Path) -> (String, PathBuf) {
             trashed_at: 1,
             left_links: Vec::new(),
             restored_to: None,
+            put_there: None,
+            stopped_in: BTreeSet::new(),
             folder: None,
         })
         .unwrap(),
@@ -1317,6 +1322,10 @@ thread_local! {
     static WRITES_BEFORE_THE_STOP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What the operating system says when a write is refused.
     static SYSTEM_REFUSAL: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    /// Only one write is refused, and the next ones are not.
+    static REFUSES_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The disk has room for files up to this size.
+    static ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
 /// Serves like `ExplicitStore` but refuses every content write, after the ones
@@ -1359,17 +1368,23 @@ impl LibraryObjectStore for WriteRefusingStore {
         uri: &str,
         p: &Path,
         bytes: &[u8],
-        create_only: bool,
+        new: Option<NoteOfNew<'_>>,
     ) -> anyhow::Result<()> {
         let left = WRITES_BEFORE_THE_STOP.get();
         if left == 0 {
+            if REFUSES_ONCE.get() {
+                WRITES_BEFORE_THE_STOP.set(usize::MAX);
+            }
             if let Some(code) = SYSTEM_REFUSAL.get() {
                 return Err(std::io::Error::from_raw_os_error(code).into());
             }
             bail!("the store refused the write");
         }
+        if bytes.len() > ROOM.get() {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
+        }
         WRITES_BEFORE_THE_STOP.set(left - 1);
-        ExplicitStore.write(d, a, uri, p, bytes, create_only)
+        ExplicitStore.write(d, a, uri, p, bytes, new)
     }
 
     fn protection_key_id(&self, d: &Path, a: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
@@ -1389,7 +1404,7 @@ impl LibraryObjectStore for WriteRefusingStore {
 }
 
 /// Home may stop before any write while it moves a folder to Trash. What is in
-/// Trash then can be restored, and every file is there once.
+/// Trash then goes back into its folder, and every file is there once.
 #[test]
 fn a_delete_that_stopped_anywhere_can_be_restored() {
     let photos = ["a.jpg", "b.jpg", "inner/c.jpg"];
@@ -1412,30 +1427,683 @@ fn a_delete_that_stopped_anywhere_can_be_restored() {
 
         let in_trash = json!({"op":"list", "uri":format!("{}/.Trash", context.root())});
         let in_trash = run(dir.path(), &context, in_trash);
+        let documents = format!("{}/Documents", context.root());
+        let documents = rooted_localhost_fs_path(dir.path(), &documents).unwrap();
+        let left = photos
+            .iter()
+            .filter(|photo| documents.join("Holiday").join(photo).exists());
+        let left = left.count();
+        stops_with_photos_in_trash += usize::from((1..photos.len()).contains(&left));
         for object in in_trash["objects"].as_array().unwrap() {
             let restore = json!({"op":"restore", "uri":object["uri"]});
             let restored = try_run(dir.path(), &context, restore);
             assert!(restored.is_ok(), "stopped after {writes}: {restored:?}");
         }
-        let documents = format!("{}/Documents", context.root());
-        let documents = rooted_localhost_fs_path(dir.path(), &documents).unwrap();
-        let mut found = Vec::new();
-        for folder in std::fs::read_dir(documents).unwrap() {
-            let folder = folder.unwrap().path();
-            for photo in photos.iter().filter(|photo| folder.join(photo).exists()) {
-                assert_eq!(std::fs::read(folder.join(photo)).unwrap(), photo.as_bytes());
-                found.push(*photo);
-                let was_in_trash = folder.file_name().unwrap() != "Holiday";
-                stops_with_photos_in_trash += usize::from(was_in_trash);
-            }
+        let folders = std::fs::read_dir(&documents).unwrap();
+        assert_eq!(folders.count(), 1, "stopped after {writes}");
+        for photo in photos {
+            let photo_there = std::fs::read(documents.join("Holiday").join(photo));
+            assert_eq!(
+                photo_there.unwrap(),
+                photo.as_bytes(),
+                "stopped after {writes}"
+            );
         }
-        found.sort();
-        assert_eq!(found, photos, "stopped after {writes}");
         if deleted.is_ok() {
             break;
         }
     }
     assert!(stops_with_photos_in_trash > 0, "no stop in the middle");
+}
+
+/// A folder with a film that finds no room in Trash stays whole. Home says to
+/// empty Trash then, and nothing of this folder goes with it.
+#[test]
+fn a_folder_that_does_not_fit_into_trash_stays_whole() {
+    let files = ["a.jpg", "b/c.jpg", "film.mp4", "z.jpg"];
+    let (dir, context) = archive_fixture();
+    let holiday = format!("{}/Documents/Holiday", context.root());
+    let film = [7; 4096].as_slice();
+    for file in files {
+        let bytes = if file == "film.mp4" { film } else { b"x" };
+        seed(dir.path(), &format!("{holiday}/{file}"), bytes);
+    }
+    let full = LibraryContext {
+        authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+        store: &WriteRefusingStore,
+    };
+    let trash = json!({"op":"trash", "uri":holiday});
+    WRITES_BEFORE_THE_STOP.set(100);
+    // The note about the old place has room, the film has not.
+    ROOM.set(2048);
+    let refused = try_run(dir.path(), &full, trash.clone());
+    WRITES_BEFORE_THE_STOP.set(0);
+    ROOM.set(usize::MAX);
+    let answer = provider_error_from_for_test(&refused.unwrap_err());
+    assert_eq!(answer["message"], TRASH_ON_A_FULL_DISK_MESSAGE);
+
+    run(dir.path(), &context, json!({"op":"empty_trash"}));
+    let folder = rooted_localhost_fs_path(dir.path(), &holiday).unwrap();
+    for file in files {
+        let bytes = if file == "film.mp4" { film } else { b"x" };
+        assert_eq!(std::fs::read(folder.join(file)).unwrap(), bytes, "{file}");
+    }
+    // With room again the same press takes all of it, and all of it comes back.
+    let trashed = run(dir.path(), &context, trash);
+    assert!(!folder.exists());
+    let restore = json!({"op":"restore", "uri":trashed["object"]["uri"]});
+    run(dir.path(), &context, restore);
+    assert_eq!(std::fs::read(folder.join("film.mp4")).unwrap(), film);
+}
+
+/// The disk fills up while a folder goes to Trash, and what is there finds no
+/// room for its way back. Nobody is told to delete it, Empty Trash leaves it,
+/// and Restore makes the folder whole. The same holds for the way out of Trash.
+#[test]
+fn a_part_of_a_folder_in_trash_is_never_emptied() {
+    let files = ["a.jpg", "b/c.jpg", "film.mp4", "z.jpg"];
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    let holiday = format!("{documents}/Holiday");
+    for file in files {
+        seed(dir.path(), &format!("{holiday}/{file}"), file.as_bytes());
+    }
+    let folder = rooted_localhost_fs_path(dir.path(), &holiday).unwrap();
+    let still_there = || {
+        files
+            .iter()
+            .filter(|file| folder.join(file).exists())
+            .count()
+    };
+    let full = LibraryContext {
+        authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+        store: &WriteRefusingStore,
+    };
+    // The notes and two files have room.
+    let on_a_disk_that_fills_up = |notes: usize, request: Value| {
+        WRITES_BEFORE_THE_STOP.set(notes + 2);
+        SYSTEM_REFUSAL.set(Some(libc::ENOSPC));
+        let refused = try_run(dir.path(), &full, request).unwrap_err();
+        WRITES_BEFORE_THE_STOP.set(0);
+        SYSTEM_REFUSAL.set(None);
+        provider_error_from_for_test(&refused)
+    };
+    // Something else that is in Trash, for Empty Trash to take.
+    let throw_away = || {
+        seed(dir.path(), &format!("{documents}/old.txt"), b"old");
+        let old = json!({"op":"trash", "uri":format!("{documents}/old.txt")});
+        run(dir.path(), &context, old);
+    };
+    let in_trash = || {
+        let list = json!({"op":"list", "uri":format!("{}/.Trash", context.root())});
+        let listed = run(dir.path(), &context, list);
+        let listed = listed["objects"].as_array().unwrap().clone();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        listed[0].clone()
+    };
+    let empty = json!({"op":"empty_trash"});
+    let restore = |uri: &Value| json!({"op":"restore", "uri":uri});
+
+    let trash = json!({"op":"trash", "uri":holiday});
+    let refused = on_a_disk_that_fills_up(1, trash.clone());
+    assert_eq!(still_there(), 2, "no stop in the middle");
+    assert_eq!(refused["message"], PART_IN_TRASH_MESSAGE);
+    // As it says: two are in Trash, two in the folder, and none is lost.
+    let part = rooted_localhost_fs_path(dir.path(), &format!("{}/.Trash/Holiday", context.root()));
+    let part = part.unwrap();
+    for file in files {
+        let there = [&folder, &part].map(|place| std::fs::read(place.join(file)).ok());
+        let once = there.iter().flatten().collect::<Vec<_>>();
+        assert_eq!(once, [file.as_bytes()], "{file}");
+    }
+    assert_eq!(refused["code"], "library_error");
+    throw_away();
+    let emptied = run(dir.path(), &context, empty.clone());
+    let kept = json!({"deleted_count":1, "kept":["Holiday"]});
+    assert_eq!(emptied, kept);
+    let part = in_trash();
+    assert_eq!(part["metadata"]["part"], true);
+    run(dir.path(), &context, restore(&part["uri"]));
+    assert_eq!(still_there(), files.len());
+
+    // Whole in Trash, and then only a part of it finds room on the way out.
+    let whole = run(dir.path(), &context, trash.clone())["object"]["uri"].clone();
+    assert_eq!(in_trash()["metadata"]["part"], Value::Null);
+    let refused = on_a_disk_that_fills_up(2, restore(&whole));
+    assert_eq!(refused["message"], FULL_DISK_MESSAGE);
+    assert_eq!(still_there(), 2, "no stop in the middle");
+    throw_away();
+    assert_eq!(run(dir.path(), &context, empty.clone()), kept);
+    run(dir.path(), &context, restore(&whole));
+    for file in files {
+        let bytes = std::fs::read(folder.join(file)).unwrap();
+        assert_eq!(bytes, file.as_bytes(), "{file}");
+    }
+
+    // Whoever names the part itself can delete it, and a whole folder goes.
+    on_a_disk_that_fills_up(1, trash.clone());
+    let part = in_trash()["uri"].clone();
+    let delete = json!({"op":"delete_permanently", "uri":part});
+    run(dir.path(), &context, delete);
+    run(dir.path(), &context, trash);
+    let emptied = run(dir.path(), &context, empty.clone());
+    assert_eq!(emptied, json!({"deleted_count":1, "kept":[]}));
+
+    // A link that no restore took along is nowhere else either.
+    let links = format!("{}/.Trash/Links", context.root());
+    let link = rooted_localhost_fs_path(dir.path(), &format!("{links}/way")).unwrap();
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("a.txt", &link).unwrap();
+    let note = LibraryTrashRecord {
+        schema: LIBRARY_TRASH_RECORD_SCHEMA.to_string(),
+        trash_uri: links,
+        original_uri: format!("{documents}/Links"),
+        original_name: "Links".to_string(),
+        trashed_at: 1,
+        left_links: vec!["/way".to_string()],
+        restored_to: Some(format!("{documents}/Links")),
+        put_there: None,
+        stopped_in: BTreeSet::new(),
+        folder: None,
+    };
+    write_trash_record_in_context(dir.path(), &context, &note).unwrap();
+    let emptied = run(dir.path(), &context, empty);
+    assert_eq!(emptied, json!({"deleted_count":0, "kept":["Links"]}));
+    assert!(link.is_symlink());
+}
+
+/// A photo is copied to Trash and one step fails. This disk does not know when a
+/// folder was made, so the way back does not join the old one, and the photo is at
+/// both places. Home does not say that the one in Trash is the only one.
+#[test]
+fn a_photo_at_both_places_is_not_called_the_only_one() {
+    moving::DISK_KNOWS_NO_BIRTH.set(true);
+    let mut at_both = 0;
+    for steps in 0.. {
+        assert!(steps < 1_000, "the delete never ends");
+        let (dir, context) = archive_fixture();
+        let holiday = format!("{}/Documents/Holiday", context.root());
+        let photo = seed(dir.path(), &format!("{holiday}/a.jpg"), b"photo");
+        let in_trash = format!("{}/.Trash/Holiday/a.jpg", context.root());
+        let in_trash = rooted_localhost_fs_path(dir.path(), &in_trash).unwrap();
+        STOP_ONCE.set(true);
+        STOP_AFTER.set(Some(steps));
+        let deleted = try_run(dir.path(), &context, json!({"op":"trash", "uri":holiday}));
+        STOP_ONCE.set(false);
+        if STOP_AFTER.replace(None).is_some() {
+            break;
+        }
+        if !(photo.exists() && in_trash.exists()) {
+            continue;
+        }
+        at_both += 1;
+        let told = provider_error_from_for_test(&deleted.unwrap_err());
+        assert_eq!(
+            told["message"],
+            "Home could not finish moving this folder. Some files may be in Trash and some in \
+             the folder. No file is lost. If the disk is full, make room on it. Then restore \
+             this folder from Trash. Empty Trash leaves it there.",
+            "step {steps}"
+        );
+        // What it says holds: Empty Trash leaves the folder there.
+        let emptied = run(dir.path(), &context, json!({"op":"empty_trash"}));
+        assert_eq!(emptied["kept"], json!(["Holiday"]), "step {steps}");
+        for there in [&photo, &in_trash] {
+            assert_eq!(std::fs::read(there).unwrap(), b"photo", "step {steps}");
+        }
+    }
+    moving::DISK_KNOWS_NO_BIRTH.set(false);
+    assert!(at_both > 0, "the photo was never at both places");
+}
+
+/// While the person is asked, Home cannot read the note of a whole folder and says
+/// that it stays. It can read it again before the yes, and the folder does stay.
+#[test]
+fn empty_trash_leaves_what_the_person_was_told_stays() {
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    let trash_uri = format!("{}/.Trash", context.root());
+    let photo = seed(dir.path(), &format!("{documents}/Holiday/a.jpg"), b"photo");
+    seed(dir.path(), &format!("{documents}/old.txt"), b"old");
+    for name in ["Holiday", "old.txt"] {
+        let trash = json!({"op":"trash", "uri":format!("{documents}/{name}")});
+        run(dir.path(), &context, trash);
+    }
+    let holiday = format!("{trash_uri}/Holiday");
+    let note = trash_record_uri(context.root(), &holiday);
+    let note = rooted_localhost_fs_path(dir.path(), &note).unwrap();
+    let readable = std::fs::read(&note).unwrap();
+    std::fs::write(&note, b"unreadable").unwrap();
+    let listed = run(dir.path(), &context, json!({"op":"list", "uri":trash_uri}));
+    let stays: Vec<_> = (listed["objects"].as_array().unwrap().iter())
+        .filter(|object| object["metadata"]["part"] == true)
+        .map(|object| object["name"].clone())
+        .collect();
+    assert_eq!(stays, ["Holiday"]);
+
+    std::fs::write(&note, readable).unwrap();
+    let empty = json!({"op":"empty_trash", "stays":stays});
+    let emptied = run(dir.path(), &context, empty);
+    assert_eq!(emptied, json!({"deleted_count":1, "kept":["Holiday"]}));
+    run(dir.path(), &context, json!({"op":"restore", "uri":holiday}));
+    assert_eq!(std::fs::read(photo).unwrap(), b"photo");
+}
+
+/// Home may stop, or one step may fail, anywhere while a folder goes to Trash or
+/// comes back. What is a part is marked as one, and Empty Trash takes nothing that
+/// is nowhere else. Restore brings all of it back.
+#[cfg(unix)]
+#[test]
+fn empty_trash_never_takes_the_only_copy_after_a_stop() {
+    let principal_id = "did:key:z6MkOnlyCopyInTrash";
+    let files = ["a.txt", "inner/b.txt"];
+    for (op, linked, once, unknown) in [
+        ("trash", true, false, false),
+        ("trash", true, true, false),
+        ("trash", false, false, true),
+        ("restore", true, false, false),
+        ("restore", true, true, false),
+        ("restore", false, false, true),
+    ] {
+        moving::DISK_KNOWS_NO_BIRTH.set(unknown);
+        let mut parts = 0;
+        for steps in 0.. {
+            assert!(steps < 1_000, "the {op} never ends");
+            let case =
+                format!("{op}, links {linked}, fails once {once}, unknown {unknown}, {steps}");
+            let dir = tempfile::tempdir().unwrap();
+            crate::auth::store_test_human_principal(dir.path(), principal_id);
+            let root = crate::auth::principal_localhost_root(principal_id);
+            let run = |mut request: Value| {
+                request["principal_id"] = json!(principal_id);
+                let request = ObjectProviderRequest::deserialize(&request).unwrap();
+                handle_library_request(dir.path(), request)
+            };
+            let documents = format!("{root}/Documents");
+            let place = |uri: &str| rooted_localhost_fs_path(dir.path(), uri).unwrap();
+            for file in files {
+                seed(dir.path(), &format!("{documents}/tour/{file}"), b"x");
+            }
+            if linked {
+                let link = place(&format!("{documents}/tour/inner/way"));
+                std::os::unix::fs::symlink("elsewhere", link).unwrap();
+            }
+            let in_trash = format!("{root}/.Trash/tour");
+            let restore = json!({"op": "restore", "uri": in_trash});
+            let trash = json!({"op": "trash", "uri": format!("{documents}/tour")});
+            let request = match op {
+                "trash" => trash,
+                _ => {
+                    run(trash).unwrap();
+                    restore.clone()
+                }
+            };
+            STOP_ONCE.set(once);
+            STOP_AFTER.with(|left| left.set(Some(steps)));
+            let first = run(request);
+            let left = STOP_AFTER.with(|left| left.replace(None));
+            STOP_ONCE.set(false);
+            if matches!(left, Some(1..)) {
+                break;
+            }
+            // Where each thing is, by its place in the folder.
+            let there = |folder: &Path, thing: &str| folder.join(thing).symlink_metadata().is_ok();
+            let trashed = place(&in_trash);
+            let kept_in_trash = files.iter().filter(|file| there(&trashed, file)).count();
+            let list = json!({"op": "list", "uri": format!("{root}/.Trash")});
+            let listed = run(list).unwrap();
+            let listed = listed["objects"].as_array().unwrap();
+            let part = listed.iter().any(|one| one["metadata"]["part"] == true);
+            // What is not marked as a part is whole, or nothing of it is there.
+            assert!(
+                part || [0, files.len()].contains(&kept_in_trash),
+                "{case}: {kept_in_trash}"
+            );
+            if part && op == "trash" {
+                let told = format!("{:#}", first.unwrap_err());
+                assert!(
+                    !told.contains(TRASH_ON_A_FULL_DISK_MESSAGE),
+                    "{case}: {told}"
+                );
+            }
+            let emptied = run(json!({"op": "empty_trash"})).unwrap();
+            let kept: &[&str] = if part { &["tour"] } else { &[] };
+            assert_eq!(emptied["kept"], json!(kept), "{case}");
+            if !part && kept_in_trash == files.len() {
+                continue;
+            }
+            parts += usize::from(part);
+            if trashed.exists() {
+                run(restore).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            }
+            let folders = names_in(&place(&documents));
+            assert!(unknown || folders == ["tour"], "{case}: {folders:?}");
+            let links: &[&str] = if linked { &["inner/way"] } else { &[] };
+            for thing in files.iter().chain(links) {
+                let found = folders
+                    .iter()
+                    .any(|folder| there(&place(&documents).join(folder), thing));
+                assert!(found, "{case}: {thing} is gone");
+            }
+        }
+        assert!(parts > 0, "{op}, links {linked}: no part in Trash");
+    }
+    moving::DISK_KNOWS_NO_BIRTH.set(false);
+}
+
+/// A restore stopped on its way to one place, and the next one stopped on its way
+/// to another. Files may be at each of them, so what is in Trash is not whole, and
+/// Empty Trash takes no file that is nowhere else.
+#[test]
+fn empty_trash_takes_nothing_that_two_stopped_restores_left() {
+    two_restores_then_empty_trash(false);
+}
+
+/// The same when the next one can make no folder there, was stopped too, and is
+/// tried again: Home then forgets that place, where nothing is, but not the first.
+#[cfg(unix)]
+#[test]
+fn empty_trash_takes_nothing_after_a_stopped_and_two_failed_restores() {
+    two_restores_then_empty_trash(true);
+}
+
+fn two_restores_then_empty_trash(fails: bool) {
+    let principal_id = "did:key:z6MkTwoStoppedRestores";
+    let files = ["a.txt", "inner/b.txt"];
+    let mut kept = 0;
+    'first: for first in 0.. {
+        assert!(first < 1_000, "the first restore never ends");
+        for second in 0.. {
+            assert!(second < 1_000, "the second restore never ends");
+            let case = format!("{first}, then {second}");
+            let dir = tempfile::tempdir().unwrap();
+            crate::auth::store_test_human_principal(dir.path(), principal_id);
+            let root = crate::auth::principal_localhost_root(principal_id);
+            let run = |mut request: Value| {
+                request["principal_id"] = json!(principal_id);
+                let request = ObjectProviderRequest::deserialize(&request).unwrap();
+                handle_library_request(dir.path(), request)
+            };
+            let place = |uri: &str| rooted_localhost_fs_path(dir.path(), uri).unwrap();
+            for file in files {
+                seed(dir.path(), &format!("{root}/Documents/tour/{file}"), b"x");
+            }
+            run(json!({"op": "trash", "uri": format!("{root}/Documents/tour")})).unwrap();
+            let stopped = |to: &str, steps: usize| {
+                STOP_AFTER.with(|left| left.set(Some(steps)));
+                let _ = run(
+                    json!({"op": "restore", "uri": format!("{root}/.Trash/tour"),
+                    "target_uri": format!("{root}/{to}/tour")}),
+                );
+                STOP_AFTER.with(|left| left.replace(None)) == Some(0)
+            };
+            if !stopped("Pictures", first) {
+                break 'first;
+            }
+            #[cfg(unix)]
+            let may_write = |mode| {
+                use std::os::unix::fs::PermissionsExt as _;
+                let music = place(&format!("{root}/Music"));
+                std::fs::create_dir_all(&music).unwrap();
+                std::fs::set_permissions(music, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            #[cfg(unix)]
+            if fails {
+                may_write(0o500);
+            }
+            let ended = !stopped("Music", second);
+            #[cfg(unix)]
+            if fails {
+                assert!(!stopped("Music", 1_000), "{case}: a stop, not a failure");
+                may_write(0o700);
+                let music = place(&format!("{root}/Music/tour"));
+                assert!(!music.exists(), "{case}: the second restore did not fail");
+            }
+            let emptied = run(json!({"op": "empty_trash"})).unwrap();
+            kept += emptied["kept"].as_array().unwrap().len();
+            for file in files {
+                let there = ["Pictures", "Music", ".Trash"]
+                    .iter()
+                    .any(|at| place(&format!("{root}/{at}/tour/{file}")).exists());
+                let whole = emptied["deleted_count"] == 1;
+                assert!(there || whole, "{case}: {file} is gone");
+            }
+            // It goes only when all of it was there, or nothing but its empty folders.
+            if emptied["deleted_count"] == 1 {
+                let elsewhere = files.iter().filter(|file| {
+                    let mut places = ["Pictures", "Music"].iter();
+                    places.any(|at| place(&format!("{root}/{at}/tour/{file}")).exists())
+                });
+                let elsewhere = elsewhere.count();
+                assert!(
+                    [0, files.len()].contains(&elsewhere),
+                    "{case}: {elsewhere} restored, and Empty Trash took the rest"
+                );
+            }
+            if ended {
+                break;
+            }
+        }
+    }
+    assert!(kept > 0, "no part in Trash");
+}
+
+/// The disk is full before any of the writes of a delete, for a moment or for
+/// good. Whoever does what Home says then loses nothing.
+#[test]
+fn what_home_says_on_a_full_disk_costs_no_file() {
+    let files = ["a.jpg", "b/c.jpg", "z.jpg"];
+    for (once, unknown) in [(false, false), (true, false), (false, true), (true, true)] {
+        moving::DISK_KNOWS_NO_BIRTH.set(unknown);
+        let (mut advised, mut parts) = (0, 0);
+        for writes in 0.. {
+            assert!(writes < 100, "the delete never ends");
+            let case = format!("once {once}, unknown {unknown}, {writes}");
+            let (dir, context) = archive_fixture();
+            let holiday = format!("{}/Documents/Holiday", context.root());
+            for file in files {
+                seed(dir.path(), &format!("{holiday}/{file}"), b"photo");
+            }
+            REFUSES_ONCE.set(once);
+            SYSTEM_REFUSAL.set(Some(libc::ENOSPC));
+            let full = LibraryContext {
+                authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+                store: &WriteRefusingStore,
+            };
+            WRITES_BEFORE_THE_STOP.set(writes);
+            let trash = json!({"op":"trash", "uri":holiday});
+            let done = try_run(dir.path(), &full, trash);
+            WRITES_BEFORE_THE_STOP.set(0);
+            SYSTEM_REFUSAL.set(None);
+            REFUSES_ONCE.set(false);
+            let Err(refused) = done else {
+                break;
+            };
+            let message = provider_error_from_for_test(&refused)["message"].clone();
+            let emptied = run(dir.path(), &context, json!({"op":"empty_trash"}));
+            let part = emptied["kept"] == json!(["Holiday"]);
+            if message == TRASH_ON_A_FULL_DISK_MESSAGE {
+                assert!(!part, "{case}: Home says to empty Trash over a part");
+                advised += 1;
+            } else if !part {
+                // All of it was in Trash, as the person wished.
+                assert_eq!(message, FULL_DISK_MESSAGE, "{case}");
+                continue;
+            }
+            parts += usize::from(part);
+            let holds = |uri: &str, file: &str| {
+                let folder = rooted_localhost_fs_path(dir.path(), uri).unwrap();
+                std::fs::read(folder.join(file)).is_ok_and(|bytes| bytes == b"photo")
+            };
+            let in_trash = format!("{}/.Trash/Holiday", context.root());
+            for file in files {
+                let found = holds(&holiday, file) || holds(&in_trash, file);
+                assert!(found, "{case}: {file} is gone");
+            }
+        }
+        assert!(advised > 0, "Home never said what helps");
+        assert!(parts > 0, "no part in Trash");
+    }
+    moving::DISK_KNOWS_NO_BIRTH.set(false);
+}
+
+/// A folder that is in Trash completely does not join a later one with its name.
+#[test]
+fn a_folder_from_trash_does_not_join_a_later_one_with_its_name() {
+    let (dir, context) = archive_fixture();
+    let holiday = format!("{}/Documents/Holiday", context.root());
+    seed(dir.path(), &format!("{holiday}/a.jpg"), b"a");
+    let trashed = run(dir.path(), &context, json!({"op":"trash", "uri":holiday}));
+    let later = seed(dir.path(), &format!("{holiday}/b.jpg"), b"b");
+    let restore = json!({"op":"restore", "uri":trashed["object"]["uri"]});
+    let restored = run(dir.path(), &context, restore);
+    assert_ne!(restored["object"]["uri"], json!(holiday));
+    let folder = std::fs::read_dir(later.parent().unwrap()).unwrap();
+    assert_eq!(folder.count(), 1);
+}
+
+/// Runs `request` until Home stops before a write, after so many of them.
+fn stops_after(data_dir: &Path, writes: usize, request: Value) -> bool {
+    let stopping = LibraryContext {
+        authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+        store: &WriteRefusingStore,
+    };
+    WRITES_BEFORE_THE_STOP.set(writes);
+    let done = try_run(data_dir, &stopping, request);
+    WRITES_BEFORE_THE_STOP.set(0);
+    done.is_err()
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten();
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The same when Home stopped anywhere in a delete, a restore or a rename, and
+/// somebody made another folder with that name since. It keeps what it holds and
+/// gets nothing, also when its file is the same, and on a disk that does not know
+/// when a folder was made.
+#[test]
+fn a_stopped_move_joins_no_later_folder() {
+    let photos = ["a.jpg", "b.jpg", "c.jpg"];
+    for (op, unknown) in [
+        ("trash", false),
+        ("restore", false),
+        ("rename", false),
+        ("trash", true),
+        ("restore", true),
+        ("rename", true),
+    ] {
+        moving::DISK_KNOWS_NO_BIRTH.set(unknown);
+        let (mut whole, mut halves) = (0, 0);
+        for writes in 0.. {
+            assert!(writes < 100, "the {op} never ends");
+            let case = format!("{op}, unknown {unknown}, {writes}");
+            let (dir, context) = archive_fixture();
+            let documents = format!("{}/Documents", context.root());
+            let documents_path = rooted_localhost_fs_path(dir.path(), &documents).unwrap();
+            let holiday = format!("{documents}/Holiday");
+            let in_trash = format!("{}/.Trash/Holiday", context.root());
+            for photo in photos {
+                seed(dir.path(), &format!("{holiday}/{photo}"), b"photo");
+            }
+            let trash = json!({"op":"trash", "uri":holiday});
+            let restore = json!({"op":"restore", "uri":in_trash});
+            // Where the later folder comes, and what goes on after the stop.
+            let (request, place, again) = match op {
+                "trash" => (trash, "Holiday", restore),
+                "restore" => {
+                    run(dir.path(), &context, trash);
+                    (restore.clone(), "Holiday", restore)
+                }
+                _ => {
+                    let rename = json!({"op":"rename", "uri":holiday, "name":"Trip"});
+                    (rename.clone(), "Trip", rename)
+                }
+            };
+            if !stops_after(dir.path(), writes, request) {
+                break;
+            }
+            let from = again["uri"].as_str().unwrap();
+            let from = rooted_localhost_fs_path(dir.path(), from).unwrap();
+            let left = names_in(&from);
+            let place = documents_path.join(place);
+            match photos.len() - left.len() {
+                0 => whole += 1,
+                _ if !left.is_empty() => halves += 1,
+                _ => {}
+            }
+            if left.is_empty() {
+                continue;
+            }
+            // The person puts away what is there and begins anew.
+            if place.exists() {
+                std::fs::rename(&place, documents_path.join("Old")).unwrap();
+            }
+            std::fs::create_dir_all(&place).unwrap();
+            std::fs::write(place.join("a.jpg"), b"photo").unwrap();
+            let done = try_run(dir.path(), &context, again);
+            assert_eq!(done.is_err(), op == "rename", "{case}: {done:?}");
+            assert_eq!(names_in(&place), ["a.jpg"], "{case}");
+            if let Ok(done) = done {
+                let uri = done["object"]["uri"].as_str().unwrap();
+                let restored = rooted_localhost_fs_path(dir.path(), uri).unwrap();
+                assert_eq!(names_in(&restored), left, "{case}");
+            } else {
+                assert_eq!(names_in(&from), left, "{case}");
+            }
+        }
+        assert!(halves > 0, "{op}: no stop in the middle");
+        assert!(whole > 0, "{op}: no stop with a whole folder");
+    }
+    moving::DISK_KNOWS_NO_BIRTH.set(false);
+}
+
+/// A restore that stops goes on at the place where it began. On a disk that does
+/// not know when a folder was made, the rest goes beside it.
+#[test]
+fn a_restore_that_stopped_goes_on_in_its_own_folder() {
+    let photos = ["a.jpg", "b.jpg", "c.jpg"];
+    for unknown in [false, true] {
+        moving::DISK_KNOWS_NO_BIRTH.set(unknown);
+        let mut halves = 0;
+        for writes in 0.. {
+            assert!(writes < 100, "the restore never ends");
+            let case = format!("unknown {unknown}, {writes}");
+            let (dir, context) = archive_fixture();
+            let holiday = format!("{}/Documents/Holiday", context.root());
+            for photo in photos {
+                seed(dir.path(), &format!("{holiday}/{photo}"), photo.as_bytes());
+            }
+            let folder = rooted_localhost_fs_path(dir.path(), &holiday).unwrap();
+            let trashed = run(dir.path(), &context, json!({"op":"trash", "uri":holiday}));
+            let restore = json!({"op":"restore", "uri":trashed["object"]["uri"]});
+            if !stops_after(dir.path(), writes, restore.clone()) {
+                break;
+            }
+            let there = names_in(&folder);
+            halves += usize::from((1..photos.len()).contains(&there.len()));
+            if there.len() < photos.len() {
+                run(dir.path(), &context, restore);
+            }
+            let documents = folder.parent().unwrap();
+            let folders = names_in(documents);
+            let beside = usize::from(unknown && (1..photos.len()).contains(&there.len()));
+            assert_eq!(folders.len(), 1 + beside, "{case}: {folders:?}");
+            let mut found: Vec<_> = folders
+                .iter()
+                .flat_map(|name| names_in(&documents.join(name)))
+                .collect();
+            found.sort();
+            assert_eq!(found, photos, "{case}");
+        }
+        assert!(halves > 0, "no stop in the middle");
+    }
+    moving::DISK_KNOWS_NO_BIRTH.set(false);
 }
 
 /// A delete on a full disk says so, and what helps. The file stays.
@@ -2990,9 +3658,9 @@ impl LibraryObjectStore for CountingStore {
         uri: &str,
         p: &Path,
         bytes: &[u8],
-        create_only: bool,
+        new: Option<NoteOfNew<'_>>,
     ) -> anyhow::Result<()> {
-        ExplicitStore.write(d, a, uri, p, bytes, create_only)
+        ExplicitStore.write(d, a, uri, p, bytes, new)
     }
 
     fn protection_key_id(&self, d: &Path, a: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {

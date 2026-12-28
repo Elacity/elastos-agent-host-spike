@@ -29,7 +29,9 @@
         };
         if (communityStatus) {
           communityStatus.dataset.state = state;
-          communityStatus.textContent = ((state === "reconnecting" || state === "starting" || state === "waiting_for_peers") && detail) || labels[state];
+          // Only a Home without a way to other people gives a reason here. chat-view.js offers no invite then.
+          communityStatus.dataset.alone = String(state === "not_joined" && Boolean(detail));
+          communityStatus.textContent = ((state === "not_joined" || state === "reconnecting" || state === "starting" || state === "waiting_for_peers") && detail) || labels[state];
           communityStatus.hidden = state === "live";
         }
         if (sharedSelected) {

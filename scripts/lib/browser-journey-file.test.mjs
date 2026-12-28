@@ -80,7 +80,7 @@ async function fixture(t) {
 const event = measurement => ({ type: "file_input", page: "main", value: "", scroll_x: 0, scroll_y: 0,
   input_rect: { x: 32, y: 150, width: 480, height: 60 }, file_input: measurement });
 
-test("served opt-in page handles input/change only once and sends only hash/size evidence", async t => {
+test("served opt-in page handles input/change only once and sends only hash/size evidence", { timeout: 10_000 }, async t => {
   const base = await fixture(t), run = "file-page-run";
   const html = await fetch(`${base}/main?run=${run}&file=upload&sha256=${expected}`).then(r => r.text());
   assert.match(html, /<input id="journey-file" type="file">/);
@@ -91,17 +91,21 @@ test("served opt-in page handles input/change only once and sends only hash/size
   const textInput = { value: "", getBoundingClientRect: () => event(null).input_rect, addEventListener: () => {} };
   const output = { textContent: "" };
   const sent = [];
-  // The page hashes on another thread and tells its server in any case, at the latest after its own five seconds.
-  let told; const measured = new Promise(resolve => { told = resolve; });
+  const fileReport = Promise.withResolvers();
   const context = vm.createContext({ crypto: webcrypto, isSecureContext: true, performance, setTimeout, clearTimeout,
     document: { querySelector: selector => ({ "#journey-input": textInput, "#journey-file": inputFile, "#journey-observation": output })[selector] },
     scrollX: 0, scrollY: 0, addEventListener: () => {}, requestAnimationFrame: fn => fn(),
-    fetch: async (url, config) => { const event = JSON.parse(config.body); sent.push(event); if (event.type === "file_input") told(); return fetch(base + url, config); },
+    fetch: async (url, config) => {
+      const body = JSON.parse(config.body);
+      sent.push(body);
+      if (body.type === "file_input") fileReport.resolve();
+      return fetch(base + url, config);
+    },
   });
   vm.runInContext(html.match(/<script>([\s\S]*)<\/script>/)[1], context);
   const input = listeners.get("input"), change = listeners.get("change");
   input(); change(); input();
-  await measured;
+  await fileReport.promise;
   await vm.runInContext("pending", context);
   assert.equal(reads, 1); assert.equal(listeners.size, 0);
   assert.equal(sent.filter(e => e.type === "file_input").length, 1);

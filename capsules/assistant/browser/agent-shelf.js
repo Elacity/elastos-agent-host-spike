@@ -14,7 +14,6 @@ let bound = false;
 let persistComposerDraft = null;
 /** @type {Array<Record<string, unknown>>} */
 let composerParts = [];
-let attachSeq = 0;
 const MAX_ATTACH_TEXT_CHARS = 24_000;
 const MAX_ATTACH_READ_BYTES = 200_000;
 const LARGE_PASTE_CHARS = 10_000;
@@ -114,8 +113,7 @@ function autosizeComposer(input) {
 }
 
 function nextPartId() {
-  attachSeq += 1;
-  return `att-${attachSeq}`;
+  return `att-${globalThis.crypto.randomUUID()}`;
 }
 
 function firstMeaningfulLine(text) {
@@ -156,7 +154,7 @@ function makePastePart(text) {
   };
 }
 
-function makeTypedPart(text) {
+export function makeTypedPart(text) {
   const raw = String(text || "");
   return {
     id: nextPartId(),
@@ -236,7 +234,7 @@ export async function sendAgentComposerMessage({ byEnter = false } = {}) {
   const input = composerInput();
   const taskbar = taskbarEl();
   const btn = sendButton();
-  if (!input || !taskbar) {
+  if (!input || !taskbar || input.readOnly) {
     return;
   }
 
@@ -307,8 +305,8 @@ function renderComposerAttachments() {
     return;
   }
   host.replaceChildren();
-  const chips = composerParts.filter((p) => p.kind !== "text" || String(p.text || "").length >= 80);
-  if (!chips.length) {
+  // All of them: what does not stand here would be sent unseen.
+  if (!composerParts.length) {
     host.hidden = true;
     const field = composerInput();
     if (field) {
@@ -317,7 +315,7 @@ function renderComposerAttachments() {
     return;
   }
   host.hidden = false;
-  for (const file of chips) {
+  for (const file of composerParts) {
     const chip = document.createElement("div");
     chip.className = `agent-attach-chip${file.kind === "pasted_text" ? " is-paste" : ""}`;
     chip.dataset.attachId = file.id;
@@ -377,8 +375,14 @@ export function applyComposerDraft(raw) {
   if (!raw || typeof raw !== "object") {
     return;
   }
+  // Earlier versions counted from 1 after each start: two files with one name.
+  const ids = new Set();
   composerParts = Array.isArray(raw.parts)
-    ? raw.parts.filter((p) => p && typeof p === "object")
+    ? raw.parts.filter((p) => p && typeof p === "object").map((p) => {
+      const part = p.id && !ids.has(p.id) ? p : { ...p, id: nextPartId() };
+      ids.add(part.id);
+      return part;
+    })
     : [];
   const input = composerInput();
   if (input && typeof raw.text === "string") {
@@ -830,11 +834,14 @@ export function bindAgentShelf() {
     dismiss: () => leaveAgentRoom(),
   });
 
+  // The answer can end before the press on Stop does: its click must not send then.
+  let stopPressed = false;
   document.addEventListener(
     "pointerdown",
     (event) => {
       const send = event.target.closest?.("#agent-composer-send");
-      if (send?.dataset.mode === "stop") {
+      stopPressed = send?.dataset.mode === "stop";
+      if (stopPressed) {
         abortAgentStreamNow();
       }
     },
@@ -901,7 +908,8 @@ export function bindAgentShelf() {
     const send = event.target.closest?.("#agent-composer-send");
     if (send) {
       event.preventDefault();
-      void sendAgentComposerMessage();
+      if (!stopPressed || !event.detail) void sendAgentComposerMessage();
+      stopPressed = false;
       return;
     }
     if (event.target.closest?.("#agent-composer-mic")) {
@@ -932,7 +940,7 @@ export function bindAgentShelf() {
   });
 
   document.addEventListener("paste", (event) => {
-    if (event.target?.id !== "agent-composer-input") {
+    if (event.target?.id !== "agent-composer-input" || event.target.readOnly) {
       return;
     }
     const pasted = event.clipboardData?.getData("text/plain") || "";

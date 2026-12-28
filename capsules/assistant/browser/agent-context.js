@@ -1110,6 +1110,7 @@ export function cheapTurnSnapshot(turn) {
     transcriptChars: Number(turn.transcriptChars) || 0,
     provider: String(turn.provider || "").slice(0, 40),
     model: String(turn.model || "").slice(0, 80),
+    ...(typeof turn.onThisHome === "boolean" ? { onThisHome: turn.onThisHome } : {}),
     startedAt: Number(turn.startedAt) || undefined,
     completedAt: Number(turn.completedAt) || undefined,
     error: turn.error ? String(turn.error).slice(0, 120) : undefined,

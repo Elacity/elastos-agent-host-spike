@@ -1,6 +1,7 @@
 // Exact storage-table cell comparison is the strong check. Wording lists reject
 // known false sentences only; a pass does not prove every recovery sentence true.
 import assert from "node:assert/strict";
+import { recoveryKitKind } from "../capsules/home/browser/recovery-kit-file.js";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -473,11 +474,11 @@ test("Security Recovery Kit export markers, product name, and storage table cell
   const auth = read("elastos/crates/elastos-server/src/api/auth_gateway.rs");
   assert.match(system, /setRecoveryButton\("Download Recovery Kit", false\)/);
   assert.match(system, /fetchJson\("\/api\/auth\/recovery\/full-export"/);
-  for (const schema of ["elastos.full-recovery-bundle/v1", "elastos.full-recovery-bundle.package/v1"]) {
-    assert.ok(system.includes(`importedSchema === "${schema}"`), `System imports ${schema}`);
-  }
+  assert.match(system, /const kind = recoveryKitKind\(imported\)/);
+  assert.equal(recoveryKitKind({ schema: "elastos.full-recovery-bundle/v1" }), "bundle");
+  assert.equal(recoveryKitKind({ schema: "elastos.full-recovery-bundle.package/v1" }), "package");
   assert.deepEqual([...gateway.matchAll(/"\/api\/auth\/recovery\/([^"\n]+)"/g)].map((match) => match[1]),
-    ["status", "full-export", "kit-saved", "full-import"]);
+    ["status", "full-export", "kit-saved", "local-archives/remove", "full-import"]);
   assert.match(auth, /"data_kit": kit,/);
   assert.match(auth, /"wallet_recovery_keys": wallet_recovery_keys,/);
   assert.match(auth, /\.insert\("people_identity"\.to_string\(\), people_identity\)/);

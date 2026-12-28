@@ -20,6 +20,9 @@ use elastos_common::localhost::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod spare;
+use spare::require_update_space;
+pub(crate) use spare::{require_controller_update_space, volume_space};
 mod support;
 pub(crate) use support::validate_support_path;
 
@@ -219,7 +222,7 @@ impl Journal {
                         .into()
                 }),
             Recovery::Installer => "An interrupted installation requires recovery. Run install.sh again before starting Home.".into(),
-            Recovery::CommandLine => "An interrupted command-line update requires recovery. Run `elastos update` again. After it succeeds, run `elastos home --browser`.".into(),
+            Recovery::CommandLine => "An interrupted command-line update requires recovery. Run `elastos update` again. It first finishes that update or puts the version from before back, also without a connection. Then run `elastos home --browser`.".into(),
         };
         match support::cleanup_obstacle(&self.data_dir, self) {
             Some(path) => format!("First move \"{}\" to another place. {step}", path.display()),
@@ -869,6 +872,7 @@ impl InstallTransaction {
             self.binary.parent().unwrap().join(JOURNAL_TMP),
             self.binary.parent().unwrap().join(INSTALL_LOCK),
         ]);
+        paths.extend(self.spares());
         for parent in self.parents() {
             paths.insert(parent.join(STAGE));
             paths.insert(parent.join(ROLLBACK));
@@ -1009,6 +1013,7 @@ impl InstallTransaction {
                 }
             }
             support::validate_restore(self, &journal.support)?;
+            self.release_spare();
             journal.phase = Phase::Recovering;
             journal.pending_capsule_records = false;
             if let Some(restart) = &mut journal.restart {
@@ -1142,7 +1147,10 @@ impl InstallTransaction {
             pending_capsule_records: false,
         };
         self.write_journal(&journal)?;
+        // A program that did not know this room can have left it.
+        self.release_spare();
         let result = (|| {
+            self.set_spare_aside()?;
             for parent in self.parents() {
                 for directory in [STAGE, ROLLBACK] {
                     create_private_directory(&parent.join(directory))?;
@@ -1744,6 +1752,10 @@ impl InstallTransaction {
     }
 
     fn write_journal(&self, journal: &Journal) -> anyhow::Result<()> {
+        self.with_spare_room(|| self.save_journal(journal))
+    }
+
+    fn save_journal(&self, journal: &Journal) -> anyhow::Result<()> {
         let temporary = self.binary.parent().unwrap().join(JOURNAL_TMP);
         if let Ok(file) = open_read(&temporary) {
             check_file(&file, &temporary, true)?;
@@ -1755,6 +1767,8 @@ impl InstallTransaction {
             bail!("installation journal exceeds size limit");
         }
         let mut file = open_new(&temporary, 0o600)?;
+        #[cfg(all(test, unix))]
+        room_for(&self.journal_path())?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         #[cfg(all(test, unix))]
@@ -1841,6 +1855,7 @@ impl InstallTransaction {
     fn cleanup(&self, journal: &Journal) -> anyhow::Result<()> {
         // Validate the whole scratch set before deleting even its first file.
         self.validate_scratch(journal)?;
+        self.release_spare();
         support::cleanup(self, journal)?;
         for parent in self.parents() {
             for directory in [STAGE, ROLLBACK] {
@@ -1865,8 +1880,13 @@ impl InstallTransaction {
     #[cfg(unix)]
     fn check_disk(&self, allocations: &BTreeMap<ReleaseFile, u64>) -> anyhow::Result<()> {
         let mut volumes = BTreeMap::<u64, (u128, u128, u128)>::new();
-        for (&id, &bytes) in allocations {
-            let mut parent = self.destinations[&id].parent().unwrap();
+        let spares = self.spares();
+        let files = allocations
+            .iter()
+            .map(|(id, bytes)| (&self.destinations[id], *bytes))
+            .chain(spares.iter().map(|file| (file, spare::SPARE_BYTES as u64)));
+        for (file, bytes) in files {
+            let mut parent = file.parent().unwrap();
             while !parent.exists() {
                 parent = parent.parent().context("disk parent missing")?;
             }
@@ -1896,7 +1916,6 @@ pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-#[cfg(unix)]
 /// Quote a path so a repair command pastes into a POSIX shell for any path.
 pub(crate) fn shell_quote_path(path: &Path) -> String {
     shell_quote(&path.display().to_string())
@@ -2576,10 +2595,17 @@ fn sync_directory(path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn disk_space(path: &Path) -> anyhow::Result<(u128, u128)> {
+pub(crate) fn disk_space(path: &Path) -> anyhow::Result<(u128, u128)> {
+    let (total, available, _) = disk_space_with_unit(path)?;
+    Ok((total, available))
+}
+
+/// Total bytes, available bytes and the allocation unit on this volume.
+#[cfg(unix)]
+pub(crate) fn disk_space_with_unit(path: &Path) -> anyhow::Result<(u128, u128, u128)> {
     #[cfg(test)]
-    if let Some(space) = tests::injected_disk_space(path) {
-        return Ok(space);
+    if let Some((total, available)) = tests::injected_disk_space(path) {
+        return Ok((total, available, 4096));
     }
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
@@ -2588,50 +2614,23 @@ fn disk_space(path: &Path) -> anyhow::Result<(u128, u128)> {
         return Err(std::io::Error::last_os_error().into());
     }
     let status = unsafe { status.assume_init() };
+    let unit = u128::from(status.f_frsize);
+    anyhow::ensure!(unit > 0, "filesystem allocation unit is unavailable");
     Ok((
-        u128::from(status.f_blocks) * u128::from(status.f_frsize),
-        u128::from(status.f_bavail) * u128::from(status.f_frsize),
+        u128::from(status.f_blocks) * unit,
+        u128::from(status.f_bavail) * unit,
+        unit,
     ))
+}
+
+#[cfg(windows)]
+pub(crate) fn disk_space_with_unit(_path: &Path) -> anyhow::Result<(u128, u128, u128)> {
+    Err(unsupported_windows("installation volume capacity"))
 }
 
 #[cfg(windows)]
 fn disk_space(_path: &Path) -> anyhow::Result<(u128, u128)> {
     Err(unsupported_windows("installation volume capacity"))
-}
-
-/// Update staging, support staging, the update controller and the installer's
-/// `install-release` writer all admit their bytes through this one check.
-fn require_update_space(total: u128, available: u128, needed: u128) -> anyhow::Result<()> {
-    // A volume that reports no size has nothing to admit.
-    let available = if total == 0 { 0 } else { available };
-    Ok(elastos_common::require_free_space(available, needed)?)
-}
-
-pub(crate) fn require_controller_update_space(path: &Path, needed: u64) -> anyhow::Result<()> {
-    let (total, available) = disk_space(path)?;
-    require_update_space(total, available, u128::from(needed))
-}
-
-/// Device and available bytes of the volume holding `path` or its nearest
-/// existing ancestor. A volume that reports no size has nothing available.
-#[cfg(unix)]
-pub(crate) fn volume_space(path: &Path) -> anyhow::Result<(u64, u128)> {
-    let mut volume = path;
-    while !volume.exists() {
-        volume = volume.parent().context("disk parent missing")?;
-    }
-    let (total, available) = disk_space(volume)?;
-    Ok((
-        fs::metadata(volume)?.dev(),
-        if total == 0 { 0 } else { available },
-    ))
-}
-
-#[cfg(windows)]
-pub(crate) fn volume_space(_path: &Path) -> anyhow::Result<(u64, u128)> {
-    Err(unsupported_windows(
-        "installation volume identity and capacity",
-    ))
 }
 
 /// Waits between attempts to start a binary that was just written. On Linux a
@@ -2670,9 +2669,42 @@ thread_local! {
 thread_local! {
     /// ETXTBSY results observed on this thread, so tests prove the retry ran.
     pub(crate) static TEXT_FILE_BUSY_SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Which files find no room on the disk.
+    static DISK_FULL: std::cell::RefCell<Option<FullFor>> = const { std::cell::RefCell::new(None) };
     /// One-shot faults of the journal: the state it records, how many such
     /// records pass first, and what goes wrong.
     pub(crate) static JOURNAL_FAULTS: std::cell::RefCell<Vec<(&'static str, u32, JournalFault)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, unix))]
+type FullFor = Box<dyn Fn(&Path) -> bool>;
+
+/// The disk is full for the files that `full` names, until this is dropped.
+#[cfg(all(test, unix))]
+pub(crate) struct FullDisk;
+
+#[cfg(all(test, unix))]
+impl FullDisk {
+    pub(crate) fn when(full: impl Fn(&Path) -> bool + 'static) -> Self {
+        DISK_FULL.set(Some(Box::new(full)));
+        Self
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for FullDisk {
+    fn drop(&mut self) {
+        DISK_FULL.set(None);
+    }
+}
+
+/// Asked where a file is written, so a test decides that the disk is full there.
+#[cfg(all(test, unix))]
+pub(crate) fn room_for(path: &Path) -> std::io::Result<()> {
+    if DISK_FULL.with_borrow(|full| full.as_ref().is_some_and(|full| full(path))) {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -4338,8 +4370,10 @@ pub(crate) mod tests {
         let needed = if directory.is_some() {
             17
         } else {
-            // Aggregate admission includes every staged file, backup and journal allowance.
+            // Aggregate admission includes every staged file, backup and journal
+            // allowance, and the room for the way back beside the program and the data.
             64 * 1024
+                + 2 * spare::SPARE_BYTES as u128
                 + next
                     .iter()
                     .map(|(id, bytes)| {

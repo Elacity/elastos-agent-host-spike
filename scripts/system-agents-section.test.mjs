@@ -280,6 +280,85 @@ test("retry is offered for a lost answer and for a 5xx, and it sends the same re
   assert.equal(ui.retry.hidden, true);
 });
 
+test("Retry sends what the owner has written by then", async () => {
+  const sent = [], ids = ["first", "second"];
+  let kept = "The old task", lost = true;
+  const page = mount(async (path, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    if (path.endsWith("/create") || body?.content) {
+      sent.push(body);
+      if (lost) throw new Error("Failed to fetch");
+    }
+    if (path.endsWith("/create")) {
+      // A name that is written while Home answers is the next agent's.
+      page.name.value = "Third";
+      return { agent_id: OTHER_ID, active: false };
+    }
+    if (!path.endsWith("/document")) return { agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }] };
+    if ("content" in body) kept = body.content;
+    return { path: body.path, content: kept };
+  }, undefined, undefined, { crypto: { randomUUID: () => ids.shift() } });
+  const words = () => query(page.list, `[data-agent-task="${AGENT_ID}"]`).children.find((node) => node.tag === "textarea");
+  const press = async (button) => { button.click(); await flush(); await flush(); await flush(); };
+  const write = (value) => { words().value = value; for (const fn of words().handlers.input) fn(); };
+  await page.load();
+  await press(page.button("Task"));
+  write("Write to Ana.");
+  await press(page.button("Save task"));
+  assert.equal(page.retry.hidden, false);
+  write("Write to Anna.");
+  await press(page.retry);
+  assert.deepEqual(sent.map(({ content }) => content), ["Write to Ana.", "Write to Anna."]);
+  assert.equal(words().value, "Write to Anna.");
+  // The form can be closed by then: its words are kept.
+  write("Write to Anna and Ben.");
+  await press(page.button("Close task"));
+  lost = false;
+  await press(page.retry);
+  assert.equal(kept, "Write to Anna and Ben.");
+  await press(page.button("Task"));
+  assert.equal(words().value, "Write to Anna and Ben.");
+
+  // The name of a new agent, too: the same request only for the same name.
+  sent.length = 0;
+  lost = true;
+  page.name.value = "Helpr";
+  await press(page.create);
+  await press(page.retry);
+  page.name.value = "Helper";
+  lost = false;
+  await press(page.retry);
+  assert.deepEqual(sent, [["Helpr", "first"], ["Helpr", "first"], ["Helper", "second"]].map(([display_name, request_id]) => (
+    { display_name, agent_host: "agent-host", request_id })));
+  assert.equal(page.name.value, "Third");
+});
+
+test("Retry after the agent was made and the list did not come makes no second agent", async () => {
+  const sent = [], ids = ["first", "second"];
+  let lost = false;
+  const page = mount(async (path, init) => {
+    if (path.endsWith("/create")) {
+      sent.push(JSON.parse(init.body));
+      lost = sent.length === 1;
+      return { agent_id: AGENT_ID, active: false };
+    }
+    if (lost) throw new Error("request failed: 503 try later");
+    return { agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: false }] };
+  }, undefined, undefined, { crypto: { randomUUID: () => ids.shift() } });
+  await page.load();
+  page.name.value = "Helper";
+  page.create.click();
+  await flush();
+  await flush();
+  assert.equal(page.retry.hidden, false);
+  lost = false;
+  page.retry.click();
+  await flush();
+  await flush();
+  assert.equal(page.retry.hidden, true);
+  assert.equal(new Set(sent.map((body) => JSON.stringify(body))).size, 1);
+});
+
 test("a Runtime without agents says so and offers no create or retry", async () => {
   const calls = [];
   const ui = mount((path, init = {}) => {
@@ -1271,6 +1350,54 @@ test("the owner writes the task of an agent, reads it again, and it is not among
   await flush();
   assert.equal(form(), null);
   assert.deepEqual(query(page.list, `[data-agent-files="${AGENT_ID}"]`).children.map((node) => node.textContent), ["a.md"]);
+});
+
+test("words written for an agent stay when its form closes, and Start gives the agent what the form shows", async () => {
+  let kept = "The old task", refuses = false;
+  const calls = [];
+  const page = mount(async (path, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    if (body) calls.push([path.split("/").at(-1), body.content ?? body.path ?? ""]);
+    if (path.endsWith("/launch")) return { agent_id: AGENT_ID, session_id: "session-1" };
+    if (!path.endsWith("/document")) return { agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }] };
+    if ("content" in body) {
+      if (refuses) throw new Error("request failed: 409 This Home is full.");
+      kept = body.content;
+    }
+    return body.path === "Documents/" ? { names: ["task.txt"] } : { path: body.path, content: kept };
+  }, async () => "step-token");
+  const form = () => query(page.list, `[data-agent-task="${AGENT_ID}"]`);
+  const words = () => form().children.find((node) => node.tag === "textarea");
+  const press = async (name) => { page.button(name).click(); await flush(); await flush(); await flush(); };
+  const write = (value) => { words().value = value; for (const fn of words().handlers.input) fn(); };
+  await page.load();
+  await press("Task");
+  assert.equal(words().value, "The old task");
+  write("The new task");
+  for (const closes of ["Files", "Close task"]) {
+    await press(closes);
+    assert.equal(form(), null);
+    await press("Task");
+    assert.equal(words().value, "The new task", `${closes} throws nothing away`);
+  }
+  assert.equal(kept, "The old task", "nobody saved it yet");
+  // What the form shows cannot be saved: the agent does not start with the old words.
+  refuses = true;
+  calls.length = 0;
+  await press("Start");
+  assert.deepEqual(calls, [["document", "The new task"]]);
+  assert.equal(words().value, "The new task");
+  refuses = false;
+  calls.length = 0;
+  await press("Start");
+  assert.deepEqual(calls, [["document", "The new task"], ["launch", ""]]);
+  assert.equal(kept, "The new task");
+  // An untouched form saves nothing.
+  await press("Task");
+  calls.length = 0;
+  await press("Stop");
+  await press("Start");
+  assert.equal(calls.some(([to]) => to === "document"), false);
 });
 
 test("the row of an agent says how far its plan is, and the page looks again until the plan ended", async () => {

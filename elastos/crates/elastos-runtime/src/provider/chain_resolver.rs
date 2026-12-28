@@ -2838,8 +2838,13 @@ mod tests {
             let reply = status_text(&hybrid.bridge, "base-mainnet").await;
             assert!(reply.contains("upstream_unreachable"), "{reply}");
             url_stayed_out(&reply);
-            let hybrid_expected = vec![vec![X25519_MLKEM768, X25519, SECP256R1, SECP384R1]];
-            assert_eq!(capture.take(), hybrid_expected);
+            // This source hangs up at once. It is asked three times in all, each time on a
+            // new connection, and then no more. One that stays silent is asked once
+            // (`a_silent_chain_does_not_hold_up_the_others` of chain-provider).
+            let all_are = |expected: &[u16]| {
+                assert_eq!(capture.take(), vec![expected.to_vec(); 3]);
+            };
+            all_are(&[X25519_MLKEM768, X25519, SECP256R1, SECP384R1]);
             hybrid.bridge.shutdown().await.unwrap();
 
             std::env::set_var("ELASTOS_TLS_PQ", "off");
@@ -2847,15 +2852,15 @@ mod tests {
             let reply = status_text(&classical.bridge, "base-mainnet").await;
             assert!(reply.contains("upstream_unreachable"), "{reply}");
             url_stayed_out(&reply);
-            let classical_expected = vec![vec![X25519, SECP256R1, SECP384R1]];
-            assert_eq!(capture.take(), classical_expected);
+            let classical_expected = [X25519, SECP256R1, SECP384R1];
+            all_are(&classical_expected);
 
             replace_by_rename(&classical.resolv, b"nameserver 127.0.0.2\n");
             let reply = status_text(&classical.bridge, "base-mainnet").await;
             assert!(reply.contains("upstream_unreachable"), "{reply}");
             url_stayed_out(&reply);
             assert_eq!(classical.bridge.chain_resolver_restarts(), 1);
-            assert_eq!(capture.take(), classical_expected);
+            all_are(&classical_expected);
             classical.bridge.shutdown().await.unwrap();
         }
     }

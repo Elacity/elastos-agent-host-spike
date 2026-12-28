@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { buyPass, isOver, passView, priceText, readPass, refusalText, whatYouGet } from "./app-pass.js";
+import { readFoundApps } from "./found-apps.js";
 
 const COIN = "0x0000000000000000000000000000000000000000";
 const TOKEN = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
@@ -48,8 +50,8 @@ test("Buy sends the publisher's offer and exactly the shown terms", async () => 
 
 test("a payment that is out says so, asks nobody for more, and can be left alone", () => {
   for (const [stage, words] of [["access_evidence", /is sent\. The chain has not confirmed it yet\./],
-    // Nobody saw this one yet, so it is not called sent.
-    ["chain_settlement", /handed your payment to the chain, and the chain does not show it yet\./]]) {
+    // Nobody saw this one yet, so it is not called sent. It can be the allowance, so it is not called a payment.
+    ["chain_settlement", /handed your request to the chain, and the chain has not confirmed it yet\./]]) {
     const view = passView({ press: { offer, answer: { state: "waiting", stage } } });
     assert.match(view.text, words);
     assert.match(view.text, /You can close this page\. Home never pays twice\.$/);
@@ -57,10 +59,28 @@ test("a payment that is out says so, asks nobody for more, and can be left alone
   }
 });
 
+test("while nobody knows what became of a payment, Marketplace warns as Wallet does and promises nothing", () => {
+  const activity = readFileSync(new URL("../../../wallet/browser/wallet-activity.js", import.meta.url), "utf8");
+  const [, got, twice] = /"(Your wallet got a request[^."]*\.) (If it was a payment[^."]*\.)"/.exec(activity);
+  const { text } = passView({ press: { offer, answer: { state: "waiting", stage: "external_wallet_result" } } });
+  assert.equal(text, `${got} Look in your wallet. ${twice} If it was not sent, say so in Wallet under Activity. Until then this purchase stays open.`);
+  // Every other page has the same sentence, and so has Home.
+  const page = readFileSync(new URL("../marketplace.js", import.meta.url), "utf8");
+  assert.match(page, /buyState\.stage === "external_wallet_result"\) \{\s*return NOBODY_KNOWS;/);
+  const home = readFileSync(new URL("../../../../elastos/crates/elastos-server/src/protected_content_runtime/creator_progress.rs", import.meta.url), "utf8");
+  assert.ok(home.includes(`"${text}"`));
+  // These can stand for such a payment too: the page has no newer answer.
+  for (const view of [{ pass: { state: "buying", mine: true, paid: false, offer } }, { press: { offer, answer: { state: "unknown" } } },
+    { press: { offer, answer: { state: "refused", code: "unavailable", started: true } } }]) {
+    assert.doesNotMatch(passView(view).text, /never pays/);
+  }
+  assert.doesNotMatch(refusalText({ code: "not_enough_money", started: true }, offer), /never pays/);
+});
+
 test("after a closed page the same purchase goes on, and no second one is offered", () => {
   const pass = { state: "buying", mine: true, paid: false, chain: "Base", offer };
   const view = passView({ pass });
-  assert.match(view.text, /You started to buy this pass for 0\.01 ETH\. Home never pays for it twice\./);
+  assert.match(view.text, /You started to buy this pass for 0\.01 ETH\. Home starts no second purchase\./);
   assert.deepEqual([view.button, view.offer, view.offers], ["continue", offer, []]);
   assert.match(passView({ pass: { ...pass, paid: true } }).text, /Your payment is sent\./);
   assert.equal(passView({ pass: { ...pass, mine: false } }).button, "");
@@ -68,21 +88,24 @@ test("after a closed page the same purchase goes on, and no second one is offere
 
 test("every unlucky end has a true sentence about the money", () => {
   const said = (answer, pressed = offer) => refusalText({ state: "refused", ...answer }, pressed);
-  assert.equal(said({ code: "declined" }), "You refused the payment in Wallet. Nothing was paid.");
+  assert.equal(said({ code: "declined" }), "You declined this in your wallet. Nothing was paid.");
   // The fee for allowing a token can be spent already.
-  assert.equal(said({ code: "declined" }, inToken), "You refused the payment in Wallet. The price was not paid.");
+  assert.equal(said({ code: "declined" }, inToken), "You declined this in your wallet. The price was not paid.");
   assert.equal(said({ code: "not_enough_money" }), "Your wallet has less than the price and the fee. Nothing was paid.");
   assert.equal(said({ code: "terms_changed", current: offer }), "The price changed. Look at the new price before you buy. Nothing was paid.");
   assert.match(said({ code: "terms_changed", current: null }), /This offer has ended\. Nothing was paid\./);
   assert.match(said({ code: "no_wallet" }), /Make one in Wallet\. Nothing was paid\./);
   assert.match(said({ code: "bought_before" }), /does not buy it a second time\.$/);
   assert.match(said({ code: "chain_refused" }), /The price was not paid\. The fee was\.$/);
-  assert.equal(said({ code: "handoff_expired", message: "Check your wallet." }), "Check your wallet.");
+  assert.equal(said({ code: "approval_rejected" }), said({ code: "declined" }));
+  assert.equal(said({ code: "approval_expired" }), "This request expired before you answered it in your wallet. Try again. Nothing was paid.");
+  // It may have been sent, so nobody says that nothing was paid.
+  assert.equal(said({ code: "maybe_sent", message: "Check your wallet." }), "Check your wallet.");
   assert.match(said({ code: "app_refused", install: { code: "install_store_full" } }), /no room for another app\. Remove one first\. Nothing was paid\./);
   assert.equal(said({ code: "unavailable" }), "The purchase did not finish. Nothing was paid.");
   // Home has a record, so nobody can say that nothing was paid.
   const kept = said({ code: "unavailable", started: true });
-  assert.match(kept, /Your purchase is kept\. Home never pays for it twice\./);
+  assert.match(kept, /Your purchase is kept\. Home starts no second one\./);
   assert.doesNotMatch(kept, /Nothing was paid/);
   for (const code of ["pass_unsupported", "pass_unchecked", "pass_not_sold", "pass_other_currency", "not_enough_money", "bought_before",
     "already_owned", "chain_refused", "own_offer", "attempt_in_progress", "declined", "no_wallet", "not_owner", "no_publisher", "unavailable", "new_one"]) {
@@ -94,14 +117,14 @@ test("every unlucky end has a true sentence about the money", () => {
 test("the last answer to a press stands beside what is so now, once", () => {
   const refused = (code, more = {}) => ({ offer, answer: { state: "refused", code, ...more } });
   const again = passView({ press: refused("declined"), pass: { state: "offered", chain: "Base", offers: [offer] } });
-  assert.equal(again.text, "You refused the payment in Wallet. Nothing was paid.");
+  assert.equal(again.text, "You declined this in your wallet. Nothing was paid.");
   assert.equal(again.offers.length, 1);
   const twice = passView({ press: refused("bought_before"), pass: { state: "refused", code: "bought_before" } });
   assert.equal(twice.text.match(/You bought this pass before/g).length, 1);
   // A silent chain does not end a purchase that Home has kept.
   assert.equal(isOver(refused("unavailable", { started: true }).answer), false);
   assert.equal(isOver(refused("unavailable").answer), true);
-  assert.match(passView({ press: refused("unavailable", { started: true }) }).text, /Home asks again, and it never pays for this pass twice/);
+  assert.match(passView({ press: refused("unavailable", { started: true }) }).text, /Home asks again, and starts no second purchase/);
   assert.equal(isOver({ state: "held" }), true);
 });
 
@@ -120,4 +143,16 @@ test("an answer that this page cannot read is never a price or a pass", async ()
   const lost = await buyPass({ fetch: answers(500, {}), token: "t", app, offer });
   assert.equal(isOver(lost), false);
   assert.doesNotMatch(passView({ press: { offer, answer: lost } }).text, /Nothing was paid/);
+});
+
+test("a Home that stays silent holds up no question about a pass and no list", async (t) => {
+  const limits = [];
+  t.mock.method(AbortSignal, "timeout", (ms) => { limits.push(ms); return AbortSignal.abort(); });
+  const silent = async (_, { signal }) => { signal?.throwIfAborted(); return { ok: true, status: 200, json: async () => ({ state: "held" }) }; };
+  for (const ask of [readPass, readFoundApps]) {
+    await assert.rejects(ask({ fetch: silent, token: "t", app }), { name: "AbortError" }, ask.name);
+  }
+  // Buy fetches the whole app first, so the page says how long it waits.
+  await assert.rejects(buyPass({ fetch: silent, token: "t", app, offer, signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.deepEqual(limits, [60_000, 60_000]);
 });

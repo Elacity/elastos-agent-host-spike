@@ -66,6 +66,10 @@ pub(super) struct ChosenModel {
     messages: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u64>,
+    /// What stood behind the offer when the owner was asked. The name can stay
+    /// while another model takes its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) revision: Option<String>,
 }
 
 impl ChosenModel {
@@ -85,6 +89,7 @@ impl ChosenModel {
             max_output_tokens: offer["context"]["max_output_tokens"]
                 .as_u64()
                 .map(|most| most.min(MOST_ANSWER_TOKENS)),
+            revision: text("revision"),
         })
     }
 
@@ -102,6 +107,7 @@ impl ChosenModel {
         json!({
             "scheme": "model",
             "operation": "runs_create",
+            "revision": self.revision,
             "request": {
                 "request_id": "",
                 "offer_id": self.offer_id,
@@ -112,10 +118,28 @@ impl ChosenModel {
     }
 }
 
+/// [`pick_model`] for a plan of this agent, from Home's whole list. It carries
+/// what stands behind the offer now, because the owner's yes is for that.
+pub(crate) fn plan_model(
+    listed: &Value,
+    chosen: Option<&str>,
+    data_dir: &Path,
+    agent_id: &str,
+) -> Result<Value, &'static str> {
+    let mut offer = pick_model(&listed["offers"], chosen)?;
+    let id = offer["id"].as_str().unwrap_or_default();
+    // Home would end such a plan at the question, after the owner's passkey.
+    if !crate::api::gateway::hosted_charge_still_approved(data_dir, agent_id, id) {
+        return Err("Home has no permission from you for the online model you chose. Ask it something in Assistant, allow it in Inbox, and start the agent again.");
+    }
+    offer["revision"] = listed["offer_revisions"][id].clone();
+    Ok(offer)
+}
+
 /// The model Home asks for this person: the one they chose in Assistant, or,
 /// when they never chose, the first one that runs on a device of theirs. That
 /// is also the one Assistant uses then. `Err` says it in words for the owner.
-pub(crate) fn pick_model(offers: &Value, chosen: Option<&str>) -> Result<Value, &'static str> {
+fn pick_model(offers: &Value, chosen: Option<&str>) -> Result<Value, &'static str> {
     let speaks_text = |offer: &&Value| {
         let has = |list: &str| {
             let list = offer[list].as_array();
@@ -436,6 +460,42 @@ pub(crate) fn note_refused_plan(data_dir: &Path, agent_id: &str, why: Option<&st
     };
 }
 
+/// What Home itself can find wrong with a step.
+const OWN_CODES: [&str; 6] = [
+    "model_busy",
+    "model_failed",
+    "model_no_answer",
+    "model_no_memory",
+    "not_usable_text",
+    "stopped",
+];
+
+/// What a failed step's record says. A step of a plan names what Home itself
+/// found wrong, so that its owner reads why the plan ended.
+pub(super) fn failure_code<'a>(record: &InspectActionRequestRecord, result: &'a Value) -> &'a str {
+    let code = result["code"]
+        .as_str()
+        .filter(|code| OWN_CODES.contains(code));
+    code.filter(|_| record.part.is_some())
+        .unwrap_or("provider_result_error")
+}
+
+/// The whole answer of an ended run, or why it has none, as far as its owner
+/// can do something.
+pub(crate) fn model_answer(run: &Value) -> Result<&str, &'static str> {
+    let ended = &run["data"]["terminal"];
+    let text = ended["output"]["text"].as_str();
+    if let Some(text) = text.filter(|_| run["data"]["status"] == "completed") {
+        return Ok(text);
+    }
+    Err(match ended["error"]["code"].as_str() {
+        Some("model_busy") => "model_busy",
+        Some("model_memory_unavailable" | "model_memory_critical") => "model_no_memory",
+        Some("backend_timeout") => "model_no_answer",
+        _ => "model_failed",
+    })
+}
+
 /// Why a step ended without its effect, in words for the owner.
 fn why_not(record: &InspectActionRequestRecord) -> &'static str {
     match record.status.as_str() {
@@ -449,6 +509,13 @@ fn why_not(record: &InspectActionRequestRecord) -> &'static str {
             Some("instance ended" | "stopped") => "the agent was stopped",
             Some("model_no_answer") => "the model gave no answer in time",
             Some("model_failed") => "the model could not answer",
+            Some("model_busy") => "the model was busy with other answers all the time",
+            Some("model_no_memory") => {
+                "this computer had too little free memory for the model. Close other apps, then start the agent again"
+            }
+            Some("model_changed") => {
+                "the model or its settings changed since this plan was made. Look at the plan again"
+            }
             Some("not_usable_text") => "what it found is empty, too long or not text",
             Some("home_locked") => "Home is locked",
             Some("hosted_agent_run_refused") => {

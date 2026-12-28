@@ -30,6 +30,7 @@ import {
   projectHomeGuiAuthority,
 } from "./home-gui-authority.js?v=home-20261101d";
 import { FORM_FACTOR_EVENT, isPhone, relayKeyboardInset } from "./shell-form-factor.js?v=home-20261101d";
+import { markHomePanel } from "./shell-phone-stage.js?v=home-20261101d";
 import { applyHomeLinkStatus } from "./shell-link-status.js?v=home-20261101d";
 import { createHomeBackgroundImage } from "/apps/home/home-background-image.js?v=home-20261101d";
 
@@ -291,6 +292,13 @@ function handleGuiCommand(message) {
     if (!hasExactKeys(message, ["type", "command", "homeToken", "navigation"])) return false;
     return handleHomeGuiHomeNavigation(message.homeToken, message.navigation);
   }
+  if (command === "covered") {
+    if (!hasExactKeys(message, ["type", "command", "covered"])) return false;
+    // A panel of Home's own page lies over the desktop, which cannot see it.
+    document.body.dataset.covered = String(message.covered === true);
+    markHomePanel(message.covered === true, () => postToHome({ type: "home:dismiss-v2-frame" }));
+    return true;
+  }
   if (command === "show-desktop") {
     showHomeGuiDesktop();
     return true;
@@ -535,7 +543,9 @@ bindHomeGuiInteractions({
     postToHome({ type: "home:refresh-summary" });
   },
   launchTarget: (target, query, options) =>
-    requestHome("home:launch-target", { target, query, ...(options?.renewHomeToken ? { renewHomeToken: options.renewHomeToken } : {}) }, options),
+    requestHome("home:launch-target", { target, query, ...(options?.renewHomeToken ? { renewHomeToken: options.renewHomeToken } : {}),
+      ...(options?.silent ? { ahead: true } : {}) }, options),
+  appShown: () => postToHome({ type: "home:app-shown" }),
   lockScreen: () => requestHome("home:request-unlock", { lock: true }),
   homeKeys: () => requestHome("home:request-unlock", { vault: true }),
   signOut: () => requestHome("home:sign-out"),

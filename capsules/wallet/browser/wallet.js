@@ -1,7 +1,8 @@
 import {readWalletInventory} from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-4";
-import { createWalletActivity, unconfirmedPayment } from "./wallet-activity.js?v=wallet-20261224e";
+import { activityPayment, createWalletActivity, unansweredPayment, unconfirmedPayment } from "./wallet-activity.js?v=wallet-20261224e";
 import {
   createWalletApi,
+  homeAnswered,
   readHomeOrigin,
   readLaunchToken,
   readQueryParam,
@@ -9,11 +10,11 @@ import {
 import { createWalletAccountActions } from "./wallet-account-actions.js?v=yes-no-sheet-3";
 import {
   BALANCE_NETWORKS,
+  HIDDEN_AMOUNT,
   MANAGED_CHAIN_NAMESPACES,
   METHOD_LABELS,
   METHOD_MONOGRAMS,
   accountDisplayBalance,
-  accountName,
   accountDisplayName,
   walletDisplay,
   cardAddressDisplay,
@@ -23,6 +24,7 @@ import {
   delta24h,
   formatAmount,
   formatMoney,
+  groupName,
   isEvmChainNamespace,
   isPasskeyManagedAccount,
   methodForAccount,
@@ -33,8 +35,6 @@ import {
   validateAddress,
 } from "./wallet-format.js?v=wallet-20261225a";
 import { createWalletFlows } from "./wallet-flows.js?v=yes-no-sheet-1";
-import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v=wallet-20261224e";
-import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20261224e";
 import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261224e";
 import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20261224e";
 import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261224d";
@@ -96,15 +96,17 @@ let addressesUnread = false;
 const ADDRESSES_UNREAD = "Wallet is not running. Your addresses are not lost.";
 // The cards on the page, by address group. A refresh updates them in place.
 let accountCards = new Map();
+// The addresses of other wallets, once Home has named them.
+let connectedWallets = null;
 let currentInventory = { principal_id: "", entries: [], apps_available: false, unavailable: false };
 let walletAccountLoadGeneration = 0;
 let walletEntryToOpen = readQueryParam("wallet_entry");
 let currentDefaults = [];
 let currentBalanceRows = [];
 let currentPrices = {};
-let currentApprovalMethods = {};
-// Home preloads the Wallet rail out of sight. Check balances and prices only
-// after the person opens it, as in the window presentation.
+// Until Home has said what it has, Wallet speaks of no Browser.
+let currentApprovalMethods = { left_out: ["browser"] };
+// Home preloads Wallet out of sight. Balances and prices wait until the person opens it.
 let walletShownToUser = readQueryParam("preload") !== "1";
 let pricesStale = false;
 let pricesUnavailable = false;
@@ -138,6 +140,7 @@ const {
   modalButton,
   openFlowModal,
   openInfoModal,
+  whenFree,
 } = createWalletFlows({
   modalNode,
   modalBackdropNode,
@@ -147,11 +150,12 @@ const {
   accountsBackNode,
   showStatus,
 });
-const { renderActivity } = createWalletActivity({ activityNode, textNode });
+const { renderActivity } = createWalletActivity({ activityNode, textNode, lookAtChain, sayNotSent });
 const { loadBalanceRows, loadPrices } = createWalletStateLoader({ fetchJson, shellHeaders });
 const {
   applyCurrencySelection,
   applyPrivacyState,
+  applyView,
   bindPreferenceEvents,
   closeDrawers,
   getDisplayCurrency,
@@ -160,6 +164,7 @@ const {
   openDrawer,
   renderMethods,
   togglePrivacy,
+  viewAsked,
 } = createWalletPreferences({
   closeModal,
   fetchJson,
@@ -192,17 +197,35 @@ const {
   requestPasskeyStepUp,
   refreshWalletState,
   requestsNode,
+  returnToAsker: (target) => {
+    if (activeHomeToken && homeParentOrigin && window.top !== window) {
+      window.top.postMessage({ type: "home:focus-app", homeToken: activeHomeToken, target }, homeParentOrigin);
+    }
+  },
   shellHeaders,
   showMayHaveLeft,
   showStatus,
 });
-const {
-  openReceiveFlow,
-  renderReceiveAddress,
-} = createWalletReceiveFlow({
+// Each comes with its first press. Whoever does something else meanwhile stays there.
+let flowsAsked = 0;
+function flowOnPress(load, make) {
+  let flow = null, tries = 0;
+  return async (open, ...shown) => {
+    const account = () => selectedOrDefaultAccount()?.account_id;
+    const asked = flowsAsked += 1, sheet = currentSheet(), over = sheet.live(), chosen = account();
+    flow ||= load(tries ? `try=${tries}` : "v=wallet-20261224e").then(make);
+    const made = await flow.catch(() => { flow = null; tries += 1; });
+    if (asked !== flowsAsked || currentSheet() !== sheet || over && !sheet.live() || account() !== chosen) return;
+    if (made) await made[open](...shown);
+    else showStatus("Home did not answer. Try again.", "error");
+  };
+}
+const receive = flowOnPress((which) => import(`./wallet-receive-flow.js?${which}`), (it) => it.createWalletReceiveFlow({
+  askForAddress,
   buildViewAccounts,
   closeModal,
   copyButton,
+  currentSheet,
   fetchJson,
   flowRow,
   modalButton,
@@ -211,8 +234,9 @@ const {
   selectedOrDefaultAccount,
   shellHeaders,
   textNode,
-});
-const { onCreateManagedWallet, openCreateAccountFlow, openImportRecoveryKeyFlow } = createWalletCreateAccountFlow({
+}));
+const openReceiveFlow = () => receive("openReceiveFlow"), renderReceiveAddress = (account) => receive("renderReceiveAddress", account);
+const createAddress = flowOnPress((which) => import(`./wallet-create-account-flow.js?${which}`), (it) => it.createWalletCreateAccountFlow({
   MANAGED_CHAIN_NAMESPACES,
   currentSheet,
   buildViewAccounts,
@@ -230,17 +254,18 @@ const { onCreateManagedWallet, openCreateAccountFlow, openImportRecoveryKeyFlow 
   setBusy,
   shellHeaders,
   showStatus,
-});
+}));
+const openCreateAccountFlow = () => createAddress("openCreateAccountFlow"), openImportRecoveryKeyFlow = () => createAddress("openImportRecoveryKeyFlow");
 const { canSendFromAccount, openSendFlow } = createWalletSendFlow({
   METHOD_LABELS,
   currentSheet,
-  accountDisplayBalance,
+  accountDisplayBalance: (...shown) => (getPrivacyMode() ? HIDDEN_AMOUNT : accountDisplayBalance(...shown)),
   buildViewAccounts,
   closeModal,
   fetchJson,
   flowRow,
   flowStaticRow,
-  formatAmount,
+  formatAmount: (amount) => (getPrivacyMode() ? HIDDEN_AMOUNT : formatAmount(amount)),
   getCurrentPrices: () => currentPrices,
   getCurrentRequests: () => requestsWithDecisions(currentRequests),
   getDisplayCurrency,
@@ -261,11 +286,14 @@ const { canSendFromAccount, openSendFlow } = createWalletSendFlow({
   shellHeaders,
   shortAddress,
   showMayHaveLeft,
+  // It stays until the person closes it, and takes the place of no open sheet.
+  showSent: (message, hash) => whenFree(() => showMayHaveLeft("Transaction sent", message, hash)),
   showStatus,
   textNode,
   validateAddress,
 });
 const { onAccountClick, onDocumentClick } = createWalletAccountActions({
+  askForAddress,
   buildViewAccounts,
   currentSheet,
   clearAccountSelection,
@@ -275,6 +303,7 @@ const { onAccountClick, onDocumentClick } = createWalletAccountActions({
   flowRow,
   flowStaticRow,
   getSelectedAccountId: () => selectedAccountId,
+  hasBrowser: () => !currentApprovalMethods.left_out?.includes("browser"),
   modalButton,
   modalNode,
   notifyHomeSummaryChanged,
@@ -401,6 +430,7 @@ function configureWalletWindowSelection() {
       try {
         // Read without repainting: the person can start a review while this waits.
         const summary = await fetchJson("/api/apps/wallet/wallet/summary", { headers: shellHeaders() });
+        if (summary?.wallet_approvals?.available === false) throw new Error("Wallet could not load your requests.");
         if (current() && !walletSelectionBlocked()) {
           currentRequests = Array.isArray(summary?.wallet_approvals?.approval_requests)
             ? summary.wallet_approvals.approval_requests : [];
@@ -412,7 +442,7 @@ function configureWalletWindowSelection() {
         failureCopy = "Could not open this request. Refresh Wallet and try again.";
       } finally { busy = false; }
     }
-    if (current() && !ok) showStatus(failureCopy, "muted");
+    if (current() && !ok) showStatus(failureCopy, "muted", { safe: true });
     if (active) window.parent.postMessage({ type: "elastos.wallet.window.result/v1",
       homeToken, documentNonce, requestId: data.requestId, ok }, "*");
   });
@@ -429,7 +459,8 @@ function applyRailPresentationChrome() {
 
 function openActivityChrome() {
   const pending = pendingWalletRequests(currentRequests);
-  if (pending.length > 0) {
+  // What waits stands on the page too. A payment that nobody knows the end of stands only in Activity.
+  if (pending.length > 0 && !currentRequests.some((request) => unansweredPayment(request) || unconfirmedPayment(request))) {
     closeDrawers();
     openPendingReview();
     return;
@@ -438,12 +469,50 @@ function openActivityChrome() {
   askAboutPayments().catch(() => {});
 }
 
-// Home asks the chain once more about the payments it could not confirm. Until
-// it knows better, Activity keeps saying that they are not confirmed.
+// Home asks the chain once more about the payments it could not confirm.
 async function askAboutPayments() {
   if (!currentRequests.some(unconfirmedPayment)) return;
   await fetchJson("/api/apps/wallet/wallet/activity/check", { method: "POST", headers: shellHeaders() });
   await refreshWalletState();
+}
+
+async function lookAtChain(requestId) {
+  const answer = await fetchJson("/api/apps/wallet/wallet/activity/check", {
+    method: "POST",
+    headers: shellHeaders({ "content-type": "application/json" }),
+    body: JSON.stringify({ request_id: requestId }),
+  });
+  return answer.number_used;
+}
+
+// Only the person can know that another wallet did not send a payment.
+function sayNotSent(request, addressSentSince) {
+  const why = textNode("p", "Look in your wallet first. If the request is there, sent or still waiting, go back: if it was a payment, you could pay twice. If your wallet still asks you about it, say no there.", "wallet-flow-hint");
+  const since = addressSentSince ? [textNode("p", "This address has sent something since then. Be sure that it was something else.", "wallet-signing-warning")] : [];
+  openFlowModal("Was this request not sent?", activityPayment(request), [...since, why], [
+    modalButton("Go back", closeModal),
+    modalButton("It was not sent", async (button) => {
+      const sheet = currentSheet();
+      setBusy(button, true);
+      let said = "Ended as not sent. You can start it again in the app that asked for it.", tone = "success";
+      try {
+        await fetchJson(`/api/apps/wallet/wallet/approvals/${encodeURIComponent(request.request_id)}/reject`, {
+          method: "POST",
+          headers: shellHeaders({ "content-type": "application/json" }),
+          body: JSON.stringify({ not_sent: true }),
+        });
+      } catch (error) {
+        tone = "error";
+        said = homeAnswered(error) ? "Nothing was ended. Your wallet may have answered meanwhile. Look at the request again."
+          : "Home did not answer, so the request may be ended or not. Look at it again.";
+      }
+      if (!sheet.live()) return;
+      closeModal();
+      showStatus(said, tone);
+      notifyHomeSummaryChanged();
+      refreshWalletState().catch(() => showStatus(`${said} Wallet could not refresh Activity.`, "error"));
+    }, true),
+  ], { surface: "modal" });
 }
 
 function onShellMenuCommand(event) {
@@ -562,7 +631,8 @@ function walletRuntimeEventIsRelevant(event) {
 function onWalletActionClick(event) {
   const create = event.target && event.target.closest("[data-wallet-create-account]");
   if (create) {
-    onCreateManagedWallet(event);
+    event.preventDefault();
+    openCreateAccountFlow();
     return;
   }
   const importKey = event.target && event.target.closest("[data-wallet-import-recovery-key]");
@@ -586,8 +656,7 @@ async function refreshWalletState() {
       refreshWalletStateInFlight = null;
     }
   })();
-  // Market reads serve the committed list even when its requests are unavailable
-  // or a later account fetch fails. Preserve the account error for the caller.
+  // The caller gets the error of the accounts, and the market reads go on.
   return refreshWalletStateInFlight.finally(refreshWalletMarketState);
 }
 
@@ -600,6 +669,7 @@ async function loadWalletState() {
     walletAccountLoadGeneration += 1;
     walletStateRevision += 1;
     currentAccounts = [];
+    connectedWallets = null;
     addressesUnread = false;
     currentInventory = emptyInventory();
     currentDefaults = [];
@@ -612,6 +682,7 @@ async function loadWalletState() {
   }
   const token = activeHomeToken;
   const generation = ++walletAccountLoadGeneration;
+  const asked = viewAsked();
   const [summary, inventoryResult] = await Promise.all([
     fetchJson("/api/apps/wallet/wallet/summary", { headers: shellHeaders() }),
     readWalletInventory(token).then(
@@ -635,11 +706,14 @@ async function loadWalletState() {
       ? walletAccounts.default_accounts
       : [];
   }
+  let otherPerson = false;
   if (inventoryResult.ok) {
     const inventory = inventoryResult.inventory;
     if (currentInventory.principal_id && inventory.principal_id
       && inventory.principal_id !== currentInventory.principal_id) {
+      otherPerson = true;
       selectedAccountId = "";
+      connectedWallets = null;
       // A list that was kept is another person's.
       if (addressesUnread) {
         currentAccounts = [];
@@ -663,10 +737,16 @@ async function loadWalletState() {
   }
   if (!requestsUnavailable) currentRequests = requestsWithDecisions(Array.isArray(walletApprovals && walletApprovals.approval_requests)
     ? walletApprovals.approval_requests : []);
+  applyView(summary?.view, otherPerson, asked);
   // Only a committed account read can supersede an in-flight market result.
   walletStateRevision += 1;
   // Saved addresses are ready before market reads.
   renderAll();
+  if (!addressesUnread) {
+    const before = connectedWallets;
+    connectedWallets = currentAccounts.filter((account) => !isPasskeyManagedAccount(account));
+    showArrived(before && connectedWallets.find((account) => !before.some((known) => known.account_id === account.account_id)));
+  }
   if (walletEntryToOpen) {
     const entry = walletEntryToOpen;
     walletEntryToOpen = "";
@@ -697,8 +777,7 @@ async function refreshWalletMarketState() {
         pricesUnavailable = Boolean(prices.unavailable);
         currentBalanceRows = balances;
         renderAll();
-        // Without an address there is nothing to look up. Then the first
-        // address brings one question, for its balance and the prices.
+        // Without an address there is nothing to look up.
         const looksUp = currentAccounts.length > 0;
         await webAccess.update(balances, { stale: looksUp && pricesStale, unavailable: looksUp && pricesUnavailable });
       } while (walletMarketRefreshQueued);
@@ -726,8 +805,7 @@ function renderAll() {
   if (window.scrollY !== scrollY) window.scrollTo(0, scrollY);
 }
 
-// Something may have left without an answer. This stays until the person
-// closes it, and leads to Activity also while other requests wait.
+// Something left, or may have. This stays until the person closes it.
 function showMayHaveLeft(title, message, hash = "") {
   openFlowModal(title, message, hash ? [textNode("div", `Transaction hash\n${hash}`, "wallet-transaction")] : [], [
     modalButton("Done", closeNote, true),
@@ -747,22 +825,25 @@ function renderWalletReviewRequests() {
   const chosen = currentRequests.find((request) => readText(request.request_id) === reviewWalletRequestId);
   if (["completed", "rejected"].includes(readText(chosen?.status))) {
     reviewWalletRequestId = "";
-    showStatus("This request is already answered. Activity shows it.", "muted");
+    showStatus("This question is over. Activity shows it.", "muted");
   }
   const reviewRequests = reviewWalletRequestId
     ? pending.filter((request) => readText(request.request_id) === reviewWalletRequestId)
     : pending;
   const focusedRequestVisible = renderRequests(reviewRequests, reviewWalletRequestId);
   if (reviewWalletRequestId && focusedRequestVisible) {
-    showStatus("Review this request.", "muted");
+    // The request itself is in front of the person then, and nothing lies over it.
+    showStatus("Review this request.", "muted", { told: true });
   } else if (reviewWalletRequestId) {
     showStatus("This request is unavailable. Check Activity and any wallet you used, then go back to the app and start a new request.", "muted");
   }
 }
 
-function buildViewAccounts() {
+// `known`: only what this list has too.
+function buildViewAccounts(known = currentAccounts) {
   const groups = new Map();
   currentAccounts.forEach((account, index) => {
+    if (!known.some((it) => it.account_id === account.account_id && it.address === account.address)) return;
     const method = methodForAccount(account);
     const groupKey = accountGroupKey(account, method);
     if (!groups.has(groupKey)) {
@@ -798,7 +879,8 @@ function viewAccountForGroup(group) {
   // A balance that could not be checked is unknown, never zero.
   const balanceIncomplete = assets.some((asset) => !asset.available);
   const balanceAvailable = assets.some((asset) => asset.available) && (held.length > 0 || !balanceIncomplete);
-  const priceAvailable = assets.some((asset) => asset.priceAvailable);
+  // One held coin without a price, and the sum of the others is not what is here.
+  const priceAvailable = assets.some((asset) => asset.priceAvailable) && held.every((asset) => asset.priceAvailable);
   return {
     ...primary,
     group_key: group.key,
@@ -806,7 +888,7 @@ function viewAccountForGroup(group) {
     account_ids: group.records.map((account) => account.account_id),
     account_records: group.records,
     chain_namespaces: namespaces,
-    name: accountName(primary, group.firstIndex),
+    name: groupName(group.records, group.firstIndex),
     network: accountNetworkLabel(group.records),
     method: group.method,
     monogram: METHOD_MONOGRAMS[group.method] || "?",
@@ -860,6 +942,7 @@ function assetForNamespace(records, namespace) {
     amount,
     usd,
     rawValue: row?.rawValue || 0n,
+    decimals: row?.decimals,
     available: Boolean(row?.available),
     priceAvailable: Boolean(currentPrices[symbol]),
     chain_namespace: namespace,
@@ -885,7 +968,7 @@ function renderHero(accounts) {
     return;
   }
   if (getPrivacyMode()) {
-    totalBalanceNode.textContent = "••••••";
+    totalBalanceNode.textContent = HIDDEN_AMOUNT;
     totalBalanceNode.classList.remove("is-loading");
   } else if (pricedAssets.length === 0 && Object.keys(currentPrices).length === 0 && pricesUnavailable) {
     totalBalanceNode.textContent = "$—,———";
@@ -910,11 +993,11 @@ function renderHero(accounts) {
   if (deltaValueNode) {
     deltaValueNode.textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}% · 24h`;
   }
-  const missingPrices = accounts.filter((account) => account.balanceAvailable && account.assets.length > 0 && !account.priceAvailable).length;
+  const missingPrices = new Set(accounts.flatMap((account) => account.assets)
+    .filter((asset) => !asset.priceAvailable).map((asset) => asset.symbol)).size;
   const unchecked = currentBalanceRows.length > 0 && accounts.some((account) => account.balanceIncomplete);
   const noPrices = pricesUnavailable && Object.keys(currentPrices).length === 0;
-  // Only a missing yes is in the way. While Wallet's question stands below, it
-  // says so, and this line steps aside (style.css).
+  // Only a missing yes is in the way: Wallet's question below says so instead (style.css).
   balanceStateNode.dataset.asked = String(currentBalanceRows.some((row) => row.refused)
     ? currentBalanceRows.every((row) => row.refused) : !unchecked && missingPrices === 0);
   if (addressesUnread) {
@@ -927,7 +1010,7 @@ function renderHero(accounts) {
       balanceStateNode.textContent += " A VPN app on this computer hides the real address. Turn off its fake-IP mode.";
     }
   } else if (missingPrices > 0) {
-    balanceStateNode.textContent = `${missingPrices} asset${missingPrices === 1 ? "" : "s"} without price; total may be incomplete.`;
+    balanceStateNode.textContent = `${missingPrices} asset${missingPrices === 1 ? "" : "s"} without price. The total is incomplete.`;
   } else if (noPrices) {
     balanceStateNode.textContent = "Home could not get prices.";
   } else if (pricesStale && Object.keys(currentPrices).length > 0) {
@@ -979,9 +1062,7 @@ function renderHeroAccount(accounts) {
     accountCardNetworkNode.textContent = networkText;
   }
   if (accountCardCopyNode) {
-    // Balance and post-send refreshes call renderAll while copyText is still
-    // waiting on Home Clipboard. Keep this button when the address and display
-    // name are unchanged so the Copied pulse stays on the connected node.
+    // With the same address and name the button stays, and "Copied" on it.
     const copyLabel = `Copy ${displayName} address`;
     const existing = accountCardCopyNode.querySelector(".wallet-copy-icon");
     const sameAddress = existing?.dataset.walletCopyAddress === account.address;
@@ -1073,8 +1154,7 @@ function renderSettingsWallets(accounts) {
     const name = textNode("p", display.name, "wallet-display-name");
     name.dir = "auto";
     row.append(name);
-    if (display.name !== "Your wallet") row.append(textNode("p", "Name reported by wallet"));
-    const address = textNode("bdi", getPrivacyMode() ? "••••••" : shortAddress(account.address), "wallet-card-address");
+    const address = textNode("bdi", getPrivacyMode() ? HIDDEN_AMOUNT : shortAddress(account.address), "wallet-card-address");
     address.dir = "auto";
     row.append(address);
     list.append(row);
@@ -1161,6 +1241,16 @@ function highlightInventoryRow(row) {
   }, 1600);
 }
 
+// The window of a wallet that was just connected is gone, and its address stands here.
+// Nothing moves under a person who does something else.
+function showArrived(account) {
+  if (!account || walletSelectionBlocked() || !requestsNode.hidden) return;
+  showStatus("Your wallet is connected.", "success");
+  const entry = currentInventory.entries.find((item) => item.accounts?.some((record) => record.account_id === account.account_id));
+  const row = entry && methodsRowForInventory(entry.inventory_id);
+  if (row) highlightInventoryRow(row);
+}
+
 function focusSignersSection() {
   if (!signersSection) {
     return;
@@ -1219,6 +1309,21 @@ function clearAccountSelection() {
   }
   selectedAccountId = "";
   renderAll();
+}
+
+// Another window may have deleted it. So nobody gets an address before Home has just said
+// that it is here. Answers the account as it is now, in Home's answer and in the list.
+async function askForAddress(address, group) {
+  const known = (await fetchJson("/api/apps/wallet/wallet/summary", {
+    headers: shellHeaders(), signal: AbortSignal.timeout(10_000),
+  }).catch(() => null))?.wallet_accounts;
+  if (known?.available === false || !Array.isArray(known?.accounts)) {
+    throw new Error("Home did not say if this address is still in Wallet, so Wallet does not give it out. Try again.");
+  }
+  const now = buildViewAccounts(known.accounts).find((account) => group ? account.group_key === group
+    : account.account_records.some((record) => record.address === address));
+  if (!now) throw new Error("This address is not in Wallet any more.");
+  return now;
 }
 
 async function copyText(value, purpose = "wallet.address") {

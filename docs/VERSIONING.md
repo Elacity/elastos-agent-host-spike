@@ -96,9 +96,10 @@ Use dotted prerelease identifiers such as `-rc.31`, not `-rc31`.
 
 Use `-alpha.N` for a signed test release published while a version is still
 being built (the 0.8.0 test releases ran to `0.8.0-alpha.26`). Use `-rc.N` for
-a signed candidate that is published before its final version; 2.0.2 is
-published as `2.0.2-rc.1`, then `2.0.2-rc.3`, then `2.0.2-rc.4`, then `2.0.2` in version order.
-The signed `2.0.2-rc.2` candidate was never published.
+a signed candidate that precedes its final version. The version order of the
+2.1.0 series is `2.1.0-rc.1`, `2.1.0-rc.2`, then `2.1.0`.
+The 2.0.2 series went from `2.0.2-rc.1` to `2.0.2-rc.3`, `2.0.2-rc.4`,
+and `2.0.2`. The signed `2.0.2-rc.2` candidate was never published.
 A monthly source release (a repository tag; signed releases over Carrier are
 the only binary distribution) uses plain `X.Y.Z`; its notes state what is not
 ready for users.
@@ -236,7 +237,19 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
 1. **Build.** Run the `Release package` workflow from `develop`
    ([`.github/workflows/release-package.yml`](../.github/workflows/release-package.yml))
    with the source commit, the install version N and the update version N+1.
-   Leave `seed_package` on: `prepare` compares the seed's attested receipt too.
+   For release preparation leave `seed_package` enabled and `build_only` off.
+   `prepare` compares the seed's attested receipt too.
+   The seed receipt binds the package to the same relay as the native builds.
+   The operator controls any later seed upgrade separately.
+   Before starting the builders, admission compares the source's previous
+   release pin with the public head and checks the oldest update path, version
+   order, relay, stable workspace version and user-facing change notes.
+   A prerelease pair needs notes for both versions. For a stable N, only N
+   needs notes. Admission also verifies its tag and source tree on `main`.
+   If the head changed, follow step 5 and run CI on the updated source.
+   For a build exercise only, set `build_only` and clear `seed_package`.
+   This mode omits the release head and notes checks, seed build and attestations.
+   Preparation requires a fresh release run.
    Supply the qualified common ARM64 Browser archive's CID, independent SHA-256
    and exact byte size. The operator builds that guest outside CI from the
    committed Debian and Python locks, packages it once, and retains it in the
@@ -552,39 +565,56 @@ provide isolation from other processes that run under the same UID.
 
 ## Withdraw a bad release
 
-A published release cannot be taken back: Homes refuse a lower version unless
-the user runs Undo. Withdrawing a bad release therefore means publishing a
-newer good one.
+The publisher replaces the advertised release with a newer, corrected one.
+Each Home checks the signed head and its own update channel. Moving the head
+leaves the previous releases pinned on the seed. People who know a CID can
+still request it, subject to the usual checks.
 
-1. **Announce.** Post one comment on the release issue (#93) naming the bad
-   version, its head CID, what goes wrong, and the last good version with its
-   head CID. Tell people who have not installed the bad version to stay on the
-   last good one. Name a return to it only where step 4 allows one.
-2. **Publish N+2 from the last good source with signed app records.** A Home on
-   3.0 or later refuses a release without them, also as a normal update. If N is
-   3.0.0, follow [the plan for it](#if-300-is-the-bad-release). If version N is
-   bad, its paired N+1 was built in the same run from the same source, so it is
-   bad too. Run the
-   [publishing steps](#publishing-a-release) with N+2 as the install version and
-   the last good source commit, or a `develop` commit that reverts the bad change,
-   as the source. Its changelog says it replaces N and why. In step 5, pin N+2.
-3. **Effect.** The seed's head now names N+2. Homes on N update to it normally,
-   because N+2 is newer. Homes that never installed N go straight to N+2, and new
-   installs get N+2: nothing offers N any more.
-4. **Undo for affected users.** A Home whose update to N failed to start has
-   already restored its previous release. A Home that runs N but works badly can
-   return to the last good release before N+2 is out with
-   `elastos update --rollback-to <last good head CID>` (see
-   [Undo an update](INSTALL.md#undo-an-update)), when that release has signed app
-   records. It then updates to N+2 normally. 3.0.0 is the first release with
-   them: from 3.0 or later, Undo to 2.0.2 or older is refused and changes
-   nothing. The current Runtime
-   verifies the signed head and release, the target platform and
-   version, and the artifact digests before it commits the rollback. When you
-   start the restored Runtime, it applies its own capsule admission rules.
-   The current Runtime still requires v2 pins for a capsule launch or a
-   restart claimed by update or recovery.
-   Add a comment on #93 when N+2 is published.
+1. **Identify the affected releases.** On the [release issue](https://github.com/elastos/elastos-runtime/issues/93),
+   give the affected versions and head CIDs, the symptoms, and the last good
+   version and head CID for each affected channel. Tell people on a working
+   version to stay there until you confirm the replacement. If either N or
+   N+1 in a pair fails, hold both while you check their shared source and
+   support files. Include both in the notice if the defect affects both.
+2. **Help people already affected.** For an interrupted update or failed
+   restart, follow [recovery](INSTALL.md#recover-an-interrupted-update) first.
+   If Home reports an interrupted installation, run `install.sh` again
+   [to restore the installation](INSTALL.md#how-updates-reach-your-home).
+   Check which version is running. If Home still runs the bad release,
+   [Undo](INSTALL.md#undo-an-update) can restore the last good release, when
+   that release has signed app records. 3.0.0 is the first release with them:
+   from 3.0 or later, Undo to 2.0.2 or older is refused and changes nothing.
+   If 3.0.0 is the bad one, follow [the plan for it](#if-300-is-the-bad-release).
+   The Home needs a connection to its trusted source and a compatible head
+   signed by the currently trusted key. Run
+   `elastos update --rollback-to <last good head CID>`, then
+   `elastos home --browser` after success. If the source is offline, keep the
+   installation and data in place and reconnect. If the key has changed, ask
+   the publisher for a compatible release signed by the current key.
+3. **Prepare the replacement with signed app records.** A Home on 3.0 or later
+   refuses a release without them, also as a normal update. Restore the last
+   good behavior on `develop`
+   and test the original failure. Keep the current public head in
+   `scripts/update-hop-previous-release.json` and rerun CI. An old checkout
+   can point to an earlier head. For a bad prerelease pair N and N+1, build
+   N+2 as the next install version, or use a later unused version if needed.
+   For a bad stable release, publish a higher stable patch. A stable Home
+   accepts only stable releases. Follow the [publishing steps](#publishing-a-release),
+   including the stable version, tag, `main` tree and platform checks where
+   applicable. After import, pin the new public head for CI in step 5.
+4. **Verify and announce.** Check the head CID and version served by the
+   seed. On test Homes, check the update from each affected version and
+   from the last good release. Confirm that Home opens, user data is present
+   and the original failure is gone. Verify a fresh install on the affected
+   channel. Post the replacement version, head CID and results on the release
+   issue. A Home that was offline learns of the replacement on its next
+   successful check in System or with `elastos update --check`.
+
+The current Runtime verifies the signed head and release, the target platform and
+version, and the artifact digests before it commits a rollback. When you start
+the restored Runtime, it applies its own capsule admission rules. The current
+Runtime still requires v2 pins for a capsule launch or a restart claimed by
+update or recovery.
 
 ### If 3.0.0 is the bad release
 
@@ -607,14 +637,9 @@ is forward:
    does not open on 3.0.0, `elastos update` in a terminal installs the repair;
    test that way too, and name it in the announcement.
 
-The seed keeps N pinned, like every published release; nothing is unpinned.
-Only the head moves, so no Home is offered N again. N stays fetchable by its
-CID, so an explicit `--head-cid` or `--rollback-to` that names it still works.
-
-Decision (October 2026): for 0.8.0 the signed head carries no list of withdrawn
-versions. Moving the head already stops every offer of N; a refusal list would
-change the head schema and depends on who may sign it. Revisit with the head
-freshness design (#157) and the publisher-keys statement (#213).
+The seed keeps the bad release pinned, like every published one: only the head
+moves, so no Home is offered it again. It stays fetchable by its CID, so an
+explicit `--head-cid` or `--rollback-to` that names it still works.
 
 ## Tagging Recommendation
 

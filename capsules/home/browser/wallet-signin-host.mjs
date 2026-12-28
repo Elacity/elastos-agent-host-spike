@@ -2,8 +2,10 @@ import {walletConnectorKind} from './wallet-signin-options.mjs?v=wallet-signin-4
 import {inventorySigninMethods} from './wallet-signin-methods.mjs?v=wallet-signin-4';
 // Repeated intents follow one observed ceremony across asynchronous auth reads.
 const pendingChanges = new WeakMap();
+// Home's catalog lists WalletConnect only when it can connect. Until Home knows its catalog, nothing leads there.
+export const offersWalletConnect=summary=>Boolean(summary?.capsule_catalog?.capsules?.some(row=>row.name==='wallet-walletconnect'));
 // The shell supplies a source/token-bound context from its launch registry.
-export function handleWalletSigninRequest(event,context,{api,manage,current,changed,authorityToken,authorityCurrent,sessionMethodId=()=>'',openConnector,selectWalletConnect,focusCaller=()=>{}}) {
+export function handleWalletSigninRequest(event,context,{api,manage,current,changed,authorityToken,authorityCurrent,sessionMethodId=()=>'',summary=()=>null,openConnector,selectWalletConnect,focusCaller=()=>{}}) {
   const data=event.data;
   if(data?.type!=='home:wallet-signin-request')return false;
   const keys=['type','requestId','homeToken','action','methodId'];
@@ -42,7 +44,7 @@ export function handleWalletSigninRequest(event,context,{api,manage,current,chan
       const passkey=passkeys.passkeys?.find(row=>row.principal_id===wallets.principal_id && !row.revoked_at);
       if(data.action==='list')return {status:'complete',...wallets,can_manage:passkey?.role==='admin'};
       if(data.action!=='add' && !method)return {status:'changed'};
-      pending.options={action:data.action,method:method?{...method,connector:walletConnectorKind(method.connector)}:null,token,account:passkey?.display_name||'Your account',accountId:wallets.principal_id,sessionMethodId:sessionMethodId(),sessionCurrent:sameAuthority,isCurrent:active,openConnector,selectWalletConnect,loadConnected:async()=>{
+      pending.options={action:data.action,method:method?{...method,connector:walletConnectorKind(method.connector)}:null,token,account:passkey?.display_name||'Your account',accountId:wallets.principal_id,sessionMethodId:sessionMethodId(),sessionCurrent:sameAuthority,isCurrent:active,walletConnectOffered:()=>offersWalletConnect(summary()),openConnector,selectWalletConnect,loadConnected:async()=>{
         const inventory=await api('/api/apps/wallet/wallet/inventory',undefined,token);
         if(!active())throw new Error('Home session changed');
         if(inventory.principal_id!==wallets.principal_id)throw new Error('Home account changed');

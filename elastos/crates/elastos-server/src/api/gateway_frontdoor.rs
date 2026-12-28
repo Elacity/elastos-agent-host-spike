@@ -389,6 +389,7 @@ pub(super) async fn gateway_admission(
                 | "/api/auth/home/later"
                 | "/api/auth/home/unlock"
                 | "/api/auth/home/wrap-keys"
+                | "/api/auth/home/change-passphrase"
         );
     #[cfg(not(unix))]
     let home_keys = false;
@@ -397,7 +398,7 @@ pub(super) async fn gateway_admission(
         && super::super::home_lock_gateway::owner_session(
             &state.data_dir,
             headers,
-            matches!(path, "/api/auth/home/wrap-keys" | "/api/auth/home/later"),
+            !matches!(path, "/api/auth/home/lock" | "/api/auth/home/unlock"),
         )
         .is_err()
     {

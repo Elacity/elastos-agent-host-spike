@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { RESTARTED, openDoor } from "./lib/home-door-fixture.mjs";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 const ORIGIN = "https://home-question.test";
@@ -59,6 +60,7 @@ async function openHome(t, home = {}) {
     if (!pathname.startsWith("/apps/home/")) return route.fulfill({ contentType: "text/html", body: "<!doctype html>" });
     const path = pathname.slice("/apps/home/".length);
     assert.ok(!path.includes(".."));
+    if (home.unanswered?.(path)) return route.abort();
     return route.fulfill({ contentType: types[path.split(".").pop()] || "application/octet-stream",
       body: readFileSync(new URL(`../capsules/home/browser/${path}`, import.meta.url)) });
   });
@@ -170,6 +172,79 @@ test("Escape on Lock Screen leaves the open app and a terminal's question", { ti
   assert.equal(await view.terminal.isVisible(), true);
   assert.deepEqual(view.sent, [], "nothing was cancelled and nobody was signed out");
   assert.deepEqual(view.errors, []);
+});
+
+test("a publisher's question comes also when its page did not load the first time", { timeout: 60_000 }, async t => {
+  let failures = 0;
+  const view = await openHome(t, { publishers: [PUBLISHER], unanswered: path => path === "home-publisher-trust.js" && failures++ === 0 });
+  await view.publisher.waitFor({ timeout: 20_000 });
+  assert.ok(failures > 1, "Home asked for the page again");
+  await view.press(view.publisher.getByRole("button", { name: "Close" }));
+  await view.publisher.waitFor({ state: "hidden" });
+  await view.heard(["/api/home/publisher-trust/cancel"]);
+  assert.deepEqual(view.errors, []);
+});
+
+test("a page that does not load is asked for by one try at a time and ever more seldom, whoever signs in meanwhile", { timeout: 60_000 }, async t => {
+  const tries = [];
+  let back = false;
+  const view = await openHome(t, { publishers: [PUBLISHER], unanswered: path => path === "home-publisher-trust.js" && tries.push(Date.now()) > 0 && !back });
+  const until = tries[0] + 9_000;
+  for (const person of ["bob", "alice", "bob"]) await view.enter(person);
+  await new Promise(done => setTimeout(done, until - Date.now()));
+  // The first one, then after 2 and after 4 more seconds. The next is 8 seconds later.
+  assert.equal(tries.length, 3, `${tries.map(at => at - tries[0])}`);
+  back = true;
+  await view.publisher.waitFor({ timeout: 20_000 });
+  assert.deepEqual(view.errors, []);
+});
+
+for (const [name, ask] of [
+  ["a terminal's question", view => { view.home.terminals = [TERMINAL]; return view.terminal; }],
+  ["the choice between two terminals", view => { view.home.terminals = [TERMINAL, "f".repeat(32)]; return view.terminal; }],
+  ["a publisher's question", view => { view.home.publishers = [PUBLISHER]; return view.publisher; }],
+]) test(`Tab stays in ${name}, and Escape still answers it`, { timeout: 60_000 }, async t => {
+  const view = await openHome(t);
+  await view.openLetter();
+  const question = ask(view);
+  await question.waitFor();
+  const buttons = await question.getByRole("button").count();
+  assert.ok(buttons >= 2);
+  const focused = () => question.evaluate(node => {
+    const all = [...node.querySelectorAll("button")].filter(button => button.checkVisibility());
+    return all.indexOf(document.activeElement);
+  });
+  // Also when a press beside the buttons has taken the keyboard from them.
+  await question.evaluate(() => document.activeElement.blur());
+  for (const [key, first, step] of [["Tab", 0, 1], ["Shift+Tab", buttons - 2, -1]]) {
+    for (let press = 0; press <= buttons; press += 1) {
+      await view.page.keyboard.press(key);
+      assert.equal(await focused(), (first + step * press + 2 * buttons) % buttons, `${key}, press ${press + 1}`);
+    }
+    if (key === "Tab") assert.equal(await focused(), 0);
+    await question.evaluate(node => [...node.querySelectorAll("button")].filter(button => button.checkVisibility()).at(-1).focus());
+  }
+  await view.page.keyboard.press("Escape");
+  await question.waitFor({ state: "hidden" });
+  assert.equal(await view.letterOpen(), "documents-app");
+  assert.deepEqual(view.errors, []);
+});
+
+test("on a locked Home Escape answers the terminal's question", { timeout: 60_000 }, async t => {
+  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
+  t.after(() => browser.close());
+  const { home, page, errors } = await openDoor(t, browser, { ...RESTARTED, session: "auth:1", signIns: 1,
+    terminals: [{ request_id: TERMINAL, status: "pending" }] });
+  const question = page.locator("#home-cli-mint-prompt");
+  await question.waitFor();
+  // The passphrase is asked for below. Either of the two can be there first.
+  await page.locator("#home-keys[open]").waitFor();
+  const refused = page.waitForRequest(request => request.url().endsWith("/api/home/cli-mint/cancel"), { timeout: 5000 });
+  home.terminals = [];
+  await page.keyboard.press("Escape");
+  await refused;
+  await question.waitFor({ state: "hidden" });
+  assert.deepEqual(errors, []);
 });
 
 test("Escape answers one of two questions, the one on top", { timeout: 60_000 }, async t => {

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // The owner in a real browser on their installed Home: set the passphrase, lock
-// Home, unlock it, sign out and come back. Every step is a click or typed text
+// Home, unlock it, change the passphrase, sign out and come back. Every step is a click or typed text
 // on Home's own page. Path 8 of scripts/v3-acceptance runs this.
 import assert from "node:assert/strict";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
-const [base, phrase] = process.argv.slice(2);
+const [base, first] = process.argv.slice(2);
+let phrase = first;
 assert(base && phrase, "usage: home-keys-installed-browser.mjs <Home URL> <passphrase>");
 const { chromium } = requireProductSmokePlaywright();
 let browser;
@@ -145,10 +146,34 @@ try {
   assert.equal(refusal, "That is not your passphrase. Look at what you typed and correct it.");
   await unlock();
 
+  step = "change the passphrase in System";
+  const desktop = await menu("#identity-menu-system");
+  const system = desktop.frameLocator('section.window[data-target="system"] iframe');
+  await system.locator('[data-settings="security"]').first().click(wait);
+  await system.getByRole("button", { name: "Change passphrase", exact: true }).click(wait);
+  const sheet = page.locator("#home-passphrase");
+  await sheet.waitFor({ state: "visible", ...wait });
+  for (const [field, text] of [["now", phrase], ["new", `${phrase} again`], ["again", `${phrase} again`]]) {
+    await sheet.locator(`#pass-${field}`).fill(text);
+  }
+  await page.keyboard.press("Enter");
+  // It counts with the tries at the lock, and says how long to wait.
+  const pause = await (await page.waitForFunction(() => {
+    const said = document.querySelector("#pass-said").textContent;
+    if (document.querySelector("#pass-title").textContent === "Your new passphrase is set") return { said: "" };
+    return said.startsWith("Too many Home unlock attempts.") ? { said } : null;
+  }, null, wait)).jsonValue();
+  if (pause.said) {
+    await page.waitForTimeout((Number(pause.said.match(/Try again in (\d+) seconds\.$/)[1]) + 1) * 1000);
+    await page.keyboard.press("Enter");
+  }
+  await sheet.getByRole("heading", { name: "Your new passphrase is set", exact: true }).waitFor(wait);
+  assert.equal((await state()).locked, false, "the change locked Home");
+  await sheet.getByRole("button", { name: "Done", exact: true }).click();
+  phrase = `${phrase} again`;
+
   step = "sign out";
-  const shell = await menu("#identity-menu-sign-out");
-  const sure = shell.getByRole("button", { name: /^Sign out$/i }).last();
-  if (await sure.isVisible().catch(() => false)) await sure.click();
+  await menu("#identity-menu-sign-out");
   await page.waitForFunction(() => document.body && document.body.dataset.homeAuthority !== "signed", null, wait);
   // Nobody is signed in any more, so Home closes its keys by itself.
   await becomes(true, "after the last person signed out");
@@ -159,7 +184,7 @@ try {
   await unlock();
   await menu("#identity-menu-keys");
   await main.filter({ hasText: "Lock Home" }).waitFor(wait);
-  console.log("sets the passphrase, locks Home, is refused with a wrong passphrase, unlocks it, signs out, which locks "
+  console.log("sets the passphrase, locks Home, is refused with a wrong passphrase, unlocks it, changes the passphrase, signs out, which locks "
     + "Home, and comes back");
 } catch (error) {
   const shown = await page.evaluate(() => document.querySelector("#home-keys")?.innerText).catch(() => "");

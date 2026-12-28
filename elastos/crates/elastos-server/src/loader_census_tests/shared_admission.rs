@@ -21,6 +21,9 @@ enum Why {
     /// Fetched by content fingerprint; the folder is admitted before it is
     /// served or started.
     AdmittedAfterFetch,
+    /// A media tool the owner hands to setup, asked for its version once before
+    /// its fingerprint is recorded. A signed release's tool is checked before.
+    OwnerSupplied,
     /// A program of the operating system, never a release item.
     OperatingSystem,
     /// A tool of the developer's own machine, in a developer command.
@@ -50,7 +53,9 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
     let update = "elastos-server/src/update.rs";
     let controller = "elastos-server/src/update_controller.rs";
     let vz = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
+    let media_tool = "elastos-server/src/protected_content_runtime/media_tool_start.rs";
     vec![
+        (media_tool, "run_version", "spawn()", OwnerSupplied),
         (
             "elastos-runtime/src/provider/failure_record.rs",
             "launch",
@@ -80,6 +85,13 @@ fn exceptions() -> Vec<(&'static str, &'static str, &'static str, Why)> {
         (os_entry, "macos_sandbox_command", "command", CallerAdmitted),
         (os_entry, "macos_launch", "spawn()", CallerAdmitted),
         (front, "start", "command", CallerAdmitted),
+        // The running program starts itself again as `elastos setup`.
+        (
+            "elastos-server/src/custody_cmd.rs",
+            "install_host_components",
+            "command",
+            SignedProgram,
+        ),
         (front, "start", "spawn()", CallerAdmitted),
         // The boxes: each starts the checked copy that the bridge prepared.
         (fence_linux, "build", "command", CallerAdmitted),
@@ -372,7 +384,10 @@ fn every_row_that_names_the_publisher_is_bound_to_a_call() {
             ),
             "admitted_row",
         ),
-        (("elastos-server/src/main.rs", "run_cli"), "install_release"),
+        (
+            ("elastos-server/src/main.rs", "run_command"),
+            "install_release",
+        ),
     ]
     .into_iter()
     .collect();
@@ -429,6 +444,7 @@ fn provider_program_starts() -> Vec<(&'static str, &'static str, usize, &'static
             1,
             companion,
         ),
+        ("media-provider/src/lib.rs", "media_tool_runs", 1, imported),
         (
             "media-provider/src/lib.rs",
             "run_ffprobe_observed",

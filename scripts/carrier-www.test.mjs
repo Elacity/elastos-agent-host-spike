@@ -161,15 +161,17 @@ test("Inbox renders the host refusal as information and Open System focuses the 
     "readText", "hasExactKeys"].map(name => system.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, "m"))[0]);
   const { document, section, enabled, load, api } = panel();
   const parent = { postMessage() {} }, events = {};
-  vm.runInNewContext(handlers.join("\n") + "\nconfigureHomeRecoverySave()", {
-    document, window: { parent, top, addEventListener(type, fn) { events[type] = fn; } },
+  const page = vm.createContext({
+    settingsTypedLast: true, document, window: { parent, top, addEventListener(type, fn) { events[type] = fn; } },
     frameHomeToken: "system", apiHomeToken: "system", initialRecoveryState: Promise.resolve(),
     recoveryDocumentNonce: "nonce", ALLOWED_SETTINGS_TABS: new Set(["models"]),
     models: { setVisible() {} }, syncSearchHit() {}, loadWebAccess: load, showChainNetworks() {},
   });
+  vm.runInContext(handlers.join("\n") + "\nconfigureHomeRecoverySave()", page);
   await events.message({ source: parent, origin: "null", data: { type: "elastos.system.window.request/v1",
     homeToken: "system", requestId: "open", documentNonce: "nonce", sequence: 1,
     action: "navigate", query: request.query } });
+  assert.equal(page.settingsTypedLast, false, "a section that Home was asked for is the person's choice");
   assert.equal(section.scrolled, true);
   assert.equal(enabled.focused, true);
   assert.equal(section.hidden, false);

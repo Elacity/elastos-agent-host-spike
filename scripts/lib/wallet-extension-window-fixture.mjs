@@ -22,7 +22,8 @@ function installProvider({ kind, address, dualAlt = false, wallets }) {
   const provider = { on(name, callback) { listeners.set(name, callback); },
     async request({ method, params }) {
       const s = testState; s.calls.push({ method, params, chain: s.chain, signer: s.walletAddress ?? s.address });
-      if (method === 'eth_accounts') return [s.walletAddress ?? s.address];
+      if (method === 'eth_accounts') return s.permitted ?? [s.walletAddress ?? s.address];
+      if (method === 'wallet_requestPermissions') return ask(method, null);
       if (method === 'eth_chainId') return s.chain;
       if (method === 'wallet_switchEthereumChain') { if(s.refuseSwitch === 'reject') throw {...s.switchRejection}; if(s.refuseSwitch) return null; if (!s.added) throw {code:4902}; s.chain=params[0].chainId; return null; }
       if (method === 'wallet_addEthereumChain') { s.added=true; if(s.addSelectsChain!==false)s.chain=params[0].chainId; return null; }
@@ -65,7 +66,7 @@ function installProvider({ kind, address, dualAlt = false, wallets }) {
   if (kind === 'unisat') window.unisat = provider;
 }
 
-export async function fixture(browser, kind, { saved = false, requests = false, recording, mutate, oldHost = false, oldWindow = false, readFailure = null, launch = true, noHomeWallet = false, extraHomeAccount = false, pictures = true, pictureContext = null, dualAlt = false, wallets, hostSource, realExtension = false, stateTimeout = 3000 } = {}) {
+export async function fixture(browser, kind, { saved = false, requests = false, recording, mutate, oldHost = false, oldWindow = false, readFailure = null, reading = null, launch = true, noHomeWallet = false, extraHomeAccount = false, pictures = true, pictureContext = null, dualAlt = false, wallets, hostSource, realExtension = false, stateTimeout = 3000, phoneWallets = true } = {}) {
   const address = kind === 'metamask' ? A : U;
   const steps = watchSteps(browser);
   const context = await steps.step('browser.newContext', browser.newContext({ viewport: { width: 480, height: 560 }, colorScheme: 'dark', logger: steps.logger }));
@@ -112,15 +113,19 @@ export async function fixture(browser, kind, { saved = false, requests = false, 
 import { handleHomeWalletConnectorEffect } from '/apps/home/home-wallet-connector-host.js';
 const kind=${JSON.stringify(kind)}, id='wallet-'+kind;
 const state=window.testState;
-state.linked=${saved};
+state.linked=${saved};state.phoneWallets=${phoneWallets};
 if(${JSON.stringify(requests)}) state.requests=[{request_id:'approval-1',status:'pending',intent:${JSON.stringify(requests)}==='transaction'?'transaction_intent':${JSON.stringify(requests)}==='typed'?'browser_typed_data_sign':kind==='metamask'?'browser_personal_sign':'bitcoin_bip322_proof',proof_type:kind==='metamask'?'siwe':'bip322_simple',capsule_id:'browser',reason:'Test signing',requesting_origin:'https://shop.example.com',connector_id:id,address:state.address,chain_namespace:kind==='metamask'?(${JSON.stringify(requests)}==='transaction'?'eip155:20':'eip155:1'):'bip122:000000000019d6689c085ae165831e93',expires_at:Math.floor(Date.now()/1000)+300}];
 if(${JSON.stringify(requests)}==='multiple') state.requests.push({...state.requests[0],request_id:'approval-2',reason:'Second test signing'});
 const lifetime={retired:false,generation:'document-1'}, walletEffectState={inFlight:false,requestIds:new Set()};
 window.homeWorks=()=>Boolean(walletEffectState.inFlight);
+window.startFromWallet=()=>document.querySelector('iframe').contentWindow.postMessage({type:'home:wallet-connector-event',connectorId:id,event:'start',value:null},'*');
 addEventListener('message',event=>{
  if(event.source!==document.querySelector('iframe')?.contentWindow) return;
  const data=event.data;
- if(data.type==='home:wallet-connector-effect') {state.effects.push(data);handleHomeWalletConnectorEffect(event,{kind:'app-frame',targetId:id,homeToken:'fixture-token',source:event.source,clipboardState:lifetime,walletEffectState},data);}
+ if(data.type==='home:wallet-connector-effect')state.effects.push(data);
+ if(data.type==='home:wallet-connector-stop')(state.stops||=[]).push(data);
+ if(['home:wallet-connector-effect','home:wallet-connector-stop'].includes(data.type))handleHomeWalletConnectorEffect(event,{kind:'app-frame',targetId:id,homeToken:'fixture-token',source:event.source,clipboardState:lifetime,walletEffectState},data,()=>{state.saved=(state.saved||0)+1;});
+ if(data.type==='home:open-target'){(state.opened||=[]).push(data);if(data.requestId)event.source.postMessage({type:'home:open-target-result',requestId:data.requestId,target:data.target,ok:state.phoneWallet!==false},'*');}
  if(data.type==='home:close-self')state.closed=true;
  if(data.type==='fixture:copy')state.copies.push(data.value);
 });
@@ -130,12 +135,13 @@ window.runtimeFetch=async(url,init)=>{
  const requestId=decodeURIComponent(url.split('/approvals/')[1]?.split('/')[0]||'');
  const signerAddress=state.requests.find(r=>r.request_id===requestId)?.address ?? state.address;
  const body=JSON.parse(init.body), schema='elastos.home.wallet-connector.effect.result/v1';
- if(url.endsWith('/check'))return {intent:state.requests.find(r=>r.request_id===requestId)?.intent};
+ if(url.endsWith('/check'))return {intent:state.requests.find(r=>r.request_id===requestId)?.intent,confirmed:state.mode!=='unconfirmed'};
  if(url.endsWith('/handoff')){
    const pending=state.requests.find(request=>request.request_id===requestId && request.status==='pending');
    if(state.mode==='unconfirmed')throw Error('request failed: 409 Conflict Confirm in Home first');
    if(!pending)throw Error('wallet approval request not found');
    pending.status='approved';
+   if(state.lostHandoff)throw Error('fixture: the reply of the handover was lost');
    if(state.accountDuringHandoff){state.walletAddress=state.accountDuringHandoff;state.accountDuringHandoff=null;}
  }
  const action=url.includes('/link/challenge')?(kind==='metamask'?'evm_link_challenge':'bitcoin_link_challenge'):url.includes('/link/verify')?(kind==='metamask'?'evm_link_complete':'bitcoin_link_complete'):url.endsWith('/handoff')?'approval_handoff':'approval_complete';
@@ -153,10 +159,11 @@ const frame=document.createElement('iframe');frame.style='width:480px;height:522
     if (url.pathname.endsWith('/home-clipboard-client.js')) return route.fulfill({ contentType: 'text/javascript', body: `export const createHomeClipboardClient=()=>({start(){},teardown(){},async writeText(value){window.top.postMessage({type:'fixture:copy',value},'https://extensions.test');}});` });
     if (url.pathname.includes('/api/')) {
       const read={ url: url.pathname, headers: route.request().headers() };reads.push(read);
+      await reading;
       if (readFailure) { await route.fulfill({ status: readFailure, json: { error: 'fixture read failure' } });return; }
       const data = await top.evaluate(({ url, kind, extraHomeAccount }) => {
         const s = testState;
-        return url.endsWith('/accounts') ? { accounts: s.linked ? [{ address: s.address, connector_id: 'wallet-' + kind, chain_namespace: kind === 'metamask' ? s.chainNamespace || 'eip155:1' : 'bip122:000000000019d6689c085ae165831e93' }, ...(extraHomeAccount ? [{address:kind==='metamask'?'0x'+'2'.repeat(40):'bc1q'+'b'.repeat(38),connector_id:'wallet-'+kind,chain_namespace:kind==='metamask'?'eip155:1':'bip122:000000000019d6689c085ae165831e93'}] : [])] : [] } : { approval_requests: s.requests.filter(request=>request.status==='pending') };
+        return url.endsWith('/accounts') ? { ...(s.phoneWallets === false ? { phone_wallets: false } : {}), accounts: s.linked ? [{ address: s.address, connector_id: 'wallet-' + kind, chain_namespace: kind === 'metamask' ? s.chainNamespace || 'eip155:1' : 'bip122:000000000019d6689c085ae165831e93' }, ...(extraHomeAccount ? [{address:kind==='metamask'?'0x'+'2'.repeat(40):'bc1q'+'b'.repeat(38),connector_id:'wallet-'+kind,chain_namespace:kind==='metamask'?'eip155:1':'bip122:000000000019d6689c085ae165831e93'}] : [])] : [] } : { approval_requests: s.requests.filter(request=>request.status==='pending') };
       }, { url: url.pathname, kind, extraHomeAccount });
       await route.fulfill({ json: data });return;
     }
@@ -190,7 +197,7 @@ export function renderConnection(document,view) {
   await top.goto('https://extensions.test/');
   const frame = top.frames().find(f => f !== top.mainFrame());
   // The window starts with what it has read from Home. Its state is due once that read has ended.
-  if (!oldWindow && launch) await frame.waitForFunction(() => window.__windowReadsFinished > 0);
+  if (!oldWindow && launch && !reading) await frame.waitForFunction(() => window.__windowReadsFinished > 0);
   await frame.waitForSelector(oldWindow ? '#wallet-connect' : 'main[data-state]', { timeout: stateTimeout });
   // Home opens a 480 by 560 window with a 38px title bar (design's -window PNGs).
   assert.deepEqual(await frame.evaluate(() => ({width:innerWidth,height:innerHeight})), {width:480,height:522});
@@ -240,6 +247,10 @@ export function renderConnection(document,view) {
     if (feedback) {
       const texts = await frame.locator('.connection-status,.connection-notice').allTextContents();
       if (feedback === 'local-wait') assert.equal(await frame.locator('.connection-notice').textContent(),kind === 'metamask' ? 'Check your wallet before making another request; it may still be in progress.' : 'Check UniSat before making another request; it may still be in progress.');
+      else if (feedback === 'link-ended') assert.equal(await frame.locator('.connection-notice').textContent(), `Nothing was connected. If ${kind === 'metamask' ? 'your wallet' : 'UniSat'} still asks, a yes there changes nothing until you try again here.`);
+      else if (feedback === 'already-connected') assert.equal(texts[0], `This address is already in Wallet. Choose another account in ${kind === 'metamask' ? 'your wallet' : 'UniSat'}, then select Add address again.`);
+      else if (feedback === 'no-phone-wallet') assert.equal(await frame.locator('.connection-notice').textContent(), 'Wallets on a phone are not available in this Home. Open Home in a browser where your wallet is available.');
+      else if (feedback === 'not-asked') assert.deepEqual(texts, [`${requests === 'transaction' ? 'Nothing was sent.' : 'Nothing was signed.'} Home could not ask ${kind === 'metamask' ? 'your wallet' : 'UniSat'}.`, 'Go back to the app and start a new request.']);
       else if (feedback === 'unknown-error') assert.deepEqual(texts, [requests === 'transaction' ? 'Home could not confirm the result. The transaction may have been sent.' : 'Home could not confirm the result.', kind === 'metamask' ? 'Before you make another request, check your wallet, then open Wallet from Home and check Activity.' : 'Before you try again, check UniSat and Activity in Wallet.']);
       else {
         assert.equal(feedback,'consumed');
@@ -249,7 +260,7 @@ export function renderConnection(document,view) {
         assert.deepEqual(texts,[cause==='account'?`${wallet[0].toUpperCase()+wallet.slice(1)} was using a different ${cause}. This request needed ${needed}.`:`Home could not confirm that ${wallet} was on ${needed.slice(8)}.`,kind==='metamask'?`This request can no longer be sent. In ${wallet}, switch to ${needed.slice(cause.length+1)}. Then go back to https://shop.example.com and start a new request.`:`This request can no longer be sent. Select ${needed} in ${wallet}. Then go back to https://shop.example.com and start a new request.`]);
       }
     }
-    assert.equal(await frame.evaluate(() => { const root=document.querySelector('#connection-root main'), walk=document.createTreeWalker(root,NodeFilter.SHOW_ALL); do {const n=walk.currentNode; if(n.nodeType!==Node.TEXT_NODE)continue; if(n.nodeType===Node.TEXT_NODE && n.parentElement?.classList.contains('connection-wait') && /^Time left: [0-9]+:[0-9]+$/.test(n.nodeValue)) continue; if(root.dataset.extensionFeedback==='local-wait' && n.parentElement?.closest('.connection-notice'))continue; if(n.nodeType===Node.TEXT_NODE && ['consumed','unknown-error'].includes(root.dataset.extensionFeedback) && (n.parentElement?.closest('.connection-status,.connection-notice'))) continue; if(!__sharedNodes.has(n) || __sharedNodes.get(n)!==n.nodeValue)return false;} while(walk.nextNode());return true;}),true,'all mounted text comes from a shared render or the checked fallback copy'); assert.equal(await frame.evaluate(() => [...document.querySelectorAll('#connection-root *')].every(element => __sharedElements.has(element) || element.tagName==='BDI' && element.className==='connection-isolated' && element.dir==='auto' && element.closest('[data-extension-feedback=consumed]') && element.parentElement.matches('.connection-status,.connection-notice'))), true, 'every mounted element must come from the shared renderer'); assert.equal(await frame.locator('body > :not(#connection-root):not(script)').count(), 0); }, async close() {
+    assert.equal(await frame.evaluate(() => { const root=document.querySelector('#connection-root main'), walk=document.createTreeWalker(root,NodeFilter.SHOW_ALL); do {const n=walk.currentNode; if(n.nodeType!==Node.TEXT_NODE)continue; if(n.nodeType===Node.TEXT_NODE && n.parentElement?.classList.contains('connection-wait') && /^Time left: [0-9]+:[0-9]+$/.test(n.nodeValue)) continue; if(['local-wait','link-ended','no-phone-wallet'].includes(root.dataset.extensionFeedback) && n.parentElement?.closest('.connection-notice'))continue; if(n.nodeType===Node.TEXT_NODE && ['consumed','unknown-error','not-asked','already-connected'].includes(root.dataset.extensionFeedback) && (n.parentElement?.closest('.connection-status,.connection-notice'))) continue; if(!__sharedNodes.has(n) || __sharedNodes.get(n)!==n.nodeValue)return false;} while(walk.nextNode());return true;}),true,'all mounted text comes from a shared render or the checked fallback copy'); assert.equal(await frame.evaluate(() => [...document.querySelectorAll('#connection-root *')].every(element => __sharedElements.has(element) || element.tagName==='BDI' && element.className==='connection-isolated' && element.dir==='auto' && element.closest('[data-extension-feedback=consumed]') && element.parentElement.matches('.connection-status,.connection-notice'))), true, 'every mounted element must come from the shared renderer'); assert.equal(await frame.locator('body > :not(#connection-root):not(script)').count(), 0); }, async close() {
       if (recording) await top.evaluate(() => __walletReplay.assertNoViolations());
       // A rejected mutation can leave a Home read inside top.evaluate.
       // Retire routes before closing its page, including callbacks in flight.

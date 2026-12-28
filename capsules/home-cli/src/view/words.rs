@@ -63,6 +63,11 @@ impl Home {
         self
     }
 
+    /// A Home whose release has no People has no contacts either.
+    pub fn has_people(&self) -> bool {
+        !self.people.is_empty() || self.apps.iter().any(|app| app.id == "people")
+    }
+
     /// The app with this number in the list, this name, or the only one whose
     /// name has these letters.
     pub fn find(&self, name: &str) -> Option<String> {

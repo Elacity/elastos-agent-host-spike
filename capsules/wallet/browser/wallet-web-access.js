@@ -33,8 +33,6 @@ export function joinNames(names) {
 /// was refused, so Wallet never asks for a network this person does not use.
 /// `oldPrices`: Wallet still shows prices from before.
 /// `title` and `text` are the question. `where` names every address in `hosts`.
-/// It stands small below the question, and Home shows the same list in its own
-/// box before the passkey.
 export function webAccessRequest(answer, refusedNetworks, oldPrices = false) {
   const needs = Array.isArray(answer?.needs) ? answer.needs : [];
   const balances = needs.filter((need) => need.purpose === "balances" && refusedNetworks.has(need.network));

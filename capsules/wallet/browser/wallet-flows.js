@@ -14,18 +14,18 @@ export function createWalletFlows({
   const MORPH_FACE_MS = 200;
   // Each sheet is one run. Closing it, or opening the next, ends its work.
   const sheetRun = elastosSheet.run(() => {
-    afterNote = null; // It was for the person who left.
+    afterSheet = afterNote = null; // They were for the person who left.
     closeNote();
     closeModal();
   });
-  let openSheet = null;
+  let openSheet = { live: () => false };
+  let afterSheet = null;
   let heroFlowActive = false;
   let accountsFlowActive = false;
   let heroResizeObserver = null;
   let accountsResizeObserver = null;
   let restoreFocusNode = null;
-  // A note lies over the page and is no page itself. Only the person closes it:
-  // no answer that comes later does, and what they typed below it stays.
+  // A note lies over the page. Only the person closes it, and what they typed below stays.
   let note = null;
   let afterNote = null;
   let heroHeightReleaseTimer = 0;
@@ -38,8 +38,14 @@ export function createWalletFlows({
       && !prefersReducedMotion();
   }
 
-  function openInfoModal(title, message) {
-    openFlowModal(title, publicWalletText(message), [], [modalButton("Done", closeModal)], { surface: "modal" });
+  function openInfoModal(title, message, { safe = false } = {}) {
+    openFlowModal(
+      title,
+      safe ? String(message ?? "") : publicWalletText(message),
+      [],
+      [modalButton("Done", closeModal)],
+      { surface: "modal" },
+    );
   }
 
   function shouldUseAccountsFlip(title, options = {}) {
@@ -457,11 +463,29 @@ export function createWalletFlows({
   }
 
   function currentSheet() {
-    return openSheet || { live: () => false };
+    return openSheet;
+  }
+
+  /** Open a page now, or when the sheet the person works in is closed. Says whether it opened now. */
+  function whenFree(open) {
+    if (currentSheet().live()) {
+      afterSheet = open;
+      return false;
+    }
+    open();
+    return true;
   }
 
   function closeModal() {
     sheetRun.end();
+    if (afterSheet) {
+      window.setTimeout(() => {
+        const open = afterSheet;
+        if (!open || currentSheet().live()) return;
+        afterSheet = null;
+        open();
+      }, 0);
+    }
     const question = !note && !modalNode.hidden && !accountsFlowActive && !heroFlowActive;
     if (!note) {
       modalNode.hidden = true;
@@ -516,7 +540,7 @@ export function createWalletFlows({
     row.addEventListener("click", () => {
       Promise.resolve(onClick(row)).catch((error) => {
         const message = error && error.message ? error.message : error;
-        showStatus(publicWalletText(message), "error");
+        showStatus(String(message ?? ""), "error");
       });
     });
     return row;
@@ -541,7 +565,7 @@ export function createWalletFlows({
     button.addEventListener("click", () => {
       Promise.resolve(onClick(button)).catch((error) => {
         const message = error && error.message ? error.message : error;
-        showStatus(publicWalletText(message), "error");
+        showStatus(String(message ?? ""), "error");
       });
     });
     return button;
@@ -557,5 +581,6 @@ export function createWalletFlows({
     modalButton,
     openFlowModal,
     openInfoModal,
+    whenFree,
   };
 }

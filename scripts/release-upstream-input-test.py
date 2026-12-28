@@ -9,10 +9,12 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import signal
 import tarfile
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -32,6 +34,13 @@ class Fixture(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         self.cache = self.root / "cache"
         self.output = self.root / "output"
+        # A pretended clock must not use up an alarm that somebody holds over this whole
+        # file: the fetch takes what its clock counted off that alarm. It goes on afterwards.
+        started = time.monotonic()
+        left, interval = signal.setitimer(signal.ITIMER_REAL, 0)
+        if left:
+            self.addCleanup(lambda: signal.setitimer(
+                signal.ITIMER_REAL, max(.001, left - (time.monotonic() - started)), interval))
 
     def source(self, name, data):
         path = self.root / name

@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """The per-file rule of scripts/trusted-code.py: #[cfg(test)] modules and statements, comments,
 strings that hold //, and test files, each case pinned to its hand-counted number."""
+import contextlib
+import hashlib
 import importlib.util
+import io
 import json
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -161,8 +166,38 @@ class CountFileTest(unittest.TestCase):
             (root / target).parent.mkdir(parents=True)
             (root / target).write_text("fn c() {}\n")
             rows = trusted_code.file_rows(root, {"files": [path]})
-        self.assertEqual(rows[0]["module_warnings"],
-                         [{"path": path, "line": 1, "mod": "child", "target": target}])
+            self.assertEqual(rows[0]["module_warnings"],
+                             [{"path": path, "line": 1, "mod": "child", "target": target}])
+            # The whole program is red for it, says which file, and is green when the list names it.
+            manifest, crate = root / "list.json", root / core_size.CRATE
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            (crate / "src").mkdir(parents=True)
+            (crate / "src/lib.rs").write_text("fn a() {}\n")
+            (root / trusted_code.LOCK).write_text("")
+            (root / trusted_code.COMPONENTS).write_text('{"external": {}}')
+            for files, code in (([path], 1), ([path, target], 0)):
+                manifest.write_text(json.dumps({"files": files, "libraries": [], "host_programs": []}))
+                shown = io.StringIO()
+                with contextlib.redirect_stdout(shown):
+                    self.assertEqual(trusted_code.main(["--root", str(root), "--manifest", str(manifest)]), code)
+                self.assertEqual(f"{target} is not listed" in shown.getvalue(), code == 1)
+
+    def test_the_review_program_and_its_test_follow_the_scope(self):
+        # Without this, a file added to SCOPE.json shows only in the Rust tests, long after the quick checks.
+        root = Path(__file__).resolve().parent.parent
+        server = root / "elastos/crates/elastos-server"
+        scope = json.loads((root / "docs/security-audit/SCOPE.json").read_text(encoding="utf-8"))
+        outside = {reason: sorted(files) for reason, files in sorted(scope.pop("outside").items())}
+        lists = [[sorted(scope[name]) for name in sorted(scope)], outside]
+        digest = hashlib.sha256(json.dumps(lists, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+        self.assertEqual(re.findall(r'const REVIEWED: &str = "([0-9a-f]+)";',
+                                    (server / "src/audit_record.rs").read_text(encoding="utf-8")), [digest])
+        counts = re.findall(r'"  ([a-z-]+): ([0-9]+) files"',
+                            (server / "tests/security_verify_audit.rs").read_text(encoding="utf-8"))
+        self.assertEqual(counts, [("sign-in-and-updates", str(len(scope["sign-in-and-updates"])))])
+        # Every trusted file stands in an area, or by name among the files outside.
+        trusted = json.loads((root / trusted_code.MANIFEST).read_text(encoding="utf-8"))["files"]
+        self.assertEqual(sorted(set(trusted).difference(*scope.values())), sorted(sum(outside.values(), [])))
 
     def test_a_test_file_counts_nothing(self):
         with tempfile.TemporaryDirectory() as folder:

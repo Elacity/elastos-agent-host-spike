@@ -52,9 +52,11 @@ test('the window harness rejects repeated unapplied reads and a wrong account co
   });
   await assert.rejects(refreshWalletWindow(frame), /expected applied=true/);
   assert.equal(attempts, 3);
+  await refreshWalletWindow(frame, {applied: false});
+  assert.equal(attempts, 4, 'an expected failure is read once');
   applied = true;
   await assert.rejects(refreshWalletWindow(frame, {applied: true, accounts: 2}), /expected accounts=2/);
-  assert.equal(attempts, 4);
+  assert.equal(attempts, 5);
 });
 
 test('a background WalletConnect read cannot consume a named refresh settlement', {timeout: 1000}, async () => {

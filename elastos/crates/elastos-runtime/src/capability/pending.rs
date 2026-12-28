@@ -352,9 +352,10 @@ impl PendingRequestStore {
         // Per-session rate limit: prevent one session from starving others
         let session_requests = self.session_requests.read().await;
         let requests = self.requests.read().await;
+        // One whose time is over holds no place any more.
         let pending = |id: &&String| {
-            let status = requests.get(*id).map(|request| &request.status);
-            matches!(status, Some(RequestStatus::Pending))
+            let request = requests.get(*id);
+            request.is_some_and(PendingCapabilityRequest::is_pending)
         };
         let ids = session_requests.get(&request.session_id.0)?;
         (ids.iter().filter(pending).count() >= MAX_PENDING_PER_SESSION)
@@ -447,21 +448,7 @@ impl PendingRequestStore {
         duration: GrantDuration,
     ) -> Result<(), String> {
         let mut requests = self.requests.write().await;
-
-        let request = requests
-            .get_mut(request_id)
-            .ok_or_else(|| format!("Request not found: {}", request_id))?;
-
-        if !matches!(request.status, RequestStatus::Pending) {
-            return Err(format!("Request {} is not pending", request_id));
-        }
-
-        if request.is_expired() {
-            request.status = RequestStatus::Expired;
-            return Err(format!("Request {} has expired", request_id));
-        }
-
-        request.status = RequestStatus::Granted {
+        Self::unanswered(&mut requests, request_id)?.status = RequestStatus::Granted {
             token: Box::new(token),
             duration,
         };
@@ -477,16 +464,28 @@ impl PendingRequestStore {
         settled_by: Settler,
     ) -> Result<(), String> {
         let mut requests = self.requests.write().await;
+        let request = Self::unanswered(&mut requests, request_id)?;
+        self.settle_denied(request, reason, settled_by);
+        Ok(())
+    }
 
+    /// The request that a yes or a no is for: it has no answer yet, and its time
+    /// is not over.
+    fn unanswered<'a>(
+        requests: &'a mut HashMap<String, PendingCapabilityRequest>,
+        request_id: &str,
+    ) -> Result<&'a mut PendingCapabilityRequest, String> {
         let request = requests
             .get_mut(request_id)
             .ok_or_else(|| format!("Request not found: {}", request_id))?;
-
         if !matches!(request.status, RequestStatus::Pending) {
             return Err(format!("Request {} is not pending", request_id));
         }
-        self.settle_denied(request, reason, settled_by);
-        Ok(())
+        if request.is_expired() {
+            request.status = RequestStatus::Expired;
+            return Err(format!("Request {} has expired", request_id));
+        }
+        Ok(request)
     }
 
     fn settle_denied(
@@ -649,6 +648,13 @@ impl PendingRequestStore {
         let _guard = self.requests.write().await;
         entered.notify_one();
         release.notified().await;
+    }
+
+    /// Lets the time of a request that waits run out.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn expire_request_for_test(&self, request_id: &str) {
+        let mut requests = self.requests.write().await;
+        requests.get_mut(request_id).unwrap().expires_at = SecureTimestamp::at(1);
     }
 }
 
@@ -1410,5 +1416,66 @@ mod tests {
             }
         }
         assert_eq!(store.list_pending().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_expired_requests_do_not_hold_per_session_quota() {
+        let store = create_test_store();
+        let session = SessionId::from_string("session-quota");
+
+        for i in 0..MAX_PENDING_PER_SESSION {
+            let req = store
+                .create_request(
+                    session.clone(),
+                    ResourceId::new(format!("localhost://Users/self/Documents/{i}")),
+                    Action::Read,
+                )
+                .await;
+            assert!(req.is_pending());
+        }
+        // Mark the 32 session entries expired in-place without calling cleanup_expired.
+        {
+            let mut requests = store.requests.write().await;
+            for req in requests.values_mut() {
+                req.expires_at = SecureTimestamp::at(1);
+            }
+        }
+
+        // Under low global load (< MAX_PENDING_REQUESTS), expired per-session entries
+        // must still be cleared instead of exhausting the 32-request per-session quota.
+        let extra = store
+            .create_request(
+                session.clone(),
+                ResourceId::new("localhost://Users/self/Documents/extra"),
+                Action::Read,
+            )
+            .await;
+        assert!(
+            extra.is_pending(),
+            "expired per-session entries must not block new requests: {:?}",
+            extra.status
+        );
+
+        // An expired request cannot be relabeled Denied after expiry.
+        let expired = store
+            .create_request(
+                SessionId::from_string("session-deny-expired"),
+                ResourceId::new("localhost://Users/self/Documents/deny"),
+                Action::Read,
+            )
+            .await;
+        {
+            let mut requests = store.requests.write().await;
+            let req = requests.get_mut(expired.id.as_str()).unwrap();
+            req.expires_at = SecureTimestamp::at(1);
+        }
+        let deny_res = store
+            .deny_request_by(expired.id.as_str(), "nope", Settler::Shell)
+            .await;
+        assert!(deny_res.is_err());
+        assert!(matches!(
+            store.get_request(expired.id.as_str()).await.unwrap().status,
+            RequestStatus::Expired
+        ));
     }
 }

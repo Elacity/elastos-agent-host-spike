@@ -228,7 +228,7 @@ fn dashboard_tui_loop(
     write_token: &str,
     intent_path: &str,
 ) -> Result<()> {
-    let mut state = TuiState::default();
+    let mut state = TuiState::for_home(&snapshot);
     let _guard = TerminalGuard::enter()?;
     let mut snapshot_fingerprint = snapshot_render_fingerprint(&snapshot);
     let mut needs_render = true;
@@ -376,7 +376,7 @@ fn dashboard_line_loop(
                 return Ok(());
             }
             "?" | "help" | "/help" => {
-                print_line_help()?;
+                print_line_help(&snapshot)?;
                 continue;
             }
             _ => {}

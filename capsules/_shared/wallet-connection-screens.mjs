@@ -1260,6 +1260,11 @@ const definitions = {
       "account": true,
       "secondary": [
         {
+          "id": "use-walletconnect",
+          "label": "Use a wallet on your phone",
+          "quiet": false
+        },
+        {
           "id": "close-window",
           "label": "Close window",
           "quiet": true
@@ -1546,6 +1551,13 @@ const definitions = {
         "label": "Close window",
         "quiet": false
       },
+      "secondary": [
+        {
+          "id": "add-account",
+          "label": "Add address",
+          "quiet": true
+        }
+      ],
       "focus": "close-window",
       "notice": "To stop sharing, remove this Home's connection in {{wallet}}. Your address stays in Wallet."
     },
@@ -2453,7 +2465,14 @@ const definitions = {
         "label": "Close window",
         "quiet": false
       },
-      "focus": "close-window"
+      "focus": "close-window",
+      "secondary": [
+        {
+          "id": "add-account",
+          "label": "Add address",
+          "quiet": true
+        }
+      ]
     },
     "request-waiting": {
       "account": true,

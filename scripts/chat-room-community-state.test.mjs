@@ -55,6 +55,8 @@ test("not joined shows its state and blocks Community Send while keeping history
   const chat = loadChat();
   chat.render("not_joined", true, true);
   checkState(chat, "not_joined", "Community not joined", false);
+  chat.render("not_joined", true, true, "This Home has no chats with other people.");
+  checkState(chat, "not_joined", "This Home has no chats with other people.", false);
   chat.pressEnter();
   assert.deepEqual(chat.submits, []);
 });

@@ -714,7 +714,10 @@ test('viewer attach timeout stops a hung restore POST', async () => {
       title: 'Retained form', direct_network: false,
       display_session: { mode: 'webrtc_remote_display', width: 1280, height: 720, source: 'diagnostic-status', ice_servers: [{ credential_present: true }] } };
   };
-  await assert.rejects(h.restore(summary()), /aborted|could not restore|interrupted/i);
+  // An open page waits for this limit. Node 22 ends a file in which only such a limit is left.
+  const openPage = setTimeout(() => {}, 5000);
+  try { await assert.rejects(h.restore(summary()), /aborted|could not restore|interrupted/i); }
+  finally { clearTimeout(openPage); }
   assert.equal(h.calls.some(row => row[0] === 'connect'), false);
   assert.equal(h.state.currentPage.runtime_cleanup.id, 'cleanup-one');
 });

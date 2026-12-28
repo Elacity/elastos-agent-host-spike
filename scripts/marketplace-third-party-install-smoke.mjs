@@ -190,6 +190,26 @@ try {
     assert.equal(await row.locator(".store-pill").innerText(), "Install");
     await shot("5-withdrawn");
 
+    // The offer ends, or a look at it fails, while its details stand open. The
+    // page looks again by itself; here it is asked to.
+    Object.assign(home, { withdrawn: false, unread: true });
+    await row.locator(".store-row-title").click();
+    const looked = page.waitForResponse((response) => response.url().endsWith("/api/apps/marketplace/capsules") && response.status() === 503, { timeout: 10000 });
+    await again();
+    await (await looked).finished();
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    assert.equal(await row.count(), 1, `${name}: a look that failed took the offer away`);
+    assert.equal(await detail.getByRole("button", { name: "Install" }).count(), 1);
+    Object.assign(home, { unread: false, cid: "bafynotes1" });
+    await detail.getByRole("button", { name: "Install" }).focus();
+    await again();
+    await detail.getByText("This offer changed or ended. Close it and look again.", { exact: true }).waitFor();
+    assert.equal(await detail.getByRole("button", { name: "Install" }).count(), 0, `${name}: a button that does nothing`);
+    assert.equal(await detail.locator(".modal-footer [data-action='close-detail']").evaluate((button) => button === document.activeElement), true);
+    await shot("5-ended");
+    await detail.locator(".modal-footer [data-action='close-detail']").click();
+    assert.equal(await row.locator(".store-pill").innerText(), "Install");
+
     // The publisher offers a new version while Home's question is open. A list
     // that cannot be read says nothing about the offer, so the page goes on
     // waiting then. An offer that is gone ends the waiting at once.
@@ -224,6 +244,17 @@ try {
     await mine.locator(".store-row-title").click();
     await detail.getByRole("button", { name: "Open", exact: true }).waitFor();
     assert.equal(await detail.getByRole("button", { name: "Approve publisher" }).count(), 0);
+    // An app that cannot open any more while its details stand open says so.
+    const mineOpens = mine.getByRole("button", { name: "Open" });
+    home.undone = true;
+    await again();
+    await mineOpens.waitFor({ state: "detached" });
+    await detail.getByRole("button", { name: "Open", exact: true }).click();
+    await app.getByText("This app cannot open now.", { exact: true }).waitFor();
+    home.undone = false;
+    await again();
+    await mineOpens.waitFor();
+    await mine.locator(".store-row-title").click();
     await detail.locator(".modal-btn", { hasText: "Close" }).click();
 
     // The publisher withdrew the installed version. Its page says why, and how

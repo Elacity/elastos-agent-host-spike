@@ -1338,7 +1338,7 @@ fn a_media_provider_starts_only_with_the_tools_setup_imported() {
         0o600,
     );
     let started = "media-provider capsule from verified install";
-    let start = || home.serve_until([started, "Skipping media-provider"], &[]);
+    let start = || home.serve_until([started, "Could not prepare media-provider"], &[]);
 
     let text = start();
     assert!(text.contains(started), "it did not start:\n{text}");
@@ -1350,7 +1350,7 @@ fn a_media_provider_starts_only_with_the_tools_setup_imported() {
         with_change(&path, change, || {
             let text = start();
             assert!(
-                !text.contains(started) && text.contains("Skipping media-provider"),
+                !text.contains(started) && text.contains("Could not prepare media-provider"),
                 "it started with a changed {}:\n{text}",
                 path.display()
             );

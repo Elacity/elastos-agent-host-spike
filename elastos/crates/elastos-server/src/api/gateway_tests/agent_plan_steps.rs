@@ -9,12 +9,21 @@ const TASK: &str = "Write to the landlord: the heating is \"off\".";
 const ANSWER: &str = "Dear landlord,\nour heating is off.\n";
 const RUN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+const ONLINE: &str = "model:openrouter";
+
 /// A model provider with one model on the device and one at an outside service.
 struct Model {
     requests: std::sync::Mutex<Vec<serde_json::Value>>,
     /// How a run ends. `None`: it goes on until somebody ends it.
     ends: std::sync::Mutex<Option<&'static str>>,
+    /// The code with which the next runs are refused, one each.
+    refusals: std::sync::Mutex<Vec<&'static str>>,
+    refused: std::sync::Mutex<Option<serde_json::Value>>,
+    /// How long it thinks before it says whether a run begins.
+    thinks: std::sync::Mutex<std::time::Duration>,
     asked: tokio::sync::Notify,
+    /// What stands behind the offer "chosen".
+    behind: std::sync::Mutex<&'static str>,
 }
 
 impl Model {
@@ -52,13 +61,26 @@ impl Provider for Model {
         };
         let run = |status: &str| json!({"run_id": format!("run:sha256:{RUN}"), "status": status});
         let ends = *self.ends.lock().unwrap();
+        // A refused run stays refused. The next one is another run.
+        let refused = self.refused.lock().unwrap().take();
         let data = match request["op"].as_str().unwrap() {
-            "offers_list" => json!({"offers": [offer("near"), offer("chosen")],
-                "offer_revisions": {"near": "sha256:1", "chosen": "sha256:2"}}),
+            "offers_list" => json!({"offers": [offer("near"), offer("chosen"), offer(ONLINE)],
+                "offer_revisions": {"near": "sha256:1", "chosen": *self.behind.lock().unwrap(),
+                    ONLINE: "sha256:3"}}),
             "runs_create" => {
+                let thinks = *self.thinks.lock().unwrap();
                 self.asked.notify_one();
-                run("running")
+                tokio::time::sleep(thinks).await;
+                let mut view = run("running");
+                if let Some(code) = self.refusals.lock().unwrap().pop() {
+                    view = run("failed");
+                    view["terminal"] = json!({"status": "failed", "output": null,
+                        "error": {"class": "rate_limited", "code": code, "message": "No."}});
+                    *self.refused.lock().unwrap() = Some(view.clone());
+                }
+                view
             }
+            "runs_get" if refused.is_some() => refused.unwrap(),
             "runs_cancel" => run("cancelled"),
             _ => {
                 let mut view = run(ends.unwrap_or("running"));
@@ -78,6 +100,7 @@ struct Home {
     app: Router,
     token: String,
     owner: String,
+    proof: String,
     agent: String,
     model: Arc<Model>,
     ctx: BridgeContext,
@@ -105,7 +128,11 @@ impl Home {
         let model = Arc::new(Model {
             requests: Default::default(),
             ends: std::sync::Mutex::new(Some("completed")),
+            refusals: Default::default(),
+            refused: Default::default(),
+            thinks: Default::default(),
             asked: Default::default(),
+            behind: std::sync::Mutex::new("sha256:2"),
         });
         let provider = registry.register_sub_provider("model", model.clone());
         provider.await.unwrap();
@@ -158,6 +185,7 @@ impl Home {
             app: gateway_router(state),
             token,
             owner: owner.principal_id,
+            proof: owner.proof_binding_id,
             agent,
             model,
             ctx,
@@ -422,6 +450,103 @@ async fn a_plan_ends_with_the_first_step_that_does_not_work() {
     );
 }
 
+/// The model on this computer gives one answer at a time. Its owner can be
+/// talking to it in Assistant when the agent's question comes.
+#[tokio::test]
+async fn a_question_waits_while_the_model_answers_somebody_else() {
+    let home = Home::new().await;
+    *home.model.refusals.lock().unwrap() = vec!["model_busy", "model_busy"];
+    let ids = home.submit(task_plan()).await;
+    let (status, said) = home.approve_all(&home.card().await).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(home.ended(&ids[2]).await["status"], "completed");
+    assert_eq!(home.read("draft.md").as_deref(), Some(ANSWER));
+    assert_eq!(home.note(), "Its plan is done, all 3 steps.");
+    // The provider keeps a refusal under its id, so each try has its own.
+    let runs = home.model.sent("runs_create");
+    let mut tries: Vec<_> = runs
+        .iter()
+        .map(|run| run["runtime_binding"]["request_id"].to_string())
+        .collect();
+    tries.sort();
+    tries.dedup();
+    assert_eq!((runs.len(), tries.len()), (3, 3), "{tries:?}");
+    // The owner's yes was for one run, and one run is counted.
+    let budget = home.ctx.model_budget.as_ref().unwrap();
+    let once = budget.account.held_for_test(&budget.agent);
+    let ids = home.submit(task_plan()).await;
+    home.approve_all(&home.card().await).await;
+    assert_eq!(home.ended(&ids[2]).await["status"], "completed");
+    assert_eq!(budget.account.held_for_test(&budget.agent), 2 * once);
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_wait_for_a_busy_model() {
+    let home = Home::new().await;
+    *home.model.refusals.lock().unwrap() = vec!["model_busy"; 100];
+    let ids = home.submit(task_plan()).await;
+    let (status, said) = home.approve_all(&home.card().await).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    home.model.asked.notified().await;
+    let stop = home.ctx.stop.as_ref().unwrap();
+    stop.requested
+        .store(true, std::sync::atomic::Ordering::Release);
+    home.reaches(&ids[2], "not_sent").await;
+    assert_eq!(
+        home.note(),
+        "Its plan ended at step 2 of 3: the agent was stopped."
+    );
+}
+
+#[tokio::test]
+async fn the_owner_reads_what_kept_the_model_from_answering() {
+    let home = Home::new().await;
+    let memory = "this computer had too little free memory for the model. \
+        Close other apps, then start the agent again";
+    for (code, why) in [
+        ("model_memory_unavailable", memory),
+        ("model_memory_critical", memory),
+        ("backend_timeout", "the model gave no answer in time"),
+        ("backend_failed", "the model could not answer"),
+    ] {
+        *home.model.refusals.lock().unwrap() = vec![code];
+        let ids = home.submit(task_plan()).await;
+        home.approve_all(&home.card().await).await;
+        assert_eq!(home.ended(&ids[2]).await["status"], "not_sent");
+        assert_eq!(
+            home.note(),
+            format!("Its plan ended at step 2 of 3: {why}.")
+        );
+    }
+}
+
+/// The last try can begin inside the time of a step and be refused after it.
+#[tokio::test]
+async fn the_owner_reads_that_the_model_was_busy_all_the_time() {
+    let home = Home::new().await;
+    let thinks = std::time::Duration::from_secs(35);
+    *home.model.thinks.lock().unwrap() = thinks;
+    *home.model.refusals.lock().unwrap() = vec!["model_busy"; 100];
+    let ids = home.submit(task_plan()).await;
+    let (status, said) = home.approve_all(&home.card().await).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    // Three tries of 35 seconds, with 1 and 2 seconds between them. The clock
+    // stands still only while nothing but these waits is left.
+    home.model.asked.notified().await;
+    tokio::time::pause();
+    home.model.asked.notified().await;
+    home.model.asked.notified().await;
+    tokio::time::advance(thinks).await;
+    tokio::time::resume();
+    home.reaches(&ids[2], "not_sent").await;
+    assert_eq!(home.model.sent("runs_create").len(), 3);
+    assert_eq!(home.status(&ids[1]), "failed");
+    assert_eq!(
+        home.note(),
+        "Its plan ended at step 2 of 3: the model was busy with other answers all the time."
+    );
+}
+
 #[tokio::test]
 async fn a_stop_ends_the_answer_that_is_under_way_and_the_steps_after_it() {
     let home = Home::new().await;
@@ -531,4 +656,61 @@ async fn the_steps_of_a_plan_count_one_by_one() {
     home.submit(writes(6)).await;
     assert!(refused(writes(3)).await.contains("8 open agent plans"));
     home.submit(writes(2)).await;
+}
+
+/// In another window the owner puts another model behind the same name, after
+/// the card was drawn. The yes was for the one that stood there: the new one
+/// gets no text, and the agent's account pays nothing.
+#[tokio::test]
+async fn a_yes_to_a_model_is_not_one_to_what_takes_its_place() {
+    for step_by_step in [false, true] {
+        let home = Home::new().await;
+        let ids = home.submit(task_plan()).await;
+        let mut card = home.card().await;
+        if step_by_step {
+            home.approve_next(&card).await;
+            assert_eq!(home.ended(&ids[0]).await["status"], "completed");
+            card = home.card().await;
+        }
+        *home.model.behind.lock().unwrap() = "sha256:9";
+        let (status, said) = home.approve_all(&card).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        assert_eq!(home.ended(&ids[2]).await["status"], "not_sent");
+        assert!(home.model.sent("runs_create").is_empty());
+        assert_eq!(home.status(&ids[1]), "refused");
+        assert_eq!(
+            home.note(),
+            "Its plan ended at step 2 of 3: the model or its settings changed since this plan was made. Look at the plan again."
+        );
+        let budget = home.ctx.model_budget.as_ref().unwrap();
+        assert_eq!(budget.account.held_for_test(&budget.agent), 0);
+        // The next plan names what stands there now.
+        home.submit(task_plan()).await;
+        let (status, said) = home.approve_all(&home.card().await).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        home.model.asked.notified().await;
+        let runs = home.model.sent("runs_create");
+        assert_eq!(runs[0]["expected_execution_binding_hash"], "sha256:9");
+    }
+}
+
+/// Without a permission for the online model no plan is put before the owner,
+/// who would give a passkey for one that ends at its question. They read where
+/// the permission comes from.
+#[tokio::test]
+async fn a_plan_for_an_online_model_waits_for_its_permission_first() {
+    let home = Home::new().await;
+    home.choose(ONLINE);
+    let refused = submit_agent_plan_for_test(&home.ctx, &task_plan()).await;
+    assert_eq!(refused["code"], "submit_agent_plan_refused", "{refused}");
+    let note = home.note();
+    assert!(note.contains("no permission from you"), "{note}");
+    assert!(note.contains("allow it in Inbox"), "{note}");
+    assert!(agent_plan_cards(&home.app, &home.token).await.is_empty());
+
+    let until = (crate::auth::now_ts() + 600) * 1_000;
+    crate::api::plant_offer_approval(home.dir.path(), ONLINE, &home.proof, until);
+    home.submit(task_plan()).await;
+    let body = home.card().await["body"].to_string();
+    assert!(body.contains("Model model:openrouter"), "{body}");
 }

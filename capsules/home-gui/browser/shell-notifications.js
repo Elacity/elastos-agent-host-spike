@@ -119,7 +119,8 @@ export function recordNotifications(summary) {
     const id = String(entry?.id || entry?.action_ref?.action_id || "");
     const at = happenedAt(entry);
     const last = history.get(id)?.seenAt ?? clearedNotifications.get(id);
-    if (!id || (last !== undefined && at <= last)) {
+    // What stands in its app's window has no card in Inbox to open.
+    if (!id || entry.asked_in || (last !== undefined && at <= last)) {
       continue;
     }
     history.set(id, {
@@ -358,6 +359,7 @@ function bindOutsideDismiss() {
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !panel.hidden) {
+      event.preventDefault();
       hideNotificationCenter();
     }
   });

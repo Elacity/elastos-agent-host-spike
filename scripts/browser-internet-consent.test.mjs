@@ -559,7 +559,8 @@ test("first-run Allow returns focus to the existing Browser, and off links selec
   await frame.locator("#browser-url").fill("https://example.com/first-run");await frame.locator("#browser-url").press("Enter");await screen(page,"flow-1");release();
   const inbox=page.frameLocator('iframe[data-app="inbox"]');await inbox.getByRole("button",{name:"Open example.com",exact:true}).waitFor();await screen(page,"flow-2");
   await page.evaluate(()=>holdPasskey=true);await inbox.getByRole("button",{name:"Open example.com",exact:true}).click();await page.waitForFunction(()=>approvals.length===1);await screen(page,"flow-3");
-  await page.evaluate(()=>completeFixturePasskey());await page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));
+  const opened=page.waitForResponse(r=>r.url().endsWith("/api/apps/browser/open"));opened.catch(()=>{});
+  await page.evaluate(()=>completeFixturePasskey());await opened;
   await page.waitForFunction(()=>!document.querySelector('iframe[data-app="browser"]').hidden);assert.equal(f.state.opens.length,1);await screen(page,"flow-4");
   await page.close();f.state.consent="revoked";
   for(const link of ["Open Inbox","Manage in Inbox"]) {

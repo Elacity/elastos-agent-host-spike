@@ -31,7 +31,6 @@ const NO_OUTSIDE_WORDS = new Map([
   ["home/browser/home-frame.js", "the app draws the whole document, question and all"],
   ["home/browser/web-access-confirm.js", "addresses are held to plain letters before they show"],
   ["system/browser/agents-section.js", "a settings switch with Home's own words"],
-  ["wallet/browser/wallet-receive-flow.js", "shows an address and asks nothing"],
 ]);
 
 const withoutHelper = (files) => files.filter(([, source]) => SHEET.test(source) && !USES.test(source)).map(([path]) => path);
@@ -99,7 +98,7 @@ test("Home can end every passkey question it asks a signed-in person", () => {
 class Node {
   constructor(tag = "div") {
     Object.assign(this, { tagName: String(tag).toUpperCase(), children: [], dataset: {}, style: {}, hidden: false, disabled: false,
-      attributes: new Map(), listeners: new Map(), isConnected: true, own: "", offsetWidth: 1, scrollHeight: 1 });
+      attributes: new Map(), listeners: new Map(), isConnected: true, own: "", elements: { amount: {}, to: {} }, offsetWidth: 1, scrollHeight: 1 });
     this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
   }
   set textContent(value) { this.own = String(value ?? ""); this.children = []; }
@@ -134,7 +133,7 @@ async function walletPage(run) {
   // What the person reads: the page puts some words in public ones first.
   const showStatus = (...words) => { render.showStatus(...words); said.push(statusNode.textContent); };
   const modalNode = new Node(), account = { account_id: "a", account_ids: ["a", "b"], name: SPOOF, network: "Home", address: "0x1234",
-    chain_namespace: "eip155:20", proof_type: "managed_evm", signing_available: true, method: "passkey", assets: [{ amount: 1, symbol: "ELA" }] };
+    chain_namespace: "eip155:20", proof_type: "managed_evm", signing_available: true, method: "passkey", assets: [{ amount: 1, symbol: "ELA" }, { amount: 1, symbol: "ETH" }] };
   const flows = createWalletFlows({ modalNode, modalBackdropNode: new Node(), showStatus });
   const shared = {
     ...flows, modalNode, showStatus,
@@ -197,7 +196,7 @@ for (const closed of [true, false]) {
     page.proofs[1].reject(new Error("Passkey verification was cancelled."));
     await settle();
     assert.deepEqual(page.calls, [["DELETE", "/api/apps/wallet/wallet/accounts/a"]]);
-    assert.equal(page.said.at(-1), `1 of 2 addresses deleted.${closed ? "" : " Passkey verification was cancelled."}`);
+    assert.equal(page.said.at(-1), `1 of 2 addresses deleted.${closed ? "" : " Passkey confirmation was cancelled."}`);
     assert.deepEqual([page.refreshed, page.notified], [1, 1], "the deleted address leaves the page");
     assert.equal(page.modalNode.hidden, !closed, "the sheet that counts the deleted address closes, and no other");
   }));
@@ -208,7 +207,7 @@ for (const closed of [true, false]) {
     page.proofs[0].reject(new Error("Passkey verification was cancelled."));
     await settle();
     assert.deepEqual(page.calls, []);
-    assert.equal(page.said.at(-1), closed ? "Nothing was deleted." : "Passkey verification was cancelled.");
+    assert.equal(page.said.at(-1), closed ? "Nothing was deleted." : "Passkey confirmation was cancelled.");
     assert.equal(page.refreshed, 0);
   }));
 }
@@ -338,7 +337,8 @@ test("closing Import recovery key while the passkey waits imports nothing", () =
 test("Wallet gives its open sheet to each flow that waits for a passkey", () => {
   const source = read("wallet/browser/wallet.js");
   for (const flow of ["createWalletCreateAccountFlow", "createWalletSendFlow", "createWalletAccountActions"]) {
-    const start = source.indexOf(`= ${flow}({`);
+    // Create address comes with its first press.
+    const start = source.search(new RegExp(`(?:= |=> it\\.)${flow}\\(\\{`));
     assert.equal(source.slice(start, source.indexOf("});", start)).includes("\n  currentSheet,\n"), true, flow);
   }
 });

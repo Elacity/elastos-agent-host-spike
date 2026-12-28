@@ -37,33 +37,11 @@ export const METHOD_MONOGRAMS = Object.freeze({
   wc: "W",
 });
 
-export const DISPLAY_CURRENCY_STORAGE_KEY = "wallet.displayCurrency";
+/** What stands in the place of an amount while balances are hidden. */
+export const HIDDEN_AMOUNT = "••••••";
 
 export function readText(value) {
   return typeof value === "string" ? value.trim() : "";
-}
-
-export function readStoredValue(key, defaultValue, allowed) {
-  try {
-    const value = localStorage.getItem(key);
-    return allowed.includes(value) ? value : defaultValue;
-  } catch (_) {
-    return defaultValue;
-  }
-}
-
-export function readStoredBoolean(key) {
-  try {
-    return localStorage.getItem(key) === "1";
-  } catch (_) {
-    return false;
-  }
-}
-
-export function storeValue(key, value) {
-  try {
-    localStorage.setItem(key, value);
-  } catch (_) {}
 }
 
 export function accountName(account, index) {
@@ -82,6 +60,17 @@ export function accountName(account, index) {
     return "Savings";
   }
   return `${chainLabel(account.chain_namespace)} Account`;
+}
+
+/**
+ * One name for an address of several chains: an earlier Home gave each its own.
+ * A name that the person gave counts first.
+ */
+export function groupName(records, index) {
+  const given = ({ label }) => cleanAccountLabel(label) && !Object.values(DEFAULT_ACCOUNT_NAMES).includes(cleanAccountLabel(label));
+  const place = ({ chain_namespace: chain }) => (MANAGED_CHAIN_NAMESPACES.indexOf(chain) + MANAGED_CHAIN_NAMESPACES.length + 1) % (MANAGED_CHAIN_NAMESPACES.length + 1);
+  const ordered = [...records].sort((a, b) => place(a) - place(b));
+  return accountName(ordered.find(given) || ordered[0], index);
 }
 
 export function cleanAccountLabel(label) {
@@ -124,7 +113,7 @@ export function namesForMethod(accounts, method) {
 }
 
 export function chainLabel(namespace) {
-  return CHAIN_LABELS[namespace] || namespace || "Network";
+  return CHAIN_LABELS[namespace] || namespace || "Unknown chain";
 }
 
 export function isEvmChainNamespace(namespace) {
@@ -132,10 +121,7 @@ export function isEvmChainNamespace(namespace) {
   return value === "eip155" || value.startsWith("eip155:");
 }
 
-/**
- * Whether the address is also this person's on the other EVM chains. A key is;
- * a contract wallet exists only on the chain it was linked on.
- */
+/** Whether the address is also this person's on the other EVM chains. A contract wallet is not. */
 export function servesAllEvmChains(account) {
   return isEvmChainNamespace(account.chain_namespace) && ["managed_evm", "siwe"].includes(account.proof_type);
 }
@@ -163,10 +149,17 @@ export const BITCOIN_STAYS = "Home can receive and show Bitcoin. It cannot send 
 /** Each coin with its own amount. Only amounts of one coin are added. */
 export function coinAmounts(assets) {
   const coins = new Map();
-  for (const asset of assets) {
-    coins.set(asset.symbol, (coins.get(asset.symbol) || 0) + asset.amount);
+  for (const { symbol, rawValue, decimals } of assets) {
+    coins.set(symbol, { decimals, units: (coins.get(symbol)?.units || 0n) + rawValue });
   }
-  return [...coins].map(([symbol, amount]) => `${formatAmount(amount)} ${symbol}`).join(" + ");
+  const digits = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 });
+  return [...coins].map(([symbol, { units, decimals }]) => {
+    const step = 10n ** BigInt(decimals - 6);
+    if (units > 0n && units < step) return `less than ${digits.format(0.000001)} ${symbol}`;
+    // Give Intl the exact decimal string, even when the total exceeds Number precision.
+    const amount = digits.format(`${units}e-${decimals}`);
+    return `${units % step ? "about " : ""}${amount} ${symbol}`;
+  }).join(" + ");
 }
 
 export function formatMoney(usd, currency, prices) {
@@ -181,20 +174,25 @@ export function formatMoney(usd, currency, prices) {
     const price = prices.BTC?.usd;
     return price ? `₿ ${formatAmount(usd / price, usd / price < 0.001 ? 6 : 4)}` : "—";
   }
-  return new Intl.NumberFormat(undefined, {
+  const dollars = new Intl.NumberFormat(undefined, {
     style: "currency",
     currency: "USD",
     maximumFractionDigits: usd > 1000 ? 0 : 2,
-  }).format(usd);
+  });
+  // A few coins are not nothing.
+  return usd > 0 && usd < 0.01 ? `< ${dollars.format(0.01)}` : dollars.format(usd);
 }
 
 export function formatAmount(value, maxFractionDigits = 6) {
   if (!Number.isFinite(value)) {
     return "0";
   }
-  return new Intl.NumberFormat(undefined, {
+  const digits = new Intl.NumberFormat(undefined, {
     maximumFractionDigits: maxFractionDigits,
-  }).format(value);
+  });
+  // A little is not nothing.
+  const least = 10 ** -maxFractionDigits;
+  return value > 0 && value < least ? `less than ${digits.format(least)}` : digits.format(value);
 }
 
 /** The decimal sign of this device: "," or, in most others, ".". */
@@ -329,6 +327,13 @@ export function requestTitle(request) {
   })[request.intent] || "Review request";
 }
 
+/** The site that Browser recorded for a request, whole, or "". */
+export function requestOrigin({ capsule_id, requesting_origin: origin }) {
+  if (readText(capsule_id) !== "browser" || typeof origin !== "string" || origin.length > 512
+    || !/^https?:\/\/[!-~]+$/.test(origin) || /[\/?#@\\]/.test(origin.slice(origin.indexOf("//") + 2))) return "";
+  try { return new URL(origin).origin === origin ? origin : ""; } catch (_) { return ""; }
+}
+
 export function requestingAppName(request) {
   const name = readText(request.requesting_app_name);
   return name && [...name].length <= 128 ? name : "Requesting app";
@@ -342,8 +347,7 @@ export function isManagedRequest(request) {
   return !request.connector_id && (request.proof_type === "managed_evm" || request.proof_type === "managed_btc_p2wpkh");
 }
 
-// A peer's display name belongs only in isolated identity labels. Account
-// operations use the person's account label or the generic account fallback.
+// A name that another wallet gave stands only in labels of its own.
 export function accountDisplayName(account) {
   return isPasskeyManagedAccount(account) || cleanAccountLabel(account.label)
     ? account.name : walletDisplay(account).name;
@@ -389,14 +393,6 @@ export function defaultIntentLabel(account) {
     : "transactions";
 }
 
-export function balanceRowForAccount(account, rows) {
-  return rows.find((row) => {
-    const rowAccount = row.account || {};
-    return (account.account_id && rowAccount.account_id === account.account_id)
-      || (account.address && rowAccount.address === account.address);
-  });
-}
-
 export function parseBalanceValue(raw) {
   if (typeof raw === "string" && raw.startsWith("0x")) {
     return BigInt(raw);
@@ -413,7 +409,7 @@ export function parseBalanceValue(raw) {
 export function unitsToNumber(value, decimals) {
   const whole = value / (10n ** BigInt(decimals));
   const fraction = value % (10n ** BigInt(decimals));
-  const raw = fraction.toString().padStart(decimals, "0").slice(0, 12).replace(/0+$/, "");
+  const raw = fraction.toString().padStart(decimals, "0").replace(/0+$/, "");
   return Number(raw ? `${whole}.${raw}` : whole.toString());
 }
 
@@ -433,13 +429,6 @@ export function assetColor(symbol) {
   if (symbol === "ELA") return "var(--ela)";
   if (symbol === "USDC") return "var(--usdc)";
   return "var(--ink-soft)";
-}
-
-export function cssEscape(value) {
-  if (window.CSS && typeof window.CSS.escape === "function") {
-    return window.CSS.escape(value);
-  }
-  return String(value).replace(/["\\]/g, "\\$&");
 }
 
 export function requestOutcomeName(request) {

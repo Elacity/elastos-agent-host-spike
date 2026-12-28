@@ -508,6 +508,7 @@ impl WalletProvider {
         if let Err(err) = validate_opaque_id(account_id, "account_id") {
             return Response::error("invalid_request", err);
         }
+        let previous = self.store.clone();
         let now = now_ts();
         let Some(account) = self.store.accounts.iter_mut().find(|account| {
             account.principal_id == principal_id && account.account_id == account_id
@@ -533,8 +534,10 @@ impl WalletProvider {
         self.store.default_accounts.retain(|default| {
             !(default.principal_id == principal_id && default.account_id == account_id)
         });
+        self.adopt_first_evm_transaction_default(&account, now);
         end_requests_of_removed_accounts(&mut self.store, now);
         if let Err(err) = self.save() {
+            self.recover_store_after_save_failure(previous);
             return Response::error("storage_error", err);
         }
         // Runtime can retire the owner's pairing after its last connector account.
@@ -746,13 +749,16 @@ impl WalletProvider {
         }))
     }
 
-    /// Make `account` the transaction default when it is an EVM account and
-    /// the person has no usable EVM transaction default yet.
+    /// Give the person an EVM transaction default after `account` was added or
+    /// removed, when they have none.
     ///
     /// Otherwise the first account in a fresh Wallet, the one Home setup
     /// creates, could pay for nothing until the person found "Use by default":
     /// every app that asks the Wallet for its default account got none. A
-    /// default the person already chose is never replaced.
+    /// default the person already chose is never replaced. An address is
+    /// counted once, on however many chains it is saved: the only address left
+    /// becomes the default, before one that was just added, and between several
+    /// the person chooses.
     fn adopt_first_evm_transaction_default(&mut self, account: &LinkedAccount, now: u64) {
         // Any active EVM transaction default counts, including a contract
         // account's that does not serve this account's chain: replacing it
@@ -769,17 +775,32 @@ impl WalletProvider {
         {
             return;
         }
+        let mut others = self.store.accounts.iter().filter(|other| {
+            other.principal_id == account.principal_id
+                && other.account_id != account.account_id
+                && other.revoked_at.is_none()
+                && is_eip155_namespace(&other.chain_namespace)
+        });
+        let adopted = match others.next() {
+            Some(first)
+                if others.all(|other| other.address.eq_ignore_ascii_case(&first.address)) =>
+            {
+                first.clone()
+            }
+            None if account.revoked_at.is_none() => account.clone(),
+            _ => return,
+        };
         self.store.default_accounts.retain(|existing| {
-            existing.principal_id != account.principal_id
+            existing.principal_id != adopted.principal_id
                 || existing.intent != TRANSACTION_INTENT
                 || !is_eip155_namespace(&existing.chain_namespace)
         });
         self.store.default_accounts.push(DefaultWalletAccount {
             schema: "elastos.wallet.default_account/v1".to_string(),
-            principal_id: account.principal_id.clone(),
-            chain_namespace: account.chain_namespace.clone(),
+            principal_id: adopted.principal_id,
+            chain_namespace: adopted.chain_namespace,
             intent: TRANSACTION_INTENT.to_string(),
-            account_id: account.account_id.clone(),
+            account_id: adopted.account_id,
             set_at: now,
         });
     }

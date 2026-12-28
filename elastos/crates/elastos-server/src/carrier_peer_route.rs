@@ -37,7 +37,7 @@ pub(super) trait CarrierPeerRoute: Send + Sync {
     fn endpoint(&self) -> Option<&Self::Endpoint>;
     fn book(&self) -> Option<&Self::Book>;
     fn registry(&self) -> &Weak<ProviderRegistry>;
-    fn clients(&self) -> &Mutex<BTreeMap<Self::Key, Arc<Self::Client>>>;
+    fn clients(&self) -> &PeerClientCache<Self::Key, Self::Client>;
     fn routes(&self) -> &Mutex<BTreeMap<Self::Key, RememberedPeerTicket<Self::Addr>>>;
     async fn dial(
         endpoint: &Self::Endpoint,
@@ -86,33 +86,17 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
         timeout_secs: u64,
     ) -> Result<Arc<B::Client>> {
         let peer = B::addr_key(&addr);
-        // Its own statement, so the list is free again below.
-        let kept = self.clients().lock().await.get(&peer).cloned();
-        if let Some(client) = kept {
-            // The peer restarted or slept. Its old connection carries nothing.
-            if !B::is_closed(&client) {
-                return Ok(client);
-            }
-            self.forget_client(peer, &client).await;
-        }
-        let client = Arc::new(B::dial(peer_endpoint, addr, timeout_secs).await?);
-        let mut peers = self.clients().lock().await;
-        Ok(peers.entry(peer).or_insert_with(|| client.clone()).clone())
-    }
-
-    /// Forgets this connection, and not one that replaced it.
-    async fn forget_client(&self, peer: B::Key, client: &Arc<B::Client>) {
-        let mut peers = self.clients().lock().await;
-        if peers
-            .get(&peer)
-            .is_some_and(|kept| Arc::ptr_eq(kept, client))
-        {
-            peers.remove(&peer);
-        }
+        self.clients()
+            .connected_client_with(
+                peer,
+                B::is_closed,
+                B::dial(peer_endpoint, addr, timeout_secs),
+            )
+            .await
     }
 
     pub(super) async fn forget_peer(&self, peer: B::Key) {
-        self.clients().lock().await.remove(&peer);
+        self.clients().forget(peer).await;
     }
 
     pub(super) async fn remembered_ticket_endpoints(&self, peer: &B::Key) -> Option<Vec<B::Addr>> {
@@ -186,7 +170,8 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                 "Carrier loopback provider invocation failed: {err}"
             ))
         })?;
-        carrier_provider_invoke_result(response).map_err(carrier_loopback_provider_error)
+        carrier_provider_invoke_result(&invocation.target, &invocation.op, response)
+            .map_err(carrier_loopback_provider_error)
     }
 
     pub(super) async fn invoke_ticket_endpoints(
@@ -291,7 +276,7 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                         // Not a byte left on this connection, so the same
                         // address gets one fresh one.
                         Err(err) if !bounded && err.is::<CarrierNothingSent>() => {
-                            self.forget_client(peer, &client).await;
+                            self.clients().forget_client(peer, &client).await;
                             connected = connected_before;
                             errors.push(carrier_provider_public_connect_error(index, &err));
                             if !std::mem::replace(&mut dialled_again, true) {
@@ -510,7 +495,7 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
             return match result {
                 Ok(response) => Ok(response),
                 Err(err) if !bounded && err.is::<CarrierNothingSent>() => {
-                    self.forget_client(public_key, &client).await;
+                    self.clients().forget_client(public_key, &client).await;
                     // As on a ticket route, one fresh connection.
                     if !std::mem::replace(&mut dialled_again, true) {
                         continue;
@@ -675,7 +660,7 @@ mod tests {
     struct Backend {
         peer: Arc<Peer>,
         registry: Weak<ProviderRegistry>,
-        clients: Mutex<BTreeMap<u8, Arc<Client>>>,
+        clients: PeerClientCache<u8, Client>,
         routes: Mutex<BTreeMap<u8, RememberedPeerTicket<Address>>>,
     }
 
@@ -716,7 +701,7 @@ mod tests {
         fn registry(&self) -> &Weak<ProviderRegistry> {
             &self.registry
         }
-        fn clients(&self) -> &Mutex<BTreeMap<u8, Arc<Client>>> {
+        fn clients(&self) -> &PeerClientCache<u8, Client> {
             &self.clients
         }
         fn routes(&self) -> &Mutex<BTreeMap<u8, RememberedPeerTicket<Address>>> {
@@ -872,7 +857,7 @@ mod tests {
                 dials: AtomicUsize::new(0),
             }),
             registry: Weak::new(),
-            clients: Mutex::new(BTreeMap::new()),
+            clients: PeerClientCache::default(),
             routes: Mutex::new(BTreeMap::new()),
         }
     }
@@ -946,7 +931,7 @@ mod tests {
                     started.elapsed(),
                     Duration::from_millis(reply_wait.unwrap_or(1_000).min(1_000))
                 );
-                assert!(backend.clients.lock().await.is_empty());
+                assert!(backend.clients.len().await == 0);
             }
         }
     }
@@ -974,7 +959,7 @@ mod tests {
                     1,
                     "a permanent answer ends this holder attempt"
                 );
-                assert!(backend.clients.lock().await.is_empty());
+                assert!(backend.clients.len().await == 0);
             }
         }
     }
@@ -1000,7 +985,7 @@ mod tests {
                 "reset={reset}, endpoints={endpoint_count}: {error:?}"
             );
             assert_eq!(backend.peer.requests.load(Ordering::SeqCst), 1);
-            assert!(backend.clients.lock().await.is_empty());
+            assert!(backend.clients.len().await == 0);
         }
     }
 
@@ -1089,7 +1074,7 @@ mod tests {
                     closed: true,
                     seen,
                 };
-                backend.clients.lock().await.insert(1, Arc::new(old));
+                backend.clients.keep_for_test(1, old).await;
                 let endpoints = (0..endpoints).map(|_| Address::from(1)).collect();
                 let result = send_message(&backend, endpoints).await;
                 assert_eq!(outcome_of_delivery(&result), Ok(()), "{result:?}");

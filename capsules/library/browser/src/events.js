@@ -344,7 +344,7 @@ export function bindLibraryEvents({
       const objects = selectedObjects();
       if (objects.length) {
         event.preventDefault();
-        openSelectedObjects(objects, openObject, showError);
+        openSelectedObjects(objects, (object) => { hideDialog(); return openObject(object); }, showError);
       }
     }
     if (event.key === "Delete" && shortcutSurfaceReady) {
@@ -436,7 +436,8 @@ function showKeyboardBackgroundMenu(elements, showBackgroundMenu) {
 async function openSelectedObjects(objects, openObject, showError) {
   try {
     for (const object of objects) {
-      await openObject(object);
+      // Each replaces the one before. Who went on meanwhile does not wait.
+      if (await openObject(object) === null) return;
     }
   } catch (error) {
     showError(error);

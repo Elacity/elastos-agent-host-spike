@@ -1,3 +1,6 @@
+import { isOver, passView } from "../capsules/marketplace/browser/src/app-pass.js";
+import { BUY_PROGRESS_SCHEMA_V1, buyOutcomeFromAnswer } from "../capsules/marketplace/browser/src/listing.js";
+import { DOWNLOAD_NO_ACCESS_COPY, downloadRefusalCopy, parseBuyOfferAnswer } from "../capsules/marketplace/browser/src/market-listing.js";
 import { detailPublisher, rowSubtitle } from "../capsules/marketplace/browser/model-services.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -94,6 +97,9 @@ test("Models show catalog and shared rows in one list, and a plain line when the
   state.modelCatalogState = "unavailable";
   context.renderModels();
   assert.equal(html(), "empty:Models are not available right now.|");
+  state.modelCatalogState = "unconfigured";
+  context.renderModels();
+  assert.match(html(), /^empty:No models to show\|This version of Home offers none that run on it\. .*open System, then Models\.$/);
   state.sharedLoading = true;
   context.renderModels();
   assert.equal(html(), "skeleton");
@@ -229,4 +235,221 @@ test("the catalog's protected-content policy decides whether Marketplace shows M
     assert.equal(mediaNav.hidden, !enabled);
     assert.equal(context.state.destination, enabled ? "media" : "discover");
   }
+});
+
+test("an older answer never replaces a newer one: apps, items, passes and web access", async () => {
+  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const context = publisherFixture();
+  const asked = [], passes = new Map();
+  const later = () => new Promise((resolve, reject) => asked.push({ resolve, reject }));
+  Object.assign(context.state, { passes, webAccessSaves: 0, webAccess: null });
+  Object.assign(context, {
+    fetch: async url => url.endsWith("catalog") ? later().then(body => ({ ok: true, json: async () => body })) : { ok: true, json: async () => ({ interfaces: [] }) },
+    postObjectProvider: later, parseRuntimeCustodyListings: listings => ({ listings, truncated: false, rejected: 0 }),
+    readPass: later, asHome: () => ({}), paintPass() {}, webAccess: { load: later },
+  });
+  for (const name of ["loadMediaData", "lookAtPass", "readWebAccess"]) {
+    const start = source.indexOf(`  async function ${name}(`);
+    vm.runInContext(source.slice(start, source.indexOf("\n  }\n", start) + 5), context);
+  }
+  const { state } = context;
+  const app = name => ({ capsules: [{ name, role: "app", launchable: true, launch_target: name }] });
+  for (const [ask, older, newer, shown] of [
+    [() => context.loadCatalogData(), app("old"), app("new"), () => [...state.apps.map(({ name, id }) => id || name), state.appLoadError].join()],
+    [() => context.loadMediaData(), ["old"], ["new"], () => [...state.mediaListings, state.mediaLoadError].join()],
+    [() => context.lookAtPass({ id: "a" }), { state: "old" }, { state: "new" }, () => passes.get("a").state],
+    [() => context.readWebAccess(), "old", "new", () => state.webAccess],
+  ]) {
+    for (const end of ["resolve", "reject"]) {
+      asked.length = 0;
+      const first = ask(), second = ask();
+      for (let turn = 0; asked.length < 2; turn += 1) { assert.ok(turn < 100); await null; }
+      asked[1].resolve(newer);
+      await second;
+      const now = shown();
+      assert.match(now, /new/);
+      asked[0][end](end === "resolve" ? older : new Error("gone"));
+      await first;
+      assert.equal(shown(), now, `${ask}: ${end}`);
+    }
+    // The older one fails first: the newer list takes its error away.
+    asked.length = 0;
+    const first = ask(), second = ask();
+    for (let turn = 0; asked.length < 2; turn += 1) { assert.ok(turn < 100); await null; }
+    asked[0].reject(new Error("gone"));
+    await first;
+    asked[1].resolve(newer);
+    await second;
+    assert.match(shown(), /^new,?$/, `${ask}: an error of before stands beside the list`);
+  }
+});
+
+test("when the page stops asking about a purchase, the details show what Home says now", async () => {
+  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const start = source.indexOf("  async function lookAtPass("), end = source.indexOf("  // The installation the open details show.", start);
+  for (const last of [{ state: "refused", code: "unavailable", started: true }, { state: "waiting", stage: "access_evidence" }, { state: "unknown" }, "waits, then lost", null]) {
+    let now = 0, limit, asked = 0, painted;
+    const state = { passes: new Map(), passPresses: new Map() };
+    const context = vm.createContext({ state, isOver, AbortSignal: { timeout: (ms) => (limit = { get aborted() { return now >= ms; } }) }, BUY_POLL_MS: 4000, BUY_POLL_BUDGET_MS: 900_000,
+      pause: async (ms) => { now += ms; assert.ok(now <= 904_000, "the page asks without an end"); }, foundApp: () => ({ id: "a", name: "notes" }), asHome: (more) => more, newest: () => () => true,
+      buyPass: async ({ signal }) => {
+        asked += 1;
+        if (last === "waits, then lost") {
+          if (asked === 1) return { state: "waiting", stage: "purchase_approval" };
+          throw new TypeError("gone");
+        }
+        if (last) return last;
+        // Home stays silent until the page gives up.
+        assert.equal(signal, limit);
+        now = 900_000;
+        throw new Error("aborted");
+      }, readPass: async () => ({ state: "held" }),
+      paintPass: (id) => { painted = passView({ pass: state.passes.get(id), press: state.passPresses.get(id) }); } });
+    vm.runInContext(source.slice(start, end), context);
+    await context.buyFoundPass("a", {});
+    // Only an answer that Home waits is asked about again. A lost one may have been the end.
+    assert.equal(asked, ["refused", "waiting"].includes(last?.state) ? 225 : last === "waits, then lost" ? 2 : 1);
+    assert.deepEqual([painted.text, painted.button], ["You have the pass for this app.", ""], JSON.stringify(last));
+  }
+});
+
+test("until Home says how a purchase ended, nothing leads to Buy again", async () => {
+  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const cut = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
+  const offered = { state: "offered", chain: "Base", offers: [{ price: "0x1", pay_token: "x" }] };
+  for (const last of [{ state: "waiting", stage: "access_evidence" }, { state: "unknown" }, { state: "refused", code: "maybe_sent", message: "Look in your wallet." }]) {
+    let now = 0;
+    const looks = [], app = { id: "a" };
+    const state = { passes: new Map([["a", offered]]), passPresses: new Map() };
+    const shown = () => passView({ pass: state.passes.get("a"), press: state.passPresses.get("a") });
+    const none = (when) => assert.deepEqual([shown().offers, shown().button === "continue"], [[], false], `${last.state}, ${when}: ${shown().text}`);
+    const context = vm.createContext({ state, isOver, AbortSignal: { timeout: (ms) => ({ get aborted() { return now >= ms; } }) }, BUY_POLL_MS: 4000, BUY_POLL_BUDGET_MS: 900_000,
+      pause: async (ms) => { now += ms; assert.ok(now <= 900_000); }, foundApp: () => app, asHome: (more) => more, paintPass() {},
+      readPass: () => new Promise((resolve) => looks.push(resolve)), buyPass: async () => {
+        // The person closed and opened the details while Home was asked.
+        if (!looks.length) context.lookAtPass(app);
+        return last;
+      } });
+    vm.runInContext(cut("  async function lookAtPass(", "  // The installation the open details show.") + cut("  function newest(", "  async function loadMediaData("), context);
+    const bought = context.buyFoundPass("a", {});
+    for (let turn = 0; looks.length < 2; turn += 1) { assert.ok(turn < 5000); await null; }
+    none("the page asks how it ended");
+    looks[0](offered);
+    await new Promise(setImmediate);
+    none("an answer from before the end");
+    // The details are closed and opened again.
+    if (isOver(state.passPresses.get("a")?.answer)) state.passPresses.delete("a");
+    const again = context.lookAtPass(app);
+    none("opened again");
+    looks[1](offered);
+    await bought;
+    none("the look of before");
+    looks[2]({ state: "held" });
+    await again;
+    assert.equal(shown().text, "You have the pass for this app.");
+  }
+});
+
+const cutFrom = (source, from) => source.slice(source.indexOf(from), source.indexOf("\n  }\n", source.indexOf(from)) + 5);
+const LOST = [async () => { throw new TypeError("gone"); }, async () => ({ ok: true, json: async () => { throw new SyntaxError("cut off"); } })];
+
+test("a lost answer to Buy sends no second Buy: the page shows what Home says now, and a person presses", async () => {
+  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const says = (stage, resumable) => async () => ({ ok: true, json: async () => ({ status: "error",
+    buy_progress: { schema: BUY_PROGRESS_SCHEMA_V1, stage, resumable, awaits_person: resumable } }) });
+  for (const lost of LOST) {
+    for (const [name, buy, pending] of [
+      ["buyMedia", (context) => context.buyMedia("mint"), "pendingMediaBuys"],
+      ["buyOffer", (context) => context.buyOffer({ item: {} }, {}), "pendingOfferBuys"],
+    ]) {
+      const sent = [], said = [], answers = [says("purchase_approval", true), lost, says("declined", false)];
+      let looks = 0;
+      const context = vm.createContext({ [pending]: new Map(), RUNTIME_CUSTODY_MINT_ID: /mint/, BUY_POLL_BUDGET_MS: 900_000, BUY_POLL_MS: 4000,
+        LOST: "lost ", LOST_OFFER_COPY: "lost", DECLINED_COPY: "declined",
+        homeToken: "t", recordedOfferAttempts: new Map(), showToast: (text) => said.push(text), render() {}, renderOfferSheetIfShowing() {},
+        loadMediaData: async () => { looks += 1; }, offerPurchaseKey: () => "mint", offerItemPurchaseInProgress: () => null, buyOfferRequestBody: () => ({ first: true }),
+        setBuyState: (id, outcome) => context[pending].set(id, outcome), buyOutcomeFromAnswer, parseBuyOfferAnswer, buyRefusalCopy: () => "", publicError: (_, text) => text,
+        providerErrorMessage: () => "", fetch: (_, init) => { sent.push(init.body); return answers.shift()(); }, pause: async () => {} });
+      vm.runInContext(["async function postObjectProvider(", "function providerFailure(", `async function ${name}(`].map((from) => cutFrom(source, from)).join("\n"), context);
+      await buy(context);
+      assert.equal(sent.length, 2, `${name}: the purchase that waited is asked about, the lost one is not sent again`);
+      assert.equal(said.length, 1);
+      assert.doesNotMatch(said[0], /Bought|did not finish/);
+      if (name === "buyMedia") {
+        assert.deepEqual([looks, context[pending].size], [1, 0], "Home's list says how the purchase stands");
+      } else {
+        const { paused, lost: open } = context[pending].get("mint");
+        assert.deepEqual([paused, open], [true, true], "the purchase is neither over nor running");
+        await buy(context);
+        assert.equal(sent[2], sent[0], "only the press sends the same request again");
+        assert.equal(context[pending].size, 0);
+      }
+    }
+  }
+});
+
+test("a lost answer about a copy or a listing is told as neither done nor failed", async () => {
+  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const words = ["  const LOST =", "  const LOST_COPY_COPY ="].map((from) => source.slice(source.indexOf(from), source.indexOf("\n", source.indexOf(from))));
+  const refused = async () => ({ ok: true, json: async () => ({ status: "error", code: "no_access", message: "no" }) });
+  for (const [name, ask, bad] of [
+    ["downloadOwnedCopy", (context) => context.downloadOwnedCopy("mint"), DOWNLOAD_NO_ACCESS_COPY],
+    ["downloadMarketCopy", (context) => context.downloadMarketCopy({}), DOWNLOAD_NO_ACCESS_COPY],
+    ["importListing", (context) => context.importListing("elastos://x"), "refused"],
+  ]) {
+    for (const answer of [...LOST, refused]) {
+      const said = [];
+      let looks = 0;
+      const input = { value: "typed" };
+      const context = vm.createContext({ pendingDownloads: new Set(), pendingMarketDownloads: new Set(), RUNTIME_CUSTODY_MINT_ID: /mint/, homeToken: "t", state: {},
+        DOWNLOAD_SAVED_COPY: "saved", downloadRefusalCopy, showToast: (text) => said.push(text), render() {}, renderOfferSheetIfShowing() {},
+        catalogLedgerKey: () => "k", marketItemClaim: (item) => item, offerSheetShowingItem: () => false, loadMediaData: async () => { looks += 1; },
+        els: { importInput: input, importSubmit: { setAttribute() {}, removeAttribute() {} } }, importInFlight: false, marketReadSlots: { pause() {}, resume() {} },
+        marketListingStartFromInput: (token_uri) => ({ token_uri }), readMarketListing: async () => ({ legacy: true }), legacyListingUriFromLink: (link) => link,
+        providerErrorMessage: () => "refused", publicError: (text) => text, crypto: {}, fetch: answer });
+      vm.runInContext([...words, ...["async function postObjectProvider(", "function providerFailure(", `async function ${name}(`].map((from) => cutFrom(source, from))].join("\n"), context);
+      await ask(context);
+      assert.equal(said.length, 1);
+      if (answer === refused) {
+        assert.equal(said[0], bad, name);
+      } else if (name === "importListing") {
+        assert.match(said[0], /did not arrive\. Your items show/);
+        assert.deepEqual([input.value, looks], ["typed", 1]);
+      } else {
+        assert.match(said[0], /did not arrive\. Library shows/, name);
+      }
+    }
+  }
+});
+
+test("a list whose answer broke off is an error, never an empty list", async () => {
+  const source = readFileSync(new URL("../capsules/marketplace/browser/marketplace.js", import.meta.url), "utf8");
+  const context = publisherFixture();
+  const { state } = context;
+  context.catalogErrorMessage = () => "could not be loaded";
+  const broken = async () => { throw new SyntaxError("cut off"); };
+  const app = { capsules: [{ name: "notes", role: "app", launchable: true, launch_target: "notes" }] };
+  for (const cut of ["catalog", "interfaces"]) {
+    let fail;
+    const older = new Promise((_, reject) => { fail = reject; });
+    context.fetch = () => older;
+    const first = context.loadCatalogData();
+    context.fetch = async (url) => ({ ok: true, json: url.endsWith(cut) ? broken : async () => (cut === "catalog" ? { interfaces: [] } : app) });
+    const second = context.loadCatalogData();
+    fail(new Error("gone"));
+    await Promise.all([first, second]);
+    assert.equal(state.appLoadError, "could not be loaded", `${cut}: the page says that nothing is installed`);
+    context.fetch = async (url) => ({ ok: true, json: async () => (url.endsWith("catalog") ? { capsules: [] } : { interfaces: [] }) });
+    await context.loadCatalogData();
+    assert.equal(state.appLoadError, null, "a list that is really empty is no error");
+  }
+  Object.assign(context, { fetchWithTimeout: async () => ({ ok: true, json: broken }), renderSurfaceState() {}, readWebAccess: async () => {}, loadShopAccess: async () => {},
+    render() {} });
+  for (const name of ["readCatalogOnce", "loadShopsData"]) {
+    const start = source.indexOf(`  async function ${name}(`);
+    vm.runInContext(source.slice(start, source.indexOf("\n  }\n", start) + 5), context);
+  }
+  assert.equal(await context.readCatalogOnce(() => true), false, "the market is not empty, it was not read");
+  await context.loadShopsData();
+  assert.equal(state.shopsLoadError, "could not be loaded");
 });

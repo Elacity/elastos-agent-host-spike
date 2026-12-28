@@ -24,14 +24,15 @@ import {
   KEEP_FAILED_STATUS,
   CHECKING_MODELS_STATUS,
   MODELS_UNREAD_STATUS,
+  MODEL_ACTIVATING_STATUS,
   MODEL_NOT_READY_STATUS,
   liveDownloadingModel,
   unresolvedModelTurn,
 } from "./agent-live.js";
 import { stampMessageNode, contentHash, cutText, newTurnId, createTurnManifest, turnStorePut, turnStorePatch, turnStoreGet, TurnState, cheapTurnSnapshot, resolveReasoningPolicy } from "./agent-context.js";
-import { setAgentComposerProcessing, UNREADABLE_FILE } from "./agent-shelf.js?v=download-progress-20261112";
+import { makeTypedPart, setAgentComposerProcessing, UNREADABLE_FILE } from "./agent-shelf.js?v=download-progress-20261112";
 import { renderHarnessPage } from "./agent-configure.js";
-import { postToHome, openInboxFromAgent, openModelsFromAgent } from "./harness-host.js";
+import { postToHome, openAiProviderSettingsFromAgent, openInboxFromAgent, openModelsFromAgent } from "./harness-host.js";
 import {
   createProgressController,
   isStep,
@@ -1085,16 +1086,18 @@ export function enqueueFollowUp(text, opts = {}) {
   renderFollowUpQueue();
 }
 
-/** The draft with the waiting messages in front. Only this page sends what
-    waits, and only in the chat it shows. What is saved, and what a chat keeps
-    when the person leaves it, is a draft that the person sends. */
+/** The draft with the waiting messages in front, all in the order in which they
+    were written: the field holds only what stands behind the last text or file.
+    Only this page sends what waits, and only in the chat it shows. What is saved,
+    and what a chat keeps when the person leaves it, is a draft that the person sends. */
 export function draftWithWaiting(draft, waiting) {
   if (!waiting.length) return draft;
-  const typed = waiting.map((item) => item.displayText || (item.parts?.length ? "" : item.text));
+  const parts = [...waiting.flatMap((item) => (item.parts?.length ? item.parts : [{ ...makeTypedPart(item.text), id: item.id }])), ...draft.parts];
+  const typed = parts.splice(parts.findLastIndex((part) => part.kind !== "text") + 1);
   return {
     ...draft,
-    text: [...typed, draft.text].filter((text) => String(text || "").trim()).join("\n\n"),
-    parts: [...waiting.flatMap((item) => item.parts || []).filter((part) => part.kind !== "text"), ...draft.parts],
+    text: [...typed.map((part) => part.text), draft.text].filter((text) => String(text || "").trim()).join("\n\n"),
+    parts,
   };
 }
 
@@ -1114,12 +1117,12 @@ export function drainFollowUpQueue() {
   }
   const target = session || host.ensureSessionForPrompt(next.text);
   const displayText = String(next.displayText || "").trim();
-  target.messages.push({
+  target.messages.push(stampMessageNode({
     role: "user",
     text: displayText || (Array.isArray(next.parts) && next.parts.length ? "" : next.text),
     modelText: next.text,
     ...(Array.isArray(next.parts) && next.parts.length ? { parts: next.parts } : {}),
-  });
+  }, { session: target }));
   host.renderSessions();
   appendMessage("user", displayText, { msgIndex: target.messages.length - 1, parts: next.parts, modelText: next.text });
   startTurnForPrompt(next.text);
@@ -1137,8 +1140,10 @@ function messagesGoTo(offer) {
  * read, or a chosen model that is unavailable beside others, keeps the usual
  * hero and the model menu path. */
 function paintEmptyModelHint(empty) {
-  const noModel = getLiveInferenceState().endpointState === "no-model-offers" && !liveDownloadingModel() && !modelUnknownWord();
-  empty.querySelector(".agent-harness-empty-sub").textContent = noModel ? NO_MODEL_STATUS : messagesGoTo(selectedLiveOffer());
+  const { endpointState, onlineOnly } = getLiveInferenceState();
+  const noModel = endpointState === "no-model-offers" && !liveDownloadingModel() && !modelUnknownWord();
+  empty.querySelector(".agent-harness-empty-sub").textContent = !noModel ? messagesGoTo(selectedLiveOffer())
+    : onlineOnly ? ONLINE_MODEL_STATUS : NO_MODEL_STATUS;
   let get = empty.querySelector("[data-agent-get-model]");
   if (noModel && !get) {
     get = document.createElement("button");
@@ -1146,7 +1151,7 @@ function paintEmptyModelHint(empty) {
     get.className = "agent-harness-empty-action";
     get.dataset.agentGetModel = "";
     get.textContent = "Get a model";
-    get.addEventListener("click", () => openModelsFromAgent());
+    get.addEventListener("click", () => getLiveInferenceState().onlineOnly ? openAiProviderSettingsFromAgent() : openModelsFromAgent());
     empty.append(get);
   } else if (!noModel) {
     get?.remove();
@@ -1302,6 +1307,7 @@ export function renderActiveSession({ hideReplaced = false } = {}) {
   if (!stream) {
     return;
   }
+  const typing = document.activeElement?.closest?.(".agent-msg-edit-input");
   if (!session) {
     setTitle("New chat");
     clearVisibleTranscript();
@@ -1310,6 +1316,7 @@ export function renderActiveSession({ hideReplaced = false } = {}) {
   }
   setTitle(session.title);
   clearVisibleTranscript();
+  returnLostEdits(session);
   if (!session.messages.length) {
     showEmptyState();
     return;
@@ -1332,6 +1339,10 @@ export function renderActiveSession({ hideReplaced = false } = {}) {
   }
   showEndOfTranscript();
   if (!hideReplaced) showReplacedAgain(session);
+  messages.forEach((msg, index) => {
+    if (!session.edits || !Object.hasOwn(session.edits, msg.id)) return;
+    beginEditUserMessage(index, typing?.dataset.messageId === msg.id ? typing : null);
+  });
   host.syncTruthStrip?.();
   setStreamStatus("");
   if (!ctx.turnBusy && unresolvedModelTurn(session.lastTurn)) {
@@ -1805,7 +1816,29 @@ export function deleteMessageAt(msgIndex) {
   return true;
 }
 
-export function beginEditUserMessage(msgIndex) {
+/* A correction is kept with its chat, by the message it is for, until it is
+   sent or cancelled. So it stays when the messages are drawn again. */
+function keepEdit(id, text) {
+  const session = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
+  if (!session) return;
+  const { [id]: _, ...others } = session.edits || {};
+  session.edits = text === null ? others : { ...others, [id]: text };
+  host.persistAgentWorkspaceSoon?.();
+}
+
+/** A correction whose message is gone returns to the field. */
+function returnLostEdits(session) {
+  const lost = Object.entries(session.edits || {}).filter(([id]) => !session.messages.some((msg) => msg.id === id));
+  if (!lost.length) return;
+  for (const [id, text] of lost) {
+    keepEdit(id, null);
+    ctx.followUpQueue.push({ text });
+  }
+  host.waitingToDraft?.();
+}
+
+/** `typing` is the field of this correction as it stood before a redraw. */
+export function beginEditUserMessage(msgIndex, typing = undefined) {
   const session = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
   if (!session || ctx.turnBusy) {
     return false;
@@ -1832,7 +1865,10 @@ export function beginEditUserMessage(msgIndex) {
   form.dataset.editForm = "1";
   const ta = document.createElement("textarea");
   ta.className = "agent-msg-edit-input";
-  ta.value = String(msg.modelText || msg.text || "");
+  msg.id ||= stampMessageNode(msg).id;
+  ta.dataset.messageId = msg.id;
+  ta.value = String(session.edits?.[msg.id] ?? (msg.modelText || msg.text || ""));
+  ta.addEventListener("input", () => keepEdit(msg.id, ta.value));
   ta.rows = Math.min(8, Math.max(2, ta.value.split("\n").length + 1));
   const bar = document.createElement("div");
   bar.className = "agent-msg-edit-bar";
@@ -1844,21 +1880,44 @@ export function beginEditUserMessage(msgIndex) {
   const save = document.createElement("button");
   save.type = "submit";
   save.className = "agent-msg-edit-send";
-  /* The reply to this message is written anew; the messages after it go. */
-  const later = session.messages.length - index - 1 - (session.messages[index + 1]?.role === "agent" ? 1 : 0);
-  save.textContent = later ? `Save & submit (removes ${laterMessages(later)})` : "Save & submit";
+  save.textContent = submitWords(session, index);
   bar.append(cancel, save);
   form.append(ta, bar);
   body.replaceWith(form);
+  if (typing === null) return true;
   ta.focus();
-  ta.setSelectionRange(ta.value.length, ta.value.length);
+  ta.setSelectionRange(typing?.selectionStart ?? ta.value.length, typing?.selectionEnd ?? ta.value.length);
   return true;
+}
+
+/** How many messages go when the question at this index is asked anew. Only
+    the reply that names this question as its own is not counted. */
+function laterThan({ messages }, index) {
+  const [asked, reply] = messages.slice(index, index + 2);
+  return messages.length - index - 1 - (reply?.role === "agent" && reply.parentId && reply.parentId === asked.id ? 1 : 0);
+}
+
+function submitWords(session, index) {
+  const later = laterThan(session, index);
+  return later ? `Save & submit (removes ${laterMessages(later)})` : "Save & submit";
 }
 
 const laterMessages = (count) => `${count} later message${count === 1 ? "" : "s"}`;
 
 export function cancelEditUserMessage(msgIndex) {
-  renderActiveSession();
+  const session = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
+  keepEdit(session?.messages[Number(msgIndex)]?.id, null);
+  // Only editors in which nothing is kept close. Other corrections and an answer that grows stay.
+  for (const form of host.streamEl()?.querySelectorAll("[data-edit-form]") || []) {
+    const row = form.closest(".agent-msg");
+    const msg = session?.messages[Number(row.dataset.msgIndex)];
+    if (!msg || Object.hasOwn(session.edits || {}, msg.id)) continue;
+    const body = document.createElement("div");
+    body.className = "agent-msg-body";
+    paintUserMessageBody(body, msg.text || msg.modelText || "", msg);
+    form.replaceWith(body);
+    row.querySelector(".agent-msg-actions").hidden = false;
+  }
   return true;
 }
 
@@ -1874,6 +1933,14 @@ export function submitEditUserMessage(msgIndex, nextText) {
   if (!msg || msg.role !== "user" || !canSubmitNewTurn() || !modelReady()) {
     return false;
   }
+  // Messages that came since the button said how many go: it says so first.
+  const save = host.streamEl()?.querySelector(`.agent-msg-user[data-msg-index="${index}"] .agent-msg-edit-send`);
+  const words = submitWords(session, index);
+  if (save && save.textContent !== words) {
+    save.textContent = words;
+    return false;
+  }
+  keepEdit(msg.id, null);
   keepReplaced(session);
   session.messages = session.messages.slice(0, index);
   session.messages.push(
@@ -1901,14 +1968,19 @@ export function regenerateAgentTurn(msgIndex, { confirmed = false } = {}) {
   if (!session || ctx.turnBusy) {
     return false;
   }
-  const reply = msgIndex === undefined ? session.messages.length : Number(msgIndex);
-  const asked = session.messages.findLastIndex((message, index) => index < reply && message.role === "user");
+  const reply = msgIndex === undefined ? session.messages.findLastIndex((message) => message.role === "agent") : Number(msgIndex);
+  const asked = session.messages.findLastIndex((message, index) => (msgIndex === undefined || index < reply) && message.role === "user");
+  if (asked < 0) setStreamStatus("The question of this reply is gone. Ask it again below.");
   if (asked < 0 || !canSubmitNewTurn() || !modelReady()) {
     return false;
   }
-  const later = session.messages.length - reply - 1;
+  // Its question can be deleted; then it is one of the messages that go.
+  const all = session.messages.length - asked - 1;
+  const own = reply === asked + 1 && laterThan(session, asked) < all;
+  const later = own ? all - 1 : all;
   if (later > 0 && !confirmed) {
-    askInRow(reply, `Regenerate this reply? This removes ${laterMessages(later)}.`, "Regenerate", "regenerateConfirm");
+    askInRow(reply, own ? `Regenerate this reply? This removes ${laterMessages(later)}.`
+      : `This reply may belong to another question. Answer the one above it instead? This removes ${laterMessages(later)}.`, "Regenerate", "regenerateConfirm");
     return false;
   }
   const prompt = session.messages[asked].modelText || session.messages[asked].text;
@@ -2019,10 +2091,16 @@ export function stopAgentStream({ keepPartial = true, drainQueue = false, cancel
 }
 
 export const NO_MODEL_STATUS = "Get a model to start. Models run on this Home.";
+// On a Home whose release offers no models that run on it.
+export const ONLINE_MODEL_STATUS = "Get a model to start. Online models work with a key of your own.";
+export const ONLINE_MODEL_OFFER_STATUS = "No model yet. Open System → Models to add an online one.";
 export const NO_MODEL_OFFER_STATUS =
   "No model on this Home yet. Open Marketplace → Models to get one.";
 export const CHOOSE_MODEL_STATUS = "Choose a model to send this.";
 export const STOPPED_STATUS = "Stopped.";
+export const STOPPED_HERE_STATUS = "Stopped here. The online model may still finish its answer.";
+// Of a turn saved before turns kept where their model runs.
+export const STOPPED_SOMEWHERE_STATUS = "Stopped here. The model may still finish its answer.";
 
 export function canSubmitNewTurn() {
   const turn = ctx.sessions.find((s) => s.id === ctx.activeSessionId)?.lastTurn;
@@ -2031,14 +2109,15 @@ export function canSubmitNewTurn() {
   return false;
 }
 
-const MODEL_WORDS = [NO_MODEL_OFFER_STATUS, CHOOSE_MODEL_STATUS, KEEPING_MODEL_STATUS, KEEP_FAILED_STATUS,
-  CHECKING_MODELS_STATUS, MODELS_UNREAD_STATUS, MODEL_NOT_READY_STATUS];
+const MODEL_WORDS = [NO_MODEL_OFFER_STATUS, ONLINE_MODEL_OFFER_STATUS, CHOOSE_MODEL_STATUS, KEEPING_MODEL_STATUS, KEEP_FAILED_STATUS,
+  CHECKING_MODELS_STATUS, MODEL_ACTIVATING_STATUS, MODELS_UNREAD_STATUS, MODEL_NOT_READY_STATUS];
 
 /** Says above the field why no message can go now, or takes such a word away. */
 function sayModelWord() {
-  const { live, endpointState } = getLiveInferenceState();
-  const word = live ? "" : modelUnknownWord() || (endpointState === "no-model-offers" ? NO_MODEL_OFFER_STATUS : CHOOSE_MODEL_STATUS);
-  setStreamStatus(word, { tone: ["", KEEPING_MODEL_STATUS, CHECKING_MODELS_STATUS].includes(word) ? "idle" : "error" });
+  const { live, endpointState, onlineOnly } = getLiveInferenceState();
+  const word = live ? "" : modelUnknownWord() || (endpointState !== "no-model-offers" ? CHOOSE_MODEL_STATUS
+    : onlineOnly ? ONLINE_MODEL_OFFER_STATUS : NO_MODEL_OFFER_STATUS);
+  setStreamStatus(word, { tone: ["", KEEPING_MODEL_STATUS, CHECKING_MODELS_STATUS, MODEL_ACTIVATING_STATUS].includes(word) ? "idle" : "error" });
 }
 
 /** Whoever closed the menu before Home answered reads it above the field,
@@ -2257,6 +2336,8 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
   streamFollowCleanup?.();
   detachLiveChatStream();
   clearStreamTimer();
+  // An open question in a row did not count the messages of this turn.
+  cancelDeleteMessage();
   const generation = (ctx.streamGeneration += 1);
   ctx.turnBusy = true;
   setAgentComposerProcessing(true);
@@ -2266,6 +2347,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
 
   let session = ctx.sessions.find((s) => s.id === ctx.activeSessionId);
   let liveTurn = null;
+  let stopped = false;
   const t0 = Date.now();
   const timings = {
     t0,
@@ -2820,6 +2902,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
         if (next.state === TurnState.FAILED) showRunFailure(next);
       },
       onWaiting: showWaiting,
+      onStop: () => { stopped = true; },
       onAccepted: ({ run_id } = {}) => {
           showWaiting(false);
           persistTurn(turnStoreGet(turnId));
@@ -2929,16 +3012,19 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
     if (generation !== ctx.streamGeneration) {
       return;
     }
+    stopped ||= result.aborted;
     if (result.detached || result.settlementUnknown) {
       const partial = materializeCanonical();
       commitAgentReply(session, partial.answer, partial.reasoning, { partial: true, turn: result.turnManifest });
       answerRow?.classList.remove("is-streaming");
       paintAgentMessageBody(answerBody, String(partial.answer || "").trim());
       settleStreamedReply(answerRow, session);
-      if (result.stopRequested && result.settlementUnknown) {
-        /* Local engines cannot confirm a stop; the turn keeps its unknown state. */
+      if (stopped && result.settlementUnknown) {
+        /* Local engines cannot confirm a stop; the turn keeps its unknown state. A
+           model elsewhere may go on, and that can cost something. */
         progress.dispatch({ type: "GENERATION_STOPPED" });
-        setStreamStatus(STOPPED_STATUS);
+        const { onThisHome } = result.turnManifest;
+        setStreamStatus(onThisHome == null ? STOPPED_SOMEWHERE_STATUS : onThisHome ? STOPPED_STATUS : STOPPED_HERE_STATUS);
         return;
       }
       progress.dispatch({ type: "GENERATION_ERROR", text: "Settlement unknown" });
@@ -3041,6 +3127,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
         setStreamStatus("Model returned an empty reply", { tone: "error" });
         void probeLiveInference({ force: true });
       }
+      setPhase("presentation_done");
       return;
     }
 
@@ -3077,7 +3164,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
       setPhase("presentation_done");
       window.requestAnimationFrame(() => {
         releaseFollow();
-        if (generation === ctx.streamGeneration) drainFollowUpQueue();
+        if (generation === ctx.streamGeneration && !stopped) drainFollowUpQueue();
       });
       if (host.debug === true && perf.renders) {
         const ms = (a, b) => (a && b ? a - b : 0);
@@ -3145,7 +3232,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
     const turnUsage = noteLiveTurnUsage({
       usage: result.usage || null,
       latencyMs: result.latencyMs || 0,
-      model: selectedLiveOffer()?.label || getLiveInferenceState()?.model || "live",
+      model: result.turnManifest.model || "live",
       content: answer,
       reasoning: thinking,
       source: "live",
@@ -3186,6 +3273,7 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
     if (generation !== ctx.streamGeneration) {
       return;
     }
+    stopped ||= err?.code === "home_locked";
     const partial = materializeCanonical();
     const partialAnswer = String(partial.answer || "").trim();
     const partialThinking = String(partial.reasoning || "").trim();
@@ -3286,7 +3374,10 @@ async function startLiveTurnForPrompt(userText, { resumeTurn = null } = {}) {
       if (status === "Generating…" || status === "Thinking…" || status === "Connecting…") {
         setStreamStatus("");
       }
-      if (state.phase !== "finalizing" && session?.lastTurn?.error !== "approval_required"
+      /* Who stops an answer, or whose Home locks, sends nothing by that. */
+      if (stopped) {
+        if (ctx.followUpQueue.length) host.waitingToDraft?.();
+      } else if (state.phase !== "finalizing" && session?.lastTurn?.error !== "approval_required"
           && !unresolvedModelTurn(session?.lastTurn)) {
         window.requestAnimationFrame(() => drainFollowUpQueue());
       }

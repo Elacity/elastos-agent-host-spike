@@ -61,27 +61,29 @@ async fn r8d_child_refuses_a_recovery_kit_and_changes_no_session() {
             "principal_id": kit.principal_id, "localhost_root": kit.localhost_root,
             "data_kit": kit, "wallet_recovery_keys": []
         });
-        let request = json!({
+        let body = json!({
             "schema": "elastos.full-recovery-bundle.import.request/v1",
             "principal_id": PERSON, "localhost_root": ROOT, "bundle": bundle,
             "reassign_to_current_principal": reassign,
         })
         .to_string();
+        // A fresh approval of exactly this import, so that the refusal below is the
+        // child's own and not a missing approval.
         let approval = issue_passkey_step_up_token_for_test(
             person.child.path(),
             headers["x-elastos-home-token"].to_str().unwrap(),
             "system",
             "auth.full-recovery-bundle.import",
-            &crate::api::auth_gateway::full_recovery_bundle_import_intent(request.as_bytes()),
+            &crate::api::auth_gateway::full_recovery_bundle_import_intent(body.as_bytes()),
         )
         .unwrap();
         let mut headers = headers.clone();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
         headers.insert("x-elastos-step-up-token", approval.parse().unwrap());
         let answer = crate::api::auth_gateway::full_recovery_bundle_import(
             State(person.child_state()),
             headers,
-            axum::body::Bytes::from(request),
+            Bytes::from(body),
         )
         .await
         .into_response();

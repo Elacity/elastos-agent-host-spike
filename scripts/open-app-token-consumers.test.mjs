@@ -33,7 +33,7 @@ function fixture() {
     fetch: async (path, options) => {
       requests.push({ path, token: new Headers(options.headers).get("x-elastos-home-token"), body: options.body });
       return { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
-        text: async () => "{}", json: async () => ({}) };
+        text: async () => '{"status":"ok"}', json: async () => ({ status: "ok" }) };
     },
     sharedFileName: value => value || "", readText: value => value || "",
   });
@@ -59,7 +59,13 @@ test("Assistant requests and token listeners receive the replacement", async () 
 test("Library requests read the renewed state and replace Clipboard authority", async () => {
   const f = fixture(), source = read("capsules/library/browser/src/app.js");
   vm.runInContext('const state = { homeToken: "old", mode: "browse" }; const queryParams = new URLSearchParams(window.location.search);', f.context);
-  vm.runInContext(read("capsules/library/browser/src/api.js").replaceAll("export ", ""), f.context);
+  f.context.creatorHandoffQueryWithinHomeBounds = query => query;
+  vm.runInContext(
+    read("capsules/library/browser/src/api.js")
+      .replace(/^import\s+[\s\S]*?;\n+/gm, "")
+      .replaceAll("export ", ""),
+    f.context,
+  );
   vm.runInContext(source.slice(source.indexOf('    const homeOrigin ='), source.indexOf('    const elements =')), f.context);
   await vm.runInContext('runtimeProviderApi("read", {})', f.context);
   f.renew();

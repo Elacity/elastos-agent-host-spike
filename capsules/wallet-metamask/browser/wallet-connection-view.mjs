@@ -68,7 +68,7 @@ export function reduceSummary(summary, { connector, audience = connector } = {})
   return {
     id: summary.request_id, app, actor: summary.capsule_id,
     title: Object.hasOwn(requestTitles,summary.intent)?requestTitles[summary.intent]:'Review request', transaction,
-    detail: summary.capsule_id==='browser'&&/^(?:Browser page requests (?:personal_sign|eth_signTypedData(?:_v4)?|eth_sendTransaction)(?: on [a-z0-9-]+)?|Browser asks you to (?:sign a message|sign the displayed data|send a payment on [^.]+)\.)$/.test(summary.reason)?'':bounded(summary.reason, 2048) ? summary.reason : '',
+    detail: summary.capsule_id==='browser'&&/^(?:Browser page requests (?:personal_sign|eth_signTypedData(?:_v4)?|eth_sendTransaction)(?: on [a-z0-9-]+)?|Browser asks you to (?:sign a message|sign the displayed data|send (?:a payment|a transaction without an amount|an instruction to a contract) on [^.]+)\.)$/.test(summary.reason)?'':bounded(summary.reason, 2048) ? summary.reason : '',
     site: summary.capsule_id === 'browser' ? displayOrigin(summary.requesting_origin) : null,
     address: bounded(summary.address, 128) ? summary.address : null,
     status: summary.status==='rejected'&&Number.isSafeInteger(summary.approved_at)&&summary.wallet_outcome!=='declined'&&summary.approved_at>=0?'dismissed':['pending', 'approved', 'rejected', 'dismissed', 'completed','expired'].includes(summary.status) ? summary.status : 'unavailable',
@@ -235,7 +235,7 @@ export function connectionView(input) {
   requireValue(input.walletChoices===undefined||Array.isArray(input.walletChoices)&&input.walletChoices.length<=32,'wallet choices');
   const walletChoices = screen.walletPicker ? (input.walletChoices || []).map(reduceWalletChoice) : [];
   let actions = screen.requestPicker ? [] : [screen.primary, ...(screen.secondary || []), screen.requestAction, screen.reviewAction].filter(Boolean).map(action);
-  if (window !== 'metamask' || input.alternativeAllowed !== true || requestScreen || screen.account || screen.selectedAccount || transactionRisk) actions = actions.filter(a => a.id !== 'use-walletconnect');
+  if (window !== 'metamask' || input.alternativeAllowed !== true || requestScreen || transactionRisk || stage !== 'extension-missing' && (screen.account || screen.selectedAccount || false)) actions = actions.filter(a => a.id !== 'use-walletconnect');
   if (!screen.qr && !screen.requestPicker && !screen.walletPicker && !actions.length && !screen.afterAnswer && window !== 'panel') actions.push({id:'close-window',label:parts('Close window'),primary:true,quiet:false});
   if(!['linked','linked-multiple'].includes(stage)&&actions.some(a=>a.primary&&a.id==='close-window')&&!notice.includes('{{close')&&!/close (this )?window/i.test(`${screen.status||''} ${notice}`))notice=`{{close}} ${notice}`.trim();
   const unknownRecovery=safety===null && !knownNotSent && unknownRecoveryStages.has(stage);

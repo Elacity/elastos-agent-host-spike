@@ -1,23 +1,56 @@
-use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
-
-use elastos_runtime::auth::RuntimeAuditEventV1;
+use anyhow::{ensure, Context as _};
+use axum::http::StatusCode;
 use elastos_wallet_contract::{
-    PublicNetwork, ValidatedChainOutcomeBindingV1, ValidatedChainOutcomeV1,
-    VerifiedWalletInvocationContext, WalletProviderOperationV2, WalletProviderRequestV2,
-    VALIDATED_CHAIN_OUTCOME_SCHEMA,
+    ValidatedChainOutcomeV1, VerifiedWalletInvocationContext, WalletProviderOperationV2,
+    WalletProviderRequestV2,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sha3::Keccak256;
-use tokio::sync::Mutex;
 
 use super::*;
-use anyhow::{ensure, Context as _};
 
-const TRANSACTION_EFFECT_STORE_SCHEMA: &str = "elastos.runtime.transaction-effect-store/v1";
+#[path = "gateway_transaction_effects/reconcile.rs"]
+mod reconcile;
+#[path = "gateway_transaction_effects/replacement.rs"]
+mod replacement;
+#[path = "gateway_transaction_effects/store.rs"]
+mod store;
+#[path = "gateway_transaction_effects/store_validation.rs"]
+mod store_validation;
+
+use reconcile::{
+    known_unsent, map_approval_closed_message, no_other_wallet_sent_it,
+    reconcile_transaction_effect, refresh_external_chain_observation, told_of_earlier,
+    ASKED_BEFORE_AND_SENT,
+};
+#[cfg(test)]
+use store::TRANSACTION_EFFECT_STORE_SCHEMA;
+use store::{
+    append_transaction_effect_audit, bad_gateway_error, canonical_json, conflict_error,
+    find_effect_index, internal_error, load_maybe_sent, load_transaction_effect_store,
+    product_chain_outcome, read_runtime_record, refuse_maybe_sent, require_effect_authority,
+    require_effect_principal, save_transaction_effect_store, stamp_effect_updated_at,
+    transaction_authority, transaction_effect_lock, transaction_effect_read_error,
+    valid_bounded_text, valid_effect_id, valid_sha256, validate_authority_binding,
+    validate_bounded_object, validate_chain_result, validate_extended_transaction_intent_authority,
+    validate_signed_evm_transaction_authority, validate_transaction_hash, validated_chain_outcome,
+    write_runtime_record, RuntimeTransactionEffect, RuntimeTransactionEffectStore,
+    RuntimeTransactionWalletBinding, TransactionAuthorityBinding, TransactionEffectState,
+    MAX_TRANSACTION_INTENT_BYTES, MAX_TRANSACTION_RECEIPT_BYTES, SENT_SITE_PAYMENTS_RELATIVE_PATHS,
+    TRANSACTION_EFFECT_SCHEMA,
+};
+
+pub(in crate::api::gateway) use reconcile::{
+    chain_has_handed_over_payment, reconcile_legacy_protected_content_purchase,
+};
+pub(in crate::api::gateway) use replacement::{
+    protected_content_fee_replacement, runtime_fee_replacement_effect_id,
+    settled_external_fee_replacement,
+};
+pub(in crate::api::gateway) use store::principal_root_protected_object_inventory;
+pub(in crate::api::gateway) use store_validation::{exact_payload_bytes, exact_payload_quantity};
+#[cfg(test)]
+pub(in crate::api::gateway) use store_validation::{rlp_encode_bytes, rlp_encode_list};
 
 /// A wallet approval that will never complete. Callers that poll for
 /// completion match on these to stop waiting, so they are constants rather
@@ -28,10 +61,11 @@ pub(in crate::api::gateway) const TRANSACTION_APPROVAL_EXPIRED: &str =
     "transaction approval expired";
 pub(in crate::api::gateway) const TRANSACTION_APPROVAL_HANDOFF_EXPIRED: &str =
     crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_HANDOFF_EXPIRED_MESSAGE;
-
+pub(in crate::api::gateway) const TRANSACTION_PURCHASE_OUTCOME_UNKNOWN: &str =
+    "the dispatched purchase request has no external wallet outcome";
 /// Home signed the payment, and it can never be made: the address used its
 /// number for another payment, and the chain does not know this one.
-pub(in crate::api::gateway) const TRANSACTION_NUMBER_USED: &str =
+pub(in crate::api::gateway) const TRANSACTION_EFFECT_CANNOT_LAND: &str =
     elastos_wallet_contract::TRANSACTION_NUMBER_USED_REASON;
 
 const SITE_PAYMENT_MAYBE_SENT: &str =
@@ -39,12 +73,7 @@ const SITE_PAYMENT_MAYBE_SENT: &str =
 const WALLET_PAYMENT_MAYBE_SENT: &str =
     "This payment may already have been sent. Check Activity before you send again.";
 
-/// How many blocks behind the head an address's payment count is read: far
-/// past any ordinary reorg and any source that lags, and near enough that
-/// every source still keeps that state.
-const USED_NUMBER_DEPTH_BLOCKS: u64 = 64;
-
-fn expired_connector_handoff(approval: &Value) -> bool {
+pub(super) fn expired_connector_handoff(approval: &Value) -> bool {
     approval.get("status").and_then(Value::as_str) == Some("expired")
         && approval
             .get("connector_id")
@@ -55,49 +84,8 @@ fn expired_connector_handoff(approval: &Value) -> bool {
             .is_some_and(|value| !value.is_null())
 }
 
-/// Whether no other wallet can have sent this request: it needs none, it ended
-/// before that wallet got it, or that wallet declined it. Home copies a request
-/// when it is made, so a copy that is still "pending" says nothing about that.
-fn no_other_wallet_sent_it(approval: &Value) -> bool {
-    let ended = matches!(approval["status"].as_str(), Some("expired" | "rejected"));
-    approval["connector_id"].is_null()
-        || (ended
-            && (approval["approved_at"].is_null() || approval["wallet_outcome"] == "declined"))
-}
-
-const TRANSACTION_EFFECT_SCHEMA: &str = "elastos.runtime.transaction-effect/v1";
-const TRANSACTION_EFFECT_STORE_RELATIVE_PATH: &str =
-    ".AppData/ElastOS/Runtime/transaction-effects.json";
-/// Payments that left the list although another wallet may have sent them, a
-/// site's by the window and what it asked for and any other by its id. Nothing
-/// leaves this file. It is a file of its own because an earlier Home, which the
-/// owner can go back to, refuses a list with a field it does not know.
-const MAYBE_SENT_RELATIVE_PATH: &str =
-    ".AppData/ElastOS/Runtime/transaction-effects-maybe-sent.json";
-/// Which payments of sites were sent and then left the list. Files of their
-/// own, for the same reason. The second one is written while the first cannot
-/// be read.
-const SENT_SITE_PAYMENTS_RELATIVE_PATHS: [&str; 2] = [
-    ".AppData/ElastOS/Runtime/sent-site-payments.json",
-    ".AppData/ElastOS/Runtime/sent-site-payments-2.json",
-];
-const MAX_TRANSACTION_EFFECTS: usize = 128;
-const MAX_WAITING_SITE_PAYMENTS: usize = 10;
-const MAX_WAITING_WINDOW_PAYMENTS: usize = 20;
-const MAX_TRANSACTION_EFFECT_STORE_BYTES: usize = 8 * 1024 * 1024;
-/// More than one payment takes with all its records.
-const TRANSACTION_EFFECT_ROOM_BYTES: usize = 1024 * 1024;
-const MAX_TRANSACTION_INTENT_BYTES: usize = 32 * 1024;
-const MAX_SIGNED_TRANSACTION_BYTES: usize = 256 * 1024;
-const MAX_TRANSACTION_RECEIPT_BYTES: usize = 128 * 1024;
-
 pub(in crate::api::gateway) const NATIVE_TRANSACTION_SOURCE: &str = "native_wallet";
 pub(in crate::api::gateway) const BROWSER_TRANSACTION_SOURCE: &str = "browser_wallet";
-
-type TransactionEffectLockKey = (PathBuf, String);
-type TransactionEffectLockMap = HashMap<TransactionEffectLockKey, Weak<Mutex<()>>>;
-
-static TRANSACTION_EFFECT_LOCKS: OnceLock<Mutex<TransactionEffectLockMap>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub(in crate::api::gateway) struct RuntimeTransactionRequest {
@@ -145,496 +133,6 @@ pub(in crate::api::gateway) struct RuntimeTransactionCompletion {
     pub(in crate::api::gateway) completion_error: Option<String>,
     pub(in crate::api::gateway) already_confirmed: bool,
     pub(in crate::api::gateway) externally_completed: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct TransactionAuthorityBinding {
-    principal_id: String,
-    session_id: String,
-    proof_binding_id: Option<String>,
-    grant_id: String,
-    actor: String,
-    launch_id: String,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum TransactionEffectState {
-    Prepared,
-    ApprovalPending,
-    Signed,
-    BroadcastInFlight,
-    ReceiptConfirmed,
-    CompletionPending,
-    Complete,
-    Indeterminate,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum RuntimeTransactionWalletBinding {
-    ManagedSigned {
-        signed_transaction_sha256: String,
-    },
-    ExternalConnector {
-        connector_id: String,
-        originating_address: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeTransactionEffect {
-    schema: String,
-    effect_id: String,
-    source: String,
-    authority: TransactionAuthorityBinding,
-    request_sha256: String,
-    request_binding: Value,
-    approval_request_id: String,
-    wallet_request_sha256: String,
-    approval_expires_at: u64,
-    approval_reason: String,
-    account_id: String,
-    address: String,
-    chain_namespace: String,
-    network: String,
-    intent: Value,
-    state: TransactionEffectState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    approval_snapshot: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    signed_transaction: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    wallet_binding: Option<RuntimeTransactionWalletBinding>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    wallet_transaction_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    signed_result: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    receipt: Option<Value>,
-    #[serde(default)]
-    requested_audit_completed: bool,
-    #[serde(default)]
-    projection_completed: bool,
-    #[serde(default)]
-    completion_audit_completed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    completion_error: Option<String>,
-    created_at: u64,
-    updated_at: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeTransactionEffectStore {
-    schema: String,
-    principal_id: String,
-    effects: Vec<RuntimeTransactionEffect>,
-    /// What left `effects` although it may have been sent. Each save notes it.
-    #[serde(skip)]
-    maybe_sent: BTreeSet<String>,
-}
-
-impl RuntimeTransactionEffectStore {
-    fn empty(principal_id: &str) -> Self {
-        Self {
-            schema: TRANSACTION_EFFECT_STORE_SCHEMA.to_string(),
-            principal_id: principal_id.to_string(),
-            effects: Vec::new(),
-            maybe_sent: BTreeSet::new(),
-        }
-    }
-
-    fn validate(&self, principal_id: &str) -> anyhow::Result<()> {
-        if self.schema != TRANSACTION_EFFECT_STORE_SCHEMA || self.principal_id != principal_id {
-            anyhow::bail!("transaction effect store binding mismatch");
-        }
-        if self.effects.len() > MAX_TRANSACTION_EFFECTS {
-            anyhow::bail!("transaction effect store exceeds its bounded capacity");
-        }
-        let mut effect_ids = std::collections::HashSet::new();
-        let mut approval_ids = std::collections::HashSet::new();
-        for effect in &self.effects {
-            effect.validate(principal_id)?;
-            if !effect_ids.insert(effect.effect_id.as_str())
-                || !approval_ids.insert(effect.approval_request_id.as_str())
-            {
-                anyhow::bail!("transaction effect store contains duplicate identities");
-            }
-        }
-        Ok(())
-    }
-
-    /// Makes room for one more payment: attempts that ended and were not sent
-    /// go first, then finished payments, each the oldest first. `held` is what
-    /// Wallet holds, once it was asked, and `now` is not later than that. A
-    /// payment of a site that was sent is added to `sent` when it goes. Any
-    /// other one that may have been sent is noted, so it is never offered again
-    /// as new.
-    fn prepare_capacity(
-        &mut self,
-        now: u64,
-        held: Option<&[Value]>,
-        sent: &mut Vec<String>,
-    ) -> anyhow::Result<()> {
-        while self.effects.len() >= MAX_TRANSACTION_EFFECTS
-            || serde_json::to_vec_pretty(self)?.len()
-                > MAX_TRANSACTION_EFFECT_STORE_BYTES - TRANSACTION_EFFECT_ROOM_BYTES
-        {
-            let oldest = |goes: &dyn Fn(&RuntimeTransactionEffect) -> bool| {
-                let effects = self.effects.iter().enumerate();
-                effects
-                    .filter(|(_, effect)| goes(effect))
-                    .min_by_key(|(_, effect)| effect.updated_at)
-                    .map(|(index, _)| index)
-            };
-            let Some(index) = oldest(&|effect| effect.ended_unsent(now, held))
-                .or_else(|| oldest(&|effect| effect.finished()))
-            else {
-                anyhow::bail!(
-                    "Too many payments are unfinished. Answer the waiting requests in Wallet, or try again in ten minutes."
-                );
-            };
-            let gone = self.effects.remove(index);
-            if gone.source != BROWSER_TRANSACTION_SOURCE {
-                if !gone.ended_unsent(now, None) {
-                    self.maybe_sent.insert(gone.effect_id);
-                }
-            } else if gone.sent() {
-                sent.push(gone.request_sha256);
-            } else if !gone.ended_unsent(now, None) && !gone.number_used() {
-                let noted = site_payment_id(&gone.authority, &gone.request_sha256)?;
-                self.maybe_sent.insert(noted);
-            }
-        }
-        Ok(())
-    }
-
-    /// One site may have only a few open payments at a time, and so may one
-    /// Browser window, however many sites it names. So neither can fill this
-    /// list or the requests that Wallet shows.
-    fn admit_site(
-        &self,
-        request: &RuntimeTransactionRequest,
-        launch_id: &str,
-    ) -> Result<(), (StatusCode, String)> {
-        if request.source != BROWSER_TRANSACTION_SOURCE {
-            return Ok(());
-        }
-        let now = now_ts();
-        let (mut of_site, mut of_window) = (0, 0);
-        for effect in self.effects.iter().filter(|effect| {
-            effect.source == BROWSER_TRANSACTION_SOURCE
-                && effect.produced_nothing()
-                && !effect.answer_ended(now)
-        }) {
-            of_site += usize::from(effect.intent["origin"] == request.metadata["origin"]);
-            of_window += usize::from(effect.authority.launch_id == launch_id);
-        }
-        let asker = if of_site >= MAX_WAITING_SITE_PAYMENTS {
-            "site"
-        } else if of_window >= MAX_WAITING_WINDOW_PAYMENTS {
-            "Browser window"
-        } else {
-            return Ok(());
-        };
-        Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("This {asker} asked for too many payments. Try again in ten minutes."),
-        ))
-    }
-}
-
-/// The wall-clock reading for one transaction-effect mutation. A test may
-/// script it so the mutation can be shown to consume a single value.
-fn transaction_effect_now() -> u64 {
-    #[cfg(test)]
-    {
-        if let Some(value) = crate::test_clock::next() {
-            return value;
-        }
-    }
-    now_ts()
-}
-
-/// Stamp a mutation's `updated_at` from this mutation's single clock reading
-/// without ever moving it behind the record's creation time. `validate`
-/// requires `updated_at >= created_at`, and equality is legal, so a wall-clock
-/// step backwards between the creation read and this mutation cannot make the
-/// record structurally invalid.
-fn stamp_effect_updated_at(effect: &mut RuntimeTransactionEffect) {
-    let created_at = effect.created_at;
-    effect.updated_at = transaction_effect_now().max(created_at);
-}
-
-impl RuntimeTransactionEffect {
-    /// Nothing durable came of this effect yet: nothing was signed, sent or
-    /// mined. Past this, asking again could put a second transaction on chain
-    /// for one intent, and forgetting the attempt could lose track of one.
-    fn produced_nothing(&self) -> bool {
-        self.signed_transaction.is_none()
-            && self.wallet_transaction_hash.is_none()
-            && self.signed_result.is_none()
-            && self.receipt.is_none()
-            && matches!(
-                self.state,
-                TransactionEffectState::Prepared | TransactionEffectState::ApprovalPending
-            )
-    }
-
-    /// Whether the request ran out of time or was rejected.
-    fn answer_ended(&self, now: u64) -> bool {
-        let shown = self.approval_snapshot.as_ref();
-        self.approval_expires_at <= now
-            || shown.is_some_and(|approval| approval["status"] == "rejected")
-    }
-
-    /// A payment of a site or of Send. A purchase or publication is asked again
-    /// under its own id, so it stays in the list until it is sent.
-    fn asked_by_site_or_send(&self) -> bool {
-        matches!(
-            self.authority.actor.as_str(),
-            BROWSER_CAPSULE_ID | WALLET_CAPSULE_ID
-        )
-    }
-
-    fn sent(&self) -> bool {
-        self.state == TransactionEffectState::Complete
-    }
-
-    /// Nothing is left to do: it was sent, or it can never be made.
-    fn finished(&self) -> bool {
-        self.sent() || (self.number_used() && self.asked_by_site_or_send())
-    }
-
-    /// A site or Send attempt that nobody can answer any more and that Home
-    /// did not send. A signature that a site never came back for stays in
-    /// Wallet's own record. A request that another wallet may have sent stays
-    /// as long as Wallet holds it. Wallet takes no answer to one that has left
-    /// its history, so that one goes too, and Home notes that it may be sent.
-    fn ended_unsent(&self, now: u64, held: Option<&[Value]>) -> bool {
-        let id = self.approval_request_id.as_str();
-        self.produced_nothing()
-            && self.answer_ended(now)
-            && self.asked_by_site_or_send()
-            && (held.is_some_and(|held| held.iter().all(|record| record["request_id"] != id))
-                || self
-                    .approval_snapshot
-                    .as_ref()
-                    .is_none_or(no_other_wallet_sent_it))
-    }
-
-    fn validate(&self, principal_id: &str) -> anyhow::Result<()> {
-        if self.schema != TRANSACTION_EFFECT_SCHEMA
-            || self.authority.principal_id != principal_id
-            || !valid_effect_id(&self.effect_id)
-            || !valid_sha256(&self.request_sha256)
-            || !valid_bounded_text(&self.approval_request_id, 256)
-            || !valid_tagged_sha256(&self.wallet_request_sha256, "request")
-            || self.approval_expires_at == 0
-            || !valid_bounded_text(&self.approval_reason, 2048)
-            || !valid_bounded_text(&self.account_id, 256)
-            || !valid_bounded_text(&self.address, 256)
-            || !valid_bounded_text(&self.chain_namespace, 64)
-            || !valid_bounded_text(&self.network, 128)
-            || self.created_at == 0
-            || self.updated_at < self.created_at
-        {
-            anyhow::bail!("transaction effect failed structural validation");
-        }
-        validate_authority_binding(&self.authority)?;
-        validate_bounded_object(
-            "transaction request binding",
-            &self.request_binding,
-            MAX_TRANSACTION_INTENT_BYTES,
-        )?;
-        validate_bounded_object(
-            "transaction intent",
-            &self.intent,
-            MAX_TRANSACTION_INTENT_BYTES,
-        )?;
-        if wallet_chain_namespace_network(&self.chain_namespace) != Some(self.network.as_str()) {
-            anyhow::bail!("transaction effect Chain namespace and network mismatch");
-        }
-        if let Some(approval) = self.approval_snapshot.as_ref() {
-            validate_bounded_object(
-                "transaction approval snapshot",
-                approval,
-                MAX_TRANSACTION_RECEIPT_BYTES,
-            )?;
-        }
-        if let Some(signed_transaction) = self.signed_transaction.as_deref() {
-            canonical_signed_transaction(signed_transaction)?;
-        }
-        if let Some(binding) = self.wallet_binding.as_ref() {
-            binding.validate()?;
-        }
-        if let Some(hash) = self.wallet_transaction_hash.as_deref() {
-            validate_transaction_hash(hash)?;
-        }
-        if let Some(signed_transaction) = self.signed_transaction.as_deref() {
-            let exact = validate_signed_evm_transaction_authority(self, signed_transaction)?;
-            match self.wallet_binding.as_ref() {
-                Some(RuntimeTransactionWalletBinding::ManagedSigned {
-                    signed_transaction_sha256,
-                }) if signed_transaction_sha256 == &exact.sha256 => {}
-                Some(RuntimeTransactionWalletBinding::ManagedSigned { .. }) => {
-                    anyhow::bail!("signed transaction digest differs from durable Wallet binding");
-                }
-                _ => {}
-            }
-            if self
-                .wallet_transaction_hash
-                .as_deref()
-                .is_some_and(|hash| !hash.eq_ignore_ascii_case(&exact.transaction_hash))
-            {
-                anyhow::bail!("signed transaction hash differs from durable Wallet binding");
-            }
-        }
-        if let Some(signed_result) = self.signed_result.as_ref() {
-            validate_bounded_object(
-                "transaction signed result",
-                signed_result,
-                MAX_TRANSACTION_RECEIPT_BYTES,
-            )?;
-        }
-        if let Some(receipt) = self.receipt.as_ref() {
-            validate_bounded_object(
-                "transaction receipt",
-                receipt,
-                MAX_TRANSACTION_RECEIPT_BYTES,
-            )?;
-            validate_chain_result(
-                receipt,
-                &self.network,
-                self.required_wallet_hash()?,
-                false,
-                self.external_originating_address(),
-            )?;
-        }
-        match self.state {
-            TransactionEffectState::Prepared | TransactionEffectState::ApprovalPending => {
-                if self.signed_transaction.is_some()
-                    || self.wallet_binding.is_some()
-                    || self.wallet_transaction_hash.is_some()
-                {
-                    anyhow::bail!("unsigned transaction effect contains signed authority");
-                }
-            }
-            TransactionEffectState::Signed => {
-                if self.signed_transaction.is_none()
-                    || !matches!(
-                        self.wallet_binding.as_ref(),
-                        Some(RuntimeTransactionWalletBinding::ManagedSigned { .. })
-                    )
-                    || self.wallet_transaction_hash.is_none()
-                {
-                    anyhow::bail!(
-                        "signed transaction effect is missing its managed Wallet binding"
-                    );
-                }
-            }
-            TransactionEffectState::BroadcastInFlight
-            | TransactionEffectState::ReceiptConfirmed
-            | TransactionEffectState::CompletionPending
-            | TransactionEffectState::Complete
-            | TransactionEffectState::Indeterminate => {
-                if self.signed_transaction.is_some()
-                    || self.wallet_binding.is_none()
-                    || self.wallet_transaction_hash.is_none()
-                {
-                    anyhow::bail!(
-                        "post-dispatch transaction effect retained raw or missing Wallet authority"
-                    );
-                }
-            }
-        }
-        if matches!(
-            self.state,
-            TransactionEffectState::ReceiptConfirmed
-                | TransactionEffectState::CompletionPending
-                | TransactionEffectState::Complete
-        ) && self.receipt.is_none()
-        {
-            anyhow::bail!("confirmed transaction effect is missing its Chain result");
-        }
-        if self.state == TransactionEffectState::Complete
-            && (!self.requested_audit_completed
-                || !self.projection_completed
-                || !self.completion_audit_completed)
-        {
-            anyhow::bail!("complete transaction effect has unfinished completion work");
-        }
-        Ok(())
-    }
-
-    fn required_wallet_hash(&self) -> anyhow::Result<&str> {
-        self.wallet_transaction_hash
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("transaction effect is missing Wallet hash"))
-    }
-
-    fn external_originating_address(&self) -> Option<&str> {
-        match self.wallet_binding.as_ref() {
-            Some(RuntimeTransactionWalletBinding::ExternalConnector {
-                originating_address,
-                ..
-            }) => Some(originating_address),
-            _ => None,
-        }
-    }
-
-    /// The chain check found that this payment can never be made.
-    fn number_used(&self) -> bool {
-        self.state == TransactionEffectState::Indeterminate
-            && self.completion_error.as_deref() == Some(TRANSACTION_NUMBER_USED)
-    }
-
-    /// Home signed this payment and began to send it, and the chain has not
-    /// said yet what became of it.
-    fn unconfirmed(&self) -> bool {
-        self.receipt.is_none()
-            && !self.number_used()
-            && !self.externally_completed()
-            && matches!(
-                self.state,
-                TransactionEffectState::BroadcastInFlight | TransactionEffectState::Indeterminate
-            )
-    }
-
-    fn externally_completed(&self) -> bool {
-        matches!(
-            self.wallet_binding.as_ref(),
-            Some(RuntimeTransactionWalletBinding::ExternalConnector { .. })
-        )
-    }
-}
-
-impl RuntimeTransactionWalletBinding {
-    fn validate(&self) -> anyhow::Result<()> {
-        match self {
-            Self::ManagedSigned {
-                signed_transaction_sha256,
-            } => {
-                if !valid_prefixed_sha256(signed_transaction_sha256) {
-                    anyhow::bail!("transaction effect signed transaction digest is invalid");
-                }
-            }
-            Self::ExternalConnector {
-                connector_id,
-                originating_address,
-            } => {
-                if !valid_bounded_text(connector_id, 128) {
-                    anyhow::bail!("transaction effect connector binding is invalid");
-                }
-                validate_wallet_evm_address(originating_address, "originating")
-                    .map_err(|(_, message)| anyhow::anyhow!(message))?;
-            }
-        }
-        Ok(())
-    }
 }
 
 pub(in crate::api::gateway) fn runtime_transaction_request_sha256(
@@ -824,19 +322,21 @@ async fn exact_wallet_approval_by_id(
 pub(in crate::api::gateway) enum RuntimeTransactionEffectProgress {
     /// The Wallet approval is out and unanswered.
     AwaitingApproval,
-    /// The approval expired or was declined, and nothing was signed.
+    /// The approval expired or was declined, and nothing was signed or sent.
     ClosedWithoutSignature,
     /// Local handoff authority ended; the external wallet may have sent it.
     HandoffExpired,
     /// Signed or sent, or approved in the Wallet; a transaction may exist.
     Signed,
-    /// Signed, and it can never be mined: its number went to another payment.
-    NumberUsed,
     /// The transaction has a receipt.
     Mined,
+    /// The exact creator mint reverted in a finalized block.
+    FinalizedCreatorRevert,
+    /// The signed managed nonce was already spent on finalized chain without landing this tx.
+    StaleNonceRetired,
     /// Not completed, and the approval went to this external connector, which
-    /// signs and broadcasts outside the Wallet: nothing the Wallet says about
-    /// it proves nothing was sent.
+    /// signs and broadcasts outside the Wallet. Without that wallet's own no,
+    /// nothing the Wallet says about it proves nothing was sent.
     InConnector(String),
     /// The store or the Wallet holds no record of it. Never read as closed.
     Unknown,
@@ -844,10 +344,9 @@ pub(in crate::api::gateway) enum RuntimeTransactionEffectProgress {
 
 /// Read what the effect store and the Wallet say about one effect.
 ///
-/// Closed is only ever answered when the store shows the effect produced
-/// nothing AND the Wallet itself reports the approval expired or declined --
-/// the same two facts that decide whether a lapsed approval may be raised
-/// again. Everything uncertain is answered as something that may still land.
+/// A closed approval requires a store with no signature and a Wallet that
+/// reports expiry or decline. A finalized revert or stale-nonce retirement
+/// uses its own recorded verdict. Everything uncertain may still land.
 pub(in crate::api::gateway) async fn runtime_transaction_effect_progress(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -864,11 +363,21 @@ pub(in crate::api::gateway) async fn runtime_transaction_effect_progress(
     else {
         return Ok(RuntimeTransactionEffectProgress::Unknown);
     };
-    if effect.receipt.is_some() {
-        return Ok(RuntimeTransactionEffectProgress::Mined);
+    if effect.finalized_creator_revert {
+        return Ok(RuntimeTransactionEffectProgress::FinalizedCreatorRevert);
     }
-    if effect.number_used() {
-        return Ok(RuntimeTransactionEffectProgress::NumberUsed);
+    if effect.stale_nonce_retired {
+        return Ok(RuntimeTransactionEffectProgress::StaleNonceRetired);
+    }
+    if effect.has_fee_replacement()
+        || effect.receipt.as_ref().is_some_and(|receipt| {
+            !effect.allows_external_fee_recovery()
+                || effect
+                    .product_transaction()
+                    .is_ok_and(|(hash, _)| reconcile::managed_receipt_looks_mined(receipt, hash))
+        })
+    {
+        return Ok(RuntimeTransactionEffectProgress::Mined);
     }
     if !effect.produced_nothing() {
         return Ok(RuntimeTransactionEffectProgress::Signed);
@@ -878,8 +387,6 @@ pub(in crate::api::gateway) async fn runtime_transaction_effect_progress(
     if approval.as_ref().is_some_and(expired_connector_handoff) {
         return Ok(RuntimeTransactionEffectProgress::HandoffExpired);
     }
-    // A connector-linked account signs and broadcasts outside the Wallet, so a
-    // closed approval there does not prove nothing was sent.
     let connector = approval
         .as_ref()
         .and_then(|approval| approval.get("connector_id"))
@@ -890,8 +397,9 @@ pub(in crate::api::gateway) async fn runtime_transaction_effect_progress(
         .and_then(|approval| approval.get("status"))
         .and_then(Value::as_str);
     Ok(match (status, connector) {
-        // A connector-linked account signs and broadcasts outside the Wallet,
-        // so an approval there that is not completed proves nothing either way.
+        _ if approval.as_ref().is_some_and(known_unsent) => {
+            RuntimeTransactionEffectProgress::ClosedWithoutSignature
+        }
         (Some("pending" | "approved" | "expired" | "rejected"), Some(connector)) => {
             RuntimeTransactionEffectProgress::InConnector(connector.to_string())
         }
@@ -899,19 +407,124 @@ pub(in crate::api::gateway) async fn runtime_transaction_effect_progress(
             RuntimeTransactionEffectProgress::ClosedWithoutSignature
         }
         (Some("pending"), None) => RuntimeTransactionEffectProgress::AwaitingApproval,
-        // Approved or completed in the Wallet before the store caught up: a
-        // signature may exist that nothing here has seen yet.
         (Some(_), _) => RuntimeTransactionEffectProgress::Signed,
         (None, _) => RuntimeTransactionEffectProgress::Unknown,
     })
 }
 
-/// Whether [`ensure_exact_runtime_transaction_approval`] would raise this
-/// effect's approval again: the effect is on record, produced nothing, and
-/// the Wallet reports its approval expired. That is a reissued approval, so
-/// a caller that gates new approvals treats it as one, even where
-/// [`runtime_transaction_effect_progress`] reads the effect as still in a
-/// connector. Read-only.
+/// Record the chain provider's corroborated finality verdict for a reverted
+/// creator mint so Start over unlocks cleanly while keeping audit/receipt history.
+pub(in crate::api::gateway) async fn record_finalized_creator_revert(
+    state: &GatewayState,
+    principal_id: &str,
+    effect_id: &str,
+    hash: &str,
+) -> anyhow::Result<()> {
+    let lock = transaction_effect_lock(&state.data_dir, principal_id).await;
+    let _guard = lock.lock().await;
+    let mut store = load_transaction_effect_store(state, principal_id)
+        .map_err(|(_, message)| anyhow::anyhow!(message))?;
+    let effect = store
+        .effects
+        .iter_mut()
+        .find(|effect| effect.effect_id == effect_id)
+        .ok_or_else(|| anyhow::anyhow!("creator mint effect is unavailable"))?;
+    anyhow::ensure!(
+        effect.is_creator_mint()
+            && effect.receipt.is_some()
+            && effect.required_wallet_hash()?.eq_ignore_ascii_case(hash),
+        "finalized revert does not match the original creator mint effect"
+    );
+    effect.finalized_creator_revert = true;
+    save_transaction_effect_store(state, &store).map_err(|(_, message)| anyhow::anyhow!(message))
+}
+
+/// Close an exact managed purchase approval whose offer changed. Wallet
+/// serializes rejection and signing, and commits the first operation before
+/// responding. An unsigned managed request can also expire before rejection.
+pub(in crate::api::gateway) async fn close_unsigned_market_purchase_approval(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    stage: &crate::protected_content_runtime::RuntimeCustodyPurchaseStageRecord,
+) -> Result<bool, (StatusCode, String)> {
+    let caller = authority.verified_context();
+    let principal_id = caller.principal_id();
+    let lock = transaction_effect_lock(&state.data_dir, principal_id).await;
+    let _guard = lock.lock().await;
+    let store = load_transaction_effect_store(state, principal_id)?;
+    let Some(effect) = store.effects.iter().find(|effect| {
+        effect.effect_id == stage.effect_id
+            && effect.approval_request_id == stage.approval_request_id
+            && effect.request_sha256 == stage.request_sha256
+    }) else {
+        return Ok(false);
+    };
+    let operation = match stage.stage.as_str() {
+        "approval" => "protected_content_purchase_approval",
+        "buy" => "protected_content_purchase_buy",
+        _ => return Ok(false),
+    };
+    if !effect.produced_nothing()
+        || effect.authority.actor != caller.actor()
+        || effect.authority.session_id != caller.session_id()
+        || effect
+            .request_binding
+            .pointer("/metadata/product_operation")
+            .and_then(Value::as_str)
+            != Some(operation)
+        || effect
+            .request_binding
+            .pointer("/metadata/asset_uri")
+            .and_then(Value::as_str)
+            .is_none()
+    {
+        return Ok(false);
+    }
+    let Some(approval) =
+        exact_wallet_approval_by_id(state, authority, &effect.approval_request_id).await?
+    else {
+        return Ok(false);
+    };
+    let is_unsigned_managed = |approval: &Value| {
+        approval.get("connector_id").is_none_or(Value::is_null)
+            && approval.get("approved_at").is_none_or(Value::is_null)
+            && approval.get("signed_result").is_none_or(Value::is_null)
+            && approval.get("proof_type").and_then(Value::as_str) == Some("managed_evm")
+    };
+    validate_approval_snapshot(effect, authority, &approval)?;
+    if !is_unsigned_managed(&approval) {
+        return Ok(false);
+    }
+    match approval.get("status").and_then(Value::as_str) {
+        Some("rejected" | "expired") => return Ok(true),
+        Some("pending") => {}
+        _ => return Ok(false),
+    }
+    let answer = runtime_wallet_data(
+        state,
+        authority,
+        WalletProviderOperationV2::RejectApproval {
+            request_id: effect.approval_request_id.clone(),
+            reason: "The Marketplace offer changed before approval".to_string(),
+        },
+    )
+    .await;
+    let rejected = match answer {
+        Ok(data) => data.get("approval_request").cloned(),
+        Err(_) => {
+            exact_wallet_approval_by_id(state, authority, &effect.approval_request_id).await?
+        }
+    };
+    let Some(rejected) = rejected else {
+        return Ok(false);
+    };
+    validate_approval_snapshot(effect, authority, &rejected)?;
+    Ok(matches!(
+        rejected.get("status").and_then(Value::as_str),
+        Some("rejected" | "expired")
+    ) && is_unsigned_managed(&rejected))
+}
+
 pub(in crate::api::gateway) async fn runtime_transaction_effect_approval_lapsed(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -1025,10 +638,13 @@ pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
             wallet_transaction_hash: None,
             signed_result: None,
             receipt: None,
+            external_fee_recovery: None,
             requested_audit_completed: false,
             projection_completed: false,
             completion_audit_completed: false,
             completion_error: None,
+            finalized_creator_revert: false,
+            stale_nonce_retired: false,
             created_at: now,
             updated_at: now,
         };
@@ -1080,34 +696,19 @@ pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
                 validate_approval_snapshot(effect, authority, &approval)?;
                 let lapsed = approval.get("status").and_then(Value::as_str) == Some("expired");
                 if effect.produced_nothing() && expired_connector_handoff(&approval) {
-                    // The connector may still send. Stop before changing the
-                    // effect or attempting renewal of an answered request.
                     return Err((
                         StatusCode::CONFLICT,
                         TRANSACTION_APPROVAL_HANDOFF_EXPIRED.to_string(),
                     ));
                 }
-                // A lapsed, unanswered approval is asked again.
-                //
-                // An approval that expired never produced a signature, so no
-                // transaction can ever come of it -- but the effect stays
-                // bound to it, and every later attempt finds it, reports it
-                // expired, and gives up. The work the effect stands for is
-                // already done and paid for: for a mint, the content is
-                // published and custody provisioned, and only the chain
-                // transaction is missing. Refusing forever would strand all
-                // of it because nobody reached a wallet prompt in ten
-                // minutes.
-                //
-                // Only when the effect produced nothing durable. Past that,
-                // something was signed or sent, and asking again could put a
-                // second transaction on chain for one intent. A rejected
-                // approval is never re-raised either: the person answered.
                 if lapsed && effect.produced_nothing() {
+                    if transaction_authority(authority) != effect.authority {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            TRANSACTION_APPROVAL_EXPIRED.to_string(),
+                        ));
+                    }
                     let effect = &mut store.effects[effect_index];
-                    // The approval operation carries its own expiry, so the
-                    // request binding has to be recomputed against the new
-                    // one or the wallet is asked to honour a stale digest.
                     effect.approval_expires_at =
                         now_ts().saturating_add(WALLET_APPROVAL_REQUEST_TTL_SECS);
                     effect.approval_snapshot = None;
@@ -1115,10 +716,6 @@ pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
                     rebind_prepared_exact_effect(effect, authority, &request)
                         .map_err(internal_error)?;
                     save_transaction_effect_store(state, &store)?;
-                    tracing::debug!(
-                        effect_id = %request.effect_id,
-                        "exact Runtime transaction approval lapsed and was raised again"
-                    );
                     ensure_effect_wallet_approval(state, authority, &mut store, effect_index)
                         .await?
                 } else {
@@ -1259,10 +856,13 @@ pub(in crate::api::gateway) async fn ensure_runtime_transaction_approval_shown(
             wallet_transaction_hash: None,
             signed_result: None,
             receipt: None,
+            external_fee_recovery: None,
             requested_audit_completed: false,
             projection_completed: false,
             completion_audit_completed: false,
             completion_error: None,
+            finalized_creator_revert: false,
+            stale_nonce_retired: false,
             created_at: now,
             updated_at: now,
         };
@@ -1338,7 +938,10 @@ async fn site_attempt(
         || kept_in(first)?
         || kept_in(second)?
     {
-        request.approval_reason += " It asked for the same payment before, and that one was sent.";
+        request.approval_reason += ASKED_BEFORE_AND_SENT;
+    } else {
+        let earlier = store.effects.iter().filter(|effect| same(effect));
+        request.approval_reason += told_of_earlier(state, authority, earlier).await?;
     }
     Ok(request)
 }
@@ -1544,6 +1147,10 @@ fn ensure_requested_transaction_audit(
     if store.effects[effect_index].requested_audit_completed {
         return Ok(());
     }
+    // Check principal-root write permission before mutating persisted auth/audit
+    // state (e.g., a child Runtime reading a parent plaintext v1 store must fail
+    // closed without appending audit events).
+    save_transaction_effect_store(state, store)?;
     append_transaction_effect_audit(state, &store.effects[effect_index], "requested", None)
         .map_err(|err| {
             (
@@ -1605,19 +1212,25 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
     } else {
         require_effect_authority(&store.effects[effect_index], authority)?;
     }
+    if store.effects[effect_index].stale_nonce_retired {
+        return Err((
+            StatusCode::CONFLICT,
+            TRANSACTION_EFFECT_CANNOT_LAND.to_string(),
+        ));
+    }
     ensure_requested_transaction_audit(state, &mut store, effect_index)?;
-    let already_confirmed = store.effects[effect_index].receipt.is_some();
+    let already_confirmed = store.effects[effect_index].has_confirmed_chain_outcome();
 
-    if store.effects[effect_index].receipt.is_none()
+    if !store.effects[effect_index].has_confirmed_chain_outcome()
         && matches!(
             store.effects[effect_index].state,
             TransactionEffectState::BroadcastInFlight | TransactionEffectState::Indeterminate
         )
     {
-        reconcile_transaction_effect(state, &mut store, effect_index).await?;
+        reconcile_transaction_effect(state, &mut store, effect_index, true).await?;
     }
 
-    if store.effects[effect_index].receipt.is_none() {
+    if !store.effects[effect_index].has_confirmed_chain_outcome() {
         let approval = if let Some(managed) = managed_approval.as_ref() {
             match approve_managed_wallet_request(
                 state,
@@ -1662,24 +1275,10 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
             .await?
         };
         validate_approval_snapshot(&store.effects[effect_index], authority, &approval)?;
-        // Rejected and expired end local approval. An expired external
-        // handoff may still send outside Runtime, so its terminal answer
-        // tells the person to check the wallet before a new request.
-        let approval_status = approval
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if approval_status != "completed" {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                match approval_status {
-                    "rejected" => TRANSACTION_APPROVAL_REJECTED.to_string(),
-                    "expired" if expired_connector_handoff(&approval) => {
-                        TRANSACTION_APPROVAL_HANDOFF_EXPIRED.to_string()
-                    }
-                    "expired" => TRANSACTION_APPROVAL_EXPIRED.to_string(),
-                    _ => "transaction approval is not completed".to_string(),
-                },
+        if approval.get("status").and_then(Value::as_str) != Some("completed") {
+            return Err(map_approval_closed_message(
+                &approval,
+                &store.effects[effect_index],
             ));
         }
         let signed_result = approval
@@ -1699,6 +1298,15 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
             .filter(|_| signed_result.get("signed_transaction").is_none())
         {
             validate_transaction_hash(external_hash).map_err(bad_gateway_error)?;
+            let normalized_hash = external_hash.to_ascii_lowercase();
+            if store
+                .hash_used_by_other_effect(&normalized_hash, &store.effects[effect_index].effect_id)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "This transaction hash belongs to another Wallet attempt.".to_string(),
+                ));
+            }
             let connector_id = required_value_str(&approval, "connector_id")?.to_string();
             let effect = &mut store.effects[effect_index];
             effect.approval_snapshot = Some(approval);
@@ -1706,13 +1314,13 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                 connector_id,
                 originating_address: effect.address.clone(),
             });
-            effect.wallet_transaction_hash = Some(external_hash.to_string());
+            effect.wallet_transaction_hash = Some(normalized_hash);
             effect.signed_result = Some(signed_result);
             effect.state = TransactionEffectState::BroadcastInFlight;
             effect.completion_error = None;
             stamp_effect_updated_at(effect);
             save_transaction_effect_store(state, &store)?;
-            reconcile_transaction_effect(state, &mut store, effect_index).await?;
+            reconcile_transaction_effect(state, &mut store, effect_index, true).await?;
         } else {
             let signed_transaction = signed_result
                 .get("signed_transaction")
@@ -1746,13 +1354,22 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                         .to_string(),
                 ));
             }
+            let normalized_hash = exact.transaction_hash.to_ascii_lowercase();
+            if store
+                .hash_used_by_other_effect(&normalized_hash, &store.effects[effect_index].effect_id)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "This transaction hash belongs to another Wallet attempt.".to_string(),
+                ));
+            }
             let effect = &mut store.effects[effect_index];
             effect.approval_snapshot = Some(approval);
             effect.signed_transaction = Some(exact.canonical);
             effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ManagedSigned {
                 signed_transaction_sha256: exact.sha256,
             });
-            effect.wallet_transaction_hash = Some(exact.transaction_hash);
+            effect.wallet_transaction_hash = Some(normalized_hash);
             effect.signed_result = Some(signed_result);
             effect.state = TransactionEffectState::Signed;
             effect.completion_error = None;
@@ -1768,7 +1385,16 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                 .required_wallet_hash()
                 .map_err(internal_error)?
                 .to_string();
-            store.effects[effect_index].signed_transaction = None;
+            let retry = store.effects[effect_index]
+                .exact_protected_content_retry()
+                .map_err(bad_gateway_error)?
+                .is_some();
+            // Retain `signed_transaction` across BroadcastInFlight so refused or
+            // dropped protected-content transactions can be cleanly resent until
+            // confirmed or retired by a spent nonce.
+            if !retry {
+                store.effects[effect_index].signed_transaction = None;
+            }
             store.effects[effect_index].state = TransactionEffectState::BroadcastInFlight;
             stamp_effect_updated_at(&mut store.effects[effect_index]);
             save_transaction_effect_store(state, &store)?;
@@ -1794,31 +1420,56 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
                     format!("Chain broadcast result failed exact validation: {err}"),
                 ));
             }
-            let effect = &mut store.effects[effect_index];
-            effect.receipt = Some(receipt);
-            effect.state = TransactionEffectState::ReceiptConfirmed;
-            effect.completion_error = None;
-            stamp_effect_updated_at(effect);
-            save_transaction_effect_store(state, &store)?;
+            if retry && !reconcile::managed_receipt_looks_mined(&receipt, &expected_hash) {
+                reconcile_transaction_effect(state, &mut store, effect_index, false).await?;
+            } else {
+                let effect = &mut store.effects[effect_index];
+                effect.receipt = Some(receipt);
+                effect.signed_transaction = None;
+                effect.state = TransactionEffectState::ReceiptConfirmed;
+                effect.completion_error = None;
+                stamp_effect_updated_at(effect);
+                save_transaction_effect_store(state, &store)?;
+            }
         }
+    }
+
+    if store.effects[effect_index].legacy_protected_content_acknowledgement() {
+        reconcile_transaction_effect(state, &mut store, effect_index, true).await?;
+    }
+    refresh_external_chain_observation(state, &mut store.effects[effect_index]).await?;
+
+    if !store.effects[effect_index].projection_completed
+        || !store.effects[effect_index].completion_audit_completed
+    {
+        // Prove the v2 principal-root store is writable before mutating Wallet
+        // projection or auth audit state (e.g., readable legacy v1 store on a
+        // protected root must fail closed with no side effects).
+        save_transaction_effect_store(state, &store)?;
     }
 
     finish_transaction_completion(state, authority, &mut store, effect_index).await;
     let effect = &store.effects[effect_index];
+    let product_outcome = product_chain_outcome(effect).ok();
     let completion = RuntimeTransactionCompletion {
         effect_id: effect.effect_id.clone(),
         approval_request_id: effect.approval_request_id.clone(),
-        transaction_hash: effect
-            .required_wallet_hash()
-            .map_err(internal_error)?
-            .to_string(),
+        transaction_hash: match product_outcome.as_ref() {
+            Some(outcome) => outcome.transaction_hash.clone(),
+            None => effect
+                .required_wallet_hash()
+                .map_err(internal_error)?
+                .to_string(),
+        },
         approval_request: effect
             .approval_snapshot
             .clone()
             .unwrap_or_else(|| json!({})),
-        validated_chain_outcome: validated_chain_outcome(effect).ok(),
+        receipt: product_outcome
+            .as_ref()
+            .map(|outcome| outcome.chain_observation.clone()),
+        validated_chain_outcome: product_outcome,
         signed_result: effect.signed_result.clone(),
-        receipt: effect.receipt.clone(),
         completion_pending: effect.state != TransactionEffectState::Complete,
         completion_error: effect.completion_error.clone(),
         already_confirmed,
@@ -1832,6 +1483,62 @@ pub(in crate::api::gateway) async fn complete_runtime_transaction_effect(
         );
     }
     Ok(completion)
+}
+
+async fn project_wallet_transaction_outcome(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    effect: &RuntimeTransactionEffect,
+    mut outcome: ValidatedChainOutcomeV1,
+) -> anyhow::Result<Value> {
+    if effect.allows_external_fee_recovery() && !effect.has_fee_replacement() {
+        let approval = exact_wallet_approval_by_id(state, authority, &effect.approval_request_id)
+            .await
+            .map_err(|(_, message)| anyhow::anyhow!(message))?;
+        if let Some(recorded) = approval
+            .as_ref()
+            .and_then(|approval| approval.get("validated_chain_outcome"))
+            .filter(|value| !value.is_null())
+        {
+            // Wallet may have persisted the first projection before Runtime saw its reply.
+            // Replay the accepted observation and timestamp. Runtime keeps its later mined receipt.
+            let stored: ValidatedChainOutcomeV1 = serde_json::from_value(recorded.clone())?;
+            stored.validate()?;
+            validate_chain_result(
+                &stored.chain_observation,
+                &effect.network,
+                &outcome.transaction_hash,
+                false,
+                effect.external_originating_address(),
+            )?;
+            // Old projections may omit payment fields that Runtime has since read from Chain.
+            // Require every field Wallet did record to agree with that same approved transaction.
+            let mut transaction = stored.chain_observation["transaction"].clone();
+            anyhow::ensure!(
+                transaction.is_object(),
+                "Wallet's original transaction is missing"
+            );
+            for field in ["to", "value", "input", "type", "chainId", "v"] {
+                if transaction.get(field).is_none() {
+                    transaction[field] = outcome.chain_observation["transaction"][field].clone();
+                }
+            }
+            effect.validate_external_transaction_intent(&transaction, &outcome.transaction_hash)?;
+            outcome.chain_observation = stored.chain_observation.clone();
+            outcome.confirmed_at = stored.confirmed_at;
+            anyhow::ensure!(
+                outcome == stored,
+                "Wallet's recorded chain outcome differs from the approved transaction"
+            );
+        }
+    }
+    runtime_wallet_data_with_request_id(
+        state,
+        authority,
+        wallet_request_id(&effect.effect_id, "chain-outcome"),
+        WalletProviderOperationV2::AttachValidatedChainOutcome { outcome },
+    )
+    .await
 }
 
 async fn finish_transaction_completion(
@@ -1870,13 +1577,8 @@ async fn finish_transaction_completion(
                     "transaction effect: projecting the Chain outcome under the effect's original authority (caller holds a newer launch)"
                 );
             }
-            match runtime_wallet_data_with_request_id(
-                state,
-                &projection_authority,
-                wallet_request_id(&effect.effect_id, "chain-outcome"),
-                WalletProviderOperationV2::AttachValidatedChainOutcome { outcome },
-            )
-            .await
+            match project_wallet_transaction_outcome(state, &projection_authority, &effect, outcome)
+                .await
             {
                 Ok(data) => {
                     store.effects[effect_index].projection_completed = true;
@@ -1893,13 +1595,16 @@ async fn finish_transaction_completion(
         }
     }
     if !store.effects[effect_index].completion_audit_completed {
+        let audit_hash = store.effects[effect_index]
+            .product_transaction()
+            .ok()
+            .map(|(hash, _)| hash.to_string())
+            .or_else(|| store.effects[effect_index].wallet_transaction_hash.clone());
         match append_transaction_effect_audit(
             state,
             &store.effects[effect_index],
             "completed",
-            store.effects[effect_index]
-                .wallet_transaction_hash
-                .as_deref(),
+            audit_hash.as_deref(),
         ) {
             Ok(()) => store.effects[effect_index].completion_audit_completed = true,
             Err(err) => errors.push(format!("transaction audit pending: {err}")),
@@ -1947,164 +1652,10 @@ async fn tell_wallet_number_used(
     let authority = original_wallet_authority(state, effect)?;
     let over = WalletProviderOperationV2::RejectApproval {
         request_id: effect.approval_request_id.clone(),
-        reason: TRANSACTION_NUMBER_USED.to_string(),
+        reason: TRANSACTION_EFFECT_CANNOT_LAND.to_string(),
     };
     runtime_wallet_data(state, &authority, over).await?;
     Ok(())
-}
-
-async fn reconcile_transaction_effect(
-    state: &GatewayState,
-    store: &mut RuntimeTransactionEffectStore,
-    effect_index: usize,
-) -> Result<(), (StatusCode, String)> {
-    let network = store.effects[effect_index].network.clone();
-    let expected_hash = store.effects[effect_index]
-        .required_wallet_hash()
-        .map_err(internal_error)?
-        .to_string();
-    tracing::debug!(
-        effect_id = %store.effects[effect_index].effect_id,
-        state = ?store.effects[effect_index].state,
-        transaction_hash = %expected_hash,
-        "transaction effect: reconciling against the Chain"
-    );
-    let external_originating_address = store.effects[effect_index]
-        .external_originating_address()
-        .map(ToString::to_string);
-    let lookup_operations: &[&str] = if external_originating_address.is_some() {
-        &["transaction"]
-    } else {
-        &["receipt", "transaction"]
-    };
-    // Read before the lookups, so a payment that used its number itself is
-    // seen by them. The first look after sending needs none of this.
-    let known_used = store.effects[effect_index].number_used();
-    let number_used = known_used
-        || (store.effects[effect_index].state == TransactionEffectState::Indeterminate
-            && payment_number_is_used(state, &store.effects[effect_index]).await);
-    let mut lookup_errors = Vec::new();
-    for op in lookup_operations {
-        match transaction_chain_data(
-            state,
-            &store.effects[effect_index].authority,
-            json!({
-                "op": op,
-                "network": network,
-                "hash": expected_hash,
-            }),
-        )
-        .await
-        {
-            Ok(result) => {
-                if let Err(err) = validate_chain_result(
-                    &result,
-                    &network,
-                    &expected_hash,
-                    false,
-                    external_originating_address.as_deref(),
-                ) {
-                    tracing::warn!(
-                        effect_id = %store.effects[effect_index].effect_id,
-                        op = *op,
-                        error = %err,
-                        "transaction effect: Chain reconciliation result failed exact validation"
-                    );
-                    let effect = &mut store.effects[effect_index];
-                    effect.state = TransactionEffectState::Indeterminate;
-                    effect.completion_error = Some(err.to_string());
-                    stamp_effect_updated_at(effect);
-                    save_transaction_effect_store(state, store)?;
-                    return Err((
-                        StatusCode::BAD_GATEWAY,
-                        format!("Chain reconciliation result failed exact validation: {err}"),
-                    ));
-                }
-                let found = match *op {
-                    "receipt" => result.get("receipt").is_some_and(|value| !value.is_null()),
-                    _ => result
-                        .get("transaction")
-                        .is_some_and(|value| !value.is_null()),
-                };
-                if found {
-                    let effect = &mut store.effects[effect_index];
-                    effect.receipt = Some(result);
-                    effect.state = TransactionEffectState::ReceiptConfirmed;
-                    effect.completion_error = None;
-                    stamp_effect_updated_at(effect);
-                    save_transaction_effect_store(state, store)?;
-                    return Ok(());
-                }
-            }
-            Err((_, err)) => lookup_errors.push(format!("{op}: {err}")),
-        }
-    }
-    if known_used || (number_used && lookup_errors.is_empty()) {
-        // Each look tells Wallet again, so one that did not hear it hears it then.
-        if let Err(error) = tell_wallet_number_used(state, &store.effects[effect_index]).await {
-            tracing::warn!(%error, "Wallet did not record that a payment is over");
-        }
-        let effect = &mut store.effects[effect_index];
-        effect.completion_error = Some(TRANSACTION_NUMBER_USED.to_string());
-        stamp_effect_updated_at(effect);
-        save_transaction_effect_store(state, store)?;
-        return Err((StatusCode::CONFLICT, TRANSACTION_NUMBER_USED.to_string()));
-    }
-    let message = if lookup_errors.is_empty() {
-        "Chain could not independently determine the prior broadcast outcome".to_string()
-    } else {
-        format!(
-            "Chain reconciliation was unavailable: {}",
-            lookup_errors.join("; ")
-        )
-    };
-    let effect = &mut store.effects[effect_index];
-    effect.state = TransactionEffectState::Indeterminate;
-    effect.completion_error = Some(message.clone());
-    stamp_effect_updated_at(effect);
-    save_transaction_effect_store(state, store)?;
-    Err((
-        StatusCode::SERVICE_UNAVAILABLE,
-        if external_originating_address.is_some() {
-            format!("{message}; Runtime never rebroadcasts connector transactions")
-        } else {
-            format!("{message}; Runtime will not rebroadcast this transaction")
-        },
-    ))
-}
-
-/// Whether the address used this payment's number, long enough ago that no
-/// source can still miss it. Only for payments that Home signed: another
-/// wallet may send the same payment again under a new number and hash. A chain
-/// that does not answer is a "no".
-async fn payment_number_is_used(state: &GatewayState, effect: &RuntimeTransactionEffect) -> bool {
-    let quantity = |value: &Value| {
-        let digits = value.as_str()?.strip_prefix("0x")?;
-        u64::from_str_radix(digits, 16).ok()
-    };
-    let Some(number) = quantity(&effect.intent["nonce"]).filter(|_| !effect.externally_completed())
-    else {
-        return false;
-    };
-    let ask = |request| transaction_chain_data(state, &effect.authority, request);
-    let head = ask(json!({ "op": "block_number", "network": effect.network })).await;
-    let Some(settled) = head
-        .ok()
-        .and_then(|head| head["block_number"].as_u64())
-        .and_then(|head| head.checked_sub(USED_NUMBER_DEPTH_BLOCKS))
-    else {
-        return false;
-    };
-    ask(json!({
-        "op": "transaction_count",
-        "network": effect.network,
-        "address": effect.address,
-        "block": format!("0x{settled:x}"),
-    }))
-    .await
-    .ok()
-    .and_then(|count| quantity(&count["nonce"]))
-    .is_some_and(|made| made > number)
 }
 
 async fn create_browser_effect_from_approval(
@@ -2182,10 +1733,13 @@ async fn create_browser_effect_from_approval(
         wallet_transaction_hash: None,
         signed_result: None,
         receipt: None,
+        external_fee_recovery: None,
         requested_audit_completed: false,
         projection_completed: false,
         completion_audit_completed: false,
         completion_error: None,
+        finalized_creator_revert: false,
+        stale_nonce_retired: false,
         created_at: now,
         updated_at: now,
     };
@@ -2237,8 +1791,6 @@ async fn wallet_approval(
         })
 }
 
-// Completion can be driven by Inbox or Wallet. Keep network authority bound to
-// the Browser launch which requested this effect, including after a restart.
 async fn transaction_chain_data(
     state: &GatewayState,
     authority: &TransactionAuthorityBinding,
@@ -2384,43 +1936,6 @@ fn validate_prepared_transaction(
     Ok(())
 }
 
-fn validated_chain_outcome(
-    effect: &RuntimeTransactionEffect,
-) -> anyhow::Result<ValidatedChainOutcomeV1> {
-    Ok(ValidatedChainOutcomeV1 {
-        schema: VALIDATED_CHAIN_OUTCOME_SCHEMA.to_string(),
-        approval_request_id: effect.approval_request_id.clone(),
-        account_id: effect.account_id.clone(),
-        chain_namespace: effect.chain_namespace.clone(),
-        network: PublicNetwork::new(effect.network.clone())
-            .map_err(|err| anyhow::anyhow!(err.to_string()))?,
-        binding: match effect
-            .wallet_binding
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("transaction effect missing Wallet binding"))?
-        {
-            RuntimeTransactionWalletBinding::ManagedSigned {
-                signed_transaction_sha256,
-            } => ValidatedChainOutcomeBindingV1::ManagedSigned {
-                signed_transaction_sha256: signed_transaction_sha256.clone(),
-            },
-            RuntimeTransactionWalletBinding::ExternalConnector {
-                connector_id,
-                originating_address,
-            } => ValidatedChainOutcomeBindingV1::ExternalConnector {
-                connector_id: connector_id.clone(),
-                originating_address: originating_address.clone(),
-            },
-        },
-        transaction_hash: effect.required_wallet_hash()?.to_string(),
-        chain_observation: effect
-            .receipt
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("transaction effect missing Chain observation"))?,
-        confirmed_at: effect.updated_at,
-    })
-}
-
 fn validate_transaction_request(
     authority: &RuntimeWalletAuthority,
     request: &RuntimeTransactionRequest,
@@ -2560,7 +2075,7 @@ pub(in crate::api::gateway) async fn ask_about_unconfirmed_payments(
             continue;
         };
         require_effect_principal(&store.effects[index], authority)?;
-        if reconcile_transaction_effect(state, &mut store, index)
+        if reconcile_transaction_effect(state, &mut store, index, false)
             .await
             .is_ok()
         {
@@ -2586,8 +2101,8 @@ pub(in crate::api::gateway) fn chain_took_transaction(
         .iter()
         .find(|effect| record["request_id"] == effect.approval_request_id.as_str());
     let receipt = effect.is_some_and(|effect| effect.receipt.is_some());
-    let number_used = record["rejection_reason"] == TRANSACTION_NUMBER_USED
-        || effect.is_some_and(|effect| effect.number_used());
+    let number_used = record["rejection_reason"] == TRANSACTION_EFFECT_CANNOT_LAND
+        || effect.is_some_and(|effect| effect.stale_nonce_retired);
     (receipt || number_used).then_some(receipt)
 }
 
@@ -2739,313 +2254,6 @@ fn wallet_operation_request_sha256(
             .map_err(|err| anyhow::anyhow!(err.to_string()))?
             .request_sha256,
     )
-}
-
-fn validate_chain_result(
-    result: &Value,
-    network: &str,
-    expected_hash: &str,
-    require_broadcast_schema: bool,
-    expected_originating_address: Option<&str>,
-) -> anyhow::Result<()> {
-    validate_bounded_object(
-        "Chain transaction result",
-        result,
-        MAX_TRANSACTION_RECEIPT_BYTES,
-    )?;
-    if require_broadcast_schema
-        && result.get("schema").and_then(Value::as_str)
-            != Some("elastos.chain.broadcast_receipt/v1")
-    {
-        anyhow::bail!("unsupported Chain broadcast receipt schema");
-    }
-    if result.get("network").and_then(Value::as_str) != Some(network) {
-        anyhow::bail!("Chain transaction result network mismatch");
-    }
-    let hash = result
-        .get("transaction_hash")
-        .or_else(|| result.get("hash"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("Chain transaction result is missing its hash"))?;
-    if hash != expected_hash {
-        anyhow::bail!("Chain transaction result hash does not match Wallet-computed hash");
-    }
-    for nested_hash in [
-        result
-            .get("receipt")
-            .and_then(|receipt| receipt.get("transactionHash"))
-            .and_then(Value::as_str),
-        result
-            .get("transaction")
-            .and_then(|transaction| transaction.get("hash"))
-            .and_then(Value::as_str),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if nested_hash != expected_hash {
-            anyhow::bail!("Chain transaction result payload hash mismatch");
-        }
-    }
-    if let Some(expected_originating_address) = expected_originating_address {
-        if let Some(transaction) = result
-            .get("transaction")
-            .filter(|transaction| !transaction.is_null())
-        {
-            let observed_from =
-                transaction
-                    .get("from")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Chain transaction observation is missing its originating account"
-                        )
-                    })?;
-            if !observed_from.eq_ignore_ascii_case(expected_originating_address) {
-                anyhow::bail!("Chain transaction originating account mismatch");
-            }
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ExactSignedEvmTransaction {
-    canonical: String,
-    sha256: String,
-    transaction_hash: String,
-}
-
-struct RlpItem<'a> {
-    is_list: bool,
-    payload: &'a [u8],
-    encoded_len: usize,
-}
-
-fn parse_rlp_length(bytes: &[u8]) -> anyhow::Result<usize> {
-    if bytes.is_empty() || bytes[0] == 0 {
-        anyhow::bail!("RLP length is not canonical");
-    }
-    bytes.iter().try_fold(0usize, |length, byte| {
-        length
-            .checked_mul(256)
-            .and_then(|length| length.checked_add(usize::from(*byte)))
-            .ok_or_else(|| anyhow::anyhow!("RLP length overflows this Runtime"))
-    })
-}
-
-fn parse_rlp_item(input: &[u8]) -> anyhow::Result<RlpItem<'_>> {
-    let first = *input
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("signed transaction contains truncated RLP"))?;
-    if first <= 0x7f {
-        return Ok(RlpItem {
-            is_list: false,
-            payload: &input[..1],
-            encoded_len: 1,
-        });
-    }
-    let (is_list, payload_offset, payload_len) = match first {
-        0x00..=0x7f => unreachable!("single-byte RLP was handled above"),
-        0x80..=0xb7 => (false, 1usize, usize::from(first - 0x80)),
-        0xb8..=0xbf => {
-            let length_bytes = usize::from(first - 0xb7);
-            if input.len() < 1 + length_bytes {
-                anyhow::bail!("signed transaction contains truncated RLP length");
-            }
-            let length = parse_rlp_length(&input[1..1 + length_bytes])?;
-            if length < 56 {
-                anyhow::bail!("signed transaction uses non-canonical long RLP bytes");
-            }
-            (false, 1 + length_bytes, length)
-        }
-        0xc0..=0xf7 => (true, 1usize, usize::from(first - 0xc0)),
-        0xf8..=0xff => {
-            let length_bytes = usize::from(first - 0xf7);
-            if input.len() < 1 + length_bytes {
-                anyhow::bail!("signed transaction contains truncated RLP list length");
-            }
-            let length = parse_rlp_length(&input[1..1 + length_bytes])?;
-            if length < 56 {
-                anyhow::bail!("signed transaction uses a non-canonical long RLP list");
-            }
-            (true, 1 + length_bytes, length)
-        }
-    };
-    let encoded_len = payload_offset
-        .checked_add(payload_len)
-        .ok_or_else(|| anyhow::anyhow!("signed transaction RLP length overflows"))?;
-    if input.len() < encoded_len {
-        anyhow::bail!("signed transaction contains truncated RLP payload");
-    }
-    let payload = &input[payload_offset..encoded_len];
-    if !is_list && payload_len == 1 && payload[0] < 0x80 {
-        anyhow::bail!("signed transaction uses non-canonical single-byte RLP");
-    }
-    Ok(RlpItem {
-        is_list,
-        payload,
-        encoded_len,
-    })
-}
-
-fn rlp_length_prefix(length: usize, offset: u8) -> Vec<u8> {
-    if length < 56 {
-        return vec![offset + length as u8];
-    }
-    let raw = length.to_be_bytes();
-    let first = raw
-        .iter()
-        .position(|byte| *byte != 0)
-        .unwrap_or(raw.len() - 1);
-    let length_bytes = &raw[first..];
-    let mut encoded = vec![offset + 55 + length_bytes.len() as u8];
-    encoded.extend_from_slice(length_bytes);
-    encoded
-}
-
-pub(in crate::api::gateway) fn rlp_encode_bytes(bytes: &[u8]) -> Vec<u8> {
-    if bytes.len() == 1 && bytes[0] < 0x80 {
-        return vec![bytes[0]];
-    }
-    let mut encoded = rlp_length_prefix(bytes.len(), 0x80);
-    encoded.extend_from_slice(bytes);
-    encoded
-}
-
-pub(in crate::api::gateway) fn rlp_encode_list(items: &[Vec<u8>]) -> Vec<u8> {
-    let payload_len = items.iter().map(Vec::len).sum::<usize>();
-    let mut encoded = rlp_length_prefix(payload_len, 0xc0);
-    for item in items {
-        encoded.extend_from_slice(item);
-    }
-    encoded
-}
-
-fn canonical_unsigned_integer(bytes: &[u8], field: &str) -> anyhow::Result<()> {
-    if bytes.first() == Some(&0) {
-        anyhow::bail!("signed transaction {field} is not canonical");
-    }
-    Ok(())
-}
-
-fn validate_low_s_signature(signature: &k256::ecdsa::Signature) -> anyhow::Result<()> {
-    if signature.normalize_s().is_some() {
-        anyhow::bail!("signed transaction signature is not canonical low-s");
-    }
-    Ok(())
-}
-
-fn rlp_u64_value(bytes: &[u8], field: &str) -> anyhow::Result<u64> {
-    canonical_unsigned_integer(bytes, field)?;
-    if bytes.len() > std::mem::size_of::<u64>() {
-        anyhow::bail!("signed transaction {field} exceeds u64");
-    }
-    Ok(bytes
-        .iter()
-        .fold(0u64, |value, byte| (value << 8) | u64::from(*byte)))
-}
-
-pub(in crate::api::gateway) fn exact_payload_quantity(
-    payload: &Value,
-    field: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let value = payload
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("transaction payload is missing {field}"))?;
-    let raw = value
-        .strip_prefix("0x")
-        .ok_or_else(|| anyhow::anyhow!("transaction payload {field} is not 0x-prefixed"))?;
-    if raw == "0" {
-        return Ok(Vec::new());
-    }
-    if raw.is_empty()
-        || raw.starts_with('0')
-        || raw.len() > 64
-        || !raw.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        anyhow::bail!("transaction payload {field} is not a canonical quantity");
-    }
-    let padded;
-    let encoded = if raw.len() % 2 == 0 {
-        raw
-    } else {
-        padded = format!("0{raw}");
-        &padded
-    };
-    hex::decode(encoded)
-        .map_err(|_| anyhow::anyhow!("transaction payload {field} contains invalid hex"))
-}
-
-pub(in crate::api::gateway) fn exact_payload_bytes(
-    payload: &Value,
-    field: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let value = payload
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("transaction payload is missing {field}"))?;
-    let raw = value
-        .strip_prefix("0x")
-        .ok_or_else(|| anyhow::anyhow!("transaction payload {field} is not 0x-prefixed"))?;
-    if raw.len() % 2 != 0 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        anyhow::bail!("transaction payload {field} contains invalid hex");
-    }
-    hex::decode(raw)
-        .map_err(|_| anyhow::anyhow!("transaction payload {field} contains invalid hex"))
-}
-
-fn exact_optional_intent_string(intent: &Value, field: &str, expected: &str) -> anyhow::Result<()> {
-    if let Some(value) = intent.get(field) {
-        if value.as_str() != Some(expected) {
-            anyhow::bail!("transaction intent {field} authority mismatch");
-        }
-    }
-    Ok(())
-}
-
-fn validate_extended_transaction_intent_authority(
-    effect: &RuntimeTransactionEffect,
-) -> anyhow::Result<()> {
-    let intent = &effect.intent;
-    if intent.get("effect_id").is_none() {
-        return Ok(());
-    }
-    for (field, expected) in [
-        ("effect_id", effect.effect_id.as_str()),
-        ("source", effect.source.as_str()),
-        ("request_sha256", effect.request_sha256.as_str()),
-        ("account_id", effect.account_id.as_str()),
-        ("chain_namespace", effect.chain_namespace.as_str()),
-        ("principal_id", effect.authority.principal_id.as_str()),
-        ("session_id", effect.authority.session_id.as_str()),
-        ("grant_id", effect.authority.grant_id.as_str()),
-        ("launch_id", effect.authority.launch_id.as_str()),
-        ("requested_by_actor", effect.authority.actor.as_str()),
-    ] {
-        if intent.get(field).and_then(Value::as_str) != Some(expected) {
-            anyhow::bail!("transaction intent {field} authority mismatch");
-        }
-    }
-    let expected_method = if effect.source == NATIVE_TRANSACTION_SOURCE {
-        "wallet_send"
-    } else {
-        "eth_sendTransaction"
-    };
-    if intent.get("method").and_then(Value::as_str) != Some(expected_method)
-        || intent.get("proof_binding_id")
-            != Some(
-                &effect
-                    .authority
-                    .proof_binding_id
-                    .clone()
-                    .map_or(Value::Null, Value::String),
-            )
-    {
-        anyhow::bail!("transaction intent extended authority mismatch");
-    }
-    Ok(())
 }
 
 pub(super) struct CheckedTxReview {
@@ -3203,449 +2411,6 @@ pub(super) fn checked_tx_fields(
     Ok(tx)
 }
 
-fn validate_signed_evm_transaction_authority(
-    effect: &RuntimeTransactionEffect,
-    signed_transaction: &str,
-) -> anyhow::Result<ExactSignedEvmTransaction> {
-    let intent = &effect.intent;
-    let expected_chain_id = effect
-        .chain_namespace
-        .strip_prefix("eip155:")
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| anyhow::anyhow!("transaction effect has an invalid EVM namespace"))?;
-    if intent.get("schema").and_then(Value::as_str)
-        != Some("elastos.chain.unsigned_transaction_intent/v1")
-        || intent.get("transaction_type").and_then(Value::as_str) != Some("eip155_legacy")
-        || intent.get("wallet_intent").and_then(Value::as_str) != Some("transaction_intent")
-        || intent
-            .get("requires_wallet_approval")
-            .and_then(Value::as_bool)
-            != Some(true)
-        || intent.get("chain_id").and_then(Value::as_u64) != Some(expected_chain_id)
-        || intent
-            .get("network")
-            .and_then(|network| network.get("id"))
-            .and_then(Value::as_str)
-            != Some(effect.network.as_str())
-        || intent
-            .get("network")
-            .and_then(|network| network.get("chain_id"))
-            .and_then(Value::as_u64)
-            != Some(expected_chain_id)
-        || !intent
-            .get("from")
-            .and_then(Value::as_str)
-            .is_some_and(|address| address.eq_ignore_ascii_case(&effect.address))
-    {
-        anyhow::bail!("signed transaction intent does not match exact effect authority");
-    }
-    validate_extended_transaction_intent_authority(effect)?;
-    exact_optional_intent_string(intent, "account_id", &effect.account_id)?;
-    exact_optional_intent_string(intent, "chain_namespace", &effect.chain_namespace)?;
-
-    let (canonical, sha256) = canonical_signed_transaction(signed_transaction)?;
-    let bytes = hex::decode(canonical.trim_start_matches("0x"))?;
-    let root = parse_rlp_item(&bytes)?;
-    if !root.is_list || root.encoded_len != bytes.len() {
-        anyhow::bail!("signed transaction must be one exact legacy RLP list");
-    }
-    let mut encoded_fields = root.payload;
-    let mut fields = Vec::with_capacity(9);
-    while !encoded_fields.is_empty() {
-        let item = parse_rlp_item(encoded_fields)?;
-        if item.is_list {
-            anyhow::bail!("signed transaction fields must be RLP byte strings");
-        }
-        fields.push(item.payload);
-        encoded_fields = &encoded_fields[item.encoded_len..];
-    }
-    if fields.len() != 9 {
-        anyhow::bail!("signed legacy transaction must contain exactly nine fields");
-    }
-    for (field, name) in fields.iter().zip([
-        "nonce",
-        "gas_price",
-        "gas_limit",
-        "to",
-        "value",
-        "data",
-        "v",
-        "r",
-        "s",
-    ]) {
-        if name != "to" && name != "data" {
-            canonical_unsigned_integer(field, name)?;
-        }
-    }
-    let expected_to = exact_payload_bytes(intent, "to")?;
-    if expected_to.len() != 20
-        || fields[0] != exact_payload_quantity(intent, "nonce")?
-        || fields[1] != exact_payload_quantity(intent, "gas_price")?
-        || fields[2] != exact_payload_quantity(intent, "gas_limit")?
-        || fields[3] != expected_to
-        || fields[4] != exact_payload_quantity(intent, "value")?
-        || fields[5] != exact_payload_bytes(intent, "data")?
-    {
-        anyhow::bail!("signed transaction bytes differ from the exact reviewed transaction");
-    }
-    let v = rlp_u64_value(fields[6], "v")?;
-    let eip155_v = v.checked_sub(35).ok_or_else(|| {
-        anyhow::anyhow!("signed transaction does not use EIP-155 replay protection")
-    })?;
-    if eip155_v / 2 != expected_chain_id {
-        anyhow::bail!("signed transaction chain id differs from the exact review");
-    }
-    let recovery_id = k256::ecdsa::RecoveryId::try_from((eip155_v % 2) as u8)
-        .map_err(|_| anyhow::anyhow!("signed transaction has an invalid recovery id"))?;
-    if fields[7].is_empty() || fields[7].len() > 32 || fields[8].is_empty() || fields[8].len() > 32
-    {
-        anyhow::bail!("signed transaction has invalid signature scalar widths");
-    }
-    let mut r = [0u8; 32];
-    let mut s = [0u8; 32];
-    r[32 - fields[7].len()..].copy_from_slice(fields[7]);
-    s[32 - fields[8].len()..].copy_from_slice(fields[8]);
-    let signature = k256::ecdsa::Signature::from_scalars(r, s)
-        .map_err(|_| anyhow::anyhow!("signed transaction has invalid signature scalars"))?;
-    validate_low_s_signature(&signature)?;
-    let chain_id_bytes = if expected_chain_id == 0 {
-        Vec::new()
-    } else {
-        let raw = expected_chain_id.to_be_bytes();
-        raw[raw
-            .iter()
-            .position(|byte| *byte != 0)
-            .unwrap_or(raw.len() - 1)..]
-            .to_vec()
-    };
-    let signing_payload = rlp_encode_list(&[
-        rlp_encode_bytes(fields[0]),
-        rlp_encode_bytes(fields[1]),
-        rlp_encode_bytes(fields[2]),
-        rlp_encode_bytes(fields[3]),
-        rlp_encode_bytes(fields[4]),
-        rlp_encode_bytes(fields[5]),
-        rlp_encode_bytes(&chain_id_bytes),
-        rlp_encode_bytes(&[]),
-        rlp_encode_bytes(&[]),
-    ]);
-    let signing_hash = Keccak256::digest(signing_payload);
-    let verifying_key =
-        k256::ecdsa::VerifyingKey::recover_from_prehash(&signing_hash, &signature, recovery_id)
-            .map_err(|_| anyhow::anyhow!("signed transaction signer recovery failed"))?;
-    let public_key = verifying_key.to_encoded_point(false);
-    let recovered = Keccak256::digest(&public_key.as_bytes()[1..]);
-    let recovered_address = format!("0x{}", hex::encode(&recovered[12..]));
-    if !recovered_address.eq_ignore_ascii_case(&effect.address) {
-        anyhow::bail!("signed transaction signer differs from the exact reviewed account");
-    }
-    let transaction_hash = format!("0x{}", hex::encode(Keccak256::digest(&bytes)));
-    Ok(ExactSignedEvmTransaction {
-        canonical,
-        sha256,
-        transaction_hash,
-    })
-}
-
-fn canonical_signed_transaction(value: &str) -> anyhow::Result<(String, String)> {
-    let encoded = value
-        .strip_prefix("0x")
-        .ok_or_else(|| anyhow::anyhow!("signed transaction must be 0x-prefixed"))?;
-    if encoded.is_empty()
-        || encoded.len() % 2 != 0
-        || encoded.len() / 2 > MAX_SIGNED_TRANSACTION_BYTES
-    {
-        anyhow::bail!("signed transaction size is invalid");
-    }
-    let bytes = hex::decode(encoded)
-        .map_err(|_| anyhow::anyhow!("signed transaction is not hexadecimal"))?;
-    Ok((
-        format!("0x{}", hex::encode(&bytes)),
-        format!("sha256:{}", hex::encode(Sha256::digest(bytes))),
-    ))
-}
-
-fn append_transaction_effect_audit(
-    state: &GatewayState,
-    effect: &RuntimeTransactionEffect,
-    phase: &str,
-    transaction_hash: Option<&str>,
-) -> anyhow::Result<()> {
-    #[cfg(test)]
-    if phase == "requested" && effect.approval_reason.contains("requested-audit-fails") {
-        anyhow::bail!("simulated requested transaction audit failure");
-    }
-    #[cfg(test)]
-    if phase == "completed" && effect.approval_reason.contains("audit-fails") {
-        static FAILED_EFFECTS: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-            OnceLock::new();
-        let mut failed = FAILED_EFFECTS
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-            .lock()
-            .map_err(|_| anyhow::anyhow!("transaction audit failure state poisoned"))?;
-        if failed.insert(effect.effect_id.clone()) {
-            anyhow::bail!("simulated transaction audit failure");
-        }
-    }
-    let event_type = match (effect.source.as_str(), phase) {
-        (NATIVE_TRANSACTION_SOURCE, "requested") => "wallet.transaction.requested",
-        (NATIVE_TRANSACTION_SOURCE, "completed") => "wallet.transaction.completed",
-        (BROWSER_TRANSACTION_SOURCE, "requested") => "browser.wallet.transaction.requested",
-        (BROWSER_TRANSACTION_SOURCE, "completed") => "browser.wallet.transaction.completed",
-        _ => anyhow::bail!("invalid transaction audit phase"),
-    };
-    let event_id = format!("audit:transaction-effect:{}:{phase}", effect.effect_id);
-    let reason = match phase {
-        "requested" => format!(
-            "Runtime transaction effect requested approval {} on {}",
-            effect.approval_request_id, effect.network
-        ),
-        _ => format!(
-            "Runtime transaction effect completed approval {} with Chain hash {}",
-            effect.approval_request_id,
-            transaction_hash.unwrap_or_default()
-        ),
-    };
-    let event = RuntimeAuditEventV1 {
-        schema: RuntimeAuditEventV1::SCHEMA.to_string(),
-        event_id: event_id.clone(),
-        event_type: event_type.to_string(),
-        principal_id: Some(effect.authority.principal_id.clone()),
-        proof_binding_id: effect.authority.proof_binding_id.clone(),
-        session_id: Some(effect.authority.session_id.clone()),
-        challenge_id: Some(effect.effect_id.clone()),
-        capsule_id: Some(
-            match effect.source.as_str() {
-                NATIVE_TRANSACTION_SOURCE => WALLET_CAPSULE_ID,
-                _ => BROWSER_CAPSULE_ID,
-            }
-            .to_string(),
-        ),
-        result: phase.to_string(),
-        reason,
-        occurred_at: effect.created_at,
-        signer_did: None,
-        signature: None,
-    };
-    if let Some(existing) = crate::auth::load_auth_state(&state.data_dir)?
-        .audit
-        .iter()
-        .find(|existing| existing.event_id == event_id)
-    {
-        if existing.schema == event.schema
-            && existing.event_type == event.event_type
-            && existing.principal_id == event.principal_id
-            && existing.proof_binding_id == event.proof_binding_id
-            && existing.session_id == event.session_id
-            && existing.challenge_id == event.challenge_id
-            && existing.capsule_id == event.capsule_id
-            && existing.result == event.result
-            && existing.reason == event.reason
-            && existing.occurred_at == event.occurred_at
-        {
-            return Ok(());
-        }
-        anyhow::bail!("transaction effect audit id collision");
-    }
-    crate::auth::append_audit_event(&state.data_dir, event)
-}
-
-async fn transaction_effect_lock(data_dir: &Path, principal_id: &str) -> Arc<Mutex<()>> {
-    let key = (data_dir.to_path_buf(), principal_id.to_string());
-    let locks = TRANSACTION_EFFECT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut locks = locks.lock().await;
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    lock
-}
-
-fn transaction_authority(authority: &RuntimeWalletAuthority) -> TransactionAuthorityBinding {
-    let context = authority.verified_context();
-    TransactionAuthorityBinding {
-        principal_id: context.principal_id().to_string(),
-        session_id: context.session_id().to_string(),
-        proof_binding_id: context.proof_binding_id().map(ToString::to_string),
-        grant_id: context.grant_id().to_string(),
-        actor: context.actor().to_string(),
-        launch_id: context.launch_id().to_string(),
-    }
-}
-
-fn validate_authority_binding(authority: &TransactionAuthorityBinding) -> anyhow::Result<()> {
-    for (label, value, max) in [
-        ("principal", authority.principal_id.as_str(), 256),
-        ("session", authority.session_id.as_str(), 256),
-        ("grant", authority.grant_id.as_str(), 256),
-        ("actor", authority.actor.as_str(), 128),
-        ("launch", authority.launch_id.as_str(), 256),
-    ] {
-        if !valid_bounded_text(value, max) {
-            anyhow::bail!("transaction authority {label} is invalid");
-        }
-    }
-    if authority
-        .proof_binding_id
-        .as_deref()
-        .is_some_and(|value| !valid_bounded_text(value, 256))
-    {
-        anyhow::bail!("transaction authority proof binding is invalid");
-    }
-    Ok(())
-}
-
-fn require_effect_authority(
-    effect: &RuntimeTransactionEffect,
-    authority: &RuntimeWalletAuthority,
-) -> Result<(), (StatusCode, String)> {
-    if effect.authority != transaction_authority(authority) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "transaction effect belongs to different verified Runtime authority".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn require_effect_principal(
-    effect: &RuntimeTransactionEffect,
-    authority: &RuntimeWalletAuthority,
-) -> Result<(), (StatusCode, String)> {
-    if effect.authority.principal_id != authority.verified_context().principal_id() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "transaction effect belongs to different verified Runtime principal".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn transaction_effect_location(
-    state: &GatewayState,
-    principal_id: &str,
-) -> Result<(String, String, PathBuf), (StatusCode, String)> {
-    runtime_record_location(state, principal_id, TRANSACTION_EFFECT_STORE_RELATIVE_PATH)
-}
-
-fn runtime_record_location(
-    state: &GatewayState,
-    principal_id: &str,
-    relative: &str,
-) -> Result<(String, String, PathBuf), (StatusCode, String)> {
-    let root = super::gateway_home_token::wallet_principal_root(&state.data_dir, principal_id)
-        .map_err(internal_error)?;
-    let localhost_root = root.localhost_root().to_string();
-    let uri = format!("{localhost_root}/{relative}");
-    let path = rooted_localhost_fs_path(&state.data_dir, &uri).ok_or_else(|| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "invalid Runtime transaction effect storage path".to_string(),
-        )
-    })?;
-    Ok((localhost_root, uri, path))
-}
-
-pub(super) fn principal_root_protected_object_inventory(
-    localhost_root: &str,
-) -> Vec<crate::auth::PrincipalRootProtectedObjectDeclarationV1> {
-    let [first, second] = SENT_SITE_PAYMENTS_RELATIVE_PATHS;
-    [
-        TRANSACTION_EFFECT_STORE_RELATIVE_PATH,
-        MAYBE_SENT_RELATIVE_PATH,
-        first,
-        second,
-    ]
-    .map(|relative| {
-        crate::auth::PrincipalRootProtectedObjectDeclarationV1::exact(format!(
-            "{localhost_root}/{relative}"
-        ))
-    })
-    .to_vec()
-}
-
-fn transaction_effect_read_error(err: anyhow::Error) -> (StatusCode, String) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        gateway_shown_text(
-            "transaction",
-            format!("failed to read Runtime transaction effects: {err}"),
-            &err,
-        ),
-    )
-}
-
-/// One of the files about payments, or `None` when there is none yet. Anything
-/// else in its place, or a place that cannot be looked at, is an error.
-fn read_runtime_record(
-    state: &GatewayState,
-    principal_id: &str,
-    relative: &str,
-) -> Result<Option<Vec<u8>>, (StatusCode, String)> {
-    let (localhost_root, uri, path) = runtime_record_location(state, principal_id, relative)?;
-    let place = std::fs::symlink_metadata(&path);
-    if place.is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(None);
-    }
-    crate::auth::read_principal_root_object(
-        &state.data_dir,
-        principal_id,
-        &localhost_root,
-        &uri,
-        &path,
-    )
-    .map(Some)
-    .map_err(transaction_effect_read_error)
-}
-
-fn load_transaction_effect_store(
-    state: &GatewayState,
-    principal_id: &str,
-) -> Result<RuntimeTransactionEffectStore, (StatusCode, String)> {
-    let Some(bytes) =
-        read_runtime_record(state, principal_id, TRANSACTION_EFFECT_STORE_RELATIVE_PATH)?
-    else {
-        return Ok(RuntimeTransactionEffectStore::empty(principal_id));
-    };
-    if bytes.len() > MAX_TRANSACTION_EFFECT_STORE_BYTES {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Runtime transaction effect store exceeds its bounded size".to_string(),
-        ));
-    }
-    let store: RuntimeTransactionEffectStore = serde_json::from_slice(&bytes).map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            gateway_shown_text(
-                "transaction",
-                format!("invalid Runtime transaction effect store: {err}"),
-                &anyhow::Error::new(err),
-            ),
-        )
-    })?;
-    store.validate(principal_id).map_err(internal_error)?;
-    Ok(store)
-}
-
-fn load_maybe_sent(
-    state: &GatewayState,
-    principal_id: &str,
-) -> Result<BTreeSet<String>, (StatusCode, String)> {
-    let Some(bytes) = read_runtime_record(state, principal_id, MAYBE_SENT_RELATIVE_PATH)? else {
-        return Ok(BTreeSet::new());
-    };
-    if bytes.len() > MAX_TRANSACTION_EFFECT_STORE_BYTES {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Runtime transaction effect store exceeds its bounded size".to_string(),
-        ));
-    }
-    serde_json::from_slice(&bytes).map_err(|err| transaction_effect_read_error(err.into()))
-}
-
 /// Drops every sent payment, as a list does that runs out of places.
 #[cfg(test)]
 pub(in crate::api::gateway) fn drop_sent_payments_for_test(
@@ -3660,109 +2425,6 @@ pub(in crate::api::gateway) fn drop_sent_payments_for_test(
     store.maybe_sent = sent.into_iter().map(|effect| effect.effect_id).collect();
     store.effects = kept;
     save_transaction_effect_store(state, &store).unwrap();
-}
-
-/// Refuses a payment that left the list although it may have been sent.
-/// `refusal` is what the person reads where the payment was asked.
-fn refuse_maybe_sent(
-    state: &GatewayState,
-    principal_id: &str,
-    effect_id: &str,
-    refusal: &str,
-) -> Result<(), (StatusCode, String)> {
-    if load_maybe_sent(state, principal_id)?.contains(effect_id) {
-        return Err((StatusCode::CONFLICT, refusal.to_string()));
-    }
-    Ok(())
-}
-
-/// Payments that may have been sent are noted before the list is saved without
-/// them.
-fn save_transaction_effect_store(
-    state: &GatewayState,
-    store: &RuntimeTransactionEffectStore,
-) -> Result<(), (StatusCode, String)> {
-    store
-        .validate(&store.principal_id)
-        .map_err(internal_error)?;
-    let bytes = serde_json::to_vec_pretty(store).map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            gateway_shown_text(
-                "transaction",
-                format!("failed to encode Runtime transaction effects: {err}"),
-                &anyhow::Error::new(err),
-            ),
-        )
-    })?;
-    let principal_id = store.principal_id.as_str();
-    if !store.maybe_sent.is_empty() {
-        let mut noted = load_maybe_sent(state, principal_id)?;
-        if !store.maybe_sent.is_subset(&noted) {
-            noted.extend(store.maybe_sent.iter().cloned());
-            let noted = serde_json::to_vec(&noted).map_err(|err| internal_error(err.into()))?;
-            write_transaction_file(state, principal_id, MAYBE_SENT_RELATIVE_PATH, &noted)?;
-        }
-    }
-    let path = TRANSACTION_EFFECT_STORE_RELATIVE_PATH;
-    write_transaction_file(state, principal_id, path, &bytes)
-}
-
-fn write_transaction_file(
-    state: &GatewayState,
-    principal_id: &str,
-    relative: &str,
-    bytes: &[u8],
-) -> Result<(), (StatusCode, String)> {
-    if bytes.len() > MAX_TRANSACTION_EFFECT_STORE_BYTES {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Runtime transaction effect store exceeds its bounded size".to_string(),
-        ));
-    }
-    write_runtime_record(state, principal_id, relative, bytes)
-}
-
-fn write_runtime_record(
-    state: &GatewayState,
-    principal_id: &str,
-    relative: &str,
-    bytes: &[u8],
-) -> Result<(), (StatusCode, String)> {
-    let (localhost_root, uri, path) = runtime_record_location(state, principal_id, relative)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                gateway_shown_text(
-                    "transaction",
-                    format!("failed to create Runtime transaction effect storage: {err}"),
-                    &anyhow::Error::new(err),
-                ),
-            )
-        })?;
-    }
-    crate::auth::write_principal_root_object(
-        &state.data_dir,
-        principal_id,
-        &localhost_root,
-        &uri,
-        &path,
-        bytes,
-    )
-    .map_err(|err| {
-        if err.is::<crate::auth::ProtectedRecordKeptElsewhere>() {
-            return (StatusCode::FORBIDDEN, err.to_string());
-        }
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            gateway_shown_text(
-                "transaction",
-                format!("failed to persist Runtime transaction effects: {err}"),
-                &err,
-            ),
-        )
-    })
 }
 
 #[cfg(unix)]
@@ -3805,19 +2467,6 @@ pub(in crate::api::gateway) struct SettledTransactionEffectV1 {
     pub(in crate::api::gateway) data: String,
 }
 
-/// An effect this principal already settled, read back from their own store.
-///
-/// Read-only and authority-free by design: it opens no approval, signs nothing
-/// and drives no wallet. It answers "what did the wallet record when this
-/// transaction confirmed", which is why it is safe to call from paths the proxy
-/// deliberately denies a Wallet authority -- the protected viewer operations
-/// among them.
-///
-/// Everything here is what was durably recorded at the time, never rebuilt: the
-/// intent carries the exact `to`/`value`/`data` that were approved and sent, so
-/// a caller reconstructing history reports it rather than deriving it.
-///
-/// `None` when no such effect is stored, or when it never confirmed.
 pub(in crate::api::gateway) fn settled_transaction_effect(
     state: &GatewayState,
     principal_id: &str,
@@ -3829,7 +2478,7 @@ pub(in crate::api::gateway) fn settled_transaction_effect(
         &RuntimeTransactionLookup::ApprovalId(approval_request_id),
     )?;
     let effect = store.effects.get(index)?;
-    let outcome = validated_chain_outcome(effect).ok()?;
+    let outcome = product_chain_outcome(effect).ok()?;
     let intent_string = |field: &str| {
         effect
             .intent
@@ -3873,18 +2522,6 @@ pub(in crate::api::gateway) fn runtime_transaction_approval_raised(
             true
         }
     }
-}
-
-fn find_effect_index(
-    store: &RuntimeTransactionEffectStore,
-    lookup: &RuntimeTransactionLookup<'_>,
-) -> Option<usize> {
-    store.effects.iter().position(|effect| match lookup {
-        RuntimeTransactionLookup::EffectId(effect_id) => effect.effect_id == *effect_id,
-        RuntimeTransactionLookup::ApprovalId(request_id) => {
-            effect.approval_request_id == *request_id
-        }
-    })
 }
 
 fn approved_request_effect_index(
@@ -3958,74 +2595,6 @@ fn required_value_str<'a>(value: &'a Value, field: &str) -> Result<&'a str, (Sta
         })
 }
 
-fn validate_bounded_object(label: &str, value: &Value, max_bytes: usize) -> anyhow::Result<()> {
-    if !value.is_object() {
-        anyhow::bail!("{label} must be a JSON object");
-    }
-    let bytes = serde_json::to_vec(value)?;
-    if bytes.len() > max_bytes {
-        anyhow::bail!("{label} exceeds {max_bytes} bytes");
-    }
-    Ok(())
-}
-
-fn validate_transaction_hash(value: &str) -> anyhow::Result<()> {
-    let Some(encoded) = value.strip_prefix("0x") else {
-        anyhow::bail!("transaction hash must be 0x-prefixed");
-    };
-    if encoded.len() != 64 || !encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        anyhow::bail!("transaction hash must be a 32-byte hexadecimal digest");
-    }
-    Ok(())
-}
-
-fn valid_effect_id(value: &str) -> bool {
-    value
-        .strip_prefix("transaction-effect:sha256:")
-        .is_some_and(valid_sha256)
-}
-
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-fn valid_prefixed_sha256(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(valid_sha256)
-}
-
-fn valid_tagged_sha256(value: &str, tag: &str) -> bool {
-    value
-        .strip_prefix(&format!("{tag}:sha256:"))
-        .is_some_and(valid_sha256)
-}
-
-fn valid_bounded_text(value: &str, max_len: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_len
-        && !value.chars().any(char::is_control)
-        && !value.contains(['/', '\\'])
-}
-
-fn canonical_json(value: Value) -> Value {
-    match value {
-        Value::Array(values) => Value::Array(values.into_iter().map(canonical_json).collect()),
-        Value::Object(values) => {
-            let mut entries = values.into_iter().collect::<Vec<_>>();
-            entries.sort_by(|left, right| left.0.cmp(&right.0));
-            Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key, canonical_json(value)))
-                    .collect(),
-            )
-        }
-        value => value,
-    }
-}
-
 fn wallet_unavailable(err: anyhow::Error) -> (StatusCode, String) {
     if err.is::<WalletLockedError>() {
         return wallet_locked_conflict();
@@ -4036,2500 +2605,9 @@ fn wallet_unavailable(err: anyhow::Error) -> (StatusCode, String) {
     )
 }
 
-fn internal_error(err: anyhow::Error) -> (StatusCode, String) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        gateway_error_text("transaction", &err),
-    )
-}
-
-fn conflict_error(err: anyhow::Error) -> (StatusCode, String) {
-    (StatusCode::CONFLICT, err.to_string())
-}
-
-fn bad_gateway_error(err: anyhow::Error) -> (StatusCode, String) {
-    (StatusCode::BAD_GATEWAY, err.to_string())
-}
-
 #[cfg(test)]
-mod exact_signed_transaction_tests {
-    use super::*;
-    use k256::ecdsa::SigningKey;
-
-    fn trim_integer(bytes: &[u8]) -> &[u8] {
-        let first = bytes
-            .iter()
-            .position(|byte| *byte != 0)
-            .unwrap_or(bytes.len());
-        &bytes[first..]
-    }
-
-    fn signing_key(byte: u8) -> SigningKey {
-        SigningKey::from_bytes((&[byte; 32]).into()).unwrap()
-    }
-
-    fn address_for_key(key: &SigningKey) -> String {
-        let point = key.verifying_key().to_encoded_point(false);
-        let digest = Keccak256::digest(&point.as_bytes()[1..]);
-        format!("0x{}", hex::encode(&digest[12..]))
-    }
-
-    fn sign_intent(intent: &Value, key: &SigningKey) -> String {
-        let chain_id = intent["chain_id"].as_u64().unwrap();
-        let nonce = exact_payload_quantity(intent, "nonce").unwrap();
-        let gas_price = exact_payload_quantity(intent, "gas_price").unwrap();
-        let gas_limit = exact_payload_quantity(intent, "gas_limit").unwrap();
-        let to = exact_payload_bytes(intent, "to").unwrap();
-        let value = exact_payload_quantity(intent, "value").unwrap();
-        let data = exact_payload_bytes(intent, "data").unwrap();
-        let chain_id_bytes = chain_id.to_be_bytes();
-        let signing_payload = rlp_encode_list(&[
-            rlp_encode_bytes(&nonce),
-            rlp_encode_bytes(&gas_price),
-            rlp_encode_bytes(&gas_limit),
-            rlp_encode_bytes(&to),
-            rlp_encode_bytes(&value),
-            rlp_encode_bytes(&data),
-            rlp_encode_bytes(trim_integer(&chain_id_bytes)),
-            rlp_encode_bytes(&[]),
-            rlp_encode_bytes(&[]),
-        ]);
-        let signing_hash = Keccak256::digest(signing_payload);
-        let (signature, recovery_id) = key.sign_prehash_recoverable(&signing_hash).unwrap();
-        let signature = signature.to_bytes();
-        let v = chain_id * 2 + 35 + u64::from(recovery_id.to_byte());
-        let v_bytes = v.to_be_bytes();
-        let signed = rlp_encode_list(&[
-            rlp_encode_bytes(&nonce),
-            rlp_encode_bytes(&gas_price),
-            rlp_encode_bytes(&gas_limit),
-            rlp_encode_bytes(&to),
-            rlp_encode_bytes(&value),
-            rlp_encode_bytes(&data),
-            rlp_encode_bytes(trim_integer(&v_bytes)),
-            rlp_encode_bytes(trim_integer(&signature[..32])),
-            rlp_encode_bytes(trim_integer(&signature[32..])),
-        ]);
-        format!("0x{}", hex::encode(signed))
-    }
-
-    fn effect_for_key(key: &SigningKey) -> RuntimeTransactionEffect {
-        let address = address_for_key(key);
-        let effect_id = format!("transaction-effect:sha256:{}", "a".repeat(64));
-        let request_sha256 = "b".repeat(64);
-        let account_id = format!("wallet:eip155:20:{address}");
-        let authority = TransactionAuthorityBinding {
-            principal_id: "principal:test".to_string(),
-            session_id: "session:test".to_string(),
-            proof_binding_id: Some("proof:test".to_string()),
-            grant_id: "grant:test".to_string(),
-            actor: BROWSER_CAPSULE_ID.to_string(),
-            launch_id: "launch:test".to_string(),
-        };
-        let intent = json!({
-            "schema": "elastos.chain.unsigned_transaction_intent/v1",
-            "transaction_type": "eip155_legacy",
-            "network": { "id": "esc-mainnet", "chain_id": 20 },
-            "from": address,
-            "to": "0x2222222222222222222222222222222222222222",
-            "value": "0x1",
-            "data": "0x",
-            "chain_id": 20,
-            "nonce": "0x1",
-            "gas_price": "0x3b9aca00",
-            "gas_limit": "0x5208",
-            "requires_wallet_approval": true,
-            "wallet_intent": "transaction_intent",
-            "effect_id": effect_id,
-            "source": BROWSER_TRANSACTION_SOURCE,
-            "request_sha256": request_sha256,
-            "account_id": account_id,
-            "chain_namespace": "eip155:20",
-            "principal_id": authority.principal_id,
-            "session_id": authority.session_id,
-            "proof_binding_id": authority.proof_binding_id,
-            "grant_id": authority.grant_id,
-            "launch_id": authority.launch_id,
-            "requested_by_actor": authority.actor,
-            "method": "eth_sendTransaction"
-        });
-        RuntimeTransactionEffect {
-            schema: TRANSACTION_EFFECT_SCHEMA.to_string(),
-            effect_id,
-            source: BROWSER_TRANSACTION_SOURCE.to_string(),
-            authority,
-            request_sha256,
-            request_binding: json!({}),
-            approval_request_id: "wallet-request:test".to_string(),
-            wallet_request_sha256: format!("request:sha256:{}", "c".repeat(64)),
-            approval_expires_at: 2,
-            approval_reason: "test exact signed transaction".to_string(),
-            account_id,
-            address,
-            chain_namespace: "eip155:20".to_string(),
-            network: "esc-mainnet".to_string(),
-            intent,
-            state: TransactionEffectState::ApprovalPending,
-            approval_snapshot: None,
-            signed_transaction: None,
-            wallet_binding: None,
-            wallet_transaction_hash: None,
-            signed_result: None,
-            receipt: None,
-            requested_audit_completed: false,
-            projection_completed: false,
-            completion_audit_completed: false,
-            completion_error: None,
-            created_at: 1,
-            updated_at: 1,
-        }
-    }
-
-    #[test]
-    fn exact_eip155_signature_binds_reviewed_fields_signer_chain_and_hash() {
-        let key = signing_key(0x11);
-        let effect = effect_for_key(&key);
-        let signed = sign_intent(&effect.intent, &key);
-        let exact = validate_signed_evm_transaction_authority(&effect, &signed).unwrap();
-        assert_eq!(exact.canonical, signed);
-        assert_eq!(
-            exact.transaction_hash,
-            format!(
-                "0x{}",
-                hex::encode(Keccak256::digest(
-                    hex::decode(signed.trim_start_matches("0x")).unwrap()
-                ))
-            )
-        );
-    }
-
-    #[test]
-    fn exact_eip155_signature_rejects_reviewed_value_substitution() {
-        let key = signing_key(0x11);
-        let mut effect = effect_for_key(&key);
-        let signed = sign_intent(&effect.intent, &key);
-        effect.intent["value"] = json!("0x2");
-        let err = validate_signed_evm_transaction_authority(&effect, &signed).unwrap_err();
-        assert!(err.to_string().contains("exact reviewed transaction"));
-    }
-
-    #[test]
-    fn exact_eip155_signature_rejects_wrong_signer_and_chain() {
-        let key = signing_key(0x11);
-        let effect = effect_for_key(&key);
-        let wrong_signer = sign_intent(&effect.intent, &signing_key(0x12));
-        assert!(
-            validate_signed_evm_transaction_authority(&effect, &wrong_signer)
-                .unwrap_err()
-                .to_string()
-                .contains("signer")
-        );
-
-        let mut wrong_chain_intent = effect.intent.clone();
-        wrong_chain_intent["chain_id"] = json!(21);
-        let wrong_chain = sign_intent(&wrong_chain_intent, &key);
-        assert!(
-            validate_signed_evm_transaction_authority(&effect, &wrong_chain)
-                .unwrap_err()
-                .to_string()
-                .contains("chain id")
-        );
-    }
-
-    #[test]
-    fn pre_hardening_v1_signed_effect_remains_restart_readable() {
-        let key = signing_key(0x11);
-        let mut effect = effect_for_key(&key);
-        for field in [
-            "effect_id",
-            "source",
-            "request_sha256",
-            "account_id",
-            "chain_namespace",
-            "principal_id",
-            "session_id",
-            "proof_binding_id",
-            "grant_id",
-            "launch_id",
-            "requested_by_actor",
-            "method",
-        ] {
-            effect.intent.as_object_mut().unwrap().remove(field);
-        }
-        let signed = sign_intent(&effect.intent, &key);
-        let exact = validate_signed_evm_transaction_authority(&effect, &signed).unwrap();
-        effect.signed_transaction = Some(signed);
-        effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ManagedSigned {
-            signed_transaction_sha256: exact.sha256,
-        });
-        effect.wallet_transaction_hash = Some(exact.transaction_hash);
-        effect.state = TransactionEffectState::Signed;
-        effect.validate(&effect.authority.principal_id).unwrap();
-    }
-
-    #[test]
-    fn ethereum_integer_and_signature_canonicality_are_enforced() {
-        assert!(canonical_unsigned_integer(&[], "nonce").is_ok());
-        assert!(canonical_unsigned_integer(&[0], "nonce").is_err());
-        let mut r = [0u8; 32];
-        r[31] = 1;
-        let mut high_s = [0u8; 32];
-        high_s.copy_from_slice(
-            &hex::decode("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140")
-                .unwrap(),
-        );
-        let signature = k256::ecdsa::Signature::from_scalars(r, high_s).unwrap();
-        assert!(validate_low_s_signature(&signature).is_err());
-    }
-
-    #[test]
-    fn update_stamp_reads_the_clock_once_and_never_precedes_creation() {
-        // The creation stamp is `created_at`; the clock is already 30 s behind
-        // it when the mutation starts and 60 s behind if a second read were
-        // taken. The mutation must consume one value (its own read, clamped at
-        // the creation stamp) and never observe the later scripted reading.
-        let key = signing_key(0x11);
-        let mut effect = effect_for_key(&key);
-        let created_at = 1_800_000_000u64;
-        effect.created_at = created_at;
-        effect.updated_at = created_at;
-        let clock =
-            crate::test_clock::arm(created_at.saturating_sub(30), created_at.saturating_sub(60));
-        stamp_effect_updated_at(&mut effect);
-        let reads = crate::test_clock::reads();
-        drop(clock);
-        assert_eq!(reads, 1, "the mutation must read the clock once");
-        assert_eq!(effect.updated_at, effect.created_at);
-        effect.validate("principal:test").unwrap();
-    }
-}
-
-#[cfg(test)]
-mod approved_request_resume_tests {
-    #[cfg(unix)]
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    #[cfg(unix)]
-    use std::sync::{Arc, OnceLock};
-
-    #[cfg(unix)]
-    use async_trait::async_trait;
-    #[cfg(unix)]
-    use elastos_runtime::provider::{
-        Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
-    };
-    use elastos_wallet_contract::VerifiedWalletInvocationContext;
-    #[cfg(unix)]
-    use elastos_wallet_contract::{
-        WalletProviderOperationV2, WalletProviderRequestV2, WalletProviderResponseV2,
-        WalletResultV2,
-    };
-    use k256::ecdsa::SigningKey;
-    #[cfg(unix)]
-    use tokio::sync::Mutex;
-
-    use super::*;
-
-    #[test]
-    fn transaction_read_path_spellings_use_fixed_response() {
-        let mut shown = Vec::new();
-        for text in [
-            "prefix{/data/private}",
-            "prefix</data/private>",
-            "prefix|/data/private",
-            "prefix@/data/private",
-            "file://localhost/data/private",
-        ] {
-            let (status, message) = transaction_effect_read_error(anyhow::anyhow!(text));
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            if message
-                != "transaction request failed on this Runtime; the Runtime log has the cause"
-            {
-                shown.push(text);
-            }
-        }
-        assert!(shown.is_empty(), "paths shown: {shown:?}");
-        for kept in [
-            "resource localhost://Users/person/Documents/a.txt",
-            "Documents/a.txt needs recovery",
-        ] {
-            let (status, message) = transaction_effect_read_error(anyhow::anyhow!(kept));
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(
-                message,
-                format!("failed to read Runtime transaction effects: {kept}")
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn transaction_effect_damaged_store_keeps_guidance_without_disk_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = test_gateway_state(dir.path(), None);
-        let principal = "principal:test";
-        crate::auth::store_test_principal_root_protection(&state.data_dir, principal);
-        let (root, uri, path) = transaction_effect_location(&state, principal).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        crate::auth::write_principal_root_object(
-            &state.data_dir,
-            principal,
-            &root,
-            &uri,
-            &path,
-            b"{}",
-        )
-        .unwrap();
-        let mut damaged = std::fs::read(&path).unwrap();
-        damaged[9] = 0xff;
-        std::fs::write(&path, &damaged).unwrap();
-        let (status, message) = load_transaction_effect_store(&state, principal).unwrap_err();
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(
-            !message.contains(&state.data_dir.display().to_string()),
-            "{message}"
-        );
-        assert!(message.contains("upload it again in Library"), "{message}");
-        assert_eq!(std::fs::read(path).unwrap(), damaged);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn transaction_effect_raw_parse_error_uses_fixed_response() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = test_gateway_state(dir.path(), None);
-        let (_, _, path) = transaction_effect_location(&state, "principal:test").unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, b"invalid JSON").unwrap();
-        let (status, message) =
-            load_transaction_effect_store(&state, "principal:test").unwrap_err();
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            message,
-            "transaction request failed on this Runtime; the Runtime log has the cause"
-        );
-    }
-
-    #[cfg(unix)]
-    struct MockApprovedWalletProvider {
-        approvals: Mutex<Vec<Value>>,
-        list_mode: ApprovalListMode,
-        list_calls: AtomicUsize,
-        request_approval_calls: AtomicUsize,
-        attach_calls: AtomicUsize,
-        requests: Mutex<Vec<Value>>,
-    }
-
-    #[cfg(unix)]
-    #[derive(Clone, Copy)]
-    enum ApprovalListMode {
-        Stored,
-        Unavailable,
-        Malformed,
-    }
-
-    #[cfg(unix)]
-    impl MockApprovedWalletProvider {
-        fn new(approvals: Vec<Value>) -> Self {
-            Self {
-                approvals: Mutex::new(approvals),
-                list_mode: ApprovalListMode::Stored,
-                list_calls: AtomicUsize::new(0),
-                request_approval_calls: AtomicUsize::new(0),
-                attach_calls: AtomicUsize::new(0),
-                requests: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn unavailable_list(mut self) -> Self {
-            self.list_mode = ApprovalListMode::Unavailable;
-            self
-        }
-
-        fn malformed_list(mut self) -> Self {
-            self.list_mode = ApprovalListMode::Malformed;
-            self
-        }
-
-        fn build_approval(
-            &self,
-            wallet_request: &WalletProviderRequestV2,
-        ) -> Result<Value, ProviderError> {
-            let WalletProviderOperationV2::RequestApproval {
-                account_id,
-                chain_namespace,
-                intent,
-                resource,
-                reason,
-                payload,
-                expires_at,
-            } = &wallet_request.operation
-            else {
-                return Err(ProviderError::Provider(
-                    "build_approval requires Wallet RequestApproval".to_string(),
-                ));
-            };
-            let address = payload.get("from").and_then(Value::as_str).ok_or_else(|| {
-                ProviderError::Provider(
-                    "RequestApproval payload is missing its originating address".to_string(),
-                )
-            })?;
-            let payload_hash = format!(
-                "sha256:{}",
-                runtime_transaction_request_sha256(payload)
-                    .map_err(|err| ProviderError::Provider(err.to_string()))?
-            );
-            Ok(json!({
-                "schema": "elastos.wallet.approval_request/v1",
-                "request_id": wallet_request.request_id,
-                "wallet_request_sha256": wallet_request.request_sha256,
-                "authority_binding": wallet_request.session_binding,
-                "status": "pending",
-                "intent": intent,
-                "requested_by_actor": wallet_request.authority.actor,
-                "resource": resource,
-                "reason": reason,
-                "account_id": account_id,
-                "chain_namespace": chain_namespace,
-                "address": address,
-                "proof_binding_id": wallet_request.authority.proof_binding_id,
-                "payload_hash": payload_hash,
-                "payload": payload,
-                "principal_id": wallet_request.authority.principal_id,
-                "session_id": wallet_request.authority.session_id,
-                "launch_id": wallet_request.authority.launch_id,
-                "created_at": wallet_request.issued_at,
-                "expires_at": expires_at,
-            }))
-        }
-    }
-
-    #[cfg(unix)]
-    #[async_trait]
-    impl Provider for MockApprovedWalletProvider {
-        async fn handle(
-            &self,
-            _request: ResourceRequest,
-        ) -> Result<ResourceResponse, ProviderError> {
-            Err(ProviderError::Provider(
-                "test wallet provider supports only raw operations".to_string(),
-            ))
-        }
-
-        fn schemes(&self) -> Vec<&'static str> {
-            vec!["wallet"]
-        }
-
-        fn name(&self) -> &'static str {
-            "mock-approved-wallet-provider"
-        }
-
-        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-            self.requests.lock().await.push(request.clone());
-            let wallet_request: WalletProviderRequestV2 =
-                serde_json::from_value(request.get("request").cloned().ok_or_else(|| {
-                    ProviderError::Provider("missing Wallet request".to_string())
-                })?)
-                .map_err(|err| ProviderError::Provider(err.to_string()))?;
-            let data = match wallet_request.operation {
-                WalletProviderOperationV2::RequestApproval {
-                    ref account_id,
-                    ref chain_namespace,
-                    ref intent,
-                    ref resource,
-                    ref reason,
-                    ref payload,
-                    expires_at,
-                } => {
-                    self.request_approval_calls.fetch_add(1, Ordering::SeqCst);
-                    let mut approvals = self.approvals.lock().await;
-                    let approval = if let Some(existing) = approvals.iter().find(|approval| {
-                        approval.get("request_id").and_then(Value::as_str)
-                            == Some(wallet_request.request_id.as_str())
-                    }) {
-                        if existing.get("account_id").and_then(Value::as_str)
-                            != Some(account_id.as_str())
-                            || existing.get("chain_namespace").and_then(Value::as_str)
-                                != Some(chain_namespace.as_str())
-                            || existing.get("intent").and_then(Value::as_str)
-                                != Some(intent.as_str())
-                            || existing.get("resource").and_then(Value::as_str)
-                                != Some(resource.as_str())
-                            || existing.get("reason").and_then(Value::as_str)
-                                != Some(reason.as_str())
-                            || existing.get("payload") != Some(payload)
-                            || existing.get("expires_at").and_then(Value::as_u64)
-                                != Some(expires_at)
-                            || existing
-                                .get("wallet_request_sha256")
-                                .and_then(Value::as_str)
-                                != Some(wallet_request.request_sha256.as_str())
-                            || existing.get("principal_id").and_then(Value::as_str)
-                                != Some(wallet_request.authority.principal_id.as_str())
-                            || existing.get("session_id").and_then(Value::as_str)
-                                != Some(wallet_request.authority.session_id.as_str())
-                            || existing.get("launch_id").and_then(Value::as_str)
-                                != Some(wallet_request.authority.launch_id.as_str())
-                        {
-                            return Err(ProviderError::Provider(
-                                "RequestApproval binding mismatch in exact approval test"
-                                    .to_string(),
-                            ));
-                        }
-                        existing.clone()
-                    } else {
-                        let approval = self.build_approval(&wallet_request)?;
-                        approvals.push(approval.clone());
-                        approval
-                    };
-                    json!({ "approval_request": approval })
-                }
-                WalletProviderOperationV2::ListApprovals { .. } => {
-                    self.list_calls.fetch_add(1, Ordering::SeqCst);
-                    match self.list_mode {
-                        ApprovalListMode::Stored => {
-                            let approvals = self.approvals.lock().await.clone();
-                            json!({ "approval_requests": approvals })
-                        }
-                        ApprovalListMode::Unavailable => {
-                            return Err(ProviderError::Provider(
-                                "wallet approval list unavailable in exact approval test"
-                                    .to_string(),
-                            ));
-                        }
-                        ApprovalListMode::Malformed => {
-                            json!({ "approval_requests": "malformed" })
-                        }
-                    }
-                }
-                WalletProviderOperationV2::AttachValidatedChainOutcome { .. } => {
-                    self.attach_calls.fetch_add(1, Ordering::SeqCst);
-                    json!({ "attached": true })
-                }
-                _ => {
-                    return Err(ProviderError::Provider(
-                        "unsupported Wallet operation in approved resume test".to_string(),
-                    ));
-                }
-            };
-            Ok(json!({
-                "status": "ok",
-                "data": serde_json::to_value(WalletProviderResponseV2::for_request(
-                    &wallet_request,
-                    WalletResultV2::Ok { data },
-                ))
-                .map_err(|err| ProviderError::Provider(err.to_string()))?,
-            }))
-        }
-    }
-
-    #[cfg(unix)]
-    struct MockBroadcastChainProvider {
-        expected_network: String,
-        expected_hash: String,
-        calls: AtomicUsize,
-        requests: Mutex<Vec<Value>>,
-    }
-
-    #[cfg(unix)]
-    impl MockBroadcastChainProvider {
-        fn new(expected_network: String, expected_hash: String) -> Self {
-            Self {
-                expected_network,
-                expected_hash,
-                calls: AtomicUsize::new(0),
-                requests: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[async_trait]
-    impl Provider for MockBroadcastChainProvider {
-        async fn handle(
-            &self,
-            _request: ResourceRequest,
-        ) -> Result<ResourceResponse, ProviderError> {
-            Err(ProviderError::Provider(
-                "test chain provider supports only raw operations".to_string(),
-            ))
-        }
-
-        fn schemes(&self) -> Vec<&'static str> {
-            vec!["chain"]
-        }
-
-        fn name(&self) -> &'static str {
-            "mock-broadcast-chain-provider"
-        }
-
-        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-            self.requests.lock().await.push(request.clone());
-            if request.get("op").and_then(Value::as_str) != Some("broadcast_transaction") {
-                return Err(ProviderError::Provider(
-                    "unexpected Chain operation in approved resume test".to_string(),
-                ));
-            }
-            if request.get("network").and_then(Value::as_str)
-                != Some(self.expected_network.as_str())
-            {
-                return Err(ProviderError::Provider(
-                    "unexpected Chain network in approved resume test".to_string(),
-                ));
-            }
-            let signed_transaction = request
-                .get("signed_transaction")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    ProviderError::Provider(
-                        "missing signed transaction in approved resume test".to_string(),
-                    )
-                })?;
-            let raw = hex::decode(signed_transaction.trim_start_matches("0x"))
-                .map_err(|err| ProviderError::Provider(err.to_string()))?;
-            let observed_hash = format!("0x{}", hex::encode(Keccak256::digest(raw)));
-            if !observed_hash.eq_ignore_ascii_case(&self.expected_hash) {
-                return Err(ProviderError::Provider(
-                    "unexpected broadcast hash in approved resume test".to_string(),
-                ));
-            }
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({
-                "schema": "elastos.chain.broadcast_receipt/v1",
-                "network": self.expected_network,
-                "transaction_hash": self.expected_hash,
-                "receipt": {
-                    "transactionHash": self.expected_hash,
-                }
-            }))
-        }
-    }
-
-    #[cfg(unix)]
-    struct MockPrepareChainProvider {
-        expected_request: RuntimeTransactionRequest,
-        intent: Value,
-        calls: AtomicUsize,
-        requests: Mutex<Vec<Value>>,
-    }
-
-    #[cfg(unix)]
-    impl MockPrepareChainProvider {
-        fn new(expected_request: RuntimeTransactionRequest, intent: Value) -> Self {
-            Self {
-                expected_request,
-                intent,
-                calls: AtomicUsize::new(0),
-                requests: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[async_trait]
-    impl Provider for MockPrepareChainProvider {
-        async fn handle(
-            &self,
-            _request: ResourceRequest,
-        ) -> Result<ResourceResponse, ProviderError> {
-            Err(ProviderError::Provider(
-                "test chain provider supports only raw operations".to_string(),
-            ))
-        }
-
-        fn schemes(&self) -> Vec<&'static str> {
-            vec!["chain"]
-        }
-
-        fn name(&self) -> &'static str {
-            "mock-prepare-chain-provider"
-        }
-
-        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-            self.requests.lock().await.push(request.clone());
-            if request.get("op").and_then(Value::as_str) != Some("prepare_transaction") {
-                return Err(ProviderError::Provider(
-                    "unexpected Chain operation in exact approval test".to_string(),
-                ));
-            }
-            if request.get("network").and_then(Value::as_str)
-                != Some(self.expected_request.network.as_str())
-                || !request
-                    .get("from")
-                    .and_then(Value::as_str)
-                    .is_some_and(|from| from.eq_ignore_ascii_case(&self.expected_request.address))
-                || !request
-                    .get("to")
-                    .and_then(Value::as_str)
-                    .is_some_and(|to| to.eq_ignore_ascii_case(&self.expected_request.to))
-                || request.get("value").and_then(Value::as_str)
-                    != Some(self.expected_request.value.as_str())
-                || request.get("data").and_then(Value::as_str)
-                    != Some(self.expected_request.data.as_str())
-            {
-                return Err(ProviderError::Provider(
-                    "prepare_transaction request binding mismatch in exact approval test"
-                        .to_string(),
-                ));
-            }
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(self.intent.clone())
-        }
-    }
-
-    #[cfg(unix)]
-    fn test_gateway_state(
-        root: &std::path::Path,
-        provider_registry: Option<Arc<ProviderRegistry>>,
-    ) -> GatewayState {
-        let data_dir = root.join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        for principal_id in ["principal:test", "principal:other"] {
-            if crate::auth::principal_stored_localhost_root(Some(&data_dir), principal_id).is_err()
-            {
-                crate::auth::store_test_human_principal(&data_dir, principal_id);
-            }
-        }
-        GatewayState {
-            provider_registry,
-            collaboration_chat_product_port: None,
-            collaboration_presence_product_port: None,
-            carrier_endpoint: None,
-            collaboration_discovery_service: None,
-            browser_internet: Default::default(),
-            walletconnect: Default::default(),
-            identity_manager: Arc::new(OnceLock::new()),
-            cache_dir: root.join("cache"),
-            data_dir,
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn r4_transaction_effect_location_uses_resolved_root() {
-        use crate::auth::r4_fixture::{store, AGENT_ROOT, HUMAN_ROOT, ID};
-        use crate::auth::PrincipalKind;
-        let dir = tempfile::tempdir().unwrap();
-        let state = test_gateway_state(dir.path(), None);
-        assert_eq!(
-            load_transaction_effect_store(&state, ID).unwrap_err().1,
-            "Wallet authority principal root unresolved"
-        );
-        for (kind, expected) in [
-            (PrincipalKind::Agent, AGENT_ROOT),
-            (PrincipalKind::Human, HUMAN_ROOT),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let state = test_gateway_state(dir.path(), None);
-            std::fs::create_dir_all(&state.data_dir).unwrap();
-            store(&state.data_dir, kind);
-            let (actual, uri, path) =
-                transaction_effect_location(&state, crate::auth::r4_fixture::principal_id(kind))
-                    .unwrap();
-            assert_eq!(actual, expected, "R4 transaction effect root");
-            assert_eq!(
-                uri,
-                format!("{expected}/.AppData/ElastOS/Runtime/transaction-effects.json")
-            );
-            assert_eq!(
-                path,
-                rooted_localhost_fs_path(&state.data_dir, &uri).unwrap()
-            );
-            assert!(load_transaction_effect_store(
-                &state,
-                crate::auth::r4_fixture::principal_id(kind)
-            )
-            .unwrap()
-            .effects
-            .is_empty());
-        }
-    }
-
-    /// A persisted Browser transaction authority reaches the Browser internet
-    /// check only with its principal's stored root. With no stored record it
-    /// is refused first: the reason names the root, not the internet
-    /// permission, and nothing under the id-rule folder is read or written.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_browser_transaction_authority_with_no_stored_root_is_refused_first() {
-        use crate::auth::r4_fixture::{HUMAN_ROOT, ID};
-        let dir = tempfile::tempdir().unwrap();
-        let state = test_gateway_state(dir.path(), Some(Arc::new(ProviderRegistry::new())));
-        // Real bytes where the principal-id rule would point.
-        let decoy = rooted_localhost_fs_path(
-            &state.data_dir,
-            &format!("{HUMAN_ROOT}/.AppData/ElastOS/Runtime/transaction-effects.json"),
-        )
-        .unwrap();
-        std::fs::create_dir_all(decoy.parent().unwrap()).unwrap();
-        std::fs::write(&decoy, b"decoy").unwrap();
-        let authority = TransactionAuthorityBinding {
-            principal_id: ID.to_string(),
-            session_id: "auth:r4".to_string(),
-            proof_binding_id: Some("proof:r4".to_string()),
-            grant_id: "grant:r4".to_string(),
-            actor: BROWSER_CAPSULE_ID.to_string(),
-            launch_id: "launch:r4".to_string(),
-        };
-        let (status, reason) = transaction_chain_data(&state, &authority, json!({}))
-            .await
-            .unwrap_err();
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(reason, "Wallet authority principal root unresolved");
-        assert!(crate::auth::principal_object_io::reads(&state.data_dir).is_empty());
-        assert!(crate::auth::principal_object_io::writes(&state.data_dir).is_empty());
-        assert_eq!(std::fs::read(&decoy).unwrap(), b"decoy");
-    }
-
-    fn test_authority(
-        principal_id: &str,
-        session_id: &str,
-        actor: &str,
-        launch_id: &str,
-    ) -> RuntimeWalletAuthority {
-        RuntimeWalletAuthority::from_verified_context(
-            VerifiedWalletInvocationContext::new(
-                principal_id,
-                session_id,
-                Some("proof:test".to_string()),
-                "grant:test",
-                actor,
-                launch_id,
-            )
-            .unwrap(),
-            crate::auth::PrincipalKind::Human,
-        )
-    }
-
-    fn trim_integer(bytes: &[u8]) -> &[u8] {
-        let first = bytes
-            .iter()
-            .position(|byte| *byte != 0)
-            .unwrap_or(bytes.len());
-        &bytes[first..]
-    }
-
-    fn address_for_key(key: &SigningKey) -> String {
-        let point = key.verifying_key().to_encoded_point(false);
-        let digest = Keccak256::digest(&point.as_bytes()[1..]);
-        format!("0x{}", hex::encode(&digest[12..]))
-    }
-
-    fn sign_intent(intent: &Value, key: &SigningKey) -> (String, String, String) {
-        let chain_id = intent["chain_id"].as_u64().unwrap();
-        let nonce = exact_payload_quantity(intent, "nonce").unwrap();
-        let gas_price = exact_payload_quantity(intent, "gas_price").unwrap();
-        let gas_limit = exact_payload_quantity(intent, "gas_limit").unwrap();
-        let to = exact_payload_bytes(intent, "to").unwrap();
-        let value = exact_payload_quantity(intent, "value").unwrap();
-        let data = exact_payload_bytes(intent, "data").unwrap();
-        let chain_id_bytes = chain_id.to_be_bytes();
-        let signing_payload = rlp_encode_list(&[
-            rlp_encode_bytes(&nonce),
-            rlp_encode_bytes(&gas_price),
-            rlp_encode_bytes(&gas_limit),
-            rlp_encode_bytes(&to),
-            rlp_encode_bytes(&value),
-            rlp_encode_bytes(&data),
-            rlp_encode_bytes(trim_integer(&chain_id_bytes)),
-            rlp_encode_bytes(&[]),
-            rlp_encode_bytes(&[]),
-        ]);
-        let signing_hash = Keccak256::digest(signing_payload);
-        let (signature, recovery_id) = key.sign_prehash_recoverable(&signing_hash).unwrap();
-        let signature = signature.to_bytes();
-        let v = chain_id * 2 + 35 + u64::from(recovery_id.to_byte());
-        let v_bytes = v.to_be_bytes();
-        let signed = rlp_encode_list(&[
-            rlp_encode_bytes(&nonce),
-            rlp_encode_bytes(&gas_price),
-            rlp_encode_bytes(&gas_limit),
-            rlp_encode_bytes(&to),
-            rlp_encode_bytes(&value),
-            rlp_encode_bytes(&data),
-            rlp_encode_bytes(trim_integer(&v_bytes)),
-            rlp_encode_bytes(trim_integer(&signature[..32])),
-            rlp_encode_bytes(trim_integer(&signature[32..])),
-        ]);
-        let canonical = format!("0x{}", hex::encode(&signed));
-        let transaction_hash = format!("0x{}", hex::encode(Keccak256::digest(&signed)));
-        let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&signed)));
-        (canonical, transaction_hash, sha256)
-    }
-
-    fn approved_resume_fixture(
-        authority: &RuntimeWalletAuthority,
-    ) -> (
-        RuntimeTransactionRequest,
-        RuntimeTransactionEffect,
-        Value,
-        String,
-    ) {
-        let key = SigningKey::from_bytes((&[0x31; 32]).into()).unwrap();
-        let address = address_for_key(&key);
-        let request_sha256 = runtime_transaction_request_sha256(&json!({
-            "domain": "resume-test",
-            "binding": "creator-mint",
-        }))
-        .unwrap();
-        let effect_id = runtime_transaction_effect_id(
-            NATIVE_TRANSACTION_SOURCE,
-            authority,
-            &json!({
-                "approval_request_id": "wallet-request:resume-approved",
-                "request_sha256": request_sha256,
-            }),
-        )
-        .unwrap();
-        let request = RuntimeTransactionRequest {
-            source: NATIVE_TRANSACTION_SOURCE,
-            effect_id: effect_id.clone(),
-            request_sha256: request_sha256.clone(),
-            account_id: format!("wallet:eip155:8453:{address}"),
-            address: address.clone(),
-            chain_namespace: "eip155:8453".to_string(),
-            network: "base-mainnet".to_string(),
-            to: "0x2222222222222222222222222222222222222222".to_string(),
-            value: "0x0".to_string(),
-            data: "0x1234".to_string(),
-            approval_reason: "Creator mint approval".to_string(),
-            metadata: json!({ "flow": "protected-content-creator-mint" }),
-        };
-        let intent = json!({
-            "schema": "elastos.chain.unsigned_transaction_intent/v1",
-            "transaction_type": "eip155_legacy",
-            "network": { "id": "base-mainnet", "chain_id": 8453 },
-            "from": address,
-            "to": request.to,
-            "value": request.value,
-            "data": request.data,
-            "chain_id": 8453,
-            "nonce": "0x1",
-            "gas_price": "0x3b9aca00",
-            "gas_limit": "0x5208",
-            "requires_wallet_approval": true,
-            "wallet_intent": "transaction_intent",
-            "method": "eth_sendTransaction"
-        });
-        let now = now_ts();
-        let approval_request_id = wallet_request_id(&effect_id, "approval");
-        let mut effect = RuntimeTransactionEffect {
-            schema: TRANSACTION_EFFECT_SCHEMA.to_string(),
-            effect_id,
-            source: NATIVE_TRANSACTION_SOURCE.to_string(),
-            authority: transaction_authority(authority),
-            request_sha256,
-            request_binding: transaction_request_binding(&request),
-            approval_request_id,
-            wallet_request_sha256: format!("request:sha256:{}", "f".repeat(64)),
-            approval_expires_at: now.saturating_add(600),
-            approval_reason: request.approval_reason.clone(),
-            account_id: request.account_id.clone(),
-            address: request.address.clone(),
-            chain_namespace: request.chain_namespace.clone(),
-            network: request.network.clone(),
-            intent,
-            state: TransactionEffectState::ApprovalPending,
-            approval_snapshot: None,
-            signed_transaction: None,
-            wallet_binding: None,
-            wallet_transaction_hash: None,
-            signed_result: None,
-            receipt: None,
-            requested_audit_completed: false,
-            projection_completed: false,
-            completion_audit_completed: false,
-            completion_error: None,
-            created_at: now,
-            updated_at: now,
-        };
-        effect.wallet_request_sha256 = wallet_operation_request_sha256(
-            authority,
-            &effect.approval_request_id,
-            transaction_approval_operation(&effect),
-        )
-        .unwrap();
-        let (signed_transaction, transaction_hash, signed_sha256) =
-            sign_intent(&effect.intent, &key);
-        let approval = json!({
-            "schema": "elastos.wallet.approval_request/v1",
-            "request_id": effect.approval_request_id,
-            "wallet_request_sha256": effect.wallet_request_sha256,
-            "principal_id": effect.authority.principal_id,
-            "session_id": effect.authority.session_id,
-            "launch_id": effect.authority.launch_id,
-            "account_id": effect.account_id,
-            "chain_namespace": effect.chain_namespace,
-            "address": effect.address,
-            "intent": "transaction_intent",
-            "requested_by_actor": effect.authority.actor,
-            "resource": format!("elastos://chain/{}/broadcast_transaction", effect.network),
-            "reason": effect.approval_reason,
-            "payload": effect.intent,
-            "payload_hash": format!("sha256:{}", "a".repeat(64)),
-            "authority_binding": "authority-binding:test",
-            "created_at": effect.created_at,
-            "expires_at": effect.approval_expires_at,
-            "status": "completed",
-            "signed_result": {
-                "schema": "elastos.wallet.signed-transaction-result/v1",
-                "request_id": effect.approval_request_id,
-                "method": "eth_sendTransaction",
-                "chain_namespace": effect.chain_namespace,
-                "signer": effect.address,
-                "payload_hash": format!("sha256:{}", "a".repeat(64)),
-                "signed_transaction": signed_transaction,
-                "transaction_hash": transaction_hash,
-            }
-        });
-        effect.approval_snapshot = Some(approval.clone());
-        effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ManagedSigned {
-            signed_transaction_sha256: signed_sha256,
-        });
-        effect.wallet_transaction_hash = Some(transaction_hash.clone());
-        effect.signed_result = approval.get("signed_result").cloned();
-        effect.wallet_binding = None;
-        effect.wallet_transaction_hash = None;
-        effect.signed_result = None;
-        (request, effect, approval, transaction_hash)
-    }
-
-    #[cfg(unix)]
-    fn exact_resume_fixture(
-        authority: &RuntimeWalletAuthority,
-    ) -> (
-        RuntimeTransactionRequest,
-        RuntimeTransactionEffect,
-        Value,
-        String,
-    ) {
-        let key = SigningKey::from_bytes((&[0x41; 32]).into()).unwrap();
-        let address = address_for_key(&key);
-        let request_sha256 = runtime_transaction_request_sha256(&json!({
-            "domain": "exact-resume-test",
-            "binding": "creator-mint",
-        }))
-        .unwrap();
-        let mut request = RuntimeTransactionRequest {
-            source: NATIVE_TRANSACTION_SOURCE,
-            effect_id: String::new(),
-            request_sha256: request_sha256.clone(),
-            account_id: format!("wallet:eip155:8453:{address}"),
-            address: address.clone(),
-            chain_namespace: "eip155:8453".to_string(),
-            network: "base-mainnet".to_string(),
-            to: "0x2222222222222222222222222222222222222222".to_string(),
-            value: "0x0".to_string(),
-            data: "0x1234".to_string(),
-            approval_reason: "Creator mint approval".to_string(),
-            metadata: json!({ "flow": "protected-content-creator-mint" }),
-        };
-        let request_binding = transaction_request_binding(&request);
-        request.effect_id = exact_runtime_transaction_effect_id(
-            NATIVE_TRANSACTION_SOURCE,
-            authority.verified_context().principal_id(),
-            &request.request_sha256,
-            &request_binding,
-        )
-        .unwrap();
-        let mut intent = json!({
-            "schema": "elastos.chain.unsigned_transaction_intent/v1",
-            "transaction_type": "eip155_legacy",
-            "network": { "id": "base-mainnet", "chain_id": 8453 },
-            "from": address,
-            "to": request.to,
-            "value": request.value,
-            "data": request.data,
-            "chain_id": 8453,
-            "nonce": "0x1",
-            "gas_price": "0x3b9aca00",
-            "gas_limit": "0x5208",
-            "requires_wallet_approval": true,
-            "wallet_intent": "transaction_intent",
-            "method": "eth_sendTransaction"
-        });
-        bind_transaction_intent_runtime_context(&mut intent, &request, authority, true).unwrap();
-        let now = now_ts();
-        let approval_request_id = wallet_request_id(&request.effect_id, "approval");
-        let mut effect = RuntimeTransactionEffect {
-            schema: TRANSACTION_EFFECT_SCHEMA.to_string(),
-            effect_id: request.effect_id.clone(),
-            source: NATIVE_TRANSACTION_SOURCE.to_string(),
-            authority: transaction_authority(authority),
-            request_sha256,
-            request_binding,
-            approval_request_id,
-            wallet_request_sha256: String::new(),
-            approval_expires_at: now.saturating_add(600),
-            approval_reason: request.approval_reason.clone(),
-            account_id: request.account_id.clone(),
-            address: request.address.clone(),
-            chain_namespace: request.chain_namespace.clone(),
-            network: request.network.clone(),
-            intent,
-            state: TransactionEffectState::Prepared,
-            approval_snapshot: None,
-            signed_transaction: None,
-            wallet_binding: None,
-            wallet_transaction_hash: None,
-            signed_result: None,
-            receipt: None,
-            requested_audit_completed: false,
-            projection_completed: false,
-            completion_audit_completed: false,
-            completion_error: None,
-            created_at: now,
-            updated_at: now,
-        };
-        effect.wallet_request_sha256 = wallet_operation_request_sha256(
-            authority,
-            &effect.approval_request_id,
-            transaction_approval_operation(&effect),
-        )
-        .unwrap();
-        let (signed_transaction, transaction_hash, _signed_sha256) =
-            sign_intent(&effect.intent, &key);
-        let approval = json!({
-            "schema": "elastos.wallet.approval_request/v1",
-            "request_id": effect.approval_request_id,
-            "wallet_request_sha256": effect.wallet_request_sha256,
-            "principal_id": effect.authority.principal_id,
-            "session_id": effect.authority.session_id,
-            "launch_id": effect.authority.launch_id,
-            "account_id": effect.account_id,
-            "chain_namespace": effect.chain_namespace,
-            "address": effect.address,
-            "intent": "transaction_intent",
-            "requested_by_actor": effect.authority.actor,
-            "resource": format!("elastos://chain/{}/broadcast_transaction", effect.network),
-            "reason": effect.approval_reason,
-            "payload": effect.intent,
-            "payload_hash": format!("sha256:{}", "b".repeat(64)),
-            "authority_binding": "authority-binding:test",
-            "created_at": effect.created_at,
-            "expires_at": effect.approval_expires_at,
-            "status": "completed",
-            "signed_result": {
-                "schema": "elastos.wallet.signed-transaction-result/v1",
-                "request_id": effect.approval_request_id,
-                "method": "eth_sendTransaction",
-                "chain_namespace": effect.chain_namespace,
-                "signer": effect.address,
-                "payload_hash": format!("sha256:{}", "b".repeat(64)),
-                "signed_transaction": signed_transaction,
-                "transaction_hash": transaction_hash,
-            }
-        });
-        (request, effect, approval, transaction_hash)
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn exact_transaction_approval_creates_once_and_pending_resume_reuses_same_approval() {
-        let root = tempfile::tempdir().unwrap();
-        let create_authority = test_authority(
-            "principal:test",
-            "session:create",
-            "library",
-            "launch:create",
-        );
-        let resumed_authority = test_authority(
-            "principal:test",
-            "session:resumed",
-            "system",
-            "launch:resumed",
-        );
-        let (request, effect, mut approval, _hash) = exact_resume_fixture(&create_authority);
-        approval["status"] = json!("pending");
-        approval.as_object_mut().unwrap().remove("signed_result");
-        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
-        let chain = Arc::new(MockPrepareChainProvider::new(
-            request.clone(),
-            effect.intent.clone(),
-        ));
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("wallet", wallet.clone())
-            .await
-            .unwrap();
-        registry
-            .register_sub_provider("chain", chain.clone())
-            .await
-            .unwrap();
-        let state = test_gateway_state(root.path(), Some(registry));
-
-        let created =
-            ensure_exact_runtime_transaction_approval(&state, &create_authority, request.clone())
-                .await
-                .unwrap();
-        assert_eq!(created.effect_id, request.effect_id);
-        assert_eq!(
-            created
-                .approval_request
-                .get("request_id")
-                .and_then(Value::as_str),
-            Some(wallet_request_id(&request.effect_id, "approval").as_str())
-        );
-
-        let resumed =
-            ensure_exact_runtime_transaction_approval(&state, &resumed_authority, request.clone())
-                .await
-                .unwrap();
-        assert_eq!(resumed.effect_id, request.effect_id);
-        assert_eq!(resumed.approval_request, created.approval_request);
-        assert_eq!(wallet.list_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(chain.calls.load(Ordering::SeqCst), 1);
-
-        let persisted = load_transaction_effect_store(&state, "principal:test").unwrap();
-        assert_eq!(persisted.effects.len(), 1);
-        assert_eq!(
-            persisted.effects[0].state,
-            TransactionEffectState::ApprovalPending
-        );
-        assert_eq!(persisted.effects[0].authority.session_id, "session:create");
-        assert_eq!(
-            persisted.effects[0].approval_request_id,
-            wallet_request_id(&request.effect_id, "approval")
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn waiting_walletconnect_handoff_stays_in_connector_past_expiry() {
-        let root = tempfile::tempdir().unwrap();
-        let authority = test_authority(
-            "principal:test",
-            "session:create",
-            "creator",
-            "launch:create",
-        );
-        let (_, mut effect, mut approval, _) = exact_resume_fixture(&authority);
-        effect.state = TransactionEffectState::ApprovalPending;
-        effect.approval_expires_at = now_ts() - 1;
-        effect.wallet_request_sha256 = wallet_operation_request_sha256(
-            &authority,
-            &effect.approval_request_id,
-            transaction_approval_operation(&effect),
-        )
-        .unwrap();
-        approval["status"] = json!("approved");
-        approval["connector_id"] = json!("wallet-walletconnect");
-        approval["approved_at"] = json!(now_ts() - 2);
-        approval["expires_at"] = json!(effect.approval_expires_at);
-        approval["wallet_request_sha256"] = json!(effect.wallet_request_sha256);
-        approval["signed_result"] = Value::Null;
-        effect.approval_snapshot = Some(approval.clone());
-        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![approval]));
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("wallet", wallet.clone())
-            .await
-            .unwrap();
-        let state = test_gateway_state(root.path(), Some(registry));
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        let effect_id = effect.effect_id.clone();
-        store.effects.push(effect);
-        save_transaction_effect_store(&state, &store).unwrap();
-        assert_eq!(
-            runtime_transaction_effect_progress(&state, &authority, &effect_id)
-                .await
-                .unwrap(),
-            RuntimeTransactionEffectProgress::InConnector("wallet-walletconnect".into())
-        );
-        assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn expired_connector_handoff_stops_mint_and_buy_without_renewal() {
-        use super::super::gateway_provider_proxy::complete_runtime_custody_purchase_stage;
-
-        let message = "This request expired. Your wallet may still have sent the transaction. Check your wallet before starting a new request.";
-        for connector in ["wallet-metamask", "wallet-unisat"] {
-            let root = tempfile::tempdir().unwrap();
-            let authority = test_authority(
-                "principal:test",
-                "session:create",
-                "library",
-                "launch:create",
-            );
-            let (request, mut effect, mut approval, _hash) = exact_resume_fixture(&authority);
-            effect.state = TransactionEffectState::ApprovalPending;
-            effect.requested_audit_completed = true;
-            effect.approval_expires_at = now_ts() - 1;
-            effect.wallet_request_sha256 = wallet_operation_request_sha256(
-                &authority,
-                &effect.approval_request_id,
-                transaction_approval_operation(&effect),
-            )
-            .unwrap();
-            approval["status"] = json!("expired");
-            approval["approved_at"] = json!(now_ts() - 2);
-            approval["connector_id"] = json!(connector);
-            approval["expires_at"] = json!(effect.approval_expires_at);
-            approval["wallet_request_sha256"] = json!(effect.wallet_request_sha256);
-            approval.as_object_mut().unwrap().remove("signed_result");
-            effect.approval_snapshot = Some(approval.clone());
-            let wallet = Arc::new(MockApprovedWalletProvider::new(vec![approval]));
-            let mut fresh = request.clone();
-            fresh.request_sha256 =
-                runtime_transaction_request_sha256(&json!({ "new": true })).unwrap();
-            fresh.effect_id = exact_runtime_transaction_effect_id(
-                fresh.source,
-                authority.verified_context().principal_id(),
-                &fresh.request_sha256,
-                &transaction_request_binding(&fresh),
-            )
-            .unwrap();
-            let chain = Arc::new(MockPrepareChainProvider::new(
-                fresh.clone(),
-                effect.intent.clone(),
-            ));
-            let registry = Arc::new(ProviderRegistry::new());
-            registry
-                .register_sub_provider("wallet", wallet.clone())
-                .await
-                .unwrap();
-            registry
-                .register_sub_provider("chain", chain.clone())
-                .await
-                .unwrap();
-            let state = test_gateway_state(root.path(), Some(registry));
-            let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-            store.effects.push(effect);
-            save_transaction_effect_store(&state, &store).unwrap();
-            let before = serde_json::to_value(&store).unwrap();
-
-            // Creator settles an existing handoff without republishing metadata.
-            assert!(!runtime_transaction_effect_approval_lapsed(
-                &state,
-                &authority,
-                &request.effect_id
-            )
-            .await
-            .unwrap());
-            let error = complete_runtime_transaction_effect(
-                &state,
-                &authority,
-                RuntimeTransactionLookup::ApprovalId(&store.effects[0].approval_request_id),
-                Some(&request),
-                None,
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(error, (StatusCode::BAD_REQUEST, message.to_string()));
-            // Creator propagates this exact approval error to its failure view.
-            let error =
-                ensure_exact_runtime_transaction_approval(&state, &authority, request.clone())
-                    .await
-                    .unwrap_err();
-            assert_eq!(error, (StatusCode::CONFLICT, message.to_string()));
-            let outcome = complete_runtime_custody_purchase_stage(&state, &authority, &request)
-                .await
-                .unwrap();
-            assert!(matches!(outcome, super::super::gateway_provider_proxy::RuntimeCustodyPurchaseStageOutcome::HandoffExpired));
-            assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
-            assert_eq!(chain.calls.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                serde_json::to_value(
-                    load_transaction_effect_store(&state, "principal:test").unwrap()
-                )
-                .unwrap(),
-                before
-            );
-            // History pruning also cannot recreate this effect's old approval.
-            wallet.approvals.lock().await.clear();
-            assert!(
-                ensure_exact_runtime_transaction_approval(&state, &authority, request)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
-            let accepted = ensure_exact_runtime_transaction_approval(&state, &authority, fresh)
-                .await
-                .unwrap();
-            assert_eq!(accepted.approval_request["status"], "pending");
-            assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(chain.calls.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn exact_transaction_approval_adopts_prepared_effect_without_duplicate() {
-        let root = tempfile::tempdir().unwrap();
-        let original_authority = test_authority(
-            "principal:test",
-            "session:original",
-            "library",
-            "launch:original",
-        );
-        let resumed_authority = test_authority(
-            "principal:test",
-            "session:resumed",
-            "system",
-            "launch:resumed",
-        );
-        let (request, effect, mut approval, _hash) = exact_resume_fixture(&original_authority);
-        approval["status"] = json!("pending");
-        approval.as_object_mut().unwrap().remove("signed_result");
-        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![approval.clone()]));
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("wallet", wallet.clone())
-            .await
-            .unwrap();
-        let state = test_gateway_state(root.path(), Some(registry));
-
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        store.effects.push(effect);
-        save_transaction_effect_store(&state, &store).unwrap();
-
-        let resumed =
-            ensure_exact_runtime_transaction_approval(&state, &resumed_authority, request.clone())
-                .await
-                .unwrap();
-        assert_eq!(resumed.effect_id, request.effect_id);
-        assert_eq!(
-            resumed
-                .approval_request
-                .get("request_id")
-                .and_then(Value::as_str),
-            Some(wallet_request_id(&request.effect_id, "approval").as_str())
-        );
-        assert_eq!(wallet.list_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
-
-        let persisted = load_transaction_effect_store(&state, "principal:test").unwrap();
-        assert_eq!(persisted.effects.len(), 1);
-        assert_eq!(
-            persisted.effects[0].authority.session_id,
-            "session:original"
-        );
-        assert!(persisted.effects[0].approval_snapshot.is_some());
-        assert!(persisted.effects[0].requested_audit_completed);
-        assert_eq!(
-            persisted.effects[0].state,
-            TransactionEffectState::ApprovalPending
-        );
-        let audit_count = crate::auth::load_auth_state(&state.data_dir)
-            .unwrap()
-            .audit
-            .iter()
-            .filter(|event| {
-                event.event_id
-                    == format!("audit:transaction-effect:{}:requested", request.effect_id)
-            })
-            .count();
-        assert_eq!(audit_count, 1);
-
-        let resumed_again =
-            ensure_exact_runtime_transaction_approval(&state, &resumed_authority, request.clone())
-                .await
-                .unwrap();
-        assert_eq!(resumed_again.approval_request, resumed.approval_request);
-        let persisted_again = load_transaction_effect_store(&state, "principal:test").unwrap();
-        assert!(persisted_again.effects[0].requested_audit_completed);
-        let audit_count_again = crate::auth::load_auth_state(&state.data_dir)
-            .unwrap()
-            .audit
-            .iter()
-            .filter(|event| {
-                event.event_id
-                    == format!("audit:transaction-effect:{}:requested", request.effect_id)
-            })
-            .count();
-        assert_eq!(audit_count_again, 1);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn exact_transaction_approval_recreates_prepared_effect_after_authoritative_absence() {
-        let root = tempfile::tempdir().unwrap();
-        let original_authority = test_authority(
-            "principal:test",
-            "session:original",
-            "library",
-            "launch:original",
-        );
-        let resumed_authority = test_authority(
-            "principal:test",
-            "session:resumed",
-            "system",
-            "launch:resumed",
-        );
-        let (request, effect, _approval, _hash) = exact_resume_fixture(&original_authority);
-        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("wallet", wallet.clone())
-            .await
-            .unwrap();
-        let state = test_gateway_state(root.path(), Some(registry));
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        store.effects.push(effect);
-        save_transaction_effect_store(&state, &store).unwrap();
-
-        let resumed =
-            ensure_exact_runtime_transaction_approval(&state, &resumed_authority, request.clone())
-                .await
-                .unwrap();
-        assert_eq!(resumed.effect_id, request.effect_id);
-        assert_eq!(
-            resumed
-                .approval_request
-                .get("session_id")
-                .and_then(Value::as_str),
-            Some("session:resumed")
-        );
-        assert_eq!(wallet.list_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 1);
-
-        let persisted = load_transaction_effect_store(&state, "principal:test").unwrap();
-        assert_eq!(persisted.effects.len(), 1);
-        assert_eq!(
-            persisted.effects[0].state,
-            TransactionEffectState::ApprovalPending
-        );
-        assert_eq!(persisted.effects[0].authority.session_id, "session:resumed");
-        assert_eq!(persisted.effects[0].authority.launch_id, "launch:resumed");
-        assert!(persisted.effects[0].approval_snapshot.is_some());
-        assert!(persisted.effects[0].requested_audit_completed);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn exact_transaction_approval_rejects_expired_prepared_effect_before_rebind() {
-        let root = tempfile::tempdir().unwrap();
-        let original_authority = test_authority(
-            "principal:test",
-            "session:original",
-            "library",
-            "launch:original",
-        );
-        let resumed_authority = test_authority(
-            "principal:test",
-            "session:resumed",
-            "system",
-            "launch:resumed",
-        );
-        let (request, mut effect, _approval, _hash) = exact_resume_fixture(&original_authority);
-        effect.approval_expires_at = now_ts().saturating_sub(1);
-        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("wallet", wallet.clone())
-            .await
-            .unwrap();
-        let state = test_gateway_state(root.path(), Some(registry));
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        store.effects.push(effect);
-        save_transaction_effect_store(&state, &store).unwrap();
-
-        let err =
-            ensure_exact_runtime_transaction_approval(&state, &resumed_authority, request.clone())
-                .await
-                .unwrap_err();
-        assert_eq!(err.0, StatusCode::CONFLICT);
-        assert_eq!(wallet.list_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
-
-        let persisted = load_transaction_effect_store(&state, "principal:test").unwrap();
-        assert_eq!(persisted.effects.len(), 1);
-        assert_eq!(
-            persisted.effects[0].authority.session_id,
-            "session:original"
-        );
-        assert!(persisted.effects[0].approval_snapshot.is_none());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn exact_transaction_approval_resumes_completed_effect_without_duplicate() {
-        let root = tempfile::tempdir().unwrap();
-        let original_authority = test_authority(
-            "principal:test",
-            "session:original",
-            "library",
-            "launch:original",
-        );
-        let resumed_authority = test_authority(
-            "principal:test",
-            "session:resumed",
-            "system",
-            "launch:resumed",
-        );
-        let (request, mut effect, approval, transaction_hash) =
-            exact_resume_fixture(&original_authority);
-        effect.approval_snapshot = Some(approval.clone());
-        effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ExternalConnector {
-            connector_id: "wallet-test".to_string(),
-            originating_address: effect.address.clone(),
-        });
-        effect.wallet_transaction_hash = Some(transaction_hash.clone());
-        effect.receipt = Some(json!({
-            "schema": "elastos.chain.broadcast_receipt/v1",
-            "network": effect.network,
-            "transaction_hash": transaction_hash,
-            "receipt": {
-                "transactionHash": transaction_hash,
-            }
-        }));
-        effect.state = TransactionEffectState::Complete;
-        effect.requested_audit_completed = true;
-        effect.projection_completed = true;
-        effect.completion_audit_completed = true;
-
-        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![approval.clone()]));
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("wallet", wallet.clone())
-            .await
-            .unwrap();
-        let state = test_gateway_state(root.path(), Some(registry));
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        store.effects.push(effect);
-        save_transaction_effect_store(&state, &store).unwrap();
-
-        let resumed =
-            ensure_exact_runtime_transaction_approval(&state, &resumed_authority, request.clone())
-                .await
-                .unwrap();
-        assert_eq!(resumed.effect_id, request.effect_id);
-        assert_eq!(resumed.approval_request, approval);
-        assert_eq!(wallet.list_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
-
-        let persisted = load_transaction_effect_store(&state, "principal:test").unwrap();
-        assert_eq!(persisted.effects.len(), 1);
-        assert_eq!(persisted.effects[0].state, TransactionEffectState::Complete);
-        assert_eq!(
-            persisted.effects[0].authority.session_id,
-            "session:original"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn exact_transaction_approval_rejects_conflicting_wallet_approval_and_bad_lists() {
-        let root = tempfile::tempdir().unwrap();
-        let original_authority = test_authority(
-            "principal:test",
-            "session:original",
-            "library",
-            "launch:original",
-        );
-        let resumed_authority = test_authority(
-            "principal:test",
-            "session:resumed",
-            "system",
-            "launch:resumed",
-        );
-        let (request, effect, mut approval, _hash) = exact_resume_fixture(&original_authority);
-        approval["status"] = json!("pending");
-        approval.as_object_mut().unwrap().remove("signed_result");
-
-        let conflict_wallet = Arc::new(MockApprovedWalletProvider::new(vec![{
-            let mut conflicting = approval.clone();
-            conflicting["wallet_request_sha256"] = json!("request:sha256:conflict");
-            conflicting
-        }]));
-        let conflict_registry = Arc::new(ProviderRegistry::new());
-        conflict_registry
-            .register_sub_provider("wallet", conflict_wallet.clone())
-            .await
-            .unwrap();
-        let conflict_state = test_gateway_state(root.path(), Some(conflict_registry));
-        let mut conflict_store = RuntimeTransactionEffectStore::empty("principal:test");
-        conflict_store.effects.push(effect.clone());
-        save_transaction_effect_store(&conflict_state, &conflict_store).unwrap();
-        let err = ensure_exact_runtime_transaction_approval(
-            &conflict_state,
-            &resumed_authority,
-            request.clone(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.0, StatusCode::CONFLICT);
-        assert_eq!(conflict_wallet.list_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            conflict_wallet
-                .request_approval_calls
-                .load(Ordering::SeqCst),
-            0
-        );
-
-        for wallet in [
-            Arc::new(MockApprovedWalletProvider::new(vec![]).unavailable_list()),
-            Arc::new(MockApprovedWalletProvider::new(vec![]).malformed_list()),
-            Arc::new(MockApprovedWalletProvider::new(vec![
-                approval.clone(),
-                approval.clone(),
-            ])),
-        ] {
-            let isolated_root = tempfile::tempdir().unwrap();
-            let registry = Arc::new(ProviderRegistry::new());
-            registry
-                .register_sub_provider("wallet", wallet.clone())
-                .await
-                .unwrap();
-            let state = test_gateway_state(isolated_root.path(), Some(registry));
-            let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-            store.effects.push(effect.clone());
-            save_transaction_effect_store(&state, &store).unwrap();
-            let err = ensure_exact_runtime_transaction_approval(
-                &state,
-                &resumed_authority,
-                request.clone(),
-            )
-            .await
-            .unwrap_err();
-            assert!(err.0 == StatusCode::SERVICE_UNAVAILABLE || err.0 == StatusCode::CONFLICT);
-            assert_eq!(wallet.list_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn exact_transaction_approval_rejects_substituted_bindings_and_wrong_approval_id() {
-        let root = tempfile::tempdir().unwrap();
-        let authority = test_authority(
-            "principal:test",
-            "session:original",
-            "library",
-            "launch:original",
-        );
-        let (request, effect, _approval, _hash) = exact_resume_fixture(&authority);
-        let state = test_gateway_state(root.path(), None);
-
-        let substituted_principal = test_authority(
-            "principal:other",
-            "session:resumed",
-            "system",
-            "launch:resumed",
-        );
-        let err = ensure_exact_runtime_transaction_approval(
-            &state,
-            &substituted_principal,
-            request.clone(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.0, StatusCode::CONFLICT);
-
-        for mutate in [
-            |request: &mut RuntimeTransactionRequest| {
-                request.account_id = "wallet:eip155:8453:substituted".to_string();
-            },
-            |request: &mut RuntimeTransactionRequest| {
-                request.address = "0x9999999999999999999999999999999999999999".to_string();
-            },
-            |request: &mut RuntimeTransactionRequest| {
-                request.request_sha256 = "b".repeat(64);
-            },
-            |request: &mut RuntimeTransactionRequest| {
-                request.data = "0xbeef".to_string();
-            },
-            |request: &mut RuntimeTransactionRequest| {
-                request.source = BROWSER_TRANSACTION_SOURCE;
-            },
-            |request: &mut RuntimeTransactionRequest| {
-                request.chain_namespace = "eip155:20".to_string();
-                request.network = "esc-mainnet".to_string();
-            },
-            |request: &mut RuntimeTransactionRequest| {
-                request.effect_id = format!("transaction-effect:sha256:{}", "c".repeat(64));
-            },
-        ] {
-            let mut substituted = request.clone();
-            mutate(&mut substituted);
-            let err = ensure_exact_runtime_transaction_approval(&state, &authority, substituted)
-                .await
-                .unwrap_err();
-            assert_eq!(err.0, StatusCode::CONFLICT);
-        }
-
-        let mut tampered_effect = effect;
-        tampered_effect.approval_request_id = "wallet-request:tampered".to_string();
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        store.effects.push(tampered_effect);
-        save_transaction_effect_store(&state, &store).unwrap();
-        let err = ensure_exact_runtime_transaction_approval(&state, &authority, request)
-            .await
-            .unwrap_err();
-        assert_eq!(err.0, StatusCode::CONFLICT);
-    }
-
-    #[test]
-    fn approved_request_effect_index_requires_exact_bindings() {
-        let authority = test_authority(
-            "principal:test",
-            "session:original",
-            "library",
-            "launch:original",
-        );
-        let (request, effect, _approval, _hash) = approved_resume_fixture(&authority);
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        store.effects.push(effect);
-
-        assert_eq!(
-            approved_request_effect_index(
-                &store,
-                store.effects[0].approval_request_id.as_str(),
-                &request,
-            )
-            .unwrap(),
-            0
-        );
-
-        let status = approved_request_effect_index(&store, "wallet-request:missing", &request)
-            .unwrap_err()
-            .0;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
-        for mutate in [
-            |request: &mut RuntimeTransactionRequest| {
-                request.account_id = "wallet:eip155:8453:substituted".to_string();
-            },
-            |request: &mut RuntimeTransactionRequest| {
-                request.address = "0x9999999999999999999999999999999999999999".to_string();
-            },
-            |request: &mut RuntimeTransactionRequest| {
-                request.request_sha256 = "b".repeat(64);
-            },
-            |request: &mut RuntimeTransactionRequest| {
-                request.data = "0xbeef".to_string();
-            },
-            |request: &mut RuntimeTransactionRequest| {
-                request.chain_namespace = "eip155:20".to_string();
-                request.network = "esc-mainnet".to_string();
-            },
-        ] {
-            let mut substituted = request.clone();
-            mutate(&mut substituted);
-            let err = approved_request_effect_index(
-                &store,
-                store.effects[0].approval_request_id.as_str(),
-                &substituted,
-            )
-            .unwrap_err();
-            assert_eq!(err.0, StatusCode::CONFLICT);
-            assert!(err.1.contains("recovery binding mismatch"));
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn approved_request_resume_completes_exact_effect_after_session_restart() {
-        let root = tempfile::tempdir().unwrap();
-        let original_authority = test_authority(
-            "principal:test",
-            "session:original",
-            "library",
-            "launch:original",
-        );
-        let resumed_authority = test_authority(
-            "principal:test",
-            "session:resumed",
-            "system",
-            "launch:resumed",
-        );
-        let (request, effect, approval, transaction_hash) =
-            approved_resume_fixture(&original_authority);
-        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![approval.clone()]));
-        let chain = Arc::new(MockBroadcastChainProvider::new(
-            request.network.clone(),
-            transaction_hash.clone(),
-        ));
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("wallet", wallet.clone())
-            .await
-            .unwrap();
-        registry
-            .register_sub_provider("chain", chain.clone())
-            .await
-            .unwrap();
-        let state = test_gateway_state(root.path(), Some(registry));
-
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        store.effects.push(effect);
-        save_transaction_effect_store(&state, &store).unwrap();
-
-        let completion = complete_runtime_transaction_effect(
-            &state,
-            &resumed_authority,
-            RuntimeTransactionLookup::ApprovalId(store.effects[0].approval_request_id.as_str()),
-            Some(&request),
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert!(!completion.completion_pending);
-        assert!(completion.completion_error.is_none());
-        assert_eq!(completion.transaction_hash, transaction_hash);
-        assert_eq!(
-            completion
-                .approval_request
-                .get("session_id")
-                .and_then(Value::as_str),
-            Some("session:original")
-        );
-        assert_eq!(wallet.list_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(wallet.attach_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(chain.calls.load(Ordering::SeqCst), 1);
-
-        let persisted = load_transaction_effect_store(&state, "principal:test").unwrap();
-        let persisted_effect = persisted.effects.first().unwrap();
-        assert_eq!(persisted_effect.state, TransactionEffectState::Complete);
-        assert_eq!(persisted_effect.authority.session_id, "session:original");
-        assert_eq!(persisted_effect.authority.launch_id, "launch:original");
-        assert!(persisted_effect.receipt.is_some());
-
-        // The seeded record is the one `resolve` reads for this fixture root.
-        assert!(crate::auth::ResolvedPrincipalRoot::resolve(
-            &state.data_dir,
-            &crate::api::gateway::gateway_home_token::home_launch_auth_data_dir(&state.data_dir),
-            "principal:test",
-        )
-        .is_ok());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn approved_request_resume_rejects_substituted_principal() {
-        let root = tempfile::tempdir().unwrap();
-        let original_authority = test_authority(
-            "principal:test",
-            "session:original",
-            "library",
-            "launch:original",
-        );
-        let substituted_authority = test_authority(
-            "principal:other",
-            "session:resumed",
-            "system",
-            "launch:resumed",
-        );
-        let (request, effect, _approval, _hash) = approved_resume_fixture(&original_authority);
-        let state = test_gateway_state(root.path(), None);
-
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        store.effects.push(effect);
-        save_transaction_effect_store(&state, &store).unwrap();
-
-        let err = complete_runtime_transaction_effect(
-            &state,
-            &substituted_authority,
-            RuntimeTransactionLookup::ApprovalId(store.effects[0].approval_request_id.as_str()),
-            Some(&request),
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.0, StatusCode::NOT_FOUND);
-    }
-
-    /// A full list makes room for the next payment: site and Send attempts
-    /// that ended and were not sent go, the oldest first. Purchases and
-    /// publications, open requests and requests that another wallet got stay,
-    /// the last ones as long as Wallet holds them. Of the payments that went,
-    /// only those that were surely not sent can be asked again.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_full_list_makes_room_for_the_next_payment() {
-        const METAMASK: Option<&str> = Some("wallet-metamask");
-        const SENT_UNKNOWN: &str = "sent on, expired, unknown";
-        for (actor, connector, end, data_bytes, room) in [
-            (BROWSER_CAPSULE_ID, None, "expired", 2, true),
-            (WALLET_CAPSULE_ID, None, "expired", 2, true),
-            // Full by size, long before 128 payments.
-            (BROWSER_CAPSULE_ID, None, "expired", 14_000, true),
-            ("library", None, "expired", 2, false),
-            (BROWSER_CAPSULE_ID, None, "pending", 2, false),
-            // Only Wallet knows of a rejection.
-            (BROWSER_CAPSULE_ID, None, "rejected", 2, true),
-            ("library", None, "rejected", 2, false),
-            // Only Wallet knows what another wallet got. That one may have sent it.
-            (BROWSER_CAPSULE_ID, METAMASK, "sent on, expired", 2, false),
-            (BROWSER_CAPSULE_ID, METAMASK, "sent on, rejected", 2, false),
-            (BROWSER_CAPSULE_ID, METAMASK, "sent on, approved", 2, false),
-            (BROWSER_CAPSULE_ID, METAMASK, "sent on, declined", 2, true),
-            // It ended before the other wallet got it.
-            (BROWSER_CAPSULE_ID, METAMASK, "expired", 2, true),
-            (BROWSER_CAPSULE_ID, METAMASK, "rejected", 2, true),
-            ("library", METAMASK, "expired", 2, false),
-            (BROWSER_CAPSULE_ID, METAMASK, "pending", 2, false),
-            // Wallet holds a hundred other requests and none of these.
-            (BROWSER_CAPSULE_ID, METAMASK, "expired, unknown", 2, true),
-            (WALLET_CAPSULE_ID, METAMASK, "expired, unknown", 2, true),
-            (BROWSER_CAPSULE_ID, METAMASK, SENT_UNKNOWN, 2, true),
-            ("library", METAMASK, "expired, unknown", 2, false),
-            (BROWSER_CAPSULE_ID, METAMASK, "pending, unknown", 2, false),
-            // Wallet answers without a list.
-            (BROWSER_CAPSULE_ID, METAMASK, "expired, no list", 2, false),
-            // The other wallet sent it, and Home knows its receipt.
-            (BROWSER_CAPSULE_ID, METAMASK, "completed", 2, true),
-        ] {
-            let case = format!("{actor} {connector:?} {end} data={data_bytes}");
-            let root = tempfile::tempdir().unwrap();
-            let data = format!("0x{}", "12".repeat(data_bytes));
-            let earlier = test_authority("principal:test", "session:earlier", actor, "launch:one");
-            let (_, mut effect, mut record, hash) = approved_resume_fixture(&earlier);
-            effect.intent["data"] = json!(data);
-            effect.created_at = 1;
-            let now = now_ts();
-            let over = end.contains("expired") || end.contains("approved");
-            effect.approval_expires_at = if over { now - 1 } else { now + 600 };
-            record["payload"] = effect.intent.clone();
-            record["connector_id"] = json!(connector);
-            record["expires_at"] = json!(effect.approval_expires_at);
-            record["status"] = json!("pending");
-            record["signed_result"] = Value::Null;
-            effect.approval_snapshot = Some(record.clone());
-            if end == "completed" {
-                complete_through_metamask(&mut effect, &hash);
-            }
-            let mut records = Vec::new();
-            let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-            let one = serde_json::to_vec_pretty(&effect).unwrap().len();
-            for index in 0..MAX_TRANSACTION_EFFECTS.min(MAX_TRANSACTION_EFFECT_STORE_BYTES / one) {
-                effect.effect_id = format!("transaction-effect:sha256:{index:064x}");
-                effect.approval_request_id = format!("wallet-request:{index}");
-                effect.updated_at = 1000 - index as u64;
-                record["request_id"] = json!(effect.approval_request_id);
-                record["status"] = json!("pending");
-                effect.approval_snapshot = Some(record.clone());
-                // Wallet's own record goes on after Home copied it.
-                let mut known = record.clone();
-                let status = end.trim_start_matches("sent on, ");
-                let status = status.split(',').next().unwrap();
-                known["status"] = json!(status.replace("declined", "rejected"));
-                if end.starts_with("sent on, ") {
-                    known["approved_at"] = json!(now - 30);
-                }
-                if status == "declined" {
-                    known["wallet_outcome"] = json!("declined");
-                }
-                if end == SENT_UNKNOWN {
-                    // The site asked again, and Home copied Wallet's record then.
-                    effect.approval_snapshot = Some(known.clone());
-                }
-                if end.ends_with("unknown") {
-                    known["request_id"] = json!(format!("wallet-request:other-{index}"));
-                }
-                if !end.ends_with("unknown") || index < 100 {
-                    records.push(known);
-                }
-                store.effects.push(effect.clone());
-            }
-            let oldest = store.effects.last().unwrap().effect_id.clone();
-            let second = store.effects[store.effects.len() - 2].effect_id.clone();
-
-            let wallet = test_authority(
-                "principal:test",
-                "session:now",
-                WALLET_CAPSULE_ID,
-                "launch:two",
-            );
-            let (mut request, prepared, _, _) = approved_resume_fixture(&wallet);
-            request.data = data.clone();
-            let mut intent = prepared.intent;
-            intent["data"] = json!(data);
-            let registry = Arc::new(ProviderRegistry::new());
-            let mut approvals = MockApprovedWalletProvider::new(records);
-            if end.ends_with("no list") {
-                approvals = approvals.malformed_list();
-            }
-            registry
-                .register_sub_provider("wallet", Arc::new(approvals))
-                .await
-                .unwrap();
-            let chain = MockPrepareChainProvider::new(request.clone(), intent);
-            registry
-                .register_sub_provider("chain", Arc::new(chain))
-                .await
-                .unwrap();
-            let state = test_gateway_state(root.path(), Some(registry));
-            save_transaction_effect_store(&state, &store).unwrap();
-            let before = store.effects.len();
-
-            let asked = ensure_runtime_transaction_approval(&state, &wallet, request.clone()).await;
-            let kept = load_transaction_effect_store(&state, "principal:test").unwrap();
-            let has = |id: &str| kept.effects.iter().any(|effect| effect.effect_id == id);
-            assert_eq!(asked.is_ok(), room, "{case}: {asked:?}");
-            assert_eq!(has(&request.effect_id), room, "{case}");
-            assert_eq!(has(&oldest), !room, "{case}");
-            assert!(room || kept.effects.len() == before, "{case}");
-            if !room {
-                continue;
-            }
-
-            // Another payment takes one more place. Then the site of each
-            // payment that went asks for it again.
-            let ask = async |effect_id: &str, source: &'static str| {
-                let mut request = request.clone();
-                request.effect_id = effect_id.to_string();
-                request.source = source;
-                ensure_runtime_transaction_approval(&state, &wallet, request).await
-            };
-            let next = format!("transaction-effect:sha256:{}", "f".repeat(64));
-            ask(&next, NATIVE_TRANSACTION_SOURCE).await.unwrap();
-            // A site's payment is noted by its window and what it asked for.
-            let mut listed = load_transaction_effect_store(&state, "principal:test").unwrap();
-            let window = transaction_authority(&wallet);
-            let site = site_payment_id(&window, &request.request_sha256).unwrap();
-            listed.maybe_sent.insert(site);
-            save_transaction_effect_store(&state, &listed).unwrap();
-            for gone in [&oldest, &second] {
-                if end.ends_with("unknown") || end == "completed" {
-                    for (source, said) in [
-                        (BROWSER_TRANSACTION_SOURCE, "This payment may already have been sent. Check your wallet. To pay again, open this page in a new Browser window."),
-                        (NATIVE_TRANSACTION_SOURCE, "This payment may already have been sent. Check Activity before you send again."),
-                    ] {
-                        let Err((status, text)) = ask(gone, source).await else {
-                            panic!("{case}: offered again as new");
-                        };
-                        assert_eq!(status, StatusCode::CONFLICT, "{case}");
-                        assert_eq!(text, said, "{case}");
-                    }
-                } else {
-                    let again = ask(gone, NATIVE_TRANSACTION_SOURCE).await;
-                    assert!(again.is_ok(), "{case}: {again:?}");
-                }
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    fn complete_through_metamask(effect: &mut RuntimeTransactionEffect, hash: &str) {
-        effect.state = TransactionEffectState::Complete;
-        effect.wallet_binding = Some(RuntimeTransactionWalletBinding::ExternalConnector {
-            connector_id: "wallet-metamask".to_string(),
-            originating_address: effect.address.clone(),
-        });
-        effect.wallet_transaction_hash = Some(hash.to_string());
-        effect.receipt = Some(json!({"network": effect.network, "transaction_hash": hash}));
-        effect.requested_audit_completed = true;
-        effect.projection_completed = true;
-        effect.completion_audit_completed = true;
-    }
-
-    /// A payment that may have been sent leaves the list only after Home noted
-    /// it, and the list has no field that an earlier Home does not know.
-    #[cfg(unix)]
-    #[test]
-    fn a_payment_that_may_be_sent_is_noted_before_it_leaves_the_list() {
-        let root = tempfile::tempdir().unwrap();
-        let state = test_gateway_state(root.path(), None);
-        let site = test_authority(
-            "principal:test",
-            "session:now",
-            BROWSER_CAPSULE_ID,
-            "launch:one",
-        );
-        let (_, mut effect, _, hash) = approved_resume_fixture(&site);
-        complete_through_metamask(&mut effect, &hash);
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        for index in 0..MAX_TRANSACTION_EFFECTS {
-            effect.effect_id = format!("transaction-effect:sha256:{index:064x}");
-            effect.approval_request_id = format!("wallet-request:{index}");
-            store.effects.push(effect.clone());
-        }
-        save_transaction_effect_store(&state, &store).unwrap();
-        store
-            .prepare_capacity(now_ts(), None, &mut Vec::new())
-            .unwrap();
-        assert_eq!(store.effects.len(), MAX_TRANSACTION_EFFECTS - 1);
-
-        let on_disk = || load_transaction_effect_store(&state, "principal:test").unwrap();
-        let (_, _, notes) =
-            runtime_record_location(&state, "principal:test", MAYBE_SENT_RELATIVE_PATH).unwrap();
-        std::fs::create_dir_all(notes.join("in the way")).unwrap();
-        save_transaction_effect_store(&state, &store).unwrap_err();
-        assert_eq!(on_disk().effects.len(), MAX_TRANSACTION_EFFECTS);
-
-        std::fs::remove_dir_all(&notes).unwrap();
-        save_transaction_effect_store(&state, &store).unwrap();
-        assert_eq!(on_disk().effects.len(), MAX_TRANSACTION_EFFECTS - 1);
-        let noted = load_maybe_sent(&state, "principal:test").unwrap();
-        assert_eq!(noted, store.maybe_sent);
-        assert_eq!(noted.len(), 1);
-        let (_, _, list) = transaction_effect_location(&state, "principal:test").unwrap();
-        let list: Value = serde_json::from_slice(&std::fs::read(list).unwrap()).unwrap();
-        let fields: BTreeSet<_> = list.as_object().unwrap().keys().cloned().collect();
-        let known = ["schema", "principal_id", "effects"].map(String::from);
-        assert_eq!(fields, BTreeSet::from(known));
-
-        // The notes are read up to the size they are written, and no more.
-        let long = "a".repeat(MAX_TRANSACTION_EFFECT_STORE_BYTES);
-        std::fs::write(&notes, serde_json::to_vec(&[long]).unwrap()).unwrap();
-        let (_, refused) = load_maybe_sent(&state, "principal:test").unwrap_err();
-        assert_eq!(
-            refused,
-            "Runtime transaction effect store exceeds its bounded size"
-        );
-    }
-
-    /// A purchase or publication that was sent and then left the full list is
-    /// refused under its own id, while Wallet no longer knows it either.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_sent_purchase_or_publication_that_left_the_list_is_not_asked_again() {
-        use super::super::gateway_provider_proxy::complete_runtime_custody_purchase_stage;
-        use crate::protected_content_runtime::RuntimeCustodyApprovalClosed;
-
-        let root = tempfile::tempdir().unwrap();
-        let app = test_authority("principal:test", "session:now", "library", "launch:one");
-        let (request, mut effect, _, hash) = exact_resume_fixture(&app);
-        let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
-        let chain = Arc::new(MockPrepareChainProvider::new(
-            request.clone(),
-            effect.intent.clone(),
-        ));
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("wallet", wallet.clone())
-            .await
-            .unwrap();
-        registry
-            .register_sub_provider("chain", chain.clone())
-            .await
-            .unwrap();
-        let state = test_gateway_state(root.path(), Some(registry));
-        complete_through_metamask(&mut effect, &hash);
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        store.effects.push(effect.clone());
-        for index in 1..MAX_TRANSACTION_EFFECTS {
-            effect.effect_id = format!("transaction-effect:sha256:{index:064x}");
-            effect.approval_request_id = format!("wallet-request:{index}");
-            effect.updated_at += 1;
-            store.effects.push(effect.clone());
-        }
-        store
-            .prepare_capacity(now_ts(), None, &mut Vec::new())
-            .unwrap();
-        save_transaction_effect_store(&state, &store).unwrap();
-        let kept = store.effects.iter();
-        assert_eq!(kept.filter(|e| e.effect_id == request.effect_id).count(), 0);
-        let asked = |id: &str| {
-            let approval = wallet_request_id(id, "approval");
-            runtime_transaction_approval_raised(&state, "principal:test", &approval)
-        };
-        assert!(asked(&request.effect_id));
-        assert!(!asked("transaction-effect:never-asked"));
-
-        let said = "This transaction may already have been sent, so Home does not send it again. Check your wallet.";
-        let refused = ensure_exact_runtime_transaction_approval(&state, &app, request.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(refused, (StatusCode::CONFLICT, said.to_string()));
-        let refused = complete_runtime_custody_purchase_stage(&state, &app, &request).await;
-        let Err(refused) = refused else {
-            panic!("the purchase went on");
-        };
-        assert_eq!(refused.to_string(), said);
-        let closed = refused.downcast_ref::<RuntimeCustodyApprovalClosed>();
-        assert_eq!(closed.unwrap().reason_label(), "maybe_sent");
-        assert_eq!(wallet.request_approval_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(chain.calls.load(Ordering::SeqCst), 0);
-    }
-
-    /// Wallet asks again for the payment that its passkey approved. When that
-    /// one may have been sent and left the list, Wallet says so.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_wallet_payment_that_left_the_list_says_that_it_may_be_sent() {
-        let root = tempfile::tempdir().unwrap();
-        let state = test_gateway_state(root.path(), None);
-        let wallet = test_authority(
-            "principal:test",
-            "session:now",
-            WALLET_CAPSULE_ID,
-            "launch:one",
-        );
-        let sha256 = "a".repeat(64);
-        let id = runtime_transaction_effect_id(
-            NATIVE_TRANSACTION_SOURCE,
-            &wallet,
-            &json!({"step_up_id": "step-up:one", "request_sha256": sha256}),
-        )
-        .unwrap();
-        let mut store = RuntimeTransactionEffectStore::empty("principal:test");
-        for (status, said) in [
-            (
-                StatusCode::NOT_FOUND,
-                "recovered transaction step-up has no durable Runtime effect",
-            ),
-            (
-                StatusCode::CONFLICT,
-                "This payment may already have been sent. Check Activity before you send again.",
-            ),
-        ] {
-            let refused = resume_runtime_native_transaction_approval(
-                &state,
-                &wallet,
-                &id,
-                "step-up:one",
-                &sha256,
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(refused, (status, said.to_string()));
-            store.maybe_sent.insert(id.clone());
-            save_transaction_effect_store(&state, &store).unwrap();
-        }
-    }
-
-    /// The test Wallet with every call held while `hold` is set.
-    #[cfg(unix)]
-    struct HeldWallet {
-        inner: MockApprovedWalletProvider,
-        hold: std::sync::atomic::AtomicBool,
-        entered: AtomicUsize,
-        release: tokio::sync::Notify,
-    }
-
-    #[cfg(unix)]
-    #[async_trait]
-    impl Provider for HeldWallet {
-        async fn handle(
-            &self,
-            request: ResourceRequest,
-        ) -> Result<ResourceResponse, ProviderError> {
-            self.inner.handle(request).await
-        }
-
-        fn schemes(&self) -> Vec<&'static str> {
-            self.inner.schemes()
-        }
-
-        fn name(&self) -> &'static str {
-            "held-wallet-provider"
-        }
-
-        async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-            if self.hold.load(Ordering::SeqCst) {
-                let released = self.release.notified();
-                tokio::pin!(released);
-                released.as_mut().enable();
-                self.entered.fetch_add(1, Ordering::SeqCst);
-                released.await;
-            }
-            self.inner.send_raw(request).await
-        }
-    }
-
-    /// A Wallet approval call that stays pending holds no public IPFS lock:
-    /// the withdrawal reaches durable Disabled with the store down meanwhile,
-    /// and the effect the approval binds is still found afterwards.
-    #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn public_withdrawal_not_blocked_by_pending_wallet_call() {
-        use crate::public_ipfs_store::{complete_withdrawal, tests::FakeBridge, StopOutcome};
-        use crate::public_metadata_consent::{
-            acquire_public_state_lock, create_withdrawal_marker, read_consent,
-            read_withdrawal_marker, write_consent, ConsentState, STATE_LOCK_BUDGET,
-            WITHDRAWAL_LOCK_BUDGET,
-        };
-
-        let root = crate::protected_content_config::tests::safe_ancestor_tempdir();
-        crate::protected_content_config::tests::owner_only_dir(&root.path().join("data"));
-        let authority = test_authority(
-            "principal:test",
-            "session:create",
-            "library",
-            "launch:create",
-        );
-        let (request, effect, _approval, _hash) = exact_resume_fixture(&authority);
-        let wallet = Arc::new(HeldWallet {
-            inner: MockApprovedWalletProvider::new(vec![]),
-            hold: std::sync::atomic::AtomicBool::new(true),
-            entered: AtomicUsize::new(0),
-            release: tokio::sync::Notify::new(),
-        });
-        let chain = Arc::new(MockPrepareChainProvider::new(
-            request.clone(),
-            effect.intent.clone(),
-        ));
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("wallet", wallet.clone())
-            .await
-            .unwrap();
-        registry
-            .register_sub_provider("chain", chain.clone())
-            .await
-            .unwrap();
-        // The running public store.
-        let store = Arc::new(FakeBridge::new());
-        registry
-            .register_runtime_provider_target(
-                crate::public_ipfs_store::PUBLIC_IPFS_TARGET,
-                store.clone(),
-            )
-            .await
-            .unwrap();
-        let state = test_gateway_state(root.path(), Some(registry.clone()));
-        let data_dir = state.data_dir.clone();
-        {
-            let guard = acquire_public_state_lock(&data_dir, STATE_LOCK_BUDGET)
-                .await
-                .unwrap();
-            write_consent(&data_dir, ConsentState::Enabled, "principal:test", &guard).unwrap();
-        }
-
-        // The approval call, pending in the Wallet.
-        let pending = {
-            let (state, request) = (state.clone(), request.clone());
-            tokio::spawn(async move {
-                let authority = test_authority(
-                    "principal:test",
-                    "session:create",
-                    "library",
-                    "launch:create",
-                );
-                ensure_exact_runtime_transaction_approval(&state, &authority, request).await
-            })
-        };
-        while wallet.entered.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-
-        create_withdrawal_marker(&data_dir, "principal:test").unwrap();
-        tokio::time::sleep(WITHDRAWAL_LOCK_BUDGET * 3).await;
-        assert!(!pending.is_finished(), "the Wallet call is still pending");
-        assert_eq!(
-            complete_withdrawal(&registry, &data_dir).await,
-            StopOutcome::Stopped
-        );
-        assert_eq!(
-            read_consent(&data_dir).unwrap().unwrap().state,
-            ConsentState::Disabled
-        );
-        assert!(
-            !registry
-                .has_ready_runtime_provider_target(crate::public_ipfs_store::PUBLIC_IPFS_TARGET)
-                .await
-        );
-        assert_eq!(store.shutdown_calls.load(Ordering::SeqCst), 1);
-        assert!(read_withdrawal_marker(&data_dir).unwrap().is_none());
-        assert!(!pending.is_finished());
-
-        wallet.hold.store(false, Ordering::SeqCst);
-        wallet.release.notify_waiters();
-        let approval = pending.await.unwrap().unwrap();
-        assert_eq!(approval.effect_id, request.effect_id);
-        assert_eq!(
-            runtime_transaction_effect_progress(&state, &authority, &request.effect_id)
-                .await
-                .unwrap(),
-            RuntimeTransactionEffectProgress::AwaitingApproval
-        );
-    }
-}
+#[path = "gateway_transaction_effects/tests.rs"]
+mod tests;
 
 /// R8c evidence rows for the transaction effect store. The load goes through
 /// `complete_runtime_transaction_effect` (line 984). The store is then loaded
@@ -6545,10 +2623,11 @@ mod r8c_child_rows {
     };
     #[cfg(unix)]
     use super::super::r3_stored_root_tests::verified_parent_device_context;
+    use super::store::TRANSACTION_EFFECT_STORE_RELATIVE_PATH;
     use super::*;
 
     async fn load_and_save(
-        dir: &Path,
+        dir: &std::path::Path,
         authority: &RuntimeWalletAuthority,
         root: &str,
     ) -> Result<(), String> {

@@ -1,5 +1,5 @@
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
-import { isTopQuestion } from "./home-top-question.js";
+import { isTopQuestion, keepTab } from "./home-top-question.js";
 
 const BASE = "/api/home/publisher-trust";
 const OPERATION = "home.publisher-trust.approve";
@@ -220,12 +220,7 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       event.stopImmediatePropagation?.();
       refuse();
     }
-    if (event.key !== "Tab") return;
-    const controls = [...panel.querySelectorAll("button")].filter((node) => !node.disabled);
-    const first = controls[0];
-    const last = controls.at(-1);
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    keepTab(event, panel);
   };
   const hostWindow = document.defaultView;
   hostWindow?.addEventListener("keydown", (event) => {

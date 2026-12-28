@@ -6,17 +6,19 @@ import { createLibraryDialog } from "./dialog.js";
 function createHarness() {
   const listeners = new Map();
   const focused = [];
-  const place = (name) => ({ name, isConnected: true, focus() { page.activeElement = this; focused.push(name); } });
+  const place = (name) => ({ name, isConnected: true, matches: (selector) => selector === name, focus() { page.activeElement = this; focused.push(name); } });
   const page = { activeElement: place("list") };
   const cancel = place("cancel");
+  const words = { isConnected: true }, button = { focus() {}, select() {}, remove() { this.gone = true; } };
+  let hidden = true;
   const dialog = {
     innerHTML: "",
     dataset: {},
-    classList: { add() {}, remove() {} },
+    classList: { add() { hidden = true; words.isConnected = false; }, remove() { hidden = false; words.isConnected = true; }, contains: () => hidden },
     addEventListener: (type, listener) => listeners.set(type, listener),
     ownerDocument: page,
     contains: (node) => node === cancel,
-    querySelector: (selector) => selector === "[data-dialog-close]" ? cancel : null,
+    querySelector: (selector) => selector === "[data-dialog-close]" ? cancel : selector === "#library-question-text" ? words : button,
   };
   const library = createLibraryDialog({
     allVisible: (uris) => uris.every(() => false),
@@ -27,7 +29,7 @@ function createHarness() {
   });
   library.bindDialogEvents();
   const press = (selector) => listeners.get("click")({ target: { closest: (asked) => asked === `[${selector}]` } });
-  return { dialog, focused, library, page, place, press };
+  return { button, dialog, focused, library, page, place, press, words };
 }
 
 const stored = (name, extra = {}) => ({ name, uri: `localhost://Users/test/Documents/${name}`, kind: "file", capabilities: ["trash"], ...extra });
@@ -67,10 +69,38 @@ test("Several names are asked about once, and Replace is offered only where Tras
   assert.match(dialog.innerHTML, />a\.txt<\/bdi>, <bdi[^>]*>b\.txt<\/bdi>/);
   assert.match(dialog.innerHTML, /data-dialog-other/);
   for (const other of [stored("Album", { kind: "directory" }), stored("space.txt", { capabilities: ["read"] })]) {
+    library.hideDialog();
     void library.askSameName([stored("a.txt"), other]);
     assert.doesNotMatch(dialog.innerHTML, /data-dialog-other|Replace/);
     assert.match(dialog.innerHTML, /Keep both gives the new files another name\./);
   }
+});
+
+test("A shared file is not offered for Replace, because Home would keep it out of Trash", async () => {
+  const { button, dialog, library, words } = createHarness();
+  for (const shared of [{ published: true }, { published_document: "did:key:one" }]) {
+    library.hideDialog();
+    void library.askSameName([stored("a.txt"), stored("b.txt", shared)]);
+    assert.doesNotMatch(dialog.innerHTML, /data-dialog-other|Replace moves/);
+    assert.match(dialog.innerHTML, /A shared file cannot be replaced: stop sharing it first\. Keep both gives the new files another name\./);
+  }
+  library.hideDialog();
+  void library.askSameName([stored("a.txt", { published: false, published_document: "" })]);
+  assert.match(dialog.innerHTML, /data-dialog-other/);
+  // Not known is not "no".
+  library.hideDialog();
+  let known;
+  void library.askSameName([stored("a.txt")], new Promise((done) => { known = done; }));
+  assert.equal(button.disabled, true, "Replace waits until it is known");
+  known(false);
+  await new Promise((done) => setTimeout(done));
+  assert.equal(button.gone, true);
+  assert.doesNotMatch(words.innerHTML, /Replace moves/);
+  assert.match(words.innerHTML, /Library could not check whether something here is shared, so nothing is replaced\. Keep both gives the new file another name\./);
+  library.hideDialog();
+  void library.askSameName([stored("a.txt")], Promise.resolve(true));
+  await new Promise((done) => setTimeout(done));
+  assert.equal(button.disabled, false);
 });
 
 test("A question is a dialog for the keyboard: it starts on Cancel and gives the place back", async () => {
@@ -88,4 +118,60 @@ test("A question is a dialog for the keyboard: it starts on Cancel and gives the
   place("search").focus();
   library.hideDialog();
   assert.equal(page.activeElement.name, "search");
+});
+
+test("A question stands at once, and its button waits for what Home says", async () => {
+  const turn = () => new Promise((done) => setTimeout(done));
+  for (const [found, answer] of [[{ messageHtml: "1 item" }, true], [{ messageHtml: 0 }, null], [null, null]]) {
+    const { button, dialog, library, press, words } = createHarness();
+    let tell, refuse;
+    const asked = library.confirmDestructive({ title: "Empty Trash?", message: "Looking into Trash...", confirmLabel: "Empty Trash",
+      look: () => new Promise((...ends) => { [tell, refuse] = ends; }) });
+    assert.match(dialog.innerHTML, /Looking into Trash\.\.\./);
+    assert.equal(button.disabled, true);
+    if (found) tell(found);
+    else refuse(new Error("no answer"));
+    await turn();
+    if (answer) {
+      assert.deepEqual([words.innerHTML, button.disabled], ["1 item", false]);
+      press("data-dialog-confirm");
+    }
+    assert.equal(await asked, answer);
+    assert.equal(dialog.classList.contains("hidden"), true);
+  }
+  // Cancel is an answer before Home gives one, and what comes then goes nowhere.
+  const { button, library, press, words } = createHarness();
+  let tell;
+  const asked = library.confirmDestructive({ title: "Empty Trash?", message: "", confirmLabel: "Empty Trash", look: () => new Promise((done) => { tell = done; }) });
+  press("data-dialog-close");
+  assert.equal(await asked, false);
+  tell({ messageHtml: "1 item" });
+  await turn();
+  assert.deepEqual([words.innerHTML, button.disabled], [undefined, true]);
+});
+
+test("A question that comes late waits for its turn, and takes no question, window or typed name away", async () => {
+  const { dialog, library, page, place, press } = createHarness();
+  const later = () => new Promise((done) => setTimeout(done, 250));
+  const name = (file) => stored(file);
+  library.showProperties(name("open.txt"));
+  const answers = [library.askSameName([name("a.txt")]), library.askSameName([name("b.txt")])];
+  void library.showPublishedLink({ name: "c.txt", link: "elastos://c" });
+  await later();
+  assert.match(dialog.innerHTML, /open\.txt/);
+  library.hideDialog();
+  place(".rename-input").focus();
+  await later();
+  assert.equal(dialog.classList.contains("hidden"), true, "somebody types a name");
+  place("list").focus();
+  await later();
+  assert.match(dialog.innerHTML, />a\.txt</);
+  press("data-dialog-confirm");
+  await later();
+  assert.match(dialog.innerHTML, />b\.txt</);
+  press("data-dialog-confirm");
+  await later();
+  assert.match(dialog.innerHTML, /elastos:\/\/c/);
+  assert.deepEqual(await Promise.all(answers), ["both", "both"]);
+  assert.equal(page.activeElement.name, "list");
 });

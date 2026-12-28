@@ -597,7 +597,7 @@ fn open_archive_file(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-fn read_regular_archive(path: &Path, size: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_regular_archive(path: &Path, size: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let file = open_archive_file(path)?;
     if !file.metadata()?.is_file() {
@@ -627,6 +627,10 @@ pub(crate) fn archive_path(data: &Path, row: &AdmittedRow) -> anyhow::Result<Pat
         .as_deref()
         .and_then(|value| value.strip_prefix("sha256:"))
         .ok_or_else(|| anyhow::anyhow!("release archive has no sha256 digest"))?;
+    digest_path(data, digest)
+}
+
+pub(crate) fn digest_path(data: &Path, digest: &str) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(
         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "release archive digest is invalid"

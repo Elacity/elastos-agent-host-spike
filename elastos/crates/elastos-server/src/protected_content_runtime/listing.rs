@@ -1,3 +1,8 @@
+mod handoff;
+pub(crate) use handoff::{
+    listing_pool_mint_share, quorum_listing_holders, verify_mint_handoff_listing,
+};
+
 use super::*;
 use elastos_protected_content_provider_contracts::PROTECTION;
 use elastos_protected_content_runtime::RuntimeContentIdentityV1;
@@ -53,12 +58,12 @@ pub(super) const RUNTIME_POOL_MINT_SHARE_SCHEMA_V1: &str =
     "elastos.protected-content.runtime-pool-mint/v2";
 
 /// What a pool-minted listing carries (S7I-F2): this Runtime's signed share
-/// statement for the item, kept per mint once its custody is provisioned.
+/// statement for the item, retained before the first pool custody dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RuntimePoolMintRecordV2 {
     pub(super) schema: String,
-    /// Standard base64 of the `SignedPoolMintShareV1` canonical bytes.
+    /// Standard base64 of the original signed V1 or V2 canonical share bytes.
     pub(crate) mint_share_base64: String,
 }
 
@@ -597,14 +602,16 @@ pub(super) struct DecodedRuntimePortableAsset {
 #[serde(deny_unknown_fields)]
 struct RuntimePortableMetadata {
     schema: String,
-    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     mime_type: String,
     codecs: String,
     encrypted_content_cid: String,
     content_access_id: String,
     protected_content_identity: String,
     mint_id: String,
-    publisher_profile_did: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publisher_profile_did: Option<String>,
     /// Mirrors [`RuntimePortableListingPackage`]'s pair exactly (same order,
     /// same skip-when-absent rule), so a media metadata document keeps its
     /// pre-object bytes and `verify_runtime_portable_metadata` can compare
@@ -723,6 +730,19 @@ impl RuntimePortableListingPackage {
         Ok(Some(policy))
     }
 
+    fn canonical_content_access_id(&self) -> anyhow::Result<ContentAccessIdV1> {
+        let content_access_id = ContentAccessIdV1::new(
+            decode_0x_hex(&self.content_access_id)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?,
+        )
+        .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
+        if self.content_access_id != format!("0x{}", hex::encode(content_access_id.as_bytes())) {
+            anyhow::bail!("Runtime custody portable listing is invalid");
+        }
+        Ok(content_access_id)
+    }
+
     pub(super) fn decode_and_validate(&self) -> anyhow::Result<DecodedRuntimePortableAsset> {
         // The token URI names the metadata DIRECTORY. It used to name the
         // `metadata.json` inside it, which is what put a doubled path on chain
@@ -820,15 +840,7 @@ impl RuntimePortableListingPackage {
             &self.rights_policy_identity_base64,
             MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize,
         )?;
-        let content_access_id = ContentAccessIdV1::new(
-            decode_0x_hex(&self.content_access_id)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?,
-        )
-        .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-        if self.content_access_id != format!("0x{}", hex::encode(content_access_id.as_bytes())) {
-            anyhow::bail!("Runtime custody portable listing is invalid");
-        }
+        let content_access_id = self.canonical_content_access_id()?;
         let content_key_commitment = Digest32::new(
             decode_runtime_portable_base64(&self.content_key_commitment_base64, 32)?
                 .try_into()
@@ -843,12 +855,14 @@ impl RuntimePortableListingPackage {
         {
             anyhow::bail!("Runtime custody portable listing is invalid");
         }
+        let sealed_policy = self.sealed_policy()?;
         let pool_minter = verify_pool_mint_share(
             self.pool_mint_share_b64.as_deref(),
             &key_envelope,
             content_access_id,
+            sealed_policy.as_ref(),
         )?;
-        if let Some(policy) = self.sealed_policy()? {
+        if let Some(policy) = sealed_policy {
             anyhow::ensure!(
                 policy.encrypted_content() == content_identity.encrypted_content(),
                 "the sealed policy names different encrypted content",
@@ -941,22 +955,36 @@ pub(super) fn verify_pool_mint_share(
     encoded: Option<&str>,
     key_envelope: &elastos_protected_content_contracts::KeyEnvelopeIdentityV1,
     content_access_id: ContentAccessIdV1,
+    rights_policy: Option<&RightsPolicyBodyV1>,
 ) -> anyhow::Result<Option<RuntimeOperationIssuerKeyV1>> {
     let Some(encoded) = encoded else {
         return Ok(None);
     };
-    let mint_share: elastos_protected_content_contracts::SignedPoolMintShareV1 =
+    let mint_share: elastos_protected_content_contracts::SignedPoolMintShareAnyV1 =
         decode_runtime_portable_contract(encoded, MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize)?;
-    let statement = mint_share
-        .verify_for_item(key_envelope, content_access_id)
-        .map_err(|error| {
-            tracing::debug!(
-                ?error,
-                "a pool-minted listing's share statement does not verify"
-            );
-            anyhow::anyhow!("Runtime custody portable listing is invalid")
-        })?;
-    Ok(Some(statement.minter_runtime_issuer()))
+    let result = match &mint_share {
+        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V1(_) => {
+            mint_share.verify_for_item(key_envelope, content_access_id)
+        }
+        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V2(_) => {
+            let policy = rights_policy
+                .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
+            mint_share.verify_for_item_on_origin(
+                key_envelope,
+                content_access_id,
+                policy.chain_id(),
+                *policy.contract_address().as_bytes(),
+            )
+        }
+    };
+    result.map_err(|error| {
+        tracing::debug!(
+            ?error,
+            "a pool-minted listing's share statement does not verify"
+        );
+        anyhow::anyhow!("Runtime custody portable listing is invalid")
+    })?;
+    Ok(Some(mint_share.minter_runtime_issuer()))
 }
 
 fn runtime_portable_listing_cid(uri: &str) -> anyhow::Result<&str> {
@@ -1024,24 +1052,6 @@ pub(crate) fn protected_listing_package(
 )> {
     runtime_portable_listing_package(manifest, bytes)
         .map(|(package, decoded)| (package, decoded.key_envelope.custody_pool()))
-}
-
-/// MC-F6: the minting Home's signed share statement a pool-minted listing
-/// carries, verified for the listing's own key envelope and KID; `None` for
-/// a listing minted any other way.
-pub(crate) fn listing_pool_mint_share(
-    package: &RuntimePortableListingPackage,
-) -> anyhow::Result<Option<elastos_protected_content_contracts::PoolMintShareStatementV1>> {
-    let decoded = package.decode_and_validate()?;
-    let Some(encoded) = package.pool_mint_share_b64.as_deref() else {
-        return Ok(None);
-    };
-    let mint_share: elastos_protected_content_contracts::SignedPoolMintShareV1 =
-        decode_runtime_portable_contract(encoded, MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize)?;
-    let statement = mint_share
-        .verify_for_item(&decoded.key_envelope, decoded.content_access_id)
-        .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-    Ok(Some(statement.clone()))
 }
 
 /// MEMBER-COPIES: the custody pool a listing package's key envelope names.
@@ -1116,7 +1126,7 @@ async fn verify_runtime_portable_metadata(
     registry: &ProviderRegistry,
     package: &RuntimePortableListingPackage,
     decoded: &DecodedRuntimePortableAsset,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     // `manifest.json` is where the runtime's document lives in a listing
     // published since the Elacity folder took the `metadata.json` name. Older
     // listings have it at `metadata.json` with no siblings, so that name is
@@ -1140,7 +1150,7 @@ async fn verify_runtime_portable_metadata(
     // refuses an asset whose metadata disagrees. Checking it here turns a
     // listing that would fail silently on chain into one that fails where the
     // cause is legible. Only a listing folder has the document to check.
-    if is_listing_folder {
+    let public_name = if is_listing_folder {
         let (_, listing_bytes) =
             fetch_runtime_portable_file(registry, &package.metadata_cid, "metadata.json").await?;
         let listing: serde_json::Value = serde_json::from_slice(&listing_bytes)
@@ -1156,7 +1166,11 @@ async fn verify_runtime_portable_metadata(
                 "the mint metadata disagrees on whether a seal is required",
             );
         }
-    }
+        // Older folders can lack a public name. Current shared datasets require it.
+        shared_text(&listing, "/name").ok()
+    } else {
+        None
+    };
     if metadata.rights_policy_seal_required.is_some() {
         anyhow::ensure!(
             metadata.rights_policy_seal_required == Some(true)
@@ -1164,18 +1178,26 @@ async fn verify_runtime_portable_metadata(
             "the minted listing requires a sealed policy",
         );
     }
+    // New public manifests omit both fields. Legacy manifest and metadata
+    // documents still bind the original fields to their portable listing.
+    let matches_listing_identity = match (&metadata.name, &metadata.publisher_profile_did) {
+        (Some(name), Some(publisher)) => {
+            name == &package.display_name && publisher == &package.publisher_profile_did
+        }
+        (None, None) => is_listing_folder && metadata.rights_policy_seal_required == Some(true),
+        _ => false,
+    };
     if serde_json::to_vec(&metadata)? != bytes
         || manifest.schema != "elastos.content.object.manifest/v1"
         || manifest.kind != "directory"
         || metadata.schema != "elastos.protected-content.metadata/v1"
-        || metadata.name != package.display_name
+        || !matches_listing_identity
         || metadata.mime_type != decoded.content_identity.content_type()
         || metadata.codecs != runtime_portable_content_codecs(&decoded.content_identity)
         || metadata.encrypted_content_cid != package.content_cid
         || metadata.content_access_id != package.content_access_id
         || metadata.protected_content_identity != package.content_id
         || metadata.mint_id != package.mint_id
-        || metadata.publisher_profile_did != package.publisher_profile_did
         || metadata.media_identity_base64 != package.media_identity_base64
         || metadata.content_identity_base64 != package.content_identity_base64
         || metadata.key_envelope_identity_base64 != package.key_envelope_identity_base64
@@ -1184,67 +1206,14 @@ async fn verify_runtime_portable_metadata(
     {
         anyhow::bail!("Runtime custody portable listing is invalid");
     }
-    Ok(())
+    Ok(public_name)
 }
 
 async fn verify_runtime_portable_chain(
     registry: &ProviderRegistry,
     package: &RuntimePortableListingPackage,
 ) -> anyhow::Result<()> {
-    let chain_id = package
-        .chain_namespace
-        .strip_prefix("eip155:")
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-    let resolve = |request| async move {
-        let response = registry
-            .send_raw(CHAIN_PROVIDER_ID, &request)
-            .await
-            .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-        response
-            .get("data")
-            .cloned()
-            .filter(|_| response.get("status").and_then(Value::as_str) == Some("ok"))
-            .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))
-    };
-    // The one reader of the mint hash. Only an imported listing reaches here,
-    // and a published package always states it.
-    let mint_transaction_hash = package
-        .mint_transaction_hash
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-    let receipt: crate::api::gateway::ResolvedProtectedContentMintReceipt = serde_json::from_value(
-        resolve(json!({
-            "op": "resolve_protected_content_mint_receipt", "network": package.network,
-            "hash": mint_transaction_hash, "creator": package.seller_address,
-            "ledger": package.ledger, "token_uri": package.token_uri, "op_type_code": 1,
-        }))
-        .await?,
-    )?;
-    let listing: crate::api::gateway::ResolvedProtectedContentVerifiedListing = serde_json::from_value(resolve(json!({
-        "op": "resolve_protected_content_verified_listing", "network": package.network,
-        "seller": package.seller_address, "ledger": package.ledger, "token_id": package.token_id,
-    })).await?)?;
-    if receipt.schema != "elastos.chain.protected-content-mint-receipt/v1"
-        || listing.schema != "elastos.chain.protected-content-verified-listing/v1"
-        || receipt.network != package.network
-        || listing.network != package.network
-        || receipt.chain_id != chain_id
-        || listing.chain_id != chain_id
-        || receipt.token_id != package.token_id
-        || receipt.operative != package.operative
-        || !listing.seller.eq_ignore_ascii_case(&package.seller_address)
-        || !listing.ledger.eq_ignore_ascii_case(&package.ledger)
-        || listing.token_id != package.token_id
-        || listing.operative != package.operative
-        || listing.quantity != package.quantity
-        || listing.price != package.price
-        || !listing.pay_token.eq_ignore_ascii_case(&package.pay_token)
-        || listing.payment_processor != package.payment_processor
-    {
-        anyhow::bail!("Runtime custody portable listing is invalid");
-    }
-    Ok(())
+    super::listing_chain_verify::verify_runtime_portable_chain(registry, package).await
 }
 
 /// How an item was minted. Every M1 item is composition-minted; T7.6 adds
@@ -1981,7 +1950,7 @@ pub(crate) async fn import_runtime_custody_listing(
     )
     .await;
     stage.result(&result);
-    result?;
+    let public_name = result?;
     let mut stage = crate::action_trace::Stage::new("chain_verification", "chain");
     let result = tracing::Instrument::instrument(
         verify_runtime_portable_chain(&registry, &package),
@@ -2005,11 +1974,16 @@ pub(crate) async fn import_runtime_custody_listing(
         listing_uri: listing_uri.to_string(),
         package_sha256,
     };
+    let source_name = package.display_name.clone();
     let (origin, package) = if matches!(
         &verified_availability,
         elastos_protected_content_runtime::RuntimeAvailabilityEvidenceV1::VerifiedFetch(_)
     ) {
         let mut local = package;
+        // Use the same public title as a paid adoption of this verified item.
+        if let Some(name) = public_name {
+            local.display_name = name;
+        }
         local.mint_id = hex::encode(draft.mint_id().as_bytes());
         // The original creator and token URI were chain-verified above.
         // Use adoption's account attribution without trusting an outer
@@ -2073,6 +2047,13 @@ pub(crate) async fn import_runtime_custody_listing(
                 .is_some_and(|cid| Some(cid) == runtime_adopted_asset_cid(expected_asset)) =>
             {
                 *expected_asset = asset_uri.clone();
+                // Earlier imports kept the verified source title, even if
+                // the optional source write was interrupted. Preserve the
+                // package digest. The full origin comparison below still
+                // rejects any conflicting source.
+                if existing.package.display_name == source_name {
+                    expected.package.display_name = source_name;
+                }
                 if source_listing.is_none() {
                     *source_listing = Some(source.clone());
                     true
@@ -2251,7 +2232,8 @@ async fn build_adopted_runtime_listing(
         sealed_rights_policy_base64: None,
         remote_seal: None,
     };
-    let decoded = package.decode_and_validate()?;
+    // A V2 pool share binds the rights origin. Resolve the required item seal
+    // before validating the share against that origin.
     if dataset.rights_policy_seal_required {
         let item = elastos_protected_content_runtime::RuntimeMintedItemV1::from_parts(
             &package.chain_namespace,
@@ -2261,8 +2243,8 @@ async fn build_adopted_runtime_listing(
         )?;
         let policy = resolve_runtime_rights_policy_for_item(
             registry,
-            decoded.content_identity.encrypted_content(),
-            decoded.content_access_id,
+            dataset.content_identity.encrypted_content(),
+            package.canonical_content_access_id()?,
             RightsActionV1::View,
             Some(item.expected_item()),
         )
@@ -2271,8 +2253,8 @@ async fn build_adopted_runtime_listing(
         package.sealed_rights_policy_base64 = Some(
             base64::engine::general_purpose::STANDARD.encode(policy.body().canonical_bytes()?),
         );
-        package.sealed_policy()?;
     }
+    let decoded = package.decode_and_validate()?;
     let (draft, verified_availability) = rebuild_runtime_portable_content(
         data_dir,
         registry,

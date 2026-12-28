@@ -39,6 +39,7 @@ async function openLibrary(t, folders, { windows = 1, closed = [] } = {}) {
     }
     if (pathname === "/api/provider/object/events/stream") {
       home.streams.add(response);
+      response.on("close", () => home.streams.delete(response));
       return response.writeHead(200, { ...headers, "content-type": "text/event-stream" }).write(": open\n\n");
     }
     const op = /^\/api\/provider\/object\/([a-z_]+)$/.exec(pathname)?.[1];
@@ -82,6 +83,12 @@ async function openLibrary(t, folders, { windows = 1, closed = [] } = {}) {
     };
   };
   await view(windows - 1).library.locator(".item").first().waitFor();
+  // A window hears of a change once it listens, and it can show its first list before that.
+  const late = Date.now() + 10000;
+  while (home.streams.size < windows) {
+    assert.ok(Date.now() < late, `${home.streams.size} of ${windows} windows listen for changes`);
+    await new Promise((next) => { setTimeout(next, 10); });
+  }
   return {
     home, page, view, errors,
     /** Another program changed the folder, and Home tells its open pages. */

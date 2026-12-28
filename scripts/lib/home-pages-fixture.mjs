@@ -114,7 +114,7 @@ export async function startHomePages(t, { capsules = new URL("../../capsules/", 
       const uri = new URL(request.url, "http://fixture").searchParams.get("uri");
       home.uploads.push([uri, bytes.toString("utf8")]);
       home.items.push(libraryItem(uri.split("/").at(-1), String(request.headers["content-type"]), { uri, size: bytes.length }));
-      return json(response, 200, { status: "ok", data: {} });
+      return json(response, 200, { status: "ok", data: { object: home.items.at(-1) } });
     }
     const type = String(request.headers["content-type"] || "");
     const payload = type.includes("json") && bytes.length ? JSON.parse(bytes) : {};
@@ -224,7 +224,7 @@ export async function startHomePages(t, { capsules = new URL("../../capsules/", 
       /** Library, once its list or its empty page stands. */
       async openLibrary() {
         const content = await this.open("library");
-        await content.locator(".item, .empty").first().waitFor();
+        await content.locator(".item, [data-empty-action]").first().waitFor();
         // The desktop tells it by a message that this is a phone.
         if (phone) await content.locator('html[data-el-form-factor="phone"]').waitFor();
         return content;

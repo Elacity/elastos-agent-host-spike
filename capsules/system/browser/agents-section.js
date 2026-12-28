@@ -72,6 +72,8 @@ export function bindAgents(doc, request, confirmStepUp) {
   let files = null;
   // The task of one agent, while its owner writes it.
   let task = null;
+  // What was written for an agent and not saved. Closing its form keeps it here.
+  const unsaved = new Map();
   let agents = [], pendingId = "", pendingLabel = "", failure = "", retry = null, busy = false, gate = "wait", stopping = new Set(), running = new Set(), unknownNotes = new Map(), removing = "";
 
   function paint() {
@@ -82,7 +84,8 @@ export function bindAgents(doc, request, confirmStepUp) {
     for (const node of doc.querySelectorAll('[data-settings="agents"]')) {
       node.hidden = gate === "wait" || gate === "missing";
     }
-    if (gate === "missing") {
+    // Whoever stands in another section stays there.
+    if (gate === "missing" && !doc.querySelector('.settings-sidebar-item.active:not([data-settings="agents"])')) {
       const account = doc.querySelector('.settings-sidebar-item[data-settings="account"]');
       if (account) {
         for (const item of doc.querySelectorAll(".settings-sidebar-item, .settings-content")) {
@@ -195,7 +198,10 @@ export function bindAgents(doc, request, confirmStepUp) {
     words.maxLength = 4000;
     words.value = task.text;
     words.disabled = busy;
-    words.addEventListener("input", () => { task.text = words.value; });
+    words.addEventListener("input", () => {
+      task.text = words.value;
+      unsaved.set(agent.agent_id, words.value);
+    });
     const save = el(doc, "button", "pc2-btn", "Save task");
     save.type = "button";
     save.disabled = busy;
@@ -326,20 +332,25 @@ export function bindAgents(doc, request, confirmStepUp) {
       paint();
       const reply = await request(path, { method: "POST", body: body ? JSON.stringify(body) : undefined });
       if (!accept(reply)) throw pageRefusal("The Home did not confirm that change.");
-      if (id === "create") nameInput.value = "";
+      if (id === "create" && text(nameInput.value) === body.display_name) nameInput.value = "";
       await load();
     };
   }
 
   function createJob() {
-    const crypto = doc.defaultView && doc.defaultView.crypto;
-    const raw = crypto && crypto.randomUUID ? crypto.randomUUID() : `r${Date.now()}`;
-    const requestId = String(raw).replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 128) || "request";
-    return post("create", "Creating", "/api/apps/system/agents/create", {
-      display_name: text(nameInput.value),
-      agent_host: text(hostInput.value),
-      request_id: requestId,
-    }, (created) => created && typeof created.agent_id === "string" && created.active === false);
+    let sent = {}, made = false;
+    return async () => {
+      const [display_name, agent_host] = [nameInput, hostInput].map((input) => text(input.value));
+      // Retry is the same request as long as the fields say the same, and once Home has made the agent.
+      if (!made && (sent.display_name !== display_name || sent.agent_host !== agent_host)) {
+        const crypto = doc.defaultView && doc.defaultView.crypto;
+        const raw = crypto && crypto.randomUUID ? crypto.randomUUID() : `r${Date.now()}`;
+        const request_id = String(raw).replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 128) || "request";
+        sent = { display_name, agent_host, request_id };
+      }
+      await post("create", "Creating", "/api/apps/system/agents/create", sent,
+        (created) => (made = Boolean(created && typeof created.agent_id === "string" && created.active === false)))();
+    };
   }
 
   function turnJob(agent, active) {
@@ -377,14 +388,16 @@ export function bindAgents(doc, request, confirmStepUp) {
         throw error;
       });
       if (typeof kept?.content !== "string") throw pageRefusal("The Home did not open this agent's task.");
-      task = { id: agent.agent_id, text: kept.content };
+      task = { id: agent.agent_id, text: unsaved.get(agent.agent_id) ?? kept.content };
       files = null;
     };
   }
 
   function saveTaskJob(agent) {
-    const content = text(task.text);
+    const shown = task.text;
     return async () => {
+      // Retry saves what is written by then.
+      const content = text(unsaved.get(agent.agent_id) ?? shown);
       if (!content) throw pageRefusal("Write what this agent should do.");
       pendingId = agent.agent_id;
       pendingLabel = "Saving the task";
@@ -394,6 +407,7 @@ export function bindAgents(doc, request, confirmStepUp) {
         body: JSON.stringify({ agent_id: agent.agent_id, path: `Documents/${TASK}`, content }),
       });
       if (reply?.content !== content) throw pageRefusal("The Home did not keep this task.");
+      unsaved.delete(agent.agent_id);
       task = null;
     };
   }
@@ -437,6 +451,8 @@ export function bindAgents(doc, request, confirmStepUp) {
   function startJob(agent) {
     const id = agent.agent_id;
     return async () => {
+      // The agent does what stands in the open form, not what stood there before.
+      if (task?.id === id && unsaved.has(id)) await saveTaskJob(agent)();
       pendingId = id;
       pendingLabel = `Start ${id}`;
       paint();

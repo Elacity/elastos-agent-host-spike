@@ -65,6 +65,10 @@ const send = async (chat, text) => {
 };
 const arrives = (chat, text) => chat.locator("#message-list .message:not(.self-message) .message-body", { hasText: text })
   .waitFor({ state: "visible", timeout: 120000 });
+// Its writer sees when it was delivered.
+const delivered = (chat, text) => until("the time of delivery", async () =>
+  /^\d{1,2}:\d{2}/.test(await chat.locator("#message-list .self-message", { hasText: text }).last()
+    .locator(".message-meta > span").last().innerText()));
 
 await journey(screens, async ({ person, step }) => {
   const maya = await person("Maya", mayasHome, "desk");
@@ -123,18 +127,21 @@ await journey(screens, async ({ person, step }) => {
     samsChat = await write(sam, "Maya");
     await send(mayasChat, QUESTION);
     await arrives(samsChat, QUESTION);
-    const mine = mayasChat.locator("#message-list .self-message", { hasText: QUESTION }).last();
-    await until("the time of delivery", async () =>
-      /^\d{1,2}:\d{2}/.test(await mine.locator(".message-meta > span").last().innerText()));
+    await delivered(mayasChat, QUESTION);
   });
 
   await step("the answer comes back", async () => {
     await send(samsChat, ANSWER);
     await arrives(mayasChat, ANSWER);
     for (const [who, chat] of [["Maya", mayasChat], ["Sam", samsChat]]) {
-      const shown = await chat.locator("#message-list .message-body").allInnerTexts();
+      // The friend's Home can have the answer before the writer's own page has read it again.
+      const shown = await until(`both messages on ${who}'s screen`, async () => {
+        const all = await chat.locator("#message-list .message-body").allInnerTexts();
+        return [QUESTION, ANSWER].every((text) => all.includes(text)) && all;
+      });
       assert.deepEqual(shown.slice(-2), [QUESTION, ANSWER], `${who} sees the answer above its question`);
     }
+    await delivered(samsChat, ANSWER);
     await maya.look("4-chat", mayasChat, { controls: ["#send-button"] });
     await sam.look("4-chat-friend", samsChat);
   });

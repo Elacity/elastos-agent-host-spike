@@ -122,7 +122,10 @@ User-facing actions:
 - See contacts and requests you sent; requests to you point to Inbox.
 - Invite someone. People opens with this when you have no contacts. The invite
   is a short message with your ID in it. Home's page shows the ID as a picture
-  to scan and copies the message; a phone sends it with its own sheet.
+  to scan and copies the message; a phone sends it with its own sheet. A Home
+  that reaches no other Home offers no invite, and People opens with your
+  contacts and says so. Without a Profile, People asks for the Profile first
+  and promises no invite.
 - Add someone by the invite or the ID they shared, with or without Public: by
   pasting it, or on a phone with the camera. Home reads the picture on this
   device. An ID that is typed or pasted, that a link hands over, or that the

@@ -17,11 +17,11 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - An agent can ask for a plan of up to eight steps. One card in Inbox shows every step before anything happens. You approve all of them, or only the next one: then Home asks again and shows you the text that the step uses. A step that does not work ends the plan, and so does Stop.
 - A step of a plan can ask the model that you chose in Assistant. The card names the model, says when it runs at an outside service, and says how many tokens the question can use at most.
 - System says beside each agent how far its plan is, and why a plan ended.
-- Marketplace shows the price of a paid app and what you get for it. Buy first checks that this Home can install the app and that your wallet has the price and the fees. Then it hands Wallet one request, and the app installs when its pass arrives. You can close Marketplace in between: the purchase goes on where it stopped, and Home never pays for it twice.
+- Marketplace shows the price of a paid app and what you get for it. Buy first checks that this Home can install the app and that your wallet has the price and the fees. Then it hands Wallet one request, and the app installs when its pass arrives. You can close Marketplace in between: the purchase goes on where it stopped, and Home starts no second one.
 - Before you send a contact request, People says who the ID belongs to, as far as your Home knows, and how it ends.
 - People has an invite for somebody you know: let them scan the picture, or send the message. They paste it into their People, or scan it with their phone, and you both say yes as before.
 - Chat shows the last line of every conversation and when it was written, and two ticks when your message has arrived.
-- A Home that ran the test version 2.1 is safe: if it has payments or other things that this version cannot read yet, the update stops before it changes anything and names them. A Recovery Kit of 2.1 says which part did not come back.
+- A Home that ran the test version 2.1 updates like one on 2.0.2. It keeps what 2.1 saved, also payments that are not finished and what you bought. A Recovery Kit of 2.1 also brings back the keys of what you published in Creator.
 
 ### Changed
 
@@ -65,7 +65,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - When an app asks for a permission, Inbox says how long your yes lasts: until the app ends, Home locks or you sign out everywhere. Closing the app's window does not end it.
 - When you upload a file and its name is already there, Library asks. Replace moves the old file to Trash as soon as the new one is there, and Keep both gives the new file another name. A file that you drop on a folder goes into that folder.
 - An uploaded file keeps its name as you wrote it, also with letters such as ä.
-- Library moves a folder to Trash only when Home can open every file in it, and names the file that is in the way. If Home stops in between, what is in Trash can be restored.
+- Library moves a folder to Trash only when Home can open every file in it, and names the file that is in the way. If Home stops in between, what is in Trash can be restored. When a stopped restore or move ends under another name, Library says where else to look if something is missing.
 - You can restore a single file from a deleted folder. If Home does not know where something in Trash was before, it goes to Documents.
 - Inbox asks the owner of a folder when an app wants files from it, whoever opened the app. An app that asks for the folders of several people at once is refused.
 - If this Home stores files, an update also installs kubo, the program that keeps them. Before, Home could use a copy from another place on the computer.
@@ -77,6 +77,35 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Fixed
 
+- When a new version does not start, Home goes back to the version before it also when the disk has filled up meanwhile, or when a program still wrote into a file of that version. Before, Home could stay closed until you made room.
+- `elastos update` and Undo change nothing while System installs an update, and say so. Before, the command could end the Home that was being updated, and the start that it named was refused until the other download had ended.
+- When something keeps Home from restarting for an update before any file has changed, the version that you have starts again. A program that has taken Home's port no longer uses up one of the two tries to start the version before.
+- When `elastos update` has installed another version after an update from System was cut off, Home starts at once. Before, its first start could end with an error.
+- The installer recommends another connection only when the release source cannot be reached. When something else is wrong with the source, it says what.
+- When a command stopped in the middle of an update, Home says that `elastos update` puts things right without a connection.
+- Delete Permanently in a Space, Empty Trash and Paste take only what was there when you chose it. If something else has that place by then, it stays, and Library says so or asks again.
+- When you close Chat, what you wrote and did not send is there again the next time you open it, in the same conversation, until you sign out or reload Home.
+- When the disk is full, an upload waits. Make room and choose Save again: only what is missing is sent.
+- A message that arrives while another window covers Chat or Inbox stays marked as new.
+- Message in People, and a link that opens in Browser, take you to the desktop where that window is.
+- People opens everybody that a search finds, also Ann beside Anna and Anne.
+- Library says how many items Paste moved. What cannot go to a folder can be pasted elsewhere.
+- When you cancel an unfinished recovery, System says how to go on later.
+- An agent's plan asks only the model that you saw when you allowed it. If the model or its settings changed since the plan was made, nothing is sent and System says so. For an online model without your permission, System says where to allow it before you confirm a plan.
+- When you answer a question of an agent in two windows, the first answer counts, and Home's record says the same.
+- When you answer a question that no longer waits, Inbox says "This question is over." While another window approves it, Inbox says that it cannot be answered right now.
+- After a restart, Home goes on sending messages that wait, also when Chat stayed open.
+- When you make your Profile in People, Home looks for requests to you at once.
+- When you remove a contact in two windows, the second one also says that they are removed.
+- What an app asks in its own window no longer stands under the clock, where a click opened an Inbox without it.
+- When Home could not finish moving a folder to Trash or back, Empty Trash leaves that folder and says so. Restore keeps its files.
+- Lock Screen and Sign Out in an older tab end the session of the person whom that tab shows, not of somebody who signed in from another tab since.
+- When two windows answer whether Community shows you, the later answer counts. After you leave Community, that question goes.
+- Replace in Library gives the old name only to the file that you uploaded. If another window changed that file meanwhile, Library says where both files are.
+- Stop in Assistant puts your waiting messages back in the order in which you wrote them.
+- "This payment may have been sent" stays in Wallet until you close it, whatever else ends meanwhile, and what you typed below it stays too.
+- On a Home that cannot reach other Homes, People offers no invite and says why.
+- When saving an agent's task or name did not work, Retry in System saves what stands in the field by then.
 - "Replace existing file" in Archive keeps the old file until the new one is there. A folder or a link with that name stays, and Archive names it.
 - Files that you choose in an archive do not go into Trash, nor into the folders where Home and the apps keep their own files. They replace nothing beside those folders.
 - "New Text Document" keeps a file in a Space that has the name already. Library says that everybody on this Home sees what is in a Space, and that it is not encrypted.
@@ -99,11 +128,19 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Chat and Assistant write Hebrew, Arabic and Persian from the right.
 - Websites in Browser show the time and the languages of your device. When Browser runs on the Home of a contact, that Home needs this version too.
 - Wallet understands an amount as your device writes it, such as 0,5, and shows balances in that form. An amount that can mean two things is not sent.
+- Wallet needs fewer clicks. You press Connect once, the window of a connected wallet closes by itself, and Send does not ask for the coin when an address has only one. Send names your balance on the form.
+- A payment that surely was not sent can be asked for again at once. When Wallet does not know it, it says so in every window, and you say in Activity what happened.
+- On Base, Send says that the chain takes a small extra charge beside the fee, or that Home could not look it up.
 - Enter that only takes a Japanese or Chinese word no longer renames a file or opens an app.
 - Library and Search find files from a Mac whose names have letters such as ä. Uploaded and unpacked files get these letters as you type them, so Library asks before it replaces such a file.
 - If a ZIP writes its names in an older way, as some Japanese, Chinese or Russian programs do, Library and Archive say so.
 - On a Mac, when Home ended one of its programs just after starting it, for example because you closed Home while it was still opening, your Mac could stop opening new programs for up to 20 minutes, also programs that have nothing to do with Home. Home now waits for the Mac's own check of a program before it starts it, so this no longer happens.
 - A picture whose name has a special space, as screenshots on a Mac often have, is shown after you pick it.
+- When two people use one computer: after you sign out, Home takes back what it copied for you, such as a recovery key. Where the browser does not let it, the sign-in page says that something may still be on the clipboard. That page keeps no name of a guest.
+- Sign Out asks about open windows, as Lock Screen does.
+- System asks for the password of a Recovery Kit before it asks for your passkey. A second window of a new Home says when the passphrase is already set.
+- Escape, and Back on a phone, close what lies on top and nothing below it. A new name for an icon on the desktop can have spaces, and Enter after it does not open the app.
+- Stop in Assistant sends no message that still waits. A correction that you began stays until you send or cancel it.
 - Messages go on arriving when you remove one of several passkeys.
 - In Assistant, a question that you ask with a file or a long pasted text goes to the model together with it.
 - Under a message with a long text, Assistant says how much of it the model got. Under a later question it says how much of your earlier long texts the model got with it. A model with more room gets more. A file that Assistant cannot read says so.
@@ -139,6 +176,12 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - The certificate for apps in a virtual machine is made again before it runs out, and when it does not fit its key.
 - Disconnect in System deletes the key of an online AI also when you close System meanwhile. When Home stops before that, the next start deletes the key.
 - When an import of a Recovery Kit stops halfway, import the kit again: the contacts of a kit that is newer than this Home come in too.
+- After you import a Recovery Kit, System counts the Wallet keys that are here, and says when your Profile or your contacts did not come back. From a kit of a later version, Home takes what it knows and names the rest.
+- While Home opens, it says so. After 20 seconds it says that this can take a few minutes, with a link to load the page again. It goes on by itself when the answer comes. Before, a new or slow Home could show only its picture, without a word.
+- When Home cannot make your first Recovery Kit, it says why. When it cannot read your contacts or your Wallet keys, it asks whether to save the kit without them. Before, the button only tried the same again.
+- Home no longer says that your Recovery Kit is in your downloads. It cannot know where your browser put the file, so it asks whether you have it.
+- When your sign-in ended after 12 hours and you load the page again, the sign-in page says so.
+- System > About tells you how to start Home again after your computer was restarted. Before, only the first page of a new Home said it, once.
 - When System > About offers an update, it says so. Before, "Home is up to date." from the last update, or why an earlier update did not work, could still stand above the new one. The offer also stays while Home looks again, and when it cannot reach anybody; you can approve it as soon as Home reaches the publisher again.
 - Home ends within a few seconds when you stop it, also with Community on. Before, it went on running, with its helper programs, until something ended it by force.
 - If a Home update stops, run elastos home --browser. In v2.0.2, this command starts automatic recovery once Home records the planned restart (CandidatePending or later). If the update stopped earlier, during Staging or Prepared, v2.0.2 asks you to run elastos update. This retries the upgrade from the command line. After it succeeds, run elastos home --browser again. Once this release's controller is installed, Home also recovers automatically during those two earlier stages.
@@ -202,8 +245,208 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 ### Security
 
 - Nobody can reset a forgotten passphrase. Save your Recovery Kit in System > Security, give it a password and keep it away from this computer. Without a kit, your private files and the Wallet accounts that Home made are lost for good. The kit does not contain your documents and photos, so back them up separately.
-- Before you update: you cannot go back to 2.0.2 with one command. Make a copy of your Home first if you may want to go back. The copy opens your private files and your Wallet accounts without a passphrase, so keep it private. If you wrote an app for 2.0.2, let it save its files in Documents before the update, because files in its own folder are not opened afterwards.
-- Known issue: you cannot change the passphrase yet, and the lock does not hide everything. Somebody who can read your disk can copy your sign-ins to websites in Browser and your keys for online AI. Turn on the disk encryption of your computer as well.
+- Before you update: you cannot go back to 2.0.2 or 2.1 with one command. Make a copy of your Home first if you may want to go back. The copy opens your private files and your Wallet accounts without a passphrase, so keep it private. If you wrote an app for 2.0.2, let it save its files in Documents before the update, because files in its own folder are not opened afterwards.
+- Have at least 5 GB free before you update from 2.0.2, or 10 GB if you use Browser, which loads a new engine afterwards. If the disk is full halfway, make room and run elastos home --browser once in a terminal. Nothing is lost.
+- While this update runs, keep the computer powered and do not close it until Home is back. If the update stops halfway, open a terminal, run elastos home --browser and do what it says.
+- You can change the passphrase of your Home in System > Security. Home asks for the present one and for your passkey. Everybody stays signed in, and your Recovery Kit still works. A copy of Home's data folder from before still opens with the old passphrase.
+- Known issue: the lock does not hide everything. Somebody who can read your disk can copy your sign-ins to websites in Browser and your keys for online AI. Turn on the disk encryption of your computer as well.
+
+## [2.1.0] - 2026-12-17
+
+### Added
+
+- New Homes create a default wallet during setup so it is included in your first Recovery Kit.
+- The standard Home installation includes Creator, Elacity Player and Elacity Reader. To use them for protected content, run elastos config set protected_content true.
+- In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. Two members must be available to open a protected item.
+- From Library you can send a file to Creator, follow the five steps to protect and list it, and back up a Recovery Kit before your first sale.
+- In Creator you can connect your Home to the default hosting pool by confirming with your passkey.
+- Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home.
+- Shared protected items can open in a web browser through a public web viewer without signing in to a personal Home.
+- In Custody you can dismiss a node approval or choose Leave hosted pool. Custody asks you to confirm before your Home leaves.
+- When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
+
+### Changed
+
+- For a new protected item, Creator waits for the hosting pool to confirm it has the encrypted file before listing it.
+- Creator can finish protecting and listing a new item when two of the three hosting pool members are online and deliver the remaining share when the third member returns.
+- When one member of a three-member pool goes offline during protected video playback, Player can continue through the two remaining members.
+- New listings, purchases, and opens confirm on the latest block across two network nodes instead of waiting for long chain finality.
+- Creator shows your connected hosting pool before minting, sends encrypted copies to pool members in parallel, and opens finished items directly in Library.
+- Custody stays out of the dock on everyday Homes until a pool is configured or hosted on that computer.
+- Marketplace shows Price unavailable when a listing has no price. You can find it by title, and either price sort puts it after listings with a known price.
+- Wallet keeps its text readable and its lists scrollable in narrow windows.
+
+### Fixed
+
+- Updates accept linked program files in the installation's libexec and Browser image folders.
+- Home clears stale locks after a crash so it can start again, and closes timed-out network connections.
+- Runtime components on macOS avoid host aborts when child processes exit.
+- Welcome to Home yields to a compact bottom-left card when you open the top bar, Inbox, Wallet, or an app, and opening an app always closes the Apps panel.
+- Marketplace opens protected items directly in Elacity Player or Elacity Reader, and removing a default EVM address promotes the sole remaining active EVM address.
+- System waits for recovery status before it enables Download Recovery Kit. If you start typing the optional password while you wait, the cursor stays in that field.
+- Full Recovery Kit backups keep the records Creator needs to recover your protected items, including when you save another kit.
+- If a protection attempt stops before it finishes, Creator shows the last known step when you return.
+- Elacity Reader can open supported protected documents up to 100 MiB and renews access during a read. Elacity Player offers Retry after a video playback error.
+- Marketplace refreshes Explore, Shops, My listings, and channel access across backup network nodes, preserves in-flight purchases, shows clearer wallet send and stock refusals, and lets you resume cleanly after reload.
+- Creator supports free listings, recovers sold-down and interrupted protections reliably across restarts, and keeps Inbox approval prompts concise.
+
+### Security
+
+- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
+- Protected content is off by default. Public metadata sharing and pool hosting require separate approval in Inbox.
+- Known issue: a replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647).
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+
+## [2.1.0-rc.4] - 2026-12-17
+
+### Added
+
+- New Homes create a default wallet during setup so it is included in your first Recovery Kit.
+- The standard Home installation includes Creator, Elacity Player and Elacity Reader. To use them for protected content, run elastos config set protected_content true.
+- In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. Two members must be available to open a protected item.
+- From Library you can send a file to Creator, follow the five steps to protect and list it, and back up a Recovery Kit before your first sale.
+- In Creator you can connect your Home to the default hosting pool by confirming with your passkey.
+- Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home.
+- Shared protected items can open in a web browser through a public web viewer without signing in to a personal Home.
+- In Custody you can dismiss a node approval or choose Leave hosted pool. Custody asks you to confirm before your Home leaves.
+- When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
+
+### Changed
+
+- For a new protected item, Creator waits for the hosting pool to confirm it has the encrypted file before listing it.
+- Since 2.1.0-rc.3, new listings, purchases, and opens confirm on the latest block across two network nodes instead of waiting for long chain finality.
+- Creator shows your connected hosting pool before minting, sends encrypted copies to pool members in parallel, and opens finished items directly in Library.
+- Creator can finish protecting and listing a new item when two of the three hosting pool members are online and deliver the remaining share when the third member returns.
+- When one member of a three-member pool goes offline during protected video playback, Player can continue through the two remaining members.
+- Custody stays out of the dock on everyday Homes until a pool is configured or hosted on that computer.
+- Marketplace shows Price unavailable when a listing has no price. You can find it by title, and either price sort puts it after listings with a known price.
+- Wallet keeps its text readable and its lists scrollable in narrow windows.
+
+### Fixed
+
+- Updates accept linked program files in the installation's libexec and Browser image folders.
+- Home clears stale locks after a crash so it can start again, and closes timed-out network connections.
+- Runtime components on macOS avoid host aborts when child processes exit.
+- Welcome to Home yields to a compact bottom-left card when you open the top bar, Inbox, Wallet, or an app, and opening an app always closes the Apps panel.
+- Marketplace opens protected items directly in Elacity Player or Elacity Reader, and removing a default EVM address promotes the sole remaining active EVM address.
+- System waits for recovery status before it enables Download Recovery Kit. If you start typing the optional password while you wait, the cursor stays in that field.
+- Full Recovery Kit backups keep the records Creator needs to recover your protected items, including when you save another kit.
+- If a protection attempt stops before it finishes, Creator shows the last known step when you return.
+- Elacity Reader can open supported protected documents up to 100 MiB and renews access during a read. Elacity Player offers Retry after a video playback error.
+- Marketplace refreshes Explore, Shops, My listings, and channel access across backup network nodes, preserves in-flight purchases, shows clearer wallet send and stock refusals, and lets you resume cleanly after reload.
+- Creator supports free listings, recovers sold-down and interrupted protections reliably across restarts, and keeps Inbox approval prompts concise.
+
+### Security
+
+- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
+- Protected content is off by default. Public metadata sharing and pool hosting require separate approval in Inbox.
+- Known issue: a replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647).
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+
+## [2.1.0-rc.3] - 2026-12-15
+
+### Added
+
+- The standard Home installation includes Creator, Elacity Player and Elacity Reader. To use them for protected content, run elastos config set protected_content true.
+- In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. Two members must be available to open a protected item.
+- From Library you can send a file to Creator, follow the five steps to protect and list it, and back up a Recovery Kit before your first sale.
+- In Creator you can connect your Home to the default hosting pool by confirming with your passkey.
+- Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home.
+- Shared protected items can open in a web browser through a public web viewer without signing in to a personal Home.
+- In Custody you can dismiss a node approval or choose Leave hosted pool. Custody asks you to confirm before your Home leaves.
+- When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
+
+### Changed
+
+- For a new protected item, Creator waits for the hosting pool to confirm it has the encrypted file before listing it.
+- Since 2.1.0-rc.2, Creator can finish protecting and listing a new item when two of the three hosting pool members are online and deliver the remaining share when the third member returns.
+- When one member of a three-member pool goes offline during protected video playback, Player can continue through the two remaining members.
+- Custody stays out of the dock on everyday Homes until a pool is configured or hosted on that computer.
+- Marketplace shows Price unavailable when a listing has no price. You can find it by title, and either price sort puts it after listings with a known price.
+- Wallet keeps its text readable and its lists scrollable in narrow windows.
+
+### Fixed
+
+- Updates accept linked program files in the installation's libexec and Browser image folders.
+- Home clears stale locks after a crash so it can start again, and closes timed-out network connections.
+- System waits for recovery status before it enables Download Recovery Kit. If you start typing the optional password while you wait, the cursor stays in that field.
+- Full Recovery Kit backups keep the records Creator needs to recover your protected items, including when you save another kit.
+- If a protection attempt stops before it finishes, Creator shows the last known step when you return.
+- Elacity Reader can open supported protected documents up to 100 MiB and renews access during a read. Elacity Player offers Retry after a video playback error.
+- Marketplace preserves an in-flight purchase when a seller changes price or runs out of stock, shows clearer wallet and stock refusals, and lets you resume or retry cleanly after a page reload.
+- Creator and Library recover interrupted protections, pending chain transactions, and stalled playback reads more reliably across restarts.
+
+### Security
+
+- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
+- Protected content is off by default. Public metadata sharing and pool hosting require separate approval in Inbox.
+- Known issue: a replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647).
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+
+## [2.1.0-rc.2] - 2026-12-04
+
+### Added
+
+- The standard Home installation includes Creator, Elacity Player and Elacity Reader. To use them for protected content, run elastos config set protected_content true.
+- In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. Two members must be available to open a protected item.
+- From Library you can send a file to Creator, follow the five steps to protect and list it, and back up a Recovery Kit before your first sale.
+- In Creator you can connect your Home to the default hosting pool by confirming with your passkey.
+- Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home.
+- In Custody you can dismiss a node approval or choose Leave hosted pool. Custody asks you to confirm before your Home leaves.
+- When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
+
+### Changed
+
+- Since 2.1.0-rc.1, Creator waits for the hosting pool to confirm it has the encrypted file before listing a new protected item.
+- When one member of a three-member pool goes offline during protected video playback, Player can continue through the two remaining members.
+- Custody stays out of the dock on everyday Homes until a pool is configured or hosted on that computer.
+- Marketplace shows Price unavailable when a listing has no price. You can find it by title, and either price sort puts it after listings with a known price.
+- Wallet keeps its text readable and its lists scrollable in narrow windows.
+
+### Fixed
+
+- Updates accept linked program files in the installation's libexec and Browser image folders.
+- Home clears stale locks after a crash so it can start again, and closes timed-out network connections.
+- System waits for recovery status before it enables Download Recovery Kit. If you start typing the optional password while you wait, the cursor stays in that field.
+- Full Recovery Kit backups keep the records Creator needs to recover your protected items, including when you save another kit.
+- If a protection attempt stops before it finishes, Creator shows the last known step when you return.
+- Elacity Reader can open supported protected documents up to 100 MiB and renews access during a read. Elacity Player offers Retry after a video playback error.
+
+### Security
+
+- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
+- Protected content is off by default. Public metadata sharing and pool hosting require separate approval in Inbox.
+- Known issue: a replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647).
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+
+## [2.1.0-rc.1] - 2026-12-03
+
+### Added
+
+- Protected-content apps are ready for opt-in testing by running elastos config set protected_content true.
+- Custody includes a Pools and Nodes console for setting up 2-of-3 custody pools, rotating pool members across epochs, checking pool health and configuring node hosting.
+- Creators can protect and list media from Library directly into Creator, follow a five-step protection checklist and back up a Recovery Kit before their first sale.
+- Marketplace adds a Media tab with Explore, Shops, My listings and a field to paste an elastos:// or base.ela.city link directly.
+- Reader renews playback sessions during long media files and offers a clear retry screen when a custody pool is briefly unavailable.
+
+### Changed
+
+- Everyday Homes hide Custody until a pool is configured or hosted on that computer, keeping the dock focused on Marketplace, Creator and Library.
+- Protected media playback fails over automatically across available custody hosts when one host goes offline.
+- Pool records support long-horizon hosting terms and keep earlier pool epochs readable after a node replacement.
+- Wallet screens keep readable text sizes and clean scrolling across narrow windows.
+
+### Fixed
+
+- Installing and updating accept linked component binaries in libexec and browser-vm image folders without rejecting valid setups.
+- Home cleans up stale host locks left after a crash, reconciles dead background runtimes and closes timed-out network sockets cleanly.
+- Recovery Kit export and update retries handle transient failures without leaving System stuck.
+
+### Security
+
+- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
+- Protected-content features stay off by default unless protected_content is turned on in Home config, and public metadata sharing and pool hosting require explicit approval in Inbox.
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
 
 ## [2.0.2] - 2026-11-29
 

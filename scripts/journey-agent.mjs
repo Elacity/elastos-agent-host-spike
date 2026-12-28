@@ -45,10 +45,16 @@ await journey(screens, async ({ person, step }) => {
     await press("Start", name);
     const inbox = await maya.inbox();
     const card = inbox.locator('[data-action-id^="agent-plan-approve-request:"]');
+    // Each question is answered once. Its card goes only when Home has the answer.
+    const answered = new Set();
     await until("the agent's plan", async () => {
       if (await card.count()) return true;
       const question = inbox.locator('[data-action-id^="capability-approve-request:agent:"]').first();
-      if (await question.isVisible()) await question.click({ timeout: 5000 }).catch(() => {});
+      const id = await question.isVisible() && await question.getAttribute("data-action-id");
+      if (id && !answered.has(id)) {
+        await question.click({ timeout: 5000 });
+        answered.add(id);
+      }
       return false;
     }, 300);
     return inbox;
@@ -85,7 +91,8 @@ await journey(screens, async ({ person, step }) => {
 
   await step("one card shows each step: the task, the model and one draft", async () => {
     inbox = await plan(WRITER);
-    await all(inbox).waitFor({ state: "visible", ...WAIT });
+    // The agent hands in one step after another, and the card stands there from the first.
+    await all(inbox).filter({ hasText: "Approve all 3 steps" }).waitFor({ state: "visible", ...WAIT });
     const said = await inbox.locator("body").innerText();
     for (const words of [`${WRITER} asks you to approve 3 steps`, "Step 1 of 3", '"Documents/task.txt" in the agent\'s own folder',
       "Step 2 of 3", 'the model "Engine box" on your device', "what step 1 finds", "tokens, the most that it can use",
@@ -101,11 +108,11 @@ await journey(screens, async ({ person, step }) => {
     await until("the card to go", async () => !(await all(inbox).count()));
     // System says how far it is by itself. It is open all the time.
     const system = await agents();
-    await until("the end of the plan", async () => {
-      const said = await row(system).locator("[data-agent-plan]").innerText();
-      assert(!said.includes("ended at"), said);
-      return said === "Its plan is done, all 3 steps.";
+    const said = await until("the end of the plan", async () => {
+      const now = await row(system).locator("[data-agent-plan]").innerText();
+      return /^Its plan (is done|ended|did not start)/.test(now) && now;
     }, 300);
+    assert.equal(said, "Its plan is done, all 3 steps.");
     const { draft: written } = await ask("helper wrote", {});
     const { system: files } = await press("Files", WRITER);
     await files.getByRole("button", { name: written, exact: true }).click(WAIT);

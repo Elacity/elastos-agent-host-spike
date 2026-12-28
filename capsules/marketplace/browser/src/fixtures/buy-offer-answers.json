@@ -61,8 +61,23 @@
       "stage": "declined"
     },
     "code": "library_error",
-    "detail": "This purchase was declined in the wallet, so it did not go ahead",
+    "detail": "You declined this in your wallet.",
     "message": "Runtime custody purchase is unavailable",
+    "status": "error"
+  },
+  "insufficient_allowance": {
+    "code": "insufficient_allowance",
+    "message": "Runtime custody purchase is denied before buy",
+    "status": "error"
+  },
+  "insufficient_balance": {
+    "code": "insufficient_balance",
+    "message": "Runtime custody purchase is denied before buy",
+    "status": "error"
+  },
+  "insufficient_gas": {
+    "code": "insufficient_gas",
+    "message": "Runtime custody purchase is denied before buy",
     "status": "error"
   },
   "own_offer": {

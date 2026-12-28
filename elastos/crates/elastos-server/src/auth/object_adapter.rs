@@ -1,6 +1,75 @@
 //! Existing Auth adapters. Runtime keeps authority acquisition and write policy here.
 use super::*;
-use crate::object_store::ObjectStore;
+use crate::object_store::{BeforeItsName, NoteOfNew, ObjectStore};
+
+impl PrincipalRootObjectMutation<'_> {
+    /// Like [`Self::write`] for a new file. One that is there stays.
+    pub(crate) fn create(
+        &self,
+        principal_id: &str,
+        localhost_root: &str,
+        object_uri: &str,
+        path: &Path,
+        plaintext: &[u8],
+    ) -> anyhow::Result<()> {
+        let note: NoteOfNew<'_> = &|_, _| Ok(());
+        self.create_noted(
+            principal_id,
+            localhost_root,
+            object_uri,
+            path,
+            plaintext,
+            note,
+        )
+    }
+
+    /// The same with a `note` that is saved before the file has its name.
+    pub(super) fn create_noted(
+        &self,
+        principal_id: &str,
+        localhost_root: &str,
+        object_uri: &str,
+        path: &Path,
+        plaintext: &[u8],
+        note: NoteOfNew<'_>,
+    ) -> anyhow::Result<()> {
+        let ready: BeforeItsName<'_> = &|mark| {
+            note(mark, &|uri, path, bytes| {
+                self.write(principal_id, localhost_root, uri, path, bytes)
+            })
+        };
+        write_principal_root_object_locked(
+            self.data_dir,
+            principal_id,
+            localhost_root,
+            object_uri,
+            path,
+            plaintext,
+            PrincipalRootObjectWriteOptions {
+                require_protection: false,
+                create_only: Some(ready),
+                precondition: None,
+                create_owner_only_parent: false,
+                kept_elsewhere: false,
+            },
+        )
+    }
+}
+
+impl PrincipalRootObjectPrecondition<'_> {
+    pub(super) fn creates(&self) -> Option<BeforeItsName<'static>> {
+        match self {
+            Self::Absent => Some(&|_| Ok(())),
+            Self::Revision(_) => None,
+        }
+    }
+}
+
+/// Runs once, when the next object of this thread is about to get its name.
+#[cfg(all(test, unix))]
+pub(crate) fn before_the_next_object_commit(hook: impl FnOnce(&Path) + 'static) {
+    OBJECT_COMMIT_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
 
 // Caller holds principal_root_object_mutation_lock, including conditional writes.
 pub(super) fn read_principal_root_object_locked(
@@ -221,8 +290,8 @@ pub(super) fn write_principal_root_object_locked_unchecked(
             create_owner_only_dir_all(data_dir, parent)?;
         }
     }
-    if options.create_only {
-        return write.create();
+    if let Some(ready) = options.create_only {
+        return write.create(ready);
     }
     write.replace()
 }

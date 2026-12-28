@@ -86,6 +86,11 @@ function applyLaunchQuery(query = {}) {
   if (["chat", "build", "studio"].includes(query.mode)) window.dispatchEvent(new CustomEvent("assistant:session-selected", {detail: {mode: query.mode}}));
 }
 
+function shownChat() {
+  const chat = getAssistantSession();
+  return JSON.stringify([chat?.id, chat?.messages, chat?.edits]);
+}
+
 function raiseRoom() {
   raiseComposerFace();
   if (!agentHarnessActive()) {
@@ -238,23 +243,35 @@ if (taskbar && typeof ResizeObserver === "function") {
 
 /* The saved workspace is read before Home is told the frame is ready, so the
    room opens on the user's sessions, never on an empty one that would then be
-   replaced. An unreachable Runtime still gets a ready room; it just starts empty
-   and does not write until the workspace has been read. */
-loadAgentWorkspace()
+   replaced. An unreachable Runtime still gets a ready room, but nothing can be
+   written in it until the workspace has been read: nobody would keep it. */
+let unread = false;
+function holdComposer() {
+  composerInput().readOnly = unread;
+  for (const button of document.querySelectorAll("#agent-attach-btn, [data-project-add], [data-sidebar-nav]")) button.disabled = unread;
+}
+const openWorkspace = () => loadAgentWorkspace()
   .then(async (snapshot) => {
     bindWorkspaceApply(document => {
-      const shown = getAssistantSession()?.id;
+      const shown = shownChat();
       if (applyAgentWorkspaceSnapshot(document) === false) return false;
       renderSessions();
       if (agentHarnessActive()) {
         showAgentHarness({syncStage: false});
-        /* Another window can have deleted the chat shown here. The one that is
-           written into is the one that is shown. */
-        if (getAssistantSession()?.id !== shown) renderActiveSession();
+        /* Another window can have deleted the chat shown here, messages of it,
+           or changed a correction. What is written into is what is shown. */
+        if (shownChat() !== shown) renderActiveSession();
       }
       return true;
     });
     if (applyAgentWorkspaceSnapshot(snapshot) === false) throw new Error("Unsupported workspace document");
+    if (unread) {
+      unread = false;
+      document.querySelector("#assistant-workspace-notice").hidden = true;
+      holdComposer();
+      renderSessions();
+      if (agentHarnessActive()) renderActiveSession();
+    }
     await bindAssistantModes(snapshot || {});
     applyLaunchQuery(Object.fromEntries(new URL(location.href).searchParams));
     scheduleAgentWorkspacePersist();
@@ -262,9 +279,12 @@ loadAgentWorkspace()
   .catch(() => {
     const notice = document.querySelector("#assistant-workspace-notice");
     notice.hidden = false;
-    notice.textContent = "Your workspace could not be loaded. Reload to retry; existing work is unchanged.";
-  })
-  .finally(() => {
-    homeMessages.initialized();
-    postToHome({ type: "home-agent:ready", docId: DOC_ID });
+    notice.textContent = "Your chats could not be read. They are unchanged. Select this message to try again; you can write when they are here.";
+    notice.addEventListener("click", openWorkspace, { once: true });
+    unread = true;
   });
+openWorkspace().finally(() => {
+  homeMessages.initialized();
+  holdComposer();
+  postToHome({ type: "home-agent:ready", docId: DOC_ID });
+});

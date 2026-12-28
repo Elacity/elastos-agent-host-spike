@@ -2086,7 +2086,7 @@ async fn later_waits_a_week_before_the_first_reminder() {
     };
     let first = remind(1);
     assert_eq!((first.len(), remind(1).len()), (1, 1));
-    crate::notifications::dismiss(dir, Some("did:key:owner"), true, &first[0].id).unwrap();
+    crate::notifications::dismiss(dir, Some("did:key:owner"), true, &first[0].id, None).unwrap();
     assert!(remind(1).is_empty());
     assert_eq!(remind(2).len(), 1);
 }

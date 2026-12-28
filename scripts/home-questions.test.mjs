@@ -9,6 +9,9 @@ const SIZES = [["a desk", {}], ["a phone", { phone: true }]];
 const asks = (home) => home.answers.map((one) => [one.by, one.action_id]);
 const plain = (text) => assert.doesNotMatch(text, /Internet|network|Carrier|\bDID\b/i, text);
 const community = (chat) => chat.locator('[data-conversation-choice="shared"]');
+// What stands in the room before the person comes.
+const FIRST_POST = { seq: 1, conversation_id: "community", message_id: "sha256:message-1", sender: "Anna", sender_profile_verified: true,
+  from_current_session: false, kind: "text", body: "Good morning", created_at: 1_780_000_001 };
 // The desktop hears of the question only when the test says so.
 const holdQuestion = () => {
   const hold = (event) => {
@@ -22,6 +25,24 @@ const holdQuestion = () => {
   };
   addEventListener("message", hold, true);
 };
+// Presses the row and lets go on `beside`, has the list drawn anew, then presses `beside` and lets go on the row.
+// Gives the clicks on a conversation that came of it.
+const pressedAcross = async (view, chat, row, beside, redraw) => {
+  const drag = async (from, to) => {
+    await from.hover();
+    await view.page.mouse.down();
+    await to.hover();
+    await view.page.mouse.up();
+  };
+  await drag(row, beside);
+  await redraw();
+  await chat.evaluate(() => {
+    window.opened = [];
+    document.addEventListener("click", (event) => { if (event.target.closest("[data-conversation-choice]")) window.opened.push(event.isTrusted); }, true);
+  });
+  await drag(beside, row);
+  return chat.evaluate(() => window.opened);
+};
 // Where the question stands, and that all of its buttons can be reached.
 const inside = async (question, view) => {
   const { width, height } = view.page.viewportSize();
@@ -34,7 +55,7 @@ const inside = async (question, view) => {
 
 for (const [size, visit] of SIZES) {
   test(`Community asks at its own door, on ${size}`, async (t) => {
-    const home = await startHome(t);
+    const home = await startHome(t, { posts: [FIRST_POST] });
     const view = await home.visit({ ...visit, script: holdQuestion });
     const chat = await view.open("chat-room");
     await community(chat).waitFor();
@@ -70,12 +91,15 @@ for (const [size, visit] of SIZES) {
     await twoLooks();
     assert.equal(home.reads.some(([, marked]) => marked), false, "nothing counts as read before the answer");
 
+    // Chat can look at once when the question goes, so its first look that counts is awaited from before the press.
+    const isMarked = (request) => /chat-room\/poll$/.test(request.url()) && request.postDataJSON()?.mark_read === true;
+    const firstMarked = view.page.waitForRequest(isMarked);
     await question.getByRole("button", { name: "Join" }).click();
     await view.desktop.locator(".window-question").waitFor({ state: "detached" });
     assert.deepEqual(answered(), [["inbox", `community-presence-open:${home.asked}`]], "only Inbox's own page answered");
     assert.equal(home.presence, "while_open");
     // From then on what the person sees counts as read.
-    await view.page.waitForRequest((request) => /chat-room\/poll$/.test(request.url()) && request.postDataJSON()?.mark_read === true);
+    assert.equal((await firstMarked).postDataJSON().since, 0, "also what came while the question stood there");
     await chat.locator("#message-input:enabled").waitFor();
     await chat.waitForFunction(() => ![...document.querySelectorAll(".conversation-surface, .chat-thread")].some((part) => part.inert));
     view.noErrors();
@@ -108,17 +132,10 @@ test("the keyboard and a press stay on their row when Chat draws its list anew",
   await row("Nora Berg").getByText("Later").waitFor();
   assert.equal(await chat.evaluate(() => document.activeElement === document.body), true);
   // A press that ended elsewhere is over. The next one, which only ends on the row, opens nothing.
-  await row("Nora Berg").hover();
-  await view.page.mouse.down();
-  await heading.hover();
-  await view.page.mouse.up();
-  home.friends = [friend("Nora Berg", "Soon", { unread: true }), friend("Ana Duarte", "Good night")];
-  await row("Nora Berg").getByText("Soon").waitFor();
-  await chat.evaluate(() => { window.clicks = 0; document.addEventListener("click", () => { window.clicks += 1; }, true); });
-  await view.page.mouse.down();
-  await row("Nora Berg").hover();
-  await view.page.mouse.up();
-  assert.equal(await chat.evaluate(() => window.clicks), 1, "only the browser's own click on what holds both");
+  assert.deepEqual(await pressedAcross(view, chat, row("Nora Berg"), heading, async () => {
+    home.friends = [friend("Nora Berg", "Soon", { unread: true }), friend("Ana Duarte", "Good night")];
+    await row("Nora Berg").getByText("Soon").waitFor();
+  }), [], "nobody pressed Nora's row");
   // The list changes between pressing and letting go.
   await row("Nora Berg").hover();
   await view.page.mouse.down();
@@ -149,21 +166,7 @@ test("a press beside the list takes the keyboard and the press from the row", as
   assert.equal(await keyboard(), "body", "the row does not take the keyboard back");
 
   // A press on a row that ends beside the list is over, also when the list is drawn anew.
-  await row("Nora Berg").hover();
-  await view.page.mouse.down();
-  await text.hover();
-  await view.page.mouse.up();
-  await writes("Call me");
-  await chat.evaluate(() => {
-    window.opened = [];
-    document.addEventListener("click", (event) => { if (event.target.closest("[data-conversation-choice]")) window.opened.push(event.isTrusted); }, true);
-  });
-  // The next one begins on the words of the chat and ends on that row.
-  await text.hover();
-  await view.page.mouse.down();
-  await row("Nora Berg").hover();
-  await view.page.mouse.up();
-  assert.deepEqual(await chat.evaluate(() => window.opened), [], "nobody pressed Nora's row");
+  assert.deepEqual(await pressedAcross(view, chat, row("Nora Berg"), text, () => writes("Call me")), [], "nobody pressed Nora's row");
   view.noErrors();
 });
 
@@ -450,6 +453,16 @@ test("the list shows what a friend wrote last, also while an earlier message wai
   await nora.click();
   await quiet;
   assert((await nora.innerText()).includes("Call me"));
+  view.noErrors();
+});
+
+test("Chat of a Home without a way to other people says so and offers no invite", async (t) => {
+  const home = await startHome(t, { alone: true });
+  const view = await home.visit();
+  const chat = await view.open("chat-room");
+  await chat.getByRole("heading", { name: "This Home has no chats with other people", exact: true }).waitFor();
+  assert.doesNotMatch(await chat.locator("body").innerText(), /Invite|Your chats will be here|unavailable/);
+  assert.equal(await chat.getByRole("button", { name: "Invite someone" }).count(), 0);
   view.noErrors();
 });
 

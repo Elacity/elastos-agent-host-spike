@@ -38,9 +38,11 @@ test("only System opens Sharing", () => {
   // Marketplace may name any app, but the desktop launches one that is in no
   // list only with the grant that its owner app gets here.
   const grant = piece("  if (context.kind === \"app-frame\" &&\n      (part ||", "\n  }");
-  assert.match(grant, /\(part \|\| SHELL_MESSAGE_OPEN_TARGET_SOURCES\[context\.targetId\] instanceof Set\)/);
+  assert.match(grant, /\(part \|\| marketplaceViewer \|\| SHELL_MESSAGE_OPEN_TARGET_SOURCES\[context\.targetId\] instanceof Set\)/);
   assert.equal(context.partOfApp({ kind: "app-frame", targetId: "marketplace" }, "services"), null);
   assert.equal(vm.runInContext("SHELL_MESSAGE_OPEN_TARGET_SOURCES.marketplace instanceof Set", context), false);
+  const viewer = piece("  const marketplaceViewer = ", ";");
+  assert.match(viewer, /context\.targetId === "marketplace"\s+&& \(target === "elacity-player" \|\| target === "elacity-reader"\)/);
   // The shells show what is in the list. Sharing is not.
   for (const shell of ["home-gui", "home-cli"]) assert.equal(may(shell, "services", "shell-frame"), false, shell);
   assert.equal(may("system", "services", "shell-frame"), false);

@@ -234,7 +234,7 @@ Common shell messages are:
 | `home:refresh-summary` | Home refreshes Runtime facts. |
 | `home:launch-target` | Runtime returns a target-scoped launch route. |
 | `home:request-unlock` | Home displays its host-owned sign-in surface. With `lock: true` (Lock Screen) Home first asks about open windows and revokes the active session. |
-| `home:sign-out` | Home revokes the active session and reloads the front door. |
+| `home:sign-out` | Home first asks about open windows, revokes the active session and reloads the front door. |
 | `home:close-self` | Home closes the active root shell through Runtime state. |
 
 `home:switch-shell-and-open-target` is the explicit CLI-to-GUI transition for a
@@ -257,6 +257,24 @@ opening a supported object URI, delivering a typed payload to an installed
 viewer, closing the current app, and requesting a fresh passkey proof for an
 approved high-risk operation. Home rejects unknown sources, origins, targets,
 tokens, payload shapes, and operations.
+
+`home:wallet-connector-stop`, with exactly `type`, `requestId`, `connectorId`
+and `connectorToken`, ends the MetaMask or UniSat window's own attempt to
+connect. Home answers the attempt with "Connection cancelled.", unless it is
+saving the address already; then the attempt's own result follows.
+`home:focus-app`, with exactly `type`, `homeToken` and `target`, is accepted
+from Wallet only. It brings the open window of the app that asked back to the
+front and never opens one. The MetaMask window may open
+`wallet-walletconnect`, without a query.
+
+Wallet opens a connection window with `home:open-target`. With the query
+`{ "start": "1" }`, and no other one, the press was "Connect" or "Add address"
+in Wallet. Home then tells the window so once, with
+`home:wallet-connector-event`, exactly `type`, `connectorId`,
+`event: "start"` and `value: null`, and the window begins what its own button
+would begin. The MetaMask window's "Use a wallet on your phone" counts as the
+same press. A window that opens in any other way waits, and one with a waiting
+request stays with it.
 
 The GUI shell receives only presentation commands such as opening or closing a
 window. It does not receive another capsule's authority token. App-to-app work
@@ -284,6 +302,25 @@ for as before. When the page cannot stand there, Inbox shows the request.
 Runtime marks such a request with `asked_in`, the app that asks it. It is not
 counted at the bell, raises no notice, and Inbox lists it only when somebody was
 sent there for it.
+
+### What is written in Chat and not sent
+
+Chat tells Home's page what is written and not sent with `home:chat-drafts`
+(`type`, `homeToken`, `drafts`): a list of pairs, the conversation or null for
+Community, and the text. With `drafts` null, a page that has just opened asks
+for what the Chat windows that are gone have left, and gets the same list back.
+Home's page keeps it in its memory only, for the person who is signed in, until
+that sign-in ends: by Sign Out, by Lock Screen or after 12 hours. It never comes
+back, whoever signs in next. Lock Screen asks first when such text is there, and
+after 12 hours the sign-in picture says that it is lost. No other app can ask
+for it.
+
+### What a person can see
+
+`elastos:shell-layout` tells an app with `visible` whether a person can see it.
+A window under others counts as seen while they lie over less than half of it.
+Home's own page tells the desktop with the command `covered` when one of its
+panels lies over the desktop. Chat and Inbox call a message read by this.
 
 ### First-party Clipboard edge
 
@@ -357,6 +394,34 @@ messages. Home and each client clear text-bearing and in-flight state on
 completion, rejection, timeout, frame retirement, sign-out, or root-shell
 replacement. Copy UI reports success only after the matching Home result
 succeeds.
+
+What Home itself copied goes when that person has left. After each write Home
+keeps a SHA-256 print of the text, never the text, in this browser. When the
+sign-in surface appears, after Lock Screen, Sign Out, or a sign-in that ended,
+Home compares that print with the OS Clipboard and empties the Clipboard only
+if it still holds exactly that text. Without a print it does not look. It looks
+only where `clipboard-read` is already granted, so no browser question stands on
+the sign-in surface. Everywhere else, as in Safari and Firefox, the surface says
+that something copied in Home may still be on this device's clipboard. A page
+that is not in front says so too, and looks once it is. The print stays, and
+every later sign-in surface says the same, until a look has emptied the
+Clipboard or found something else there, or until a person presses "I copied
+something else". Sign Out looks before the page loads again. A page that already
+stood at the sign-in surface does the same once Home answers it that nobody is
+signed in: when another tab ends the sign-in, and whenever somebody comes to it.
+The words stand in whatever is open there: the picture, a form such as "Create
+account", or the wallet sheet. An empty text that Home writes leaves no print.
+Nor does what is copied at the sign-in surface itself, the link for a wallet on
+a phone: it belongs to nobody who has left, so Home never takes it back. It
+replaces what was there, so a print from before goes.
+
+The sign-in surface greets by name only an owner of this Home, and of two only
+the one who signed in first in this browser. Home keeps the name of a guest or
+of a second person nowhere in the browser. A Home that has no owner yet takes the
+name of the one before away. When one tab ends the sign-in, the
+other tabs of that browser ask Home anew at once and close their windows, also
+while nobody looks at them, while they still open, and while an older question
+is under way. Without an answer they ask again.
 
 ### Injected wallet connector effects (N2)
 
@@ -1313,7 +1378,8 @@ Home cannot read its Wallet keys, readiness is `unavailable` and System says so.
 A complete import makes its kit the current one when that kit holds the Profile and
 every Wallet key of this Home. Until every Wallet account of an imported kit is
 here, readiness is `setup_required` with the reason `recovery_unfinished`: Home asks
-for the same kit again, and a newly saved kit does not change that. A kit that a
+for the same kit again, and a newly saved kit does not change that. Only Wallet says
+that an account is here, by naming its key as available; a closed Wallet cannot. A kit that a
 person saved without a part Home could not read is never the current one.
 
 ## Recovery And Cleanup

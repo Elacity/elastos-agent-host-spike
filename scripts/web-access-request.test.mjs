@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { bindWebAccess, webAccessRequest as wallet, notAllowedText as walletText, requireSaved as walletSaved } from "../capsules/wallet/browser/wallet-web-access.js";
 import { createWalletStateLoader } from "../capsules/wallet/browser/wallet-state.js";
-import { confirmWebAccess, requestedHosts } from "../capsules/home/browser/web-access-confirm.js";
+import { askWebAccess, requestedHosts } from "../capsules/home/browser/web-access-confirm.js";
 import { webAccessRequest as market, notAllowedText as marketText, requireSaved as marketSaved } from "../capsules/marketplace/browser/web-access.js";
 
 const needs = [
@@ -52,13 +52,12 @@ async function drawn(state, saved = false) {
     const loadShopsData = () => readWebAccess(), loadMediaData = loadShopsData, loadCatalogItems = loadShopsData, loadPayTokens = loadShopsData;
     const els = { storeSections: {} }, icons = {};
     const emptyState = (title) => title, escapeHtml = (text) => text;
-    const bindAppActions = () => {}, renderExploreChips = () => {};
-    ${["readWebAccess", "allowWebAccess", "webAccessNotice", "renderShopsSections", "renderMarketPending"].map(cut).join("\n")}
+    const bindAppActions = () => {};
+    ${["readWebAccess", "allowWebAccess", "webAccessNotice", "renderShopsSections", "marketPendingMarkup"].map(cut).join("\n")}
     if (saved) await allowWebAccess();
     renderShopsSections();
     const shops = els.storeSections.innerHTML;
-    renderMarketPending();
-    return { shops, market: els.storeSections.innerHTML };
+    return { shops, market: marketPendingMarkup(false) };
   })()`)(state, saved);
 }
 
@@ -140,7 +139,7 @@ test("the sentence names every address the button allows, and no other", () => {
   }
 });
 
-test("Home shows the exact list before the passkey, and only a yes goes on", async () => {
+test("Home shows the exact list beside the passkey, and only a yes goes on", async () => {
   const request = { hosts: ["one.example", "two.example"] };
   assert.deepEqual(requestedHosts("wallet", request), request.hosts);
   for (const [target, bad] of [
@@ -149,24 +148,37 @@ test("Home shows the exact list before the passkey, and only a yes goes on", asy
   ]) assert.equal(requestedHosts(target, bad), null);
 
   globalThis.document = { createElement: () => ({}) };
-  const press = async (button) => {
-    const parts = {};
+  // `end`: what happens while the passkey is asked for.
+  const press = async (end) => {
+    const parts = {}, asked = [];
     const dialog = {
       open: false,
       querySelector: (id) => (parts[id.replace("#home-web-access-", "")] ??= { replaceChildren(...rows) { this.rows = rows; } }),
       showModal() { this.open = true; },
-      close(value) { this.open = false; this.returnValue = value; this.onclose(); },
+      close() { this.open = false; this.onclose?.(); },
     };
-    const answer = confirmWebAccess(dialog, "wallet", request.hosts);
-    assert.equal(await confirmWebAccess(dialog, "wallet", request.hosts), false, "one box at a time");
-    assert.deepEqual(parts.hosts.rows.map((row) => row.textContent), request.hosts);
+    const passkey = Promise.withResolvers();
+    const answer = askWebAccess(dialog, "wallet", request.hosts, (signal) => {
+      // The list stands there before the passkey is asked for, and nothing else has to be pressed.
+      asked.push([dialog.open, parts.hosts.rows.map((row) => row.textContent), signal.aborted]);
+      signal.addEventListener("abort", () => asked.push("ended"));
+      return passkey.promise;
+    }).then((token) => ({ token }), (error) => ({ error: error.message }));
+    await assert.rejects(askWebAccess(dialog, "wallet", request.hosts, () => assert.fail("one box at a time")), /not allowed/);
     assert.equal(parts.copy.textContent, "Wallet asks to use these 2 addresses:");
-    if (button) parts[button].onclick(); else dialog.onclose(); // Escape closes without a value
-    return answer;
+    assert.equal(dialog.open, true);
+    end(parts, dialog, passkey);
+    // A passkey that comes after a no is one that came too late.
+    passkey.resolve("late");
+    const result = await answer;
+    assert.equal(dialog.open, false);
+    return [result, asked];
   };
-  assert.equal(await press("allow"), true);
-  assert.equal(await press("cancel"), false);
-  assert.equal(await press(null), false);
+  const shown = [true, request.hosts, false], no = { error: "Web access was not allowed." };
+  assert.deepEqual(await press((_parts, _dialog, passkey) => passkey.resolve("token")), [{ token: "token" }, [shown]]);
+  assert.deepEqual(await press((parts) => parts.cancel.onclick()), [no, [shown, "ended"]]);
+  assert.deepEqual(await press((_parts, dialog) => dialog.close()), [no, [shown, "ended"]], "Escape, a lock, another person");
+  assert.deepEqual(await press((_parts, _dialog, passkey) => passkey.reject(new Error("refused"))), [{ error: "refused" }, [shown]]);
 });
 
 test("a full list is named, instead of asking for the passkey again", () => {

@@ -16,6 +16,13 @@ pub fn default_data_dir() -> PathBuf {
         .join("elastos")
 }
 
+/// The folder of a Home as a whole path. A person may name it from the folder they
+/// are in, and the box of a helper takes no such path.
+pub fn whole_data_dir(named: Option<PathBuf>) -> PathBuf {
+    let folder = named.unwrap_or_else(default_data_dir);
+    std::path::absolute(&folder).unwrap_or(folder)
+}
+
 pub struct OwnershipRepairGuard {
     path: PathBuf,
 }
@@ -77,6 +84,37 @@ pub struct TrustedSourcesConfig {
     pub default_source: String,
     #[serde(default)]
     pub sources: Vec<TrustedSource>,
+}
+
+impl TrustedSource {
+    /// What follows the install command for a Home in a place of its own. The
+    /// installer changes such a Home only when the command names that place.
+    pub(crate) fn install_place(&self) -> String {
+        let real = |path: &std::path::Path| {
+            path.parent()
+                .and_then(|place| std::fs::canonicalize(place).ok())
+        };
+        let recorded = std::path::Path::new(&self.install_path);
+        let usual = default_install_path();
+        let same = real(recorded).is_some_and(|place| real(&usual) == Some(place));
+        match recorded.parent() {
+            Some(own) if own.is_absolute() && !same && Some(own) != usual.parent() => {
+                let own = own.to_string_lossy().replace('\'', r"'\''");
+                format!(" -s -- --install-dir '{own}'")
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// What a person does for a new version when this source names no computer that
+    /// Home could ask: its releases come with the install command alone.
+    pub fn no_server_to_ask(&self) -> Option<String> {
+        if !self.connect_ticket.trim().is_empty() || !self.publisher_node_id.trim().is_empty() {
+            return None;
+        }
+        let command = crate::update::install_command(self)?;
+        Some(format!("Home cannot look for a new version by itself. To get one, run this in a terminal on the computer that runs Home: {command}{}", self.install_place()))
+    }
 }
 
 impl TrustedSourcesConfig {
@@ -352,11 +390,11 @@ fn confirm_signer_change_with_io(
     writeln!(output, "New signer: {}", publisher)?;
     writeln!(
         output,
-        "Compare the new DID with the publisher's published DID."
+        "Compare the new key with the one that the publisher made known."
     )?;
     write!(
         output,
-        "Type the complete new DID to confirm, or press Enter to cancel: "
+        "Type the complete new key to confirm, or press Enter to cancel: "
     )?;
     output.flush()?;
     let mut response = String::new();
@@ -374,7 +412,7 @@ fn run_source_command_with_confirmation(
 
     match cmd {
         SourceCommand::FetchFile { .. } => {
-            anyhow::bail!("Carrier file fetch requires the asynchronous source handler")
+            anyhow::bail!("This file fetch requires the asynchronous source handler")
         }
         SourceCommand::Add {
             name,
@@ -708,7 +746,7 @@ pub async fn fetch_source_file(
     let peer: iroh::PublicKey = source.publisher_node_id.parse()?;
     anyhow::ensure!(
         peer.to_string() == source.publisher_node_id,
-        "Artifact source requires one canonical Carrier node ID"
+        "Artifact source requires one canonical node ID of the publisher"
     );
     anyhow::ensure!(
         !output.exists() && output.symlink_metadata().is_err(),
@@ -1260,7 +1298,7 @@ mod tests {
             trusted_dids,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("Signer DID mismatch"));
+        assert!(error.to_string().contains("Signer key mismatch"));
         assert_eq!(
             std::fs::read(trusted_sources_path(dir.path())).unwrap(),
             persisted

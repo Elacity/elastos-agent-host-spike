@@ -119,8 +119,8 @@ pub(crate) const OP_CUSTODY_EVALUATE: &str = "evaluate";
 pub(crate) const OP_COLLABORATION_CUSTODY_QUERY: &str = "query";
 pub(crate) const OP_COLLABORATION_CUSTODY_DELIVER: &str = "deliver";
 pub(crate) const OP_CUSTODY_POOL_DESCRIBE: &str = "describe";
-pub(crate) const OP_CUSTODY_POOL_SESSION_PREPARE: &str = "session.prepare";
-pub(crate) const OP_CUSTODY_POOL_SESSION_OPEN: &str = "session.open";
+pub(crate) const OP_CUSTODY_POOL_SESSION_PREPARE: &str = "session.prepare.v2";
+pub(crate) const OP_CUSTODY_POOL_SESSION_OPEN: &str = "session.open.v2";
 pub(crate) const OP_CUSTODY_POOL_SESSION_READ: &str = "session.read";
 pub(crate) const OP_CUSTODY_POOL_SESSION_CLOSE: &str = "session.close";
 pub(crate) const OP_CUSTODY_POOL_SEAL_OPEN: &str = "seal.open";
@@ -467,6 +467,11 @@ pub(crate) const CUSTODY_SURFACE: &[SurfaceItem] = &[
     pending("custody.nodes.find", METHOD, STAGE_CUSTODY_DISCOVERY),
     pending(
         "custody.node_requests.send",
+        METHOD,
+        STAGE_CUSTODY_DISCOVERY,
+    ),
+    pending(
+        "custody.node_requests.dismiss",
         METHOD,
         STAGE_CUSTODY_DISCOVERY,
     ),

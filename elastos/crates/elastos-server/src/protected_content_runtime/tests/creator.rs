@@ -26,24 +26,100 @@ async fn protected_content_availability_publishes_status_refetches_and_verifies_
     assert!(!debug.contains("segments/"));
 }
 
+/// A tool that cannot start (here: its loader cannot find a shared library)
+/// is refused at import, naming only the library, before any private state
+/// is kept.
 #[cfg(unix)]
 #[test]
-fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_tools() {
+fn media_prerequisite_refuses_a_tool_that_cannot_start() {
     let temp = safe_ancestor_tempdir();
     let data_dir = temp.path().join("data");
-    let source = temp.path().join("source:tools");
-    let marker = temp.path().join("executed");
+    let source = temp.path().join("tools");
     owner_only_dir(&source);
     write_media_prerequisite(
         &source.join("ffmpeg"),
-        format!("#!/bin/sh\ntouch '{}'\n", marker.display()).as_bytes(),
+        b"#!/bin/sh\necho \"$0: error while loading shared libraries: libavdevice.so.61: cannot open shared object file\" >&2\nexit 127\n",
         0o700,
     );
-    write_media_prerequisite(
-        &source.join("ffprobe"),
-        format!("#!/bin/sh\ntouch '{}'\n", marker.display()).as_bytes(),
-        0o700,
+    write_media_prerequisite(&source.join("ffprobe"), &runnable_tool(b"ffprobe"), 0o700);
+
+    let error =
+        prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
+            .unwrap_err()
+            .to_string();
+
+    assert!(
+        error.contains("ffmpeg cannot start: it needs libavdevice.so.61, which is not installed"),
+        "{error}"
     );
+    assert!(!error.contains(temp.path().to_str().unwrap()), "{error}");
+    assert!(!media_config_path(&data_dir).exists());
+    for name in ["ffmpeg", "ffprobe"] {
+        assert!(!data_dir
+            .join("protected-content/media-provider/tools")
+            .join(name)
+            .exists());
+    }
+}
+
+/// A matching re-import runs the private copy again, so a tool an upgrade
+/// broke since the last import is refused and named. The tool sees nothing of
+/// this test from its box, so the age of its own file tells it when to break.
+#[cfg(unix)]
+#[test]
+fn media_prerequisite_reimport_refuses_a_private_copy_that_stopped_starting() {
+    let temp = safe_ancestor_tempdir();
+    let data_dir = temp.path().join("data");
+    let source = temp.path().join("tools");
+    owner_only_dir(&source);
+    let script = b"#!/bin/sh\n[ \"$0\" -nt /bin/sh ] && exit 0\necho 'dyld[1]: Library not loaded: /opt/homebrew/opt/x264/lib/libx264.164.dylib' >&2\nexit 134\n";
+    write_media_prerequisite(&source.join("ffmpeg"), script, 0o700);
+    write_media_prerequisite(&source.join("ffprobe"), &runnable_tool(b"ffprobe"), 0o700);
+    prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
+        .unwrap();
+    let config = fs::read(media_config_path(&data_dir)).unwrap();
+
+    let private = data_dir.join("protected-content/media-provider/tools/ffmpeg");
+    let private = fs::File::open(private).unwrap();
+    private.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let error =
+        prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
+            .unwrap_err()
+            .to_string();
+
+    assert!(error.contains("it needs libx264.164.dylib,"), "{error}");
+    assert!(!error.contains("/opt/homebrew"), "{error}");
+    assert_eq!(fs::read(media_config_path(&data_dir)).unwrap(), config);
+}
+
+#[cfg(unix)]
+#[test]
+fn media_prerequisite_import_is_bounded_private_idempotent_and_runs_only_version() {
+    let temp = safe_ancestor_tempdir();
+    let data_dir = temp.path().join("data");
+    let source = temp.path().join("source:tools");
+    let runs = temp.path().join("runs");
+    owner_only_dir(&source);
+    // Import runs only the private copy, and only as `-version`: the supplied
+    // file itself is never run. It runs in a box, so the tool cannot write.
+    for name in ["ffmpeg", "ffprobe"] {
+        write_media_prerequisite(
+            &source.join(name),
+            format!(
+                "#!/bin/sh\necho \"$0 $*\" >> '{}'\ncase \"$0 $*\" in\n*/protected-content/media-provider/tools/{name}' -version') exit 0 ;;\nesac\nexit 9\n",
+                runs.display()
+            )
+            .as_bytes(),
+            0o700,
+        );
+    }
+    prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
+        .unwrap();
+    assert!(!runs.exists(), "a tool wrote outside its box");
+    fs::remove_dir_all(data_dir.join("protected-content")).unwrap();
+    for name in ["ffmpeg", "ffprobe"] {
+        write_media_prerequisite(&source.join(name), &runnable_tool(name.as_bytes()), 0o700);
+    }
 
     prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
         .unwrap();
@@ -54,7 +130,6 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
     prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
         .unwrap();
 
-    assert!(!marker.exists());
     assert_eq!(fs::read(&config_path).unwrap(), original_config);
     assert_eq!(
         fs::read(data_dir.join("protected-content/media-provider/tools/ffmpeg")).unwrap(),
@@ -104,8 +179,16 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
     let tools_dir = data_dir.join("protected-content/media-provider/tools");
     let imported_ffmpeg = fs::read(tools_dir.join("ffmpeg")).unwrap();
     let imported_probe = fs::read(tools_dir.join("ffprobe")).unwrap();
-    write_media_prerequisite(&source.join("ffmpeg"), b"upgraded ffmpeg", 0o700);
-    write_media_prerequisite(&source.join("ffprobe"), b"upgraded ffprobe", 0o700);
+    write_media_prerequisite(
+        &source.join("ffmpeg"),
+        &runnable_tool(b"upgraded ffmpeg"),
+        0o700,
+    );
+    write_media_prerequisite(
+        &source.join("ffprobe"),
+        &runnable_tool(b"upgraded ffprobe"),
+        0o700,
+    );
     let unchanged = |config: &[u8]| {
         assert_eq!(fs::read(&config_path).unwrap(), config);
         assert_eq!(fs::read(tools_dir.join("ffmpeg")).unwrap(), imported_ffmpeg);
@@ -122,10 +205,14 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
 
     // Bytes altered after the signed archive was verified are refused before any rename.
     let signed = MediaToolsTrust::SignedRelease(SignedMediaToolDigests {
-        ffmpeg: sha2::Sha256::digest(b"upgraded ffmpeg").into(),
-        ffprobe: sha2::Sha256::digest(b"upgraded ffprobe").into(),
+        ffmpeg: sha2::Sha256::digest(runnable_tool(b"upgraded ffmpeg")).into(),
+        ffprobe: sha2::Sha256::digest(runnable_tool(b"upgraded ffprobe")).into(),
     });
-    write_media_prerequisite(&source.join("ffprobe"), b"tampered ffprobe", 0o700);
+    write_media_prerequisite(
+        &source.join("ffprobe"),
+        &runnable_tool(b"tampered ffprobe"),
+        0o700,
+    );
     let error =
         prepare_runtime_media_provider_prerequisite(&data_dir, &source, signed).unwrap_err();
     assert!(error
@@ -136,14 +223,22 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
     // A symlinked supplied tool is refused, whatever its target.
     let linked = temp.path().join("linked-source");
     owner_only_dir(&linked);
-    write_media_prerequisite(&linked.join("real-ffprobe"), b"upgraded ffprobe", 0o700);
+    write_media_prerequisite(
+        &linked.join("real-ffprobe"),
+        &runnable_tool(b"upgraded ffprobe"),
+        0o700,
+    );
     std::os::unix::fs::symlink(linked.join("real-ffprobe"), linked.join("ffprobe")).unwrap();
     fs::copy(source.join("ffmpeg"), linked.join("ffmpeg")).unwrap();
     let error =
         prepare_runtime_media_provider_prerequisite(&data_dir, &linked, signed).unwrap_err();
     assert!(error.to_string().contains("symbolic link"), "{error}");
     unchanged(&bounded_bytes);
-    write_media_prerequisite(&source.join("ffprobe"), b"upgraded ffprobe", 0o700);
+    write_media_prerequisite(
+        &source.join("ffprobe"),
+        &runnable_tool(b"upgraded ffprobe"),
+        0o700,
+    );
     let linked_dir = temp.path().join("linked-dir");
     std::os::unix::fs::symlink(&source, &linked_dir).unwrap();
     let error =
@@ -170,17 +265,21 @@ fn media_prerequisite_import_is_bounded_private_idempotent_and_never_executes_to
     }
 
     // The signed release's pair is re-imported and tuned limits are kept.
-    write_media_prerequisite(&source.join("ffprobe"), b"upgraded ffprobe", 0o700);
+    write_media_prerequisite(
+        &source.join("ffprobe"),
+        &runnable_tool(b"upgraded ffprobe"),
+        0o700,
+    );
     prepare_runtime_media_provider_prerequisite(&data_dir, &source, signed).unwrap();
     let upgraded = || {
         assert_eq!(fs::read(&config_path).unwrap(), bounded_bytes);
         assert_eq!(
             fs::read(tools_dir.join("ffmpeg")).unwrap(),
-            b"upgraded ffmpeg"
+            runnable_tool(b"upgraded ffmpeg")
         );
         assert_eq!(
             fs::read(tools_dir.join("ffprobe")).unwrap(),
-            b"upgraded ffprobe"
+            runnable_tool(b"upgraded ffprobe")
         );
         for name in ["ffmpeg", "ffprobe"] {
             let metadata = fs::symlink_metadata(tools_dir.join(name)).unwrap();
@@ -219,8 +318,9 @@ fn a_media_tool_starts_only_as_setup_imported_it() {
     let data_dir = temp.path().join("data");
     let source = temp.path().join("tools");
     owner_only_dir(&source);
+    let runnable = |tag: &str| super::super::runnable_media_tool_for_test(tag.as_bytes());
     for name in ["ffmpeg", "ffprobe"] {
-        write_media_prerequisite(&source.join(name), name.as_bytes(), 0o700);
+        write_media_prerequisite(&source.join(name), &runnable(name), 0o700);
     }
     let import = || {
         let trust = MediaToolsTrust::MustMatch;
@@ -246,10 +346,10 @@ fn a_media_tool_starts_only_as_setup_imported_it() {
         fs::write(&tool, bytes).unwrap();
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o500)).unwrap();
     };
-    write_tool(b"ffprobf");
+    write_tool(&runnable("ffprobf"));
     check("ffmpeg").unwrap();
     assert!(check("ffprobe").is_err(), "a changed tool of the same size");
-    write_tool(b"ffprobe");
+    write_tool(&runnable("ffprobe"));
     check("ffprobe").unwrap();
 
     for record_bytes in [None, Some(&b"{}"[..])] {
@@ -278,12 +378,12 @@ fn media_source_accepts_group_writable_ancestors_and_keeps_file_guards() {
     let tools = shared.join("tools");
     owner_only_dir(&tools);
     let tool = tools.join("ffmpeg");
-    write_media_prerequisite(&tool, b"private executable", 0o700);
+    write_media_prerequisite(&tool, &runnable_tool(b"private executable"), 0o700);
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
     let mut source = super::super::open_runtime_media_tool(&tools, "ffmpeg").unwrap();
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut source.file, &mut bytes).unwrap();
-    assert_eq!(bytes, b"private executable");
+    assert_eq!(bytes, runnable_tool(b"private executable"));
     assert_eq!(fs::metadata(&shared).unwrap().mode() & 0o1777, 0o775);
     drop(source);
 
@@ -298,7 +398,10 @@ fn media_source_accepts_group_writable_ancestors_and_keeps_file_guards() {
         assert!(super::super::open_runtime_media_tool(&tools, "ffmpeg").is_err());
         assert_eq!(fs::metadata(&shared).unwrap().mode() & 0o1777, mode);
     }
-    assert_eq!(fs::read(&tool).unwrap(), b"private executable");
+    assert_eq!(
+        fs::read(&tool).unwrap(),
+        runnable_tool(b"private executable")
+    );
 }
 
 #[cfg(unix)]
@@ -308,7 +411,7 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
     let missing_data = temp.path().join("missing-data");
     let missing = temp.path().join("missing-tools");
     owner_only_dir(&missing);
-    write_media_prerequisite(&missing.join("ffmpeg"), b"ffmpeg", 0o700);
+    write_media_prerequisite(&missing.join("ffmpeg"), &runnable_tool(b"ffmpeg"), 0o700);
     let error = prepare_runtime_media_provider_prerequisite(
         &missing_data,
         &missing,
@@ -321,8 +424,16 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
     let unsafe_data = temp.path().join("unsafe-data");
     let unsafe_tools = temp.path().join("unsafe-tools");
     owner_only_dir(&unsafe_tools);
-    write_media_prerequisite(&unsafe_tools.join("ffmpeg"), b"ffmpeg", 0o720);
-    write_media_prerequisite(&unsafe_tools.join("ffprobe"), b"ffprobe", 0o700);
+    write_media_prerequisite(
+        &unsafe_tools.join("ffmpeg"),
+        &runnable_tool(b"ffmpeg"),
+        0o720,
+    );
+    write_media_prerequisite(
+        &unsafe_tools.join("ffprobe"),
+        &runnable_tool(b"ffprobe"),
+        0o700,
+    );
     assert!(prepare_runtime_media_provider_prerequisite(
         &unsafe_data,
         &unsafe_tools,
@@ -343,7 +454,11 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
         fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    write_media_prerequisite(&oversized_tools.join("ffprobe"), b"ffprobe", 0o700);
+    write_media_prerequisite(
+        &oversized_tools.join("ffprobe"),
+        &runnable_tool(b"ffprobe"),
+        0o700,
+    );
     assert!(prepare_runtime_media_provider_prerequisite(
         &oversized_data,
         &oversized_tools,
@@ -358,7 +473,11 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
     let non_file_tools = temp.path().join("non-file-tools");
     owner_only_dir(&non_file_tools);
     owner_only_dir(&non_file_tools.join("ffmpeg"));
-    write_media_prerequisite(&non_file_tools.join("ffprobe"), b"ffprobe", 0o700);
+    write_media_prerequisite(
+        &non_file_tools.join("ffprobe"),
+        &runnable_tool(b"ffprobe"),
+        0o700,
+    );
     assert!(prepare_runtime_media_provider_prerequisite(
         &non_file_data,
         &non_file_tools,
@@ -371,8 +490,16 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
     let unsafe_parent_data = temp.path().join("unsafe-parent-data");
     let unsafe_parent_tools = temp.path().join("unsafe-parent-tools");
     owner_only_dir(&unsafe_parent_tools);
-    write_media_prerequisite(&unsafe_parent_tools.join("ffmpeg"), b"ffmpeg", 0o700);
-    write_media_prerequisite(&unsafe_parent_tools.join("ffprobe"), b"ffprobe", 0o700);
+    write_media_prerequisite(
+        &unsafe_parent_tools.join("ffmpeg"),
+        &runnable_tool(b"ffmpeg"),
+        0o700,
+    );
+    write_media_prerequisite(
+        &unsafe_parent_tools.join("ffprobe"),
+        &runnable_tool(b"ffprobe"),
+        0o700,
+    );
     fs::set_permissions(&unsafe_parent_tools, fs::Permissions::from_mode(0o777)).unwrap();
     let refusal = prepare_runtime_media_provider_prerequisite(
         &unsafe_parent_data,
@@ -399,13 +526,21 @@ fn media_prerequisite_rejects_missing_unsafe_and_oversized_tools_before_config()
     let linked_data = temp.path().join("linked-data");
     let linked_tools = temp.path().join("linked-tools");
     owner_only_dir(&linked_tools);
-    write_media_prerequisite(&linked_tools.join("ffmpeg"), b"ffmpeg", 0o700);
+    write_media_prerequisite(
+        &linked_tools.join("ffmpeg"),
+        &runnable_tool(b"ffmpeg"),
+        0o700,
+    );
     fs::hard_link(
         linked_tools.join("ffmpeg"),
         linked_tools.join("ffmpeg-copy"),
     )
     .unwrap();
-    write_media_prerequisite(&linked_tools.join("ffprobe"), b"ffprobe", 0o700);
+    write_media_prerequisite(
+        &linked_tools.join("ffprobe"),
+        &runnable_tool(b"ffprobe"),
+        0o700,
+    );
     assert!(prepare_runtime_media_provider_prerequisite(
         &linked_data,
         &linked_tools,
@@ -482,14 +617,26 @@ fn media_prerequisite_conflict_cleans_only_files_created_by_that_attempt() {
     let data_dir = temp.path().join("data");
     let source = temp.path().join("source");
     owner_only_dir(&source);
-    write_media_prerequisite(&source.join("ffmpeg"), b"ffmpeg-source", 0o700);
-    write_media_prerequisite(&source.join("ffprobe"), b"ffprobe-source", 0o700);
+    write_media_prerequisite(
+        &source.join("ffmpeg"),
+        &runnable_tool(b"ffmpeg-source"),
+        0o700,
+    );
+    write_media_prerequisite(
+        &source.join("ffprobe"),
+        &runnable_tool(b"ffprobe-source"),
+        0o700,
+    );
     let tools = data_dir.join("protected-content/media-provider/tools");
     owner_only_dir(&data_dir);
     owner_only_dir(&data_dir.join("protected-content"));
     owner_only_dir(&data_dir.join("protected-content/media-provider"));
     owner_only_dir(&tools);
-    write_media_prerequisite(&tools.join("ffprobe"), b"preserved-conflict", 0o500);
+    write_media_prerequisite(
+        &tools.join("ffprobe"),
+        &runnable_tool(b"preserved-conflict"),
+        0o500,
+    );
 
     let error =
         prepare_runtime_media_provider_prerequisite(&data_dir, &source, MediaToolsTrust::MustMatch)
@@ -498,7 +645,7 @@ fn media_prerequisite_conflict_cleans_only_files_created_by_that_attempt() {
     assert!(error.to_string().contains("ffprobe import conflicts"));
     assert_eq!(
         fs::read(tools.join("ffprobe")).unwrap(),
-        b"preserved-conflict"
+        runnable_tool(b"preserved-conflict")
     );
     assert!(!tools.join("ffmpeg").exists());
     assert!(!media_config_path(&data_dir).exists());
@@ -1317,12 +1464,19 @@ async fn remote_seal_publication_requires_finality_and_authorized_manifest_befor
             NOW,
         )
         .unwrap();
-        let stored = root
-            .provision_remote_share(pool_did(), &provision.to_json_vec().unwrap(), NOW)
-            .unwrap();
+        assert!(matches!(
+            root.provision_remote_share(pool_did(), &provision.to_json_vec().unwrap(), NOW),
+            Err(custody_provider::RemoteShareWriteError::Refused)
+        ));
+        let store = elastos_protected_content_custody::NodeLocalShareStoreV1::new(
+            root.node_public_key,
+            root.data_root.join(custody_provider::NODE_SHARE_STORE_DIR),
+        );
+        assert_eq!(store.count().unwrap(), 0);
         receipts.push(
-            crate::custody_pool_seal::VerifiedRemoteShareReceipt::from_local_store(
-                stored.provisioned().receipt(),
+            crate::custody_pool_seal::tests::VerifiedRemoteShareReceipt::for_test(
+                root.node_public_key,
+                provision.record.record_identity().unwrap(),
             ),
         );
     }
@@ -1350,8 +1504,7 @@ async fn remote_seal_publication_requires_finality_and_authorized_manifest_befor
     assert_eq!(statement.completed_at, NOW);
     // The session attestation starts at a minter clock up to the allowed skew
     // ahead of this node's reading. The completion closes that session, so it
-    // starts with it, and this node's custody provider signs it. A reading
-    // after the session start is kept as it is.
+    // starts with it. A reading after the session start is kept as it is.
     let skewed = publication
         .prepare_completion(
             &descriptor,
@@ -1369,9 +1522,6 @@ async fn remote_seal_publication_requires_finality_and_authorized_manifest_befor
         },
         statement
     );
-    roots[0]
-        .sign_remote_seal_completion(pool_did(), &descriptor, &request, skewed, NOW)
-        .unwrap();
     assert_eq!(
         publication
             .prepare_completion(&descriptor, &request, node, NOW + 4, NOW + 3)
@@ -1379,39 +1529,31 @@ async fn remote_seal_publication_requires_finality_and_authorized_manifest_befor
             .completed_at,
         NOW + 4
     );
-    assert!(roots[1]
+    // No node stores the share of a remote seal any more, so none signs a
+    // completion for it, in time or not.
+    assert!(roots[0]
+        .sign_remote_seal_completion(pool_did(), &descriptor, &request, skewed, NOW)
+        .is_err());
+    assert!(roots[0]
         .sign_remote_seal_completion(pool_did(), &descriptor, &request, statement.clone(), NOW)
         .is_err());
-    let mut different_mint = request.statement().clone();
-    different_mint.request_nonce = [0x36; 16];
-    let signature =
-        node_signing_key(POOL_AUTHORITY_SEED).sign(&different_mint.canonical_bytes().unwrap());
-    let different_mint = SignedMintRequestV1::new(different_mint, signature.to_bytes()).unwrap();
-    let replayed_publication = publication
-        .prepare_completion(&descriptor, &different_mint, node, NOW, NOW)
-        .unwrap();
-    assert!(roots[0]
-        .sign_remote_seal_completion(
-            pool_did(),
-            &descriptor,
-            &different_mint,
-            replayed_publication,
-            NOW
-        )
-        .is_err());
-    let mut wrong_commitment = statement.clone();
-    wrong_commitment.content_key_commitment = Digest32::new([0x37; 32]);
-    assert!(roots[0]
-        .sign_remote_seal_completion(pool_did(), &descriptor, &request, wrong_commitment, NOW)
-        .is_err());
-    let mut changed = statement.clone();
-    changed.completed_at = NOW + 1;
-    let completed = roots[0]
-        .sign_remote_seal_completion(pool_did(), &descriptor, &request, statement, NOW)
-        .unwrap();
-    let changed = roots[0]
-        .sign_remote_seal_completion(pool_did(), &descriptor, &request, changed, NOW + 1)
-        .unwrap();
+    let mut changed_statement = statement.clone();
+    changed_statement.completed_at = NOW + 1;
+    let sealer_key = node_signing_key(POOL_NODE_SEEDS[0]);
+    let completed = elastos_protected_content_contracts::SignedSealCompletedV1::new(
+        statement.clone(),
+        sealer_key
+            .sign(&statement.canonical_bytes().unwrap())
+            .to_bytes(),
+    )
+    .unwrap();
+    let changed = elastos_protected_content_contracts::SignedSealCompletedV1::new(
+        changed_statement.clone(),
+        sealer_key
+            .sign(&changed_statement.canonical_bytes().unwrap())
+            .to_bytes(),
+    )
+    .unwrap();
     let attestation = roots[0]
         .attest_remote_seal_upload(pool_did(), &descriptor, &request, session, NOW)
         .unwrap();
@@ -1423,13 +1565,17 @@ async fn remote_seal_publication_requires_finality_and_authorized_manifest_befor
         endpoint_did: peer_did_for_seed(0x82),
         local: false,
     };
-    let store = crate::custody_seal_completion::SealerCompletionStore::new(&roots[0].data_root);
+    let store = crate::custody_pool_seal::tests::completion::SealerCompletionStore::new(
+        &roots[0].data_root,
+    );
     let session_id = attestation.session_id();
     assert!(store.replay(&owner, session_id, NOW).unwrap().is_none());
     store
         .commit(&owner, &descriptor, &request, &attestation, &completed, NOW)
         .unwrap();
-    let restarted = crate::custody_seal_completion::SealerCompletionStore::new(&roots[0].data_root);
+    let restarted = crate::custody_pool_seal::tests::completion::SealerCompletionStore::new(
+        &roots[0].data_root,
+    );
     assert_eq!(
         restarted.replay(&owner, session_id, NOW + 1).unwrap(),
         Some(completed.clone())
@@ -1900,6 +2046,7 @@ fn accepted_floor_never_exceeds_new_mint_target() {
     let floor = super::super::PROTECTED_CONTENT_ACCEPTED_REPLICA_FLOOR;
     let target = super::super::PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET;
     assert_eq!(floor, 1, "a listing verified with one copy stays valid");
+    assert!(target >= 2, "a new mint keeps at least two verified copies");
     assert_ne!(
         floor.cmp(&target),
         std::cmp::Ordering::Greater,
@@ -2610,6 +2757,171 @@ async fn media_dash_mint_refuses_a_protected_segment_over_the_cap_and_the_cap_fi
     );
 }
 
+fn replica_share(
+    encrypted: &EncryptedContentIdentityV1,
+    kid: ContentAccessIdV1,
+) -> elastos_protected_content_contracts::SignedPoolMintShareAnyV1 {
+    use elastos_protected_content_contracts::{
+        KeyEnvelopeIdentityV1, PoolDidV1, PoolMintShareStatementV2, SignedPoolMintShareAnyV1,
+        SignedPoolMintShareV2,
+    };
+    let template = custody_envelope_for_media(0x41)
+        .key_envelope_identity()
+        .unwrap();
+    let envelope = KeyEnvelopeIdentityV1::new(
+        encrypted.clone(),
+        template.envelope_sha256(),
+        template.envelope_bytes(),
+        template.node_set_id(),
+        template.threshold(),
+        template.custody_pool(),
+        template.custody_epoch(),
+        template.custody_committee_authorization(),
+    )
+    .unwrap();
+    let signer = node_signing_key(0x36);
+    let key = signer.verifying_key().to_bytes();
+    let statement = PoolMintShareStatementV2::new(
+        PoolDidV1::from_issuer(CustodyEpochIssuerKeyV1::new(key).unwrap()),
+        RuntimeOperationIssuerKeyV1::new(key).unwrap(),
+        envelope,
+        kid,
+        1,
+        [0x26; 20],
+    )
+    .unwrap();
+    let signature = signer
+        .sign(&statement.canonical_bytes().unwrap())
+        .to_bytes();
+    SignedPoolMintShareAnyV1::V2(SignedPoolMintShareV2::new(statement, signature.to_vec()).unwrap())
+}
+
+fn write_replica_manifest(
+    directory: &Path,
+    files: &[(String, Vec<u8>)],
+    encrypted: &EncryptedContentIdentityV1,
+) -> crate::content::ContentObjectManifest {
+    let mut manifest = dash_manifest_from_files(files);
+    manifest.object_did = Some(super::super::runtime_protected_content_id(encrypted).unwrap());
+    manifest.publisher_did = Some(crate::crypto::encode_signing_key_did(&node_signing_key(
+        0x53,
+    )));
+    fs::write(
+        directory.join(crate::content::CONTENT_OBJECT_MANIFEST_PATH),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    manifest
+}
+
+#[test]
+fn mint_replica_directory_verifies_real_epc1_and_excludes_extra_files() {
+    use elastos_protected_content_custody::PayloadSealerV1;
+    let plaintext = b"one protected document";
+    let (mut sealer, mut framed) =
+        PayloadSealerV1::open("application/pdf", plaintext.len() as u64).unwrap();
+    let header_size = framed.len() as u32;
+    framed.extend_from_slice(&sealer.seal_chunk(0, plaintext).unwrap());
+    let sealed = sealer.finish_unprovisioned().unwrap();
+    let encrypted = sealed.encrypted_content_identity();
+    let kid = ContentAccessIdV1::new([0x71; 16]).unwrap();
+    let share = replica_share(encrypted, kid);
+    let object = ChunkedPayloadObjectIdentityV1::new(
+        encrypted.clone(),
+        "application/pdf",
+        plaintext.len() as u64,
+        header_size,
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    write_object_protected_content_directory(directory.path(), &object, &framed);
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        (PROTECTED_CONTENT_OBJECT_EPC1_PATH.into(), framed.clone()),
+        (
+            PROTECTED_CONTENT_OBJECT_MANIFEST_PATH.into(),
+            super::super::protected_content_object_manifest_bytes(&object).unwrap(),
+        ),
+    ];
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    let manifest = write_replica_manifest(directory.path(), &files, encrypted);
+    let verify =
+        |share| super::super::verify_mint_replica_directory(directory.path(), &manifest, share);
+    verify(&share).unwrap();
+    let other =
+        EncryptedContentIdentityV1::new(digest(0x77), encrypted.ciphertext_bytes()).unwrap();
+    let other_share = replica_share(&other, kid);
+    assert!(verify(&other_share).is_err());
+    let extra = directory.path().join("notes.txt");
+    fs::write(&extra, "private draft").unwrap();
+    assert!(verify(&share).is_err());
+    fs::remove_file(extra).unwrap();
+    *framed.last_mut().unwrap() ^= 1;
+    fs::write(
+        directory.path().join(PROTECTED_CONTENT_OBJECT_EPC1_PATH),
+        framed,
+    )
+    .unwrap();
+    assert!(verify(&share).is_err());
+}
+
+#[test]
+fn mint_replica_directory_verifies_dash_stream_kid_and_generated_mpd() {
+    use elastos_protected_content_contracts::ClearRenditionV1;
+    use elastos_protected_content_provider_contracts::{CencMediaSuite, CustodyProtectionHeader};
+    let components = media_dash_components(&[DASH_VIDEO], &[2]);
+    let kid = components.head.default_kid();
+    let encrypted = components.head.encrypted_content();
+    let share = replica_share(encrypted, kid);
+    let envelope = share.key_envelope();
+    let route = CustodyProtectionHeader::new(
+        kid,
+        &envelope.custody_pool(),
+        &envelope.custody_epoch(),
+        &envelope.custody_committee_authorization(),
+        CencMediaSuite::DashV2,
+    );
+    let directory = stage_dash_package(&components, b"");
+    let mpd = directory.path().join(DASH_MPD_FILE);
+    fs::remove_file(&mpd).unwrap();
+    super::super::rebuild_staged_remote_dash(
+        directory.path(),
+        &[ClearRenditionV1 {
+            kind: DASH_VIDEO.code(),
+            init_len: components.protected_inits[0].len() as u32,
+            segment_lengths: components.protected_segments[0]
+                .iter()
+                .map(|bytes| bytes.len() as u32)
+                .collect(),
+        }],
+        kid,
+        &route,
+    )
+    .unwrap();
+    let mut files = components_package_files(&components);
+    let mut update_mpd = |bytes: &[u8]| {
+        fs::write(&mpd, bytes).unwrap();
+        files
+            .iter_mut()
+            .find(|(path, _)| path == DASH_MPD_FILE)
+            .unwrap()
+            .1 = bytes.to_vec();
+        write_replica_manifest(directory.path(), &files, encrypted)
+    };
+    let manifest = update_mpd(&fs::read(&mpd).unwrap());
+    super::super::verify_mint_replica_directory(directory.path(), &manifest, &share).unwrap();
+    let other_kid = ContentAccessIdV1::new([0x42; 16]).unwrap();
+    assert!(super::super::verify_mint_replica_directory(
+        directory.path(),
+        &manifest,
+        &replica_share(encrypted, other_kid)
+    )
+    .is_err());
+    let altered = update_mpd(b"<MPD>unrelated data</MPD>");
+    assert!(
+        super::super::verify_mint_replica_directory(directory.path(), &altered, &share).is_err()
+    );
+}
+
 #[test]
 fn dash_directory_check_accepts_the_package_and_refuses_every_deviation() {
     let components = media_dash_components(&[DASH_VIDEO], &[12]);
@@ -2790,4 +3102,23 @@ fn runtime_media_source_uses_the_stored_principal_root() {
         .unwrap_err();
         assert!(error.to_string().contains("input is invalid"), "{error}");
     }
+}
+
+#[test]
+fn creator_finality_ready_at_counts_from_the_watch_and_is_never_past() {
+    use crate::protected_content_runtime::{
+        creator_finality_ready_at, RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS,
+    };
+    let lag = RUNTIME_CUSTODY_EXPECTED_FINALITY_LAG_SECS;
+    // From the recorded wallet transaction, not from whenever it is asked.
+    assert_eq!(creator_finality_ready_at(Some(1_000), 1_100), 1_000 + lag);
+    // No readable watch: from now.
+    assert_eq!(creator_finality_ready_at(None, 5_000), 5_000 + lag);
+    // A watch time ahead of this clock counts from now, never later.
+    assert_eq!(creator_finality_ready_at(Some(9_000), 5_000), 5_000 + lag);
+    // A lag longer than usual reads as "any moment now".
+    assert_eq!(
+        creator_finality_ready_at(Some(1_000), 1_000 + lag + 600),
+        1_000 + lag + 660
+    );
 }

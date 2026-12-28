@@ -63,7 +63,7 @@ import {
   validLabel,
   verifyFailure,
 } from "./src/model.js?v=custody-20261113e";
-import { createView } from "./src/view.js?v=custody-20261113e";
+import { createView } from "./src/view.js?v=custody-20261202a";
 
 export {
   COPY_FINGERPRINT,
@@ -148,7 +148,7 @@ export {
   verifyFailure,
   HOST_TRUST_REQUIRED_LINE,
 } from "./src/model.js?v=custody-20261113e";
-export { createView } from "./src/view.js?v=custody-20261113e";
+export { createView } from "./src/view.js?v=custody-20261202a";
 
 const API = "/api/apps/custody";
 // A card is about 4 KB; the parser refuses anything over 16 KiB anyway.
@@ -171,14 +171,15 @@ const FILE_UNREADABLE_LINE = "This Home could not read the file. Drop a .node-ca
 export function bootCustodyApp({ createClipboard = null, createNavigation = null } = {}) {
   const lockedShell = document.getElementById("locked-shell");
   const custodyShell = document.getElementById("custody-shell");
-  const poolsNode = document.getElementById("pools");
+  const poolsNode = document.getElementById("pools-body");
   const hostingNode = document.getElementById("hosting-node");
-  const pageTitle = document.querySelector(".cp-page-title");
+  const summaryBadge = document.getElementById("custody-summary-badge");
+  const nodesTabBadge = document.getElementById("nodes-tab-badge");
   const fileInput = document.getElementById("card-file");
   const launchParams = new URLSearchParams(window.location.search);
   let homeToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "";
   const homeParentOrigin = launchParams.get("home_origin") || "";
-  const SECTION_TITLES = { pools: "Pools", hosting: "Hosting" };
+  const SECTION_IDS = new Set(["pools", "nodes"]);
 
   const state = {
     section: "pools",
@@ -208,6 +209,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
     finder: null,
     // Requests the owner let go of in a slot; they are not put back.
     releasedRequests: new Set(),
+    stopConfirmPool: "",
     // Slots whose node is being asked again for the current term.
     askingAgain: new Set(),
     // The Hosting offer as Runtime last sent it, and its edited labels.
@@ -297,7 +299,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
   }
 
   function activateSection(targetId) {
-    if (!SECTION_TITLES[targetId]) {
+    if (!SECTION_IDS.has(targetId)) {
       return;
     }
     state.section = targetId;
@@ -311,10 +313,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
     for (const section of document.querySelectorAll(".cp-section[id]")) {
       section.hidden = section.id !== targetId;
     }
-    if (pageTitle) {
-      pageTitle.textContent = SECTION_TITLES[targetId];
-    }
-    if (targetId === "hosting") {
+    if (targetId === "nodes") {
       loadOffer();
       loadServedPools();
     }
@@ -456,8 +455,18 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
         return loadOffer();
       case "add-pool":
         return addPool();
+      case "stop-serving-confirm":
+        state.stopConfirmPool = readText(button.dataset.pool);
+        return render();
+      case "stop-serving-cancel":
+        state.stopConfirmPool = "";
+        return render();
       case "stop-serving":
         return stopServing(readText(button.dataset.pool));
+      case "use-approval":
+        return useApproval(readText(button.dataset.profile));
+      case "dismiss-approval":
+        return dismissApproval(readText(button.dataset.profile));
       case "confirm-publisher":
         return confirmPublisher(readText(button.dataset.pool));
       default:
@@ -490,6 +499,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
       const error = new Error(code || text || UNAVAILABLE_LINE);
       error.code = code;
       error.detail = code ? readText(payload?.detail) : "";
+      error.fix = readText(payload?.fix);
       // A 5xx carries no reason worth showing; Runtime logs it.
       error.text = code || response.status >= 500 ? "" : text.trim();
       error.unavailable = !code && !error.text;
@@ -578,13 +588,11 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
       summaryRetry = 0;
       applySummary(objectValue(summary));
       loadKnownPools();
+      loadServedPools();
       if (state.notice?.retry) {
         state.notice = null;
       }
-      if (state.section === "hosting") {
-        loadOffer();
-        loadServedPools();
-      }
+      loadOffer();
     } catch (error) {
       if (generation !== summaryGeneration) {
         return;
@@ -1519,12 +1527,64 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
 
   // Stop serving one pool: the admin's passkey approves exactly that pool,
   // then Runtime sets its root aside. A press while one runs sends nothing.
+  async function useApproval(profileDid) {
+    const finder = state.finder;
+    const index = finder?.slot;
+    if (index === undefined || finder.asking || state.slots[index]?.kind !== "empty") {
+      return;
+    }
+    const records = readNodeRequests(state.summary?.node_requests);
+    const record = records.find((entry) => entry.profileDid === profileDid && entry.state === "approved" && entry.card);
+    if (!record) {
+      return;
+    }
+    state.releasedRequests.delete(record.requestId);
+    fillApproved(index, record);
+    state.finder = null;
+    slotsChanged();
+    render();
+  }
+
+  async function dismissApproval(profileDid) {
+    const finder = state.finder;
+    if (!finder || finder.busy || finder.asking) return;
+    const contact = finder.contacts?.find((entry) => entry.profileDid === profileDid);
+    const records = readNodeRequests(state.summary?.node_requests);
+    const record = records.find((entry) => entry.profileDid === profileDid && entry.state === "approved");
+    if (!contact || !record) {
+      return;
+    }
+    finder.asking = profileDid;
+    finder.askError = null;
+    render();
+    try {
+      const answer = await fetchJson(`${API}/node-requests`, {
+        method: "POST",
+        body: JSON.stringify({ dismiss_request_id: record.requestId }),
+      });
+      if (state.summary) {
+        const rest = arrayValue(state.summary.node_requests).filter((item) => readText(item?.request_id) !== record.requestId);
+        state.summary.node_requests = [answer, ...rest];
+      }
+      contact.request = "dismissed";
+      state.releasedRequests.add(record.requestId);
+      // Runtime also retires superseded terms. Restore slots from that saved state.
+      await refreshSummary();
+    } catch (error) {
+      finder.askError = requestErrorView(error);
+    } finally {
+      finder.asking = "";
+      if (state.finder === finder) render();
+    }
+  }
+
   async function stopServing(pool) {
     if (!pool || state.stoppingPool) {
       return;
     }
     const request = stopServingRequest(pool);
     state.stoppingPool = pool;
+    state.stopConfirmPool = "";
     state.hostingNotice = null;
     render();
     let stepUpToken = "";
@@ -1755,8 +1815,25 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
   }
 
   function render() {
+    const badge = view.summaryBadge();
+    if (summaryBadge) {
+      summaryBadge.textContent = badge.text;
+      summaryBadge.dataset.tone = badge.tone;
+    }
+    if (nodesTabBadge) {
+      const count = badge.servingCount ?? 0;
+      if (count > 0) {
+        nodesTabBadge.textContent = String(count);
+        nodesTabBadge.classList.remove("hidden");
+        nodesTabBadge.removeAttribute("aria-hidden");
+      } else {
+        nodesTabBadge.textContent = "";
+        nodesTabBadge.classList.add("hidden");
+        nodesTabBadge.setAttribute("aria-hidden", "true");
+      }
+    }
     if (hostingNode) {
-      // Hosting has fields too: a render while typing keeps the caret.
+      // The Nodes tab has fields: a render while typing keeps the caret.
       renderKeepingFocus(hostingNode, view.hostingMarkup());
       hostingNode.hidden = hostingNode.innerHTML === "";
     }

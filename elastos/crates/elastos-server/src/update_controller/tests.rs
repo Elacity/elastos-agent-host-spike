@@ -1303,7 +1303,7 @@ fn canary_update_choice_accepts_only_the_trusted_signers_stable_head() {
     let forged = json!({"payload": value["payload"], "signature": signature, "signer_did": value["signer_did"]});
     for (case, envelope, expected) in [
         ("unsigned", unsigned, "Missing signature in envelope"),
-        ("wrong signer", wrong_signer, "Signer DID mismatch"),
+        ("wrong signer", wrong_signer, "Signer key mismatch"),
         (
             "forged",
             forged,
@@ -1517,13 +1517,14 @@ async fn stalled_apply_carrier_close_fails_and_accepts_retry() {
     controller.publish("ready", "Home is ready.").unwrap();
     queue_update(&fixture.data, request.clone()).unwrap();
     let (started, starting) = tokio::sync::oneshot::channel();
-    let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
     let mut applying = tokio::spawn(async move {
         let result = crate::carrier::with_test_client_close(
             async move {
                 let _lifetime = dropped;
                 let _ = started.send(());
-                std::future::pending::<()>().await;
+                let _ = wait_close.await;
             },
             controller.process_request(),
         )
@@ -1550,11 +1551,19 @@ async fn stalled_apply_carrier_close_fails_and_accepts_retry() {
     assert!(result.unwrap(), "the unchanged Home must keep serving");
     assert!(controller.carrier_close.is_none());
     assert!(
+        matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "timed-out close must stay running instead of aborting iroh endpoint shutdown"
+    );
+    let _ = release_close.send(());
+    assert!(
         tokio::time::timeout(Duration::from_secs(1), stopped)
             .await
             .unwrap()
             .is_err(),
-        "the stalled drain must be aborted and joined"
+        "retained close task must finish and release its endpoint handle once unblocked"
     );
     let status = status(&fixture.data).unwrap().unwrap();
     assert_eq!(status.phase, "failed");
@@ -3312,12 +3321,13 @@ async fn shutdown_joins_cancelled_apply_carrier_close_within_original_deadline()
     let fixture = PrivateFixture::new();
     let mut controller = download_progress_controller(&fixture);
     let (started, starting) = tokio::sync::oneshot::channel();
-    let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
     controller.carrier_close = Some(tokio::spawn(crate::carrier::update_check_close_fixture(
         async move {
             let _lifetime = dropped;
             let _ = started.send(());
-            std::future::pending::<()>().await;
+            let _ = wait_close.await;
         },
     )));
     let task_id = controller.carrier_close.as_ref().unwrap().id();
@@ -3343,11 +3353,22 @@ async fn shutdown_joins_cancelled_apply_carrier_close_within_original_deadline()
         ApplyFailure::SourceUnavailable
     );
     assert!(
-        stopped.await.is_err(),
-        "shutdown must join the aborted drain"
+        matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "timed-out close must stay running instead of aborting iroh endpoint shutdown"
     );
     assert!(controller.carrier_close.is_none());
     controller.close_carrier().await.unwrap();
+    let _ = release_close.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), stopped)
+            .await
+            .unwrap()
+            .is_err(),
+        "retained close task must finish and release its endpoint handle once unblocked"
+    );
 }
 
 #[test]
@@ -3738,9 +3759,11 @@ fn an_updater_from_before_gets_no_update_of_a_home_with_a_passphrase() {
     }
     for (passphrase, started_with, installed, queued) in [
         (true, "2.0.2", Installed::Another, false),
+        (true, "2.1.0-rc.4", Installed::Another, false),
         (true, "2.0.1", Installed::Unreadable, false),
         (true, "2.0.2", Installed::TheSame, true),
         (true, "3.0.0", Installed::Another, true),
+        (true, "3.0.0-rc.1", Installed::Another, true),
         (false, "2.0.2", Installed::Another, true),
     ] {
         let case = format!("{passphrase} {started_with} {installed:?}");
@@ -4635,7 +4658,7 @@ impl crate::update::RestartOwner for RealRestartOwner {
         Box::pin(async move {
             crate::update::RestartOwner::stop(&mut self.controller).await?;
             if self.interrupt_at == Some(RestartPhase::CandidatePending) {
-                bail!("fixture stopped before activation");
+                panic!("fixture stopped before activation");
             }
             Ok(())
         })
@@ -5311,10 +5334,12 @@ async fn pre_cutover_controller_loss_recovers_202_or_retains_an_unreceipted_clai
         let mut owner = scenario.owner;
         owner.interrupt_at = Some(RestartPhase::CandidatePending);
         let head = scenario.request.head_cid;
-        let error = crate::update::run_restarting_update(data, &scenario.fetch, head, &mut owner)
+        // The updater dies at this point. An error there would let it go back itself.
+        let run = crate::update::run_restarting_update(data, &scenario.fetch, head, &mut owner);
+        let stopped = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run))
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "fixture stopped before activation");
+        assert_eq!(panic_text(stopped), "fixture stopped before activation");
         let tx = InstallTransaction::acquire(data, &fixture.binary).unwrap();
         assert_eq!(
             tx.restart_record().unwrap().phase,
@@ -5486,7 +5511,7 @@ async fn real_controller_restart_failure(failure: &str, previous_delay: u64) {
     assert_eq!(projected.host_pid, Some(restored_pid));
     assert_eq!(
         projected.message,
-        "The update could not start. Your previous release is ready. Check the update again."
+        "The updated Home could not start. Your previous release is ready. Check the update again."
     );
     assert_eq!(
         fs::read(fixture.data.join("previous-starts")).unwrap(),
@@ -5833,6 +5858,229 @@ async fn a_home_not_proven_good_after_its_record_is_rolled_back() {
             assert_eq!(fs::read(&path).unwrap(), bytes, "{case} {}", path.display());
         }
     }
+}
+
+/// Nothing of the installed release has changed when the updater cannot stop Home
+/// for good, or when another program of this Home takes its place in that moment.
+/// Then nothing is left to recover, and the version that worked starts again. Also a
+/// start of the new release that cannot be recorded goes back in the same run.
+#[tokio::test]
+async fn an_update_that_cannot_go_on_leaves_the_version_that_worked() {
+    use crate::install_transaction::{JournalFault::NotSaved, JOURNAL_FAULTS};
+    struct Taken<'a> {
+        owner: &'a mut RealRestartOwner,
+        refuse: bool,
+        held: Option<crate::host_lock::FileLock>,
+    }
+    impl crate::update::RestartOwner for Taken<'_> {
+        fn progress(&self, phase: &str, message: &str) -> Result<()> {
+            self.owner.progress(phase, message)
+        }
+        fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
+            self.owner.download_plan(completed, total)
+        }
+        fn plan(&self, support: String, previous: &str, candidate: &str) -> Result<RestartPlan> {
+            self.owner.plan(support, previous, candidate)
+        }
+        fn started_home_runs(&self) -> Result<()> {
+            self.owner.started_home_runs()
+        }
+        fn stop<'a>(
+            &'a mut self,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.owner.stop().await?;
+                anyhow::ensure!(!self.refuse, "fixture could not stop Home");
+                let data = &self.owner.controller.receipt.data_dir;
+                self.held = Some(crate::host_lock::acquire_host_process_lock(
+                    data, "update", "another",
+                )?);
+                Ok(())
+            })
+        }
+        fn start<'a>(
+            &'a mut self,
+            _transaction: &'a InstallTransaction,
+            _record: RestartRecord,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            unreachable!("nothing was activated")
+        }
+    }
+    let heavy = crate::test_support::enter_heavy_test().await;
+    for refuse in [true, false] {
+        let mut scenario = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
+        let fixture = &scenario.fixture;
+        let mut taken = Taken {
+            owner: &mut scenario.owner,
+            refuse,
+            held: None,
+        };
+        let error = crate::update::run_restarting_update(
+            &fixture.data,
+            &scenario.fetch,
+            scenario.request.head_cid,
+            &mut taken,
+        )
+        .await
+        .unwrap_err();
+        let reason = if refuse {
+            "could not stop"
+        } else {
+            "already owns"
+        };
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        drop(taken);
+        assert_no_recovery_files(fixture);
+        for (path, bytes) in &scenario.old {
+            assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
+        }
+        let mut next = idle_controller(fixture);
+        next.reconcile_pending().await.unwrap();
+        next.complete_reconciliation().await.unwrap();
+        assert!(
+            next.host_ready,
+            "{reason}: the version that worked is closed"
+        );
+        next.stop_child().await.unwrap();
+    }
+
+    let mut scenario = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
+    let claimed = "candidate_start_claimed";
+    JOURNAL_FAULTS.with(|slot| *slot.borrow_mut() = vec![(claimed, 0, NotSaved)]);
+    let fixture = &scenario.fixture;
+    let result = crate::update::run_restarting_update(
+        &fixture.data,
+        &scenario.fetch,
+        scenario.request.head_cid,
+        &mut scenario.owner,
+    )
+    .await;
+    assert!(JOURNAL_FAULTS.with(|slot| slot.take()).is_empty());
+    assert!(result.is_err());
+    assert_eq!(scenario.owner.starts, [RestartPhase::PreviousStartClaimed]);
+    assert!(scenario.owner.controller.host_ready);
+    assert_no_recovery_files(fixture);
+    for (path, bytes) in &scenario.old {
+        assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
+    }
+    scenario.owner.controller.stop_child().await.unwrap();
+}
+
+/// System has the update, in its queue or under way. A terminal update or Undo that
+/// begins beside it, or that has downloaded meanwhile, changes nothing and says so.
+/// Without an updater the request holds nothing back.
+#[tokio::test]
+async fn a_terminal_update_waits_for_the_update_that_system_started() {
+    async fn command(
+        data: &Path,
+        head: &str,
+        fetch: &crate::update::FetchFn,
+        undo: bool,
+        check: bool,
+    ) -> Result<()> {
+        crate::update::run_update_for_data_dir(
+            data,
+            fetch,
+            None,
+            check,
+            Some(head.into()),
+            "0.7.0",
+            true,
+            undo,
+            false,
+        )
+        .await
+    }
+    const WAITS: &str = "Home is installing an update that was started in System. Let it finish, then run this command again. Nothing was changed.";
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let scenario = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
+    let (fixture, mut owner) = (scenario.fixture, scenario.owner);
+    owner.controller.stop_child().await.unwrap();
+    let queue = fixture.directory.join(REQUEST);
+    let active = fixture.directory.join(ACTIVE_REQUEST);
+    let head = scenario.request.head_cid.clone();
+    let untouched = |case: &str| {
+        for (path, bytes) in &scenario.old {
+            assert_eq!(&fs::read(path).unwrap(), bytes, "{case} {}", path.display());
+        }
+        assert!(!InstallTransaction::has_pending_recovery(&fixture.binary));
+    };
+    let never: crate::update::FetchFn = Box::new(|_| panic!("the command downloads"));
+    {
+        let _updater = acquire_lease(&fixture.directory).unwrap();
+        for (request, waiting) in [("active", &active), ("queued", &queue)] {
+            if request == "queued" {
+                fs::rename(&active, &queue).unwrap();
+            }
+            for undo in [false, true] {
+                let error = command(&fixture.data, &head, &never, undo, false)
+                    .await
+                    .unwrap_err();
+                assert_eq!(format!("{error:#}"), WAITS, "{request} undo={undo}");
+            }
+            assert!(waiting.exists());
+            untouched(request);
+        }
+        // A look for updates changes nothing, so it is not refused.
+        command(&fixture.data, &head, &scenario.fetch, false, true)
+            .await
+            .unwrap();
+        fs::remove_file(&queue).unwrap();
+    }
+
+    // The command began first. The owner approves in System while it downloads.
+    let updater = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (started, directory, request) = (
+        updater.clone(),
+        fixture.directory.clone(),
+        scenario.request.clone(),
+    );
+    let inner = std::sync::Arc::new(scenario.fetch);
+    let beside = inner.clone();
+    let fetch: crate::update::FetchFn = Box::new(move |cid| {
+        let mut started = started.lock().unwrap();
+        if started.is_none() {
+            write_private(&directory.join(ACTIVE_REQUEST), &request).unwrap();
+            *started = Some(acquire_lease(&directory).unwrap());
+        }
+        beside(cid)
+    });
+    let error = command(&fixture.data, &head, &fetch, false, false)
+        .await
+        .unwrap_err();
+    assert_eq!(format!("{error:#}"), WAITS);
+    untouched("approved meanwhile");
+
+    // The updater is gone. Its request stays for the next start of Home.
+    updater.lock().unwrap().take();
+    command(&fixture.data, &head, &inner, false, false)
+        .await
+        .unwrap();
+    assert_ne!(fs::read(&fixture.binary).unwrap(), scenario.old[0].1);
+    assert!(active.exists());
+    drop(heavy);
+}
+
+/// Home ends while the updater downloads. The answer to a failed update then does
+/// not say that Home goes on, and the updater lets go of this Home.
+#[tokio::test]
+async fn a_home_that_ended_during_the_download_is_not_called_unchanged() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let mut scenario = ready_candidate_scenario(&heavy, EndCandidate::Never).await;
+    let controller = &mut scenario.owner.controller;
+    controller.publish("downloading", "fixture").unwrap();
+    end_child(controller).unwrap();
+    let failed = Err(anyhow::anyhow!(crate::update::UpdateSourceUnavailable));
+    assert!(controller.settle_apply(failed).await.is_err());
+    let told = status(&scenario.fixture.data).unwrap().unwrap();
+    assert_eq!(told.phase, "failed");
+    assert!(!told.message.contains("unchanged"), "{}", told.message);
+    assert!(
+        told.message.contains("Run `elastos home --browser`"),
+        "{}",
+        told.message
+    );
+    controller.stop_child().await.unwrap();
 }
 
 /// An app of another publisher finishes installing while Home restarts for an
@@ -6707,6 +6955,46 @@ async fn stalled_apply_carrier_close_keeps_completed_update_successful() {
     assert!(!fixture.directory.join(ACTIVE_REQUEST).exists());
 }
 
+#[test]
+fn failed_carrier_cleanup_keeps_a_completed_update_successful() {
+    let fixture = PrivateFixture::new();
+    publish_retained_receipt(&fixture);
+    fixture.publish_installed_release_on_channel(
+        br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        json!({}),
+        "stable",
+        "0.7.1",
+    );
+    let (_, request, _) = choice_fixture();
+    let controller = Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: None,
+        request: Some(request.clone()),
+        previous_binary_sha256: String::new(),
+        previous_version: request.current_version.clone(),
+        generation: "a".repeat(32),
+        host_ready: true,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    };
+    controller
+        .publish("restarting", "Installing the update and restarting Home.")
+        .unwrap();
+    let result = settled_apply_result(
+        Ok(()),
+        Err(anyhow::anyhow!("fixture Carrier cleanup task failed")),
+    );
+    assert!(result.is_ok());
+    controller.publish_apply_result(&result).unwrap();
+    let status = status(&fixture.data).unwrap().unwrap();
+    assert_eq!(status.phase, "updated");
+    assert_eq!(status.current_version, request.new_version);
+    assert_eq!(status.message, "Home is up to date.");
+}
+
 #[tokio::test]
 async fn home_browser_no_open_survives_installed_update() {
     let _heavy = crate::test_support::enter_heavy_test().await;
@@ -7354,6 +7642,106 @@ fn recovery_attempt_budget_persists_and_is_scoped_to_a_request() {
     assert!(!fixture.directory.join(RECOVERY_ATTEMPTS).exists());
 }
 
+fn previous_starts(fixture: &PrivateFixture) -> usize {
+    let starts = fs::read_to_string(fixture.data.join("previous-starts")).unwrap();
+    starts.lines().count()
+}
+
+/// However often Home is opened while another program has its port, that counts as
+/// no start, and Home opens as soon as the port is free.
+#[tokio::test]
+async fn a_taken_port_uses_up_no_start_of_the_previous_home() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (fixture, old) = dead_previous_start(&_heavy).await;
+    fs::remove_file(fixture.data.join("previous-fail")).unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = other.local_addr().unwrap().port().to_string();
+    let named = fixture.data.join("home-port");
+    fs::write(&named, &taken).unwrap();
+    let counted = fs::read(fixture.directory.join(RECOVERY_ATTEMPTS)).unwrap();
+    for _ in 0..=PREVIOUS_START_ATTEMPTS {
+        let mut controller = retained_controller(&fixture);
+        let error = format!("{:#}", controller.reconcile_pending().await.unwrap_err());
+        assert!(
+            error.contains(&format!("Port {taken} is in use")),
+            "{error}"
+        );
+        assert!(controller.child.is_none());
+        assert_eq!(
+            fs::read(fixture.directory.join(RECOVERY_ATTEMPTS)).unwrap(),
+            counted
+        );
+    }
+    assert_eq!(previous_starts(&fixture), 1);
+    fs::remove_file(&named).unwrap();
+    let controller = retained_controller(&fixture);
+    assert_recovered(&_heavy, &fixture, controller, &old, 2).await;
+
+    // An ordinary start looks at the port too.
+    fs::write(&named, &taken).unwrap();
+    let mut controller = idle_controller(&fixture);
+    let error = format!("{:#}", controller.start_initial().await.unwrap_err());
+    assert!(
+        error.contains(&format!("Port {taken} is in use")),
+        "{error}"
+    );
+    assert!(controller.child.is_none());
+    assert_eq!(previous_starts(&fixture), 2);
+    drop(other);
+}
+
+/// On a full disk the previous Home starts without its line in the log and without a
+/// saved count. A start that could not be counted is not repeated in the same run.
+#[tokio::test]
+async fn the_previous_home_starts_on_a_disk_that_is_full() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (fixture, old) = dead_previous_start(&_heavy).await;
+    let attempts = fixture.directory.join(RECOVERY_ATTEMPTS);
+    let log = fixture.directory.join(RUNTIME_LOG);
+    let counted = fs::read(&attempts).unwrap();
+    let full = {
+        let attempts = attempts.clone();
+        let counts = std::cell::Cell::new(0);
+        crate::install_transaction::FullDisk::when(move |path| {
+            counts.set(counts.get() + i32::from(path == attempts));
+            assert!(counts.get() < 9, "the start is repeated without a count");
+            path == attempts || path == log
+        })
+    };
+    let mut controller = retained_controller(&fixture);
+    let error = format!("{:#}", controller.reconcile_pending().await.unwrap_err());
+    assert!(!error.contains("PreviousStartLimitExceeded"), "{error}");
+    assert_eq!(fs::read(&attempts).unwrap(), counted);
+    assert_eq!(previous_starts(&fixture), 2, "{error}");
+    drop(controller);
+    fs::remove_file(fixture.data.join("previous-fail")).unwrap();
+    let controller = retained_controller(&fixture);
+    assert_recovered(&_heavy, &fixture, controller, &old, 3).await;
+    drop(full);
+}
+
+/// The updater died with its request, and a command in a terminal installed another
+/// version since. That request is over, and Home starts.
+#[tokio::test]
+async fn a_request_from_before_a_terminal_update_does_not_keep_home_closed() {
+    let fixture = PrivateFixture::new();
+    let mut controller = download_progress_controller(&fixture);
+    let (_, mut request, _) = choice_fixture();
+    for (from, to, kept) in [
+        ("0.7.0", "0.7.1", true),
+        ("0.6.0", "0.7.0", true),
+        ("0.5.0", "0.6.0", false),
+    ] {
+        request.current_version = from.into();
+        request.new_version = to.into();
+        let active = fixture.directory.join(ACTIVE_REQUEST);
+        write_private(&active, &request).unwrap();
+        controller.reconcile_pending().await.unwrap();
+        assert!(!active.exists());
+        assert_eq!(controller.request.is_some(), kept, "{from} to {to}");
+    }
+}
+
 #[tokio::test]
 async fn repeated_previous_start_failure_requires_the_owner_to_reset_attempts() {
     let _heavy = crate::test_support::enter_heavy_test().await;
@@ -7846,11 +8234,11 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     let runtime_pid = runtime.pid();
     let runtime_birth = process_start(runtime_pid).expect("live runtime has a kernel identity");
     let generation = "e".repeat(32);
-    let records = fixture
-        .data
-        .join("gateway-owned-runtimes")
-        .join("a".repeat(64));
+    let records_root = fixture.data.join("gateway-owned-runtimes");
+    let records = records_root.join("a".repeat(64));
     fs::create_dir_all(&records).unwrap();
+    fs::set_permissions(&records_root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&records, fs::Permissions::from_mode(0o700)).unwrap();
     let record = records.join(format!("{runtime_pid}.json"));
     write_private(
         &record,
@@ -7907,6 +8295,7 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     assert!(child::generation_gone(runtime_pid, &runtime_birth).unwrap());
     controller.stop_child().await.unwrap();
     assert!(!record.exists());
+    assert!(!records.exists());
     assert!(controller.child.is_none());
     assert!(!controller.host_ready);
     assert!(controller.generation.is_empty());
@@ -8726,7 +9115,7 @@ async fn system_update_and_undo_repair_the_installed_release_before_admission() 
         if offline {
             let error = result.unwrap_err();
             assert!(
-                format!("{error:#}").contains("Connect to the internet and try again"),
+                format!("{error:#}").contains("Check that this computer is online, then try again"),
                 "{error:#}"
             );
             assert!(matches!(
@@ -8843,7 +9232,7 @@ async fn home_starts_offline_without_its_catalogue_and_restores_it_once_reachabl
         .await
         .unwrap_err();
     assert!(
-        format!("{error:#}").contains("Connect to the internet and try again"),
+        format!("{error:#}").contains("Check that this computer is online, then try again"),
         "{error:#}"
     );
     assert!(crate::api::capsule_inventory::model_catalog_entries(&fixture.data).is_err());
@@ -11082,6 +11471,10 @@ fn apply_failures_are_classified_only_from_typed_evidence() {
             ApplyFailure::NotEnoughSpace,
         ),
         (
+            anyhow::Error::from(crate::install_transaction::InstallationLockBusy),
+            ApplyFailure::AnotherWriter,
+        ),
+        (
             crate::update::mismatched::<()>(Err(anyhow::anyhow!("Binary SHA-256 mismatch!")))
                 .unwrap_err()
                 .context("staging"),
@@ -11122,6 +11515,7 @@ fn apply_failures_are_classified_only_from_typed_evidence() {
     for failure in [
         ApplyFailure::SourceUnavailable,
         ApplyFailure::NotEnoughSpace,
+        ApplyFailure::AnotherWriter,
         ApplyFailure::DownloadMismatch,
         ApplyFailure::Unknown,
     ] {
@@ -11256,10 +11650,13 @@ fn a_copied_or_damaged_receipt_is_not_an_update_and_the_check_does_not_hash() {
         !update_can_roll_back(&copy),
         "a copied receipt trapped local apps"
     );
+    // The question itself, and in the other file the program it asks about.
+    let question = include_str!("beside.rs");
+    assert!(question.contains("pub fn update_can_roll_back"));
     let src = include_str!("../update_controller.rs");
-    let start = src.find("pub fn update_can_roll_back").unwrap();
+    let start = src.find("pub(crate) fn rollback_binary").unwrap();
     let end = src.find("pub(crate) fn installed_writer_binary").unwrap();
-    let body = &src[start..end];
+    let body = format!("{question}{}", &src[start..end]);
     assert!(!body.contains("controller_file_digest"), "{body}");
     assert!(!body.contains("validate_retained_receipt"), "{body}");
     assert!(!body.contains("installed_writer_binary"), "{body}");

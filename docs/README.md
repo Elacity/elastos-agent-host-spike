@@ -14,6 +14,7 @@ Each top-level ledger has one job:
 - [Getting started](GETTING_STARTED.md): user installation and source development
 - [Local source Home setup](HOME_LOCAL_SETUP.md): source-home browser Home on one machine
 - [Installing ElastOS](INSTALL.md): Linux setup, update, and trust
+- [A test release of our own](TEST_RELEASE.md): another key and channel, no server
 - [Windows strategy](WINDOWS.md): WSL-first host direction and later native adapters
 - [Glossary](GLOSSARY.md): canonical terminology
 - [ElastOS system map](system-map/README.md): layered C4 and code paths for

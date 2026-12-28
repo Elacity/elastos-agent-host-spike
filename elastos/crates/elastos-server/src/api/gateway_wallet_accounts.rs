@@ -438,6 +438,140 @@ pub(in crate::api::gateway) async fn create_managed_wallet_accounts(
     Json(system_wallet_accounts_summary(state, authority).await).into_response()
 }
 
+const DEFAULT_WALLET_CREATED: &str = "wallet.managed.created";
+const DEFAULT_WALLET_DEFERRED: &str = "wallet.managed.deferred";
+
+/// Provisions the default built-in EVM wallet (`eip155:20` + `eip155:8453`,
+/// sharing one EVM key) once on initial owner enrollment. Skipped on replays,
+/// recovery enrollments, and test states without a running `wallet-provider`.
+pub(in crate::api) async fn provision_default_evm_wallet_on_enrollment(
+    state: &GatewayState,
+    grant: &elastos_runtime::auth::AuthSessionGrantV1,
+) {
+    if state.provider_registry.is_none() {
+        return;
+    }
+    if let Ok(auth) = crate::auth::load_auth_state(&state.data_dir) {
+        if auth.audit.iter().any(|event| {
+            event.event_type == "wallet.managed.created"
+                && event.challenge_id.as_deref() == Some("wallet-managed-enrollment")
+                && event.principal_id.as_deref() == Some(grant.principal_id.as_str())
+        }) {
+            return;
+        }
+    }
+    let authority = match runtime_wallet_authority_for_system_grant(&state.data_dir, grant) {
+        Ok(authority) => authority,
+        Err(err) => {
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "default EVM wallet provisioning skipped: system grant authority unavailable"
+            );
+            return;
+        }
+    };
+    let context = authority.home_launch_context();
+    let record = |event_type, result, reason| {
+        let _ = append_wallet_approval_audit(
+            &state.data_dir,
+            WalletApprovalAuditInput {
+                capsule_id: SYSTEM_CAPSULE_ID,
+                event_type,
+                principal_id: context.principal_id(),
+                session_id: context.session_id(),
+                request_id: "wallet-managed-enrollment",
+                result,
+                reason,
+            },
+        );
+    };
+    // A new Home has no key before its owner sets the passphrase, so Wallet is
+    // closed here. The first unlock looks for this note and goes on.
+    let defer = || {
+        record(
+            DEFAULT_WALLET_DEFERRED,
+            "waiting",
+            "The default built-in EVM wallet waits until its owner opens Home",
+        )
+    };
+    let existing = system_wallet_accounts_summary(state, &authority).await;
+    if !existing.available {
+        defer();
+        return;
+    }
+    if !existing.accounts.is_empty() {
+        return;
+    }
+    let mut created_any = false;
+    let mut succeeded_count = 0usize;
+    // One key, one address on both chains, and so one name.
+    let label = managed_wallet_label("eip155:20");
+    for chain_namespace in ["eip155:20", "eip155:8453"] {
+        match runtime_wallet_data(
+            state,
+            &authority,
+            elastos_wallet_contract::WalletProviderOperationV2::CreateManagedAccount {
+                chain_namespace: chain_namespace.to_string(),
+                label: Some(label.clone()),
+                create_new: false,
+            },
+        )
+        .await
+        {
+            Ok(data) => {
+                succeeded_count += 1;
+                if data.get("created").and_then(serde_json::Value::as_bool) == Some(true) {
+                    created_any = true;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    chain_namespace,
+                    error = %format!("{err:#}"),
+                    "default EVM wallet provisioning failed at initial owner enrollment"
+                );
+            }
+        }
+    }
+    if succeeded_count == 2 {
+        if created_any {
+            record(
+                DEFAULT_WALLET_CREATED,
+                "ok",
+                "Default built-in EVM wallet created at initial owner enrollment",
+            );
+        }
+    } else if succeeded_count == 0 {
+        defer();
+    }
+}
+
+/// The owner opened Home. The default wallet that waited for this is made now;
+/// each later unlock finds it made. A Home that was restored, or that an older
+/// version set up, has no such note.
+#[cfg(unix)]
+pub(in crate::api) async fn provision_deferred_default_evm_wallet(
+    state: &GatewayState,
+    session_id: &str,
+) {
+    let dir = home_launch_auth_data_dir(&state.data_dir);
+    let Ok(grant) = crate::auth::load_active_session_grant(&dir, session_id, now_ts()) else {
+        return;
+    };
+    let Ok(auth) = crate::auth::load_auth_state(&state.data_dir) else {
+        return;
+    };
+    let noted = |event_type: &str| {
+        auth.audit.iter().any(|event| {
+            event.event_type == event_type
+                && event.principal_id.as_deref() == Some(grant.principal_id.as_str())
+        })
+    };
+    if noted(DEFAULT_WALLET_DEFERRED) && !noted(DEFAULT_WALLET_CREATED) {
+        provision_default_evm_wallet_on_enrollment(state, &grant).await;
+    }
+}
+
 pub(in crate::api::gateway) async fn system_wallet_default_update(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -525,7 +659,10 @@ pub(in crate::api::gateway) async fn wallet_app_summary(
         system_wallet_accounts_summary(&state, &authority),
         system_wallet_approvals_summary(&state, &authority, true)
     );
+    let view = wallet_view(&state.data_dir, &authority.home_launch_context())
+        .inspect_err(|error| tracing::warn!(%error, "Wallet's own choices could not be read"));
     Json(serde_json::json!({
+        "view": view.ok(),
         "app": {
             "id": WALLET_CAPSULE_ID,
             "title": "Wallet",
@@ -542,7 +679,7 @@ async fn wallet_approval_methods_summary(data_dir: &FsPath) -> serde_json::Value
         ensure_wallet_connector_configured_async(data_dir, WALLET_WALLETCONNECT_CAPSULE_ID)
             .await
             .is_ok();
-    serde_json::json!({
+    let mut methods = serde_json::json!({
         "schema": "elastos.wallet.approval-methods/v1",
         "metamask": {
             "available": true,
@@ -557,7 +694,13 @@ async fn wallet_approval_methods_summary(data_dir: &FsPath) -> serde_json::Value
             "connector_id": WALLET_WALLETCONNECT_CAPSULE_ID,
             "requires_pinned_config": !walletconnect_available,
         },
-    })
+    });
+    // Without Browser no word here speaks of sites in it.
+    let left_out = crate::release_left_out::left_out(data_dir);
+    if !left_out.is_empty() {
+        methods["left_out"] = left_out.into();
+    }
+    methods
 }
 
 #[cfg(test)]

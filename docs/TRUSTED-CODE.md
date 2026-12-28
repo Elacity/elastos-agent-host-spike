@@ -30,8 +30,11 @@ The count of a file is its code lines. Test, comment and blank lines are exclude
 excluded: a listed file that uses `include!` is refused on every path, and the refusal names the file
 and line, so generated text cannot enter the count unnoticed. Each file is counted on its own; a
 `mod name;` target is not followed, so the list must name each file the sweep found to make a
-decision. The counter prints a warning for each non-test `mod name;` in a listed file whose target is not listed;
-`elastos-identity/src/store.rs`'s `mod files` (owner and mode checks on the identity files, no authority decision) is the live example.
+decision. A non-test `mod name;` in a listed file whose own file is not listed is an error: the counter names it and ends
+with 1. So a module of a listed file is listed too, also when it decides nothing itself, as `elastos-identity/src/store_files.rs`
+(owner and mode checks on the identity files). On 26 Dec 2026 this brought 40 files into the list, 11 of them of the
+paid-content engine: 275 files, 257,953 code lines with the core crate, up from 235 files and 244,808 lines. No line of
+the product changed for it.
 `api/capsule_inventory/preparation.rs` is the known gap in that rule: its `authorize` decides at
 line 402, and the counter cannot follow the file because it uses `include!` at line 10831.
 `api/gateway.rs` is the second: its launch-token context check decides at line 433, and its

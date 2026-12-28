@@ -16,7 +16,10 @@ async function refuse(f,kind) {
 async function consumed(f,kind,oldHost=false) {
   await f.state('request-consumed');
   assert.equal(await f.action('send-request').count(),0,'a consumed request cannot offer a dead retry');
-  assert.equal(await f.top.evaluate(()=>testState.requests[0]?.status),'approved');
+  // The pinned Home left it approved. This Home says that the wallet was not asked.
+  const status=oldHost?'approved':'rejected';
+  assert.equal(await f.top.evaluate(()=>testState.requests[0]?.status),status);
+  assert.deepEqual(await f.top.evaluate(()=>(testState.declines||[]).map(body=>body.not_asked)),oldHost?[]:[true]);
   assert.equal(await f.top.evaluate(()=>testState.receipts.length),0);
   await f.top.evaluate(()=>testState.walletAddress=testState.address);
   const result=await f.frame.evaluate(({kind,oldHost})=>new Promise((resolve,reject)=>{
@@ -27,7 +30,7 @@ async function consumed(f,kind,oldHost=false) {
   }),{kind,oldHost});
   assert.match(result.error,/not found|not pending/);
   const record=await f.top.evaluate(()=>({status:testState.requests[0].status,receipts:testState.receipts.length,calls:testState.calls}));
-  assert.equal(record.status,'approved');assert.equal(record.receipts,0);
+  assert.equal(record.status,status);assert.equal(record.receipts,0);
   assert.equal(record.calls.filter(c=>['personal_sign','signMessage','eth_sendTransaction'].includes(c.method)).length,0);
 }
 for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'])test(`${engine} ${kind}: pinned Home one-use handoff is not a retryable pending request`,{timeout:30000,skip:windowTestOptions(engine).skip},async t=>{
@@ -37,9 +40,9 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
     for(const oldHost of [true,false]) {
       const good=await fixture(browser,kind,{saved:true,requests:true,oldHost,mutate:oldHost?oldAction:undefined});try{await refuse(good,kind);await consumed(good,kind,oldHost);}finally{await good.close();}
       const bad=await fixture(browser,kind,{saved:true,requests:true,oldHost,pictures:false,mutate:oldHost?oldAction:undefined});try{
-        await bad.top.evaluate(()=>{const send=runtimeFetch;window.runtimeFetch=async(url,init)=>{const result=await send(url,init);if(url.endsWith('/handoff'))testState.requests[0].status='pending';return result;};});
+        await bad.top.evaluate(()=>{const send=runtimeFetch;window.runtimeFetch=async(url,init)=>{const result=await send(url,init);if(url.endsWith('/handoff')||url.endsWith('/complete'))testState.requests[0].status='pending';return result;};});
         await refuse(bad,kind);
-        await assert.rejects(consumed(bad,kind,oldHost),error=>error.code==='ERR_ASSERTION'&&/approved/.test(error.message),'the former reusable-handoff model must fail the primary status oracle');
+        await assert.rejects(consumed(bad,kind,oldHost),error=>error.code==='ERR_ASSERTION'&&(oldHost?/approved/:/rejected/).test(error.message),'the former reusable-handoff model must fail the primary status oracle');
         t.diagnostic(`${oldHost?'pinned':'current'} Home: consumed cause retained; broken pending model fails the primary status oracle`);
       }finally{await bad.close();}
     }
@@ -88,7 +91,8 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
         const text=await f.frame.locator('body').innerText();
         assert.match(text,/This request can no longer be sent/);assert.match(text,/and (?:start|make) a new request/);assert.doesNotMatch(text,/try again|unknown/i);
         assert.equal(await f.action('send-request').count(),0);
-        assert.equal(await f.top.evaluate(()=>testState.requests[0].status),'approved');
+        assert.equal(await f.top.evaluate(()=>testState.requests[0].status),'rejected');
+        assert.deepEqual(await f.top.evaluate(()=>testState.declines.map(body=>body.not_asked)),[true]);
         await f.top.evaluate(()=>testState.walletAddress=testState.address);
         const beforeRead=await f.frame.evaluate(()=>window.__windowReadsFinished||0);release();await finished;await f.frame.waitForFunction(before=>(window.__windowReadsFinished||0)>before,beforeRead);await f.state('request-consumed');
         await f.top.evaluate(()=>emitWallet('accountsChanged',[testState.address]));

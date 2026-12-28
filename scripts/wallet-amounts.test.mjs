@@ -1,7 +1,7 @@
 // Wallet reads and shows amounts as the person's device writes numbers.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { amountHint, formatAmount, formatMoney, typedAmount } from "../capsules/wallet/browser/wallet-format.js";
+import { amountHint, coinAmounts, formatAmount, formatMoney, groupName, typedAmount, unitsToNumber } from "../capsules/wallet/browser/wallet-format.js";
 
 /** Runs `body` on a device of this language. */
 async function onDevice(language, body) {
@@ -36,16 +36,48 @@ test("balances have the form of the device", async () => {
   });
 });
 
+test("a balance that is not nothing is never shown as 0", async () => {
+  const shown = units => formatAmount(unitsToNumber(units, 18));
+  await onDevice("en-US", () => {
+    for (const [units, says] of [[0n, "0"], [1n, "less than 0.000001"], [499_999_999_999n, "less than 0.000001"], [999_999_999_999n, "less than 0.000001"],
+      [10n ** 12n, "0.000001"], [10n ** 18n, "1"], [10n ** 18n + 1n, "1"]]) assert.equal(shown(units), says, `${units}`);
+    assert.equal(formatAmount(0.00004, 4), "less than 0.0001");
+  });
+  await onDevice("de-DE", () => assert.equal(shown(1n), "less than 0,000001"));
+});
+
+test("coin totals count exact units before rounding for display", async () => {
+  await onDevice("en-US", () => {
+    const ela = rawValue => ({ symbol: "ELA", decimals: 18, rawValue, amount: unitsToNumber(rawValue, 18) });
+    const parts = [10_000_000_000n, 960_000_000_000n, 30_000_000_000n].map(ela);
+    assert.equal(coinAmounts(parts), "0.000001 ELA");
+    assert.equal(coinAmounts([...parts, { symbol: "BTC", decimals: 8, rawValue: 1n }]), "0.000001 ELA + less than 0.000001 BTC");
+    assert.equal(coinAmounts([ela(999_999_999_999n)]), "less than 0.000001 ELA");
+    assert.equal(coinAmounts([ela(10n ** 18n), ela(1n)]), "about 1 ELA");
+  });
+});
+
+test("an address on two chains has one name, whichever is the default", () => {
+  const record = (chain_namespace, label) => ({ chain_namespace, label, proof_type: "managed_evm" });
+  const esc = record("eip155:20", "ELA Wallet"), base = record("eip155:8453", "Spending");
+  for (const records of [[esc, base], [base, esc]]) assert.equal(groupName(records, 0), "ELA Wallet");
+  // A name of the person's own is the name, on whichever chain it stands.
+  for (const records of [[esc, record("eip155:8453", "Rent")], [record("eip155:20", "Rent"), base], [base, record("eip155:20", "Rent")]])
+    assert.equal(groupName(records, 0), "Rent");
+  assert.equal(groupName([base], 0), "Spending");
+  assert.equal(groupName([record("eip155:8453", ""), record("eip155:20", "")], 0), "ELA Wallet");
+});
+
 test("Send on a German device asks Home for the amount that was typed", async () => {
   const { createWalletSendFlow } = await import("../capsules/wallet/browser/wallet-send-flow.js");
   class Element {
-    children = []; dataset = {}; textContent = ""; isConnected = true;
+    children = []; dataset = {}; textContent = ""; isConnected = true; elements = { amount: {}, to: {} };
     append(...nodes) { this.children.push(...nodes); }
     addEventListener(_name, listener) { this.submit = listener; }
   }
   const make = (_tag, text = "") => Object.assign(new Element(), { textContent: text });
   const to = "0x2222222222222222222222222222222222222222";
-  const account = { name: "Main", account_id: "a", chain_namespace: "eip155:20", signing_available: true, assets: [{ symbol: "ELA", amount: 1234 }] };
+  const account = { name: "Main", account_id: "a", chain_namespace: "eip155:20", signing_available: true, assets: [{ symbol: "ELA", amount: 1234 }, { symbol: "ETH", amount: 1 }] };
   let typed, form;
   const asked = [], said = [], modals = [];
   globalThis.document = { createElement: () => (form = make("form")) };
@@ -54,7 +86,7 @@ test("Send on a German device asks Home for the amount that was typed", async ()
     fetchJson: async (_path, options) => { asked.push(JSON.parse(options.body).amount); throw new Error("stop here"); },
     flowRow: (title, _text, run) => Object.assign(make("button", title), { run }), flowStaticRow: make, isPasskeyManagedAccount: () => true,
     modalButton: (text) => make("button", text), openFlowModal: (_title, _subtitle, rows) => modals.push(rows),
-    selectedOrDefaultAccount: () => account, shellHeaders: (headers) => headers, showStatus: (text) => said.push(text), textNode: make, validateAddress: () => true });
+    selectedOrDefaultAccount: () => account, shellHeaders: (headers) => headers, shortAddress: String, showStatus: (text) => { if (text) said.push(text); }, textNode: make, validateAddress: () => true });
   await onDevice("de-DE", async () => {
     flow.openSendFlow();
     const [asset] = modals.at(-1);

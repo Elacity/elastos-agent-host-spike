@@ -8,10 +8,13 @@ Do not describe an unfixed issue in a public issue, pull request, commit message
 
 ## Current isolation and target boundary
 
-The agent host in this tree is a fork experiment. The upstream is unreviewed.
-It is a test capsule on a disposable Home, and it is not the installed
-architecture. Crash containment is not security isolation. The confined worker
-is the target.
+Agents are off until an owner turns them on in System > Agents. Helper, the
+agent that comes with Home, runs in a closed worker process like every Component
+app (below), and each of its plans waits for the owner's approval.
+
+The agent host under `examples/agent-host` is a fork experiment. The upstream is
+unreviewed. It is a test capsule for a disposable Home, and no installed Home has
+it. Crash containment is not security isolation.
 
 First-party apps run as web projections in the browser's opaque sandboxed
 frames. Runtime checks each app's signed launch token and actor before it performs an effect.
@@ -110,7 +113,8 @@ Stored data has a separate boundary. [Stored keys and recovery](#stored-keys-and
 explains host access while Home is locked and what the Recovery Kit contains.
 
 An operator can run a Home for visitors with
-`elastos setup --host-trust wci-operated`. On such a Home nothing that a guest
+`elastos setup --host-trust wci-operated --max-storage-bytes <bytes>`; the number
+is the most that the hosting pools on it may store. On such a Home nothing that a guest
 saves stays after the visit; the account records listed below do. This promise
 covers operator-run Homes only. On an ordinary Home a guest is somebody the
 owner let in: their apps save under `Users/` as anyone's do, and signing out
@@ -339,11 +343,31 @@ Protect any other copy of an existing key file as a secret.
 
 After the passphrase is set, an older version cannot open private files or
 built-in Wallet accounts. If one ran anyway and left its own key files, Home
-names the file to move away before it unlocks. A lost passphrase cannot be
-reset. Stop Home and give its data folder and the program `~/.local/bin/elastos`
-other names ([where they are](docs/INSTALL.md#installed-files)). Then run the
-install command again and choose Recover account with a saved Recovery Kit. Home
-locks when its last signed-in owner signs out or uses Lock Screen. While Home is
+names the file to move away before it unlocks.
+
+An owner changes the passphrase of an open Home in **System > Security**. Home
+asks for the present passphrase and a fresh confirmation with the passkey, looks
+at the confirmation first, and counts each try together with the tries at the
+lock. Both keys stay the same and are wrapped again. Runtime first writes the
+wallet key's new file beside the old one, then replaces
+`recovery-archive.key.enc`, and then puts the new wallet file in place. That
+file's name is made from the new `recovery-archive.key.enc`, so it counts only
+together with it: after a stop at any moment either the old passphrase or the new
+one opens Home, and never both. A stop between the last two steps leaves the
+wallet key's old file on the disk until the next unlock. After the change no file
+in Home's data folder opens with the old passphrase, but a disk that is not
+encrypted can still hold the blocks of a deleted file. A copy from before the
+change still opens with the old one, with the same keys inside: a new passphrase
+does not help against somebody who has such a copy and knows its passphrase.
+Everybody stays signed in and Home stays open, because a lock signs nobody out
+either; the next unlock takes the new passphrase from every owner. A Recovery Kit
+does not depend on the passphrase.
+
+A lost passphrase cannot be reset, and nobody can change it without knowing it.
+Stop Home and give its data folder and the program `~/.local/bin/elastos` other
+names ([where they are](docs/INSTALL.md#installed-files)). Then run the install
+command again and choose Recover account with a saved Recovery Kit. Home locks
+when its last signed-in owner signs out or uses Lock Screen. While Home is
 locked, files you share with your contacts wait until you unlock this Home.
 
 | Data and storage path | Encrypted on disk? | Key location | Recovery Kit restores |
@@ -457,7 +481,7 @@ verifies only when no Critical or High finding is listed below, and when the
 person who signed it accepted every listed finding by name. It covers six areas:
 admission, confinement, the embedded loader, the secure storage area, paid
 content, and sign-in with sessions, permissions and updates. It does not cover
-messages between Homes. It also leaves out 99 trusted files that the scope lists
+messages between Homes. It also leaves out 124 trusted files that the scope lists
 as `outside`, each with a reason; the largest group is what an app may do while
 it runs. The command shows these reasons before a person signs.
 

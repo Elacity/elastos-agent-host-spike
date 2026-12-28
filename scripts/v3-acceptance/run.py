@@ -92,11 +92,12 @@ PATHS = {
     24: ("An agent works for its owner", ["E2E-4"]),
 }
 # The parts of a divided run, each path in exactly one. By the closing runs of 25 December on Linux ARM64 and a Mac, with the
-# slower one for each path, every part takes 32 or 33 minutes; 23 of part 3 are path 10. A new path goes into the shortest.
+# slower one for each path, parts 1 and 2 take about 35 minutes and part 3 about 50: path 10 walks its 23 minutes almost twice. A new
+# path goes into the shortest.
 PARTS = {
     1: (2, 4, 6, 8, 15, 16, 17, 18, 19),
-    2: (1, 5, 7, 9, 12, 14, 21, 24),
-    3: (3, 10, 11, 13, 22, 23),
+    2: (1, 5, 7, 9, 12, 13, 14, 21, 22, 23, 24),
+    3: (3, 10, 11),
 }
 # Whole journeys of a person, in steps: what each step is called, and what the table says when the installed program does
 # not offer it yet. A step has a word of its own, so that one thing that is missing hides neither what works nor what
@@ -165,7 +166,9 @@ TWO_HOMES = {"CC-4": "the publisher's Home", "ID-1": "the other computer of the 
 # Checks that are proven in two halves of one run: the name of the second half, and which half proves what. The first half
 # has the check's own name, and only its Homes say how Home was started. The row never says more than its worse half, so
 # a second half that is missing, fails or finds nothing out keeps the check open.
-HALVES = {"WEB-1": ("WEB-1/B", "WEB-1 itself, with the real public addresses, proves that the owner's yes opens them and "
+HALVES = {"UPG-1": ("UPG-1/RC4", "UPG-1 itself starts from the published 2.0.2; UPG-1/RC4 starts from 2.1.0-rc.4, compiled from "
+                    "its own source, and takes the same steps, but only the old release's updater meets a broken release"),
+          "WEB-1": ("WEB-1/B", "WEB-1 itself, with the real public addresses, proves that the owner's yes opens them and "
                     "that taking it back closes them; WEB-1/B, with the test's own servers, proves that nobody was asked "
                     "before the yes and after it was taken back"),
           "APP-2": ("APP-2/PEOPLE", "APP-2 itself needs People, Chat and Inbox as apps that run apart; APP-2/PEOPLE proves it "
@@ -457,7 +460,7 @@ def program_was_used(check, work, expected):
     programs = {line[1] for line in lines if line[0] == check}
     if not programs:
         return "the installed program was not used for this check"
-    if programs != {expected} and check not in PATHS[10][1]:  # an update starts from another release
+    if programs != {expected} and check.split("/")[0] not in PATHS[10][1]:  # an update starts from another release
         return "a program other than the one that was built was used for this check"
     if expected not in programs:
         return "the built program was not used for this check"
@@ -592,14 +595,15 @@ SYSTEM = f"{os.uname().sysname}-{os.uname().machine}"
 
 
 def hand_on(file):
-    """Put the programs that this machine just built, and the two later releases of path 10, into one file for the machines
+    """Put the programs that this machine just built, and the earlier and later releases of path 10, into one file for the machines
     that try the paths, with a list that says which commit, build and system they are from. Prints the file's SHA-256."""
     commit, places = source(Path(os.environ["V3_TREE"])), {"programs": Path(os.environ["V3_BIN"])}
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or commit != os.environ.get("V3_COMMIT"):
         raise SystemExit(f"refused: nobody can tell which commit these programs are ({os.environ.get('V3_COMMIT')} before "
                          f"the build, {commit} after it)")
-    if os.environ.get("V3_LATER"):
-        places["later"] = Path(os.environ["V3_LATER"])
+    for kind in ("later", "earlier"):
+        if os.environ.get(f"V3_{kind.upper()}"):
+            places[kind] = Path(os.environ[f"V3_{kind.upper()}"])
     made = {kind: programs_of(folder) for kind, folder in places.items()}
     told = json.dumps(dict(made, schema=HANDED, commit=commit, build=os.environ["V3_BUILD"], platform=SYSTEM), indent=2)
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -612,8 +616,8 @@ def hand_on(file):
     print(digest(file))
 
 
-def take(file, sha256, folder, later):
-    """The other end: put handed programs into these two folders. The file must be the one whose SHA-256 the building machine
+def take(file, sha256, folder, later, earlier):
+    """The other end: put handed programs into these three folders. The file must be the one whose SHA-256 the building machine
     gave, from this very commit, build and system, and hold exactly the programs of its own list, unchanged."""
     def refuse(why):
         raise SystemExit(f"refused: {file} {why}")
@@ -627,12 +631,12 @@ def take(file, sha256, folder, later):
         wrong = [f"{name} {told.get(name)} instead of {value}" for name, value in wanted.items() if told.get(name) != value]
         if wrong:
             refuse(f"does not fit: {', '.join(wrong)}")
-        listed = {f"{kind}/{name}": sha for kind in ("programs", "later") for name, sha in told.get(kind, {}).items()}
+        listed = {f"{kind}/{name}": sha for kind in ("programs", "later", "earlier") for name, sha in told.get(kind, {}).items()}
         if set(inside) - {"programs.json"} != set(listed) or len(inside) != len(archive.getmembers()) or not all(
-                inside[name].isfile() and re.fullmatch(r"(programs|later)/[\w-][\w.-]*", name) for name in listed):
+                inside[name].isfile() and re.fullmatch(r"(programs|later|earlier)/[\w-][\w.-]*", name) for name in listed):
             refuse("does not hold exactly the programs that it lists")
         for name, sha in listed.items():
-            place = (folder if name.startswith("programs/") else later) / PurePosixPath(name).name
+            place = {"programs": folder, "later": later, "earlier": earlier}[PurePosixPath(name).parts[0]] / PurePosixPath(name).name
             place.parent.mkdir(parents=True, exist_ok=True)
             with archive.extractfile(name) as packed, place.open("wb") as unpacked:
                 shutil.copyfileobj(packed, unpacked)
@@ -665,7 +669,7 @@ def main():
     if sys.argv[1:2] == ["--hand-on"]:
         return hand_on(Path(sys.argv[2]))
     if sys.argv[1:2] == ["--take"]:
-        return take(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5]))
+        return take(Path(sys.argv[2]), sys.argv[3], *map(Path, sys.argv[4:7]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     which = parser.add_mutually_exclusive_group()

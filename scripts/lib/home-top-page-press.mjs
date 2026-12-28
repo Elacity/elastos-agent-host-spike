@@ -19,17 +19,22 @@ export async function pointerOnTopPageControl(control, {
   timeout = POINTER_REACH_TIMEOUT_MS,
   now = Date.now,
 } = {}) {
-  await control.evaluate((node) => {
-    node.__pointerReached = false;
-    node.addEventListener("mousemove", () => { node.__pointerReached = true; }, { once: true });
-  });
   const deadline = now() + timeout;
-  do {
+  for (let step = 0; ; step += 1) {
+    const reached = await control.evaluate((node, first) => {
+      // Home can draw the control anew between two moves. The new one listens too.
+      if (first || node.__pointerReached === undefined) {
+        node.__pointerReached = false;
+        node.addEventListener("mousemove", () => { node.__pointerReached = true; }, { once: true });
+      }
+      return node.__pointerReached;
+    }, step === 0);
+    if (reached) return;
     if (now() > deadline) {
       throw new Error(`${label}: the pointer did not reach this control of Home's page within ${timeout} ms`);
     }
     await control.hover({ timeout });
-  } while (!(await control.evaluate((node) => node.__pointerReached === true)));
+  }
 }
 
 // The same, then one press.

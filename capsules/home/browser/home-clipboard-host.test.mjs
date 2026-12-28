@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  COPIED_KEY,
   HOME_CLIPBOARD_REQUEST_SCHEMA,
   HOME_CLIPBOARD_REQUEST_TYPE,
   MAX_HOME_CLIPBOARD_PURPOSE_CODE_UNITS,
@@ -11,6 +12,8 @@ import {
   createHomeClipboardHost,
   copyHomeWalletConnectionLink,
   createHomeClipboardPrompt,
+  copyShownText,
+  takeBackCopied,
 } from "./home-clipboard-host.js";
 
 function deferredPrompt() {
@@ -756,4 +759,143 @@ test("Home sign-in copies only bounded connection links from the top-level page"
   }
   await assert.rejects(copyHomeWalletConnectionLink(uri, { windowRef: { top }, clipboard }));
   assert.deepEqual(writes, [uri]);
+});
+
+// A clipboard as this device has it: every program writes to it, and only some browsers let a page look.
+function deviceClipboard(state, text = "") {
+  return {
+    text, reads: 0, writes: 0,
+    navigator() {
+      return {
+        permissions: { query: async ({ name }) => {
+          assert.equal(name, "clipboard-read");
+          if (state === "unknown") throw new TypeError("no such permission");
+          return { state };
+        } },
+        clipboard: {
+          readText: async () => { this.reads += 1; return this.text; },
+          writeText: async (text) => { this.writes += 1; this.text = text; },
+        },
+      };
+    },
+  };
+}
+
+test("Home takes back only what it copied itself, and looks only where it may", async () => {
+  const previousWindow = globalThis.window, kept = new Map();
+  globalThis.window = { localStorage: { setItem: (key, value) => { kept.set(key, value); } } };
+  globalThis.window.top = globalThis.window;
+  try {
+    const key = '{\n  "private_key_hex": "secret"\n}';
+    await copyShownText(key, { clipboard: deviceClipboard("granted").navigator().clipboard });
+    const print = kept.get(COPIED_KEY);
+    assert.deepEqual([...kept.keys()], [COPIED_KEY]);
+    assert.ok(print && !print.includes("secret"));
+    for (const [name, state, there, gone, left, reads] of [
+      ["still there", "granted", key, true, "", 1],
+      ["still there, with the line ends of Windows", "granted", key.replaceAll("\n", "\r\n"), true, "", 1],
+      ["replaced in another program", "granted", "a password", true, "a password", 1],
+      ["nobody has allowed it", "prompt", key, false, key, 0],
+      ["somebody has refused it", "denied", key, false, key, 0],
+      ["the browser does not know the question", "unknown", key, false, key, 0],
+    ]) {
+      const device = deviceClipboard(state, there);
+      assert.equal(await takeBackCopied(print, device.navigator()), gone, name);
+      assert.deepEqual([device.text, device.reads], [left, reads], name);
+    }
+    const refused = deviceClipboard("granted", key).navigator();
+    refused.clipboard.readText = async () => { throw new Error("not focused"); };
+    assert.equal(await takeBackCopied(print, refused), false);
+    assert.equal(await takeBackCopied(print, {}), false);
+    // A copy that the browser refused leaves the note of the one before.
+    await assert.rejects(copyShownText("other", { clipboard: { writeText: async () => { throw new Error("no"); } } }));
+    assert.equal(kept.get(COPIED_KEY), print);
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
+test("an empty text leaves no note, also not the one before", async () => {
+  const previousWindow = globalThis.window, kept = new Map(), device = deviceClipboard("granted");
+  globalThis.window = { localStorage: { setItem: (key, value) => { kept.set(key, value); }, removeItem: (key) => { kept.delete(key); } } };
+  globalThis.window.top = globalThis.window;
+  try {
+    const { clipboard } = device.navigator();
+    for (const before of ["", "a secret"]) {
+      if (before) await copyShownText(before, { clipboard });
+      assert.equal(kept.size, before ? 1 : 0);
+      const f = fixture({ clipboard }), message = requestMessage(f, `write:empty${before.length}`, { text: "" });
+      f.host.handle(f.event(message), f.context, message);
+      f.prompt.allow();
+      await flushTasks();
+      // A print takes longer than the write itself.
+      await crypto.subtle.digest("SHA-256", new Uint8Array(1));
+      await flushTasks();
+      assert.deepEqual([device.text, kept.size], ["", 0]);
+    }
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
+test("what is copied at the sign-in picture leaves no note, and replaces the one before", async () => {
+  const previousWindow = globalThis.window, kept = new Map(), device = deviceClipboard("granted"), heard = [];
+  globalThis.window = { dispatchEvent: ({ type }) => heard.push([type, kept.size]),
+    localStorage: { setItem: (key, value) => { kept.set(key, value); }, removeItem: (key) => { kept.delete(key); } } };
+  globalThis.window.top = globalThis.window;
+  try {
+    const { clipboard } = device.navigator(), uri = `wc:${"a".repeat(64)}@2?relay-protocol=irn&symKey=${"b".repeat(64)}`;
+    await copyShownText("of somebody who left", { clipboard });
+    assert.equal(kept.size, 1);
+    const refused = { writeText: async () => { throw new Error("no"); } };
+    await assert.rejects(copyHomeWalletConnectionLink(uri, { clipboard: refused, noted: false }));
+    assert.deepEqual([kept.size, heard], [1, []], "it is still there");
+    await copyHomeWalletConnectionLink(uri, { clipboard, noted: false });
+    assert.deepEqual([device.text, kept.size, heard], [uri, 0, [["storage", 0]]]);
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
+
+test("each way in which Home copies leaves its note, and a read or a refused copy leaves none", async () => {
+  const previousWindow = globalThis.window, kept = [], device = deviceClipboard("granted");
+  let letGo;
+  globalThis.window = { localStorage: { setItem: (key, value) => { kept.push([key, value]); letGo(); } } };
+  globalThis.window.top = globalThis.window;
+  try {
+    const { clipboard } = device.navigator(), uri = `wc:${"a".repeat(64)}@2?relay-protocol=irn&symKey=${"b".repeat(64)}`;
+    const ask = (id, options, { pressed = false, answer } = {}) => {
+      const f = fixture({ clipboard });
+      if (pressed) f.prompt.busy = () => false;
+      const message = requestMessage(f, id, options);
+      f.host.handle(f.event(message, pressed ? { userActivation: { isActive: true } } : {}), f.context, message);
+      if (!pressed) f.prompt.allow(answer);
+      return f;
+    };
+    for (const [text, copy] of [
+      ["after Home's question", () => ask("write:asked", { text: "after Home's question" })],
+      ["after a press", () => ask("write:pressed", { text: "after a press" }, { pressed: true })],
+      ["shown by Home", () => copyShownText("shown by Home", { clipboard })],
+      [uri, () => copyHomeWalletConnectionLink(uri, { clipboard })],
+    ]) {
+      const noted = new Promise((done) => { letGo = done; }), before = kept.length;
+      copy();
+      await noted;
+      assert.equal(device.text, text);
+      assert.equal(kept.length, before + 1);
+      assert.equal(kept.at(-1)[0], COPIED_KEY);
+      assert.equal(await takeBackCopied(kept.at(-1)[1], device.navigator()), true);
+      assert.equal(device.text, "", text);
+    }
+    ask("read:1", { operation: "read" });
+    ask("write:no", {}, { answer: false });
+    await flushTasks();
+    assert.equal(kept.length, 4);
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
 });

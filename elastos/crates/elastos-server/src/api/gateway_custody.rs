@@ -3,8 +3,9 @@
 //! which own every rule and every file. The Inbox's custody request actions
 //! are adapted here too, so every custody write shares one lock.
 //!
-//! A refusal answers `{code, detail}`: the app shows its own words for the
-//! code and may show the Runtime's reason from `detail`. Any other failure is
+//! A refusal answers `{code, detail}` (plus optional `fix` when actionable
+//! guidance exists): the app shows its own words for the code and may show the
+//! Runtime's reason from `detail` and guidance from `fix`. Any other failure is
 //! logged and answered generically.
 
 use axum::extract::rejection::JsonRejection;
@@ -97,12 +98,17 @@ pub(super) struct CustodyNodesFindRequest {}
 #[serde(deny_unknown_fields)]
 pub(super) struct CustodyPoolNotifyRequest {}
 
-/// Ask a contact to be a custody node for `term_days`.
+/// Ask a contact to be a custody node for `term_days`, or dismiss one
+/// approved request the owner removed from the pool UI.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CustodyNodeRequestSendRequest {
-    profile_did: String,
-    term_days: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    term_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dismiss_request_id: Option<String>,
 }
 
 /// The step-up request of Install; the body adds `step_up_token`.
@@ -122,6 +128,14 @@ struct CustodySlot {
 }
 
 pub(super) fn custody_refusal_response(code: &str, detail: Option<&str>) -> Response {
+    custody_refusal_response_with_fix(code, detail, None)
+}
+
+fn custody_refusal_response_with_fix(
+    code: &str,
+    detail: Option<&str>,
+    fix: Option<&str>,
+) -> Response {
     let status = match code {
         "bad_request"
         | "bad_slot"
@@ -139,16 +153,18 @@ pub(super) fn custody_refusal_response(code: &str, detail: Option<&str>) -> Resp
         | "unknown_request" => StatusCode::NOT_FOUND,
         _ => StatusCode::CONFLICT,
     };
-    (
-        status,
-        Json(serde_json::json!({ "code": code, "detail": detail })),
-    )
-        .into_response()
+    let body = match fix {
+        Some(fix) => serde_json::json!({ "code": code, "detail": detail, "fix": fix }),
+        None => serde_json::json!({ "code": code, "detail": detail }),
+    };
+    (status, Json(body)).into_response()
 }
 
 pub(super) fn custody_error_response(error: anyhow::Error) -> Response {
     match error.downcast_ref::<CustodyRefusal>() {
-        Some(refusal) => custody_refusal_response(refusal.code(), refusal.detail()),
+        Some(refusal) => {
+            custody_refusal_response_with_fix(refusal.code(), refusal.detail(), refusal.fix())
+        }
         None => {
             tracing::warn!(error = %format!("{error:#}"), "custody request failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "custody request failed").into_response()
@@ -595,10 +611,7 @@ pub(super) async fn custody_rollover_prepare(
         Ok(body) => body,
         Err(rejection) => return custody_bad_request(rejection),
     };
-    let Some(term_days) = u16::try_from(input.term_days)
-        .ok()
-        .filter(|days| POOL_TERM_DAYS.contains(days))
-    else {
+    let Ok(term_days) = u16::try_from(input.term_days) else {
         return custody_refusal_response("bad_term", None);
     };
     let Some(operation_id) = rollover_operation_id(&input.operation_id) else {
@@ -697,6 +710,16 @@ pub(super) async fn custody_pool_install(
     let write = custody_consent::lock_custody_writes().await;
     match custody_pool_setup::install(&state.data_dir, &cards, term_days).await {
         Ok(installed) => {
+            if let Some(registry) = &state.provider_registry {
+                if let Err(error) = crate::custody_pool_service::register_custody_pool_service(
+                    registry,
+                    &state.data_dir,
+                )
+                .await
+                {
+                    tracing::warn!(%error, "Failed to register the newly installed custody pool");
+                }
+            }
             record_pool_notices(&state, &launch.context);
             drop(write);
             if let Ok(messages) = custody_messages(&state) {
@@ -904,6 +927,22 @@ async fn send_custody_node_request(
     context: &HomeLaunchTokenContext,
     input: &CustodyNodeRequestSendRequest,
 ) -> anyhow::Result<custody_owner_requests::NodeRequestOutView> {
+    let now = now_ts();
+    if let Some(request_id) = input.dismiss_request_id.as_deref() {
+        if input.profile_did.is_some() || input.term_days.is_some() {
+            return Err(CustodyRefusal::new("bad_request").into());
+        }
+        let _profile = custody_admin_profile(&state.data_dir, context)?;
+        let _write = custody_consent::lock_custody_writes().await;
+        return custody_owner_requests::dismiss_request(&state.data_dir, request_id, now);
+    }
+    let profile_did = input
+        .profile_did
+        .as_deref()
+        .ok_or_else(|| CustodyRefusal::new("bad_request"))?;
+    let term_days = input
+        .term_days
+        .ok_or_else(|| CustodyRefusal::new("bad_request"))?;
     let profile = custody_admin_profile(&state.data_dir, context)?;
     let messages = custody_messages(state)?;
     let contacts = custody_contacts(state, context, &profile)?;
@@ -914,14 +953,7 @@ async fn send_custody_node_request(
         contacts: &contacts,
     };
     let write = custody_consent::lock_custody_writes().await;
-    custody_owner_requests::send_request(
-        write,
-        &host,
-        &input.profile_did,
-        input.term_days,
-        now_ts(),
-    )
-    .await
+    custody_owner_requests::send_request(write, &host, profile_did, term_days, now).await
 }
 
 /// The admin's accepted contacts, each with its signed Profile.
@@ -1108,12 +1140,13 @@ pub(super) async fn custody_messages_enable(
     let Some(proof_binding_id) = context.proof_binding_id.as_deref() else {
         return system_error_response(anyhow::anyhow!("admin passkey required"));
     };
+    let now = now_ts();
     if let Err(error) = crate::collaboration_custody_messages::ensure_custody_signing_scope(
         &state.data_dir,
         &super::gateway_home_system::home_browser_principal_id(context),
         &super::gateway_home_system::home_browser_localhost_root(context),
         proof_binding_id,
-        now_ts(),
+        now,
     ) {
         return custody_error_response(error);
     }
@@ -1121,6 +1154,24 @@ pub(super) async fn custody_messages_enable(
         &state.data_dir,
         state.collaboration_discovery_service.as_ref(),
     );
+    if let Some(discovery) = state.collaboration_discovery_service.as_ref() {
+        if let Ok(profile) = custody_admin_profile(&state.data_dir, context) {
+            if let Ok(authority) =
+                super::gateway_home_system::configured_contact_authority_from_profile(
+                    &state.data_dir,
+                    context,
+                    discovery,
+                    profile.clone(),
+                )
+            {
+                let _ = discovery.wake_registered_sync_if_present(
+                    authority.store.as_ref(),
+                    &profile,
+                    now,
+                );
+            }
+        }
+    }
     Json(serde_json::json!({ "messages_enabled": true })).into_response()
 }
 
@@ -1358,5 +1409,30 @@ pub(super) fn install_custody_consent(state: &GatewayState) {
     ));
     if let Err(error) = custody_consent::resume(&state.data_dir, &messages, now_ts()) {
         tracing::warn!(error = %format!("{error:#}"), "custody decisions were not queued again");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn custody_error_response_includes_fix_only_when_present() {
+        let with_fix = custody_error_response(
+            CustodyRefusal::with_fix("host_trust_required", "run elastos custody host init").into(),
+        );
+        assert_eq!(with_fix.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(with_fix.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["code"], "host_trust_required");
+        assert_eq!(json["fix"], "run elastos custody host init");
+
+        let plain = custody_error_response(CustodyRefusal::new("no_pool").into());
+        assert_eq!(plain.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(plain.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["code"], "no_pool");
+        assert!(json.get("fix").is_none());
     }
 }

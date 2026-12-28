@@ -162,7 +162,7 @@ where
     let publisher = source
         .publisher_dids
         .first()
-        .ok_or_else(|| anyhow::anyhow!("Trusted source has no publisher DID"))?;
+        .ok_or_else(|| anyhow::anyhow!("Trusted source has no publisher key"))?;
     let head = verify_release_envelope(&bytes, "elastos.release.head.v1", publisher)
         .map_err(new_publisher_key_hint)?;
     anyhow::ensure!(
@@ -397,8 +397,6 @@ async fn verify_candidate_before_migration(
 ) -> anyhow::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    // The program that is tried sees no Home from its box.
-    crate::newer_formats::refuse(transaction.data_dir())?;
     let parent = transaction
         .binary_path()
         .parent()
@@ -469,10 +467,6 @@ async fn verify_installed_binary_version(
     command
         .arg("--version")
         .stdin(std::process::Stdio::null())
-        .env(
-            crate::newer_formats::CANDIDATE_ENV,
-            crate::newer_formats::IN_A_BOX,
-        )
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -604,11 +598,7 @@ fn pending_binaries(data_dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 pub fn recover_pending_installation(data_dir: &Path) -> anyhow::Result<()> {
     for binary in pending_binaries(data_dir) {
         let transaction = InstallTransaction::acquire(data_dir, &binary)?;
-        let _offline = crate::host_lock::acquire_host_process_lock(
-            transaction.data_dir(),
-            "update-recovery",
-            "offline",
-        )?;
+        let _offline = transaction.recovery_lock()?;
         transaction
             .recover()
             .map_err(|error| crate::install_transaction::explain_recovery(&binary, error))?;
@@ -618,7 +608,7 @@ pub fn recover_pending_installation(data_dir: &Path) -> anyhow::Result<()> {
 
 /// A new publisher key is trusted only through an explicit install.sh run.
 fn new_publisher_key_hint(error: anyhow::Error) -> anyhow::Error {
-    if error.to_string().starts_with("Signer DID mismatch") {
+    if error.to_string().starts_with("Signer key mismatch") {
         anyhow::anyhow!("{error}\n  This release is signed by a new publisher key. Run the publisher's install.sh to trust it; this installation was not changed.")
     } else {
         error
@@ -655,7 +645,6 @@ pub fn install_release(
     if let Some(current) = installed_source(data_dir) {
         ensure_recorded_install_path(&current, binary)?;
     }
-    crate::newer_formats::refuse(data_dir)?;
     let mut transaction = InstallTransaction::acquire(data_dir, binary)?;
     crate::update_controller::drop_cut_request(transaction.data_dir())?;
     if transaction.restart_record_if_any()?.is_some()
@@ -889,7 +878,7 @@ enum ApplyMode {
 pub struct UpdateSourceUnavailable;
 impl std::fmt::Display for UpdateSourceUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("update source unavailable")
+        f.write_str("the release source did not answer")
     }
 }
 impl std::error::Error for UpdateSourceUnavailable {}
@@ -972,7 +961,7 @@ pub(crate) fn installer_required<T>(
     result: anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let command = install_command(source)
-        .map(|command| format!("Run this once: {command}"))
+        .map(|command| format!("Run this once: {command}{}", source.install_place()))
         .unwrap_or_else(|| "Run the publisher's install command (install.sh) once.".into());
     installer_marked(result.map_err(|error| {
         error.context(format!(
@@ -1084,6 +1073,9 @@ async fn run_update_with_restart(
     restart_owner: Option<&mut dyn RestartOwner>,
 ) -> anyhow::Result<()> {
     let explicit_rollback = force && head_cid_override.is_some();
+    if !check_only && restart_owner.is_none() {
+        crate::update_controller::refuse_beside_system_update(data_dir)?;
+    }
     if !check_only && !explicit_rollback {
         recover_pending_installation(data_dir)?;
     }
@@ -1093,7 +1085,7 @@ async fn run_update_with_restart(
     })?;
     let primary_publisher =
         source.publisher_dids.first().cloned().ok_or_else(|| {
-            anyhow::anyhow!("Trusted source '{}' has no publisher DID", source.name)
+            anyhow::anyhow!("Trusted source '{}' has no publisher key", source.name)
         })?;
 
     let current_version = source.installed_version.clone();
@@ -1148,18 +1140,17 @@ async fn run_update_with_restart(
                 Ok(Ok(Some(head))) => {
                     resolved_head_cid = head.head_cid;
                     discovered_head_bytes = Some(head.bytes);
-                    Some("Carrier")
+                    Some("release source")
                 }
-                Ok(Ok(None)) => None,
-                Ok(Err(error)) => return Err(error),
-                Err(_) => None,
+                Ok(Err(error)) if !error.is::<UpdateSourceUnavailable>() => return Err(error),
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => None,
             };
         }
 
         // Covers both an unreachable source and one that did not answer in time.
         resolved.ok_or_else(|| {
             anyhow::anyhow!(
-                "Could not discover updates: the trusted release source did not answer over Carrier. Check the network (ElastOS needs outgoing UDP to port 4433), then try again."
+                "Could not discover updates: the release source did not answer. Check that this computer is online (ElastOS needs outgoing UDP to port 4433), then try again."
             )
         })?
     };
@@ -1806,7 +1797,7 @@ async fn run_upgrade_with_restart(
         None
     };
     if release_network.is_some() {
-        println!("  Community network verified (pinned CID ✓)");
+        println!("  Community verified (pinned CID ✓)");
     }
 
     if apply_mode == ApplyMode::Normal {
@@ -1816,7 +1807,7 @@ async fn run_upgrade_with_restart(
         } else {
             PathBuf::from(&source.install_path)
         };
-        let transaction = InstallTransaction::acquire(data_dir, &bin_path)?;
+        let transaction = crate::update_controller::terminal_writer(data_dir, &bin_path)?;
         transaction.recover()?;
         anyhow::ensure!(
             transaction.uses_consumed_layout(),
@@ -2178,12 +2169,18 @@ async fn run_upgrade_with_restart(
             transaction.abort_pre_activation_restart()?;
             return Err(error);
         }
-        owner.stop().await?;
-    }
-    if restart_owner.is_some() {
-        offline = Some(crate::host_lock::acquire_host_process_lock(
-            data_dir, "update", "offline",
-        )?);
+        let stopped = owner.stop().await.and_then(|()| {
+            crate::host_lock::acquire_host_process_lock(data_dir, "update", "offline")
+        });
+        match stopped {
+            Ok(lock) => offline = Some(lock),
+            // No file of the installed release has changed, so nothing is left to
+            // recover: that release starts again.
+            Err(error) => {
+                transaction.abort_pre_activation_restart()?;
+                return Err(error);
+            }
+        }
     }
     let activation = transaction
         .commit_checked(|| {
@@ -2211,13 +2208,10 @@ async fn run_upgrade_with_restart(
         });
     if let Some(owner) = restart_owner.as_mut() {
         drop(offline);
-        let candidate = match activation {
-            Ok(()) => {
-                let record = transaction.claim_start(false)?;
-                // Until the new release is recorded as good, any failure goes
-                // back to the previous one.
-                start_and_record(&mut **owner, &transaction, record).await
-            }
+        // Until the new release is recorded as good, any failure goes back to the
+        // previous one, also when its start cannot be recorded.
+        let candidate = match activation.and_then(|()| transaction.claim_start(false)) {
+            Ok(record) => start_and_record(&mut **owner, &transaction, record).await,
             Err(error) => Err(error),
         };
         if let Err(error) = candidate {
@@ -2225,11 +2219,7 @@ async fn run_upgrade_with_restart(
                 .stop()
                 .await
                 .context("candidate cleanup failed; retain rollback")?;
-            let offline = crate::host_lock::acquire_host_process_lock(
-                data_dir,
-                "update-recovery",
-                "offline",
-            )?;
+            let offline = transaction.recovery_lock()?;
             transaction.withdraw_ready()?;
             transaction.auto_rollback_failed_generation()?;
             drop(offline);
@@ -2291,7 +2281,8 @@ async fn repair_current_release(
     if source.install_path.is_empty() {
         return Ok(());
     }
-    let transaction = InstallTransaction::acquire(data_dir, Path::new(&source.install_path))?;
+    let transaction =
+        crate::update_controller::terminal_writer(data_dir, Path::new(&source.install_path))?;
     transaction.recover()?;
     #[cfg(unix)]
     crate::api::auth_gateway::verify_locked_home_ready(transaction.data_dir())?;
@@ -2391,11 +2382,7 @@ pub(crate) fn finish_ready_restart(
 pub(crate) fn retire_stopped_previous_start(
     transaction: &InstallTransaction,
 ) -> anyhow::Result<()> {
-    let offline = crate::host_lock::acquire_host_process_lock(
-        transaction.data_dir(),
-        "update-recovery",
-        "offline",
-    )?;
+    let offline = transaction.recovery_lock()?;
     transaction.retire_previous_start()?;
     verify_restart_support(transaction)?;
     drop(offline);
@@ -2473,11 +2460,10 @@ fn support_paths(
         PathBuf::from("tools"),
         PathBuf::from("model-catalog.json"),
     ]);
-    for component in manifest
-        .external
-        .values()
-        .chain(old_manifest.external.values())
-    {
+    for (name, component) in manifest.external.iter().chain(old_manifest.external.iter()) {
+        if crate::setup::excluded_from_update(name) {
+            continue;
+        }
         let info = crate::setup::resolve_platform_info(component, platform);
         if let Some(path) = crate::setup::resolve_install_path(component, info) {
             paths.insert(PathBuf::from(path));
@@ -2817,6 +2803,95 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn support_paths_excludes_browser_vm_image_and_matches_plan_update_support() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(fixture.path()).unwrap();
+        let platform = crate::setup::detect_platform();
+        std::fs::create_dir_all(data.join("bin")).unwrap();
+        std::fs::create_dir_all(data.join("browser-vm/image-set")).unwrap();
+        std::fs::write(data.join("bin/helper"), b"helper-v1").unwrap();
+        std::fs::write(
+            data.join("browser-vm/image-set/rootfs.ext4"),
+            b"vm-image-v1",
+        )
+        .unwrap();
+
+        let make_manifest = |with_new_image: bool| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1",
+                "external": {
+                    "browser-vm-image": {
+                        "install_path": "browser-vm/image-set",
+                        "platforms": {
+                            &platform: { "install_path": "browser-vm/image-set" }
+                        }
+                    },
+                    "helper": {
+                        "install_path": if with_new_image { "bin/helper" } else { "bin/helper-old" },
+                        "platforms": {}
+                    }
+                },
+                "profiles": {},
+                "capsules": {}
+            }))
+            .unwrap()
+        };
+        let old_manifest = make_manifest(false);
+        let new_manifest = make_manifest(true);
+        std::fs::write(data.join("bin/helper-old"), b"helper-old-v1").unwrap();
+
+        assert!(crate::setup::excluded_from_update("browser-vm-image"));
+        assert!(!crate::setup::excluded_from_update("helper"));
+
+        let paths = support_paths(&old_manifest, &new_manifest, &platform).unwrap();
+        assert!(
+            !paths.contains(&PathBuf::from("browser-vm/image-set")),
+            "browser-vm/image-set must be excluded from support_paths: {paths:?}"
+        );
+        assert!(paths.contains(&PathBuf::from("bin/helper")));
+        assert!(paths.contains(&PathBuf::from("bin/helper-old")));
+        assert!(paths.contains(&PathBuf::from("bin")));
+
+        // Verify exclusion also holds when browser-vm-image appears in only old or only new manifest.
+        let no_image_manifest = serde_json::to_vec(&serde_json::json!({
+            "schema": "elastos.components/v1",
+            "external": {
+                "helper": { "install_path": "bin/helper", "platforms": {} }
+            },
+            "profiles": {},
+            "capsules": {}
+        }))
+        .unwrap();
+        assert!(!support_paths(&old_manifest, &no_image_manifest, &platform)
+            .unwrap()
+            .contains(&PathBuf::from("browser-vm/image-set")));
+        assert!(!support_paths(&no_image_manifest, &new_manifest, &platform)
+            .unwrap()
+            .contains(&PathBuf::from("browser-vm/image-set")));
+
+        let excluded = std::collections::BTreeSet::new();
+        let before =
+            support_snapshot(&data, &old_manifest, &new_manifest, &platform, &excluded).unwrap();
+
+        // Concurrent browser-vm image prep or mutation must not change the update support snapshot.
+        std::fs::write(
+            data.join("browser-vm/image-set/rootfs.ext4"),
+            b"vm-image-mutated",
+        )
+        .unwrap();
+        std::fs::write(data.join("browser-vm/image-set/vmlinux"), b"kernel-mutated").unwrap();
+        let after_image_edit =
+            support_snapshot(&data, &old_manifest, &new_manifest, &platform, &excluded).unwrap();
+        assert_eq!(before, after_image_edit);
+
+        // Mutating an ordinary support component still invalidates the snapshot.
+        std::fs::write(data.join("bin/helper"), b"helper-v2").unwrap();
+        let after_helper_edit =
+            support_snapshot(&data, &old_manifest, &new_manifest, &platform, &excluded).unwrap();
+        assert_ne!(before, after_helper_edit);
+    }
+
+    #[test]
     fn release_versions_use_exact_semver_precedence() {
         assert_eq!(
             compare_release_versions("0.7.1-rc.1", "0.7.1-rc.10").unwrap(),
@@ -2852,6 +2927,10 @@ pub(crate) mod tests {
             ("2.0.2-rc.3", "2.0.2-rc.4"),
             ("2.0.2-rc.1", "2.0.2-rc.4"),
             ("2.0.2-rc.4", "2.0.2"),
+            ("2.0.2", "2.1.0-rc.1"),
+            ("2.0.2", "2.1.0"),
+            ("2.1.0-rc.1", "2.1.0-rc.2"),
+            ("2.1.0-rc.2", "2.1.0"),
         ] {
             assert_eq!(
                 compare_release_versions(installed, offered).unwrap(),
@@ -3312,9 +3391,23 @@ pub(crate) mod tests {
         let error = check_with(&discovery).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Could not discover updates: the trusted release source did not answer over Carrier. Check the network (ElastOS needs outgoing UDP to port 4433), then try again."
+            "Could not discover updates: the release source did not answer. Check that this computer is online (ElastOS needs outgoing UDP to port 4433), then try again."
         );
         assert_waited(started, DISCOVERY_DEADLINE);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_source_that_drops_both_asks_did_not_answer() {
+        let (discovery, attempts) = scripted_discovery(|_| {
+            let dropped = anyhow::anyhow!("closed by peer").context(UpdateSourceUnavailable);
+            Some(Err(dropped))
+        });
+        let error = check_with(&discovery).await.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "Could not discover updates: the release source did not answer. Check that this computer is online (ElastOS needs outgoing UDP to port 4433), then try again."
+        );
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -3562,7 +3655,7 @@ pub(crate) mod tests {
                 "wrong signer",
                 other_head,
                 other_release.clone(),
-                "Signer DID mismatch",
+                "Signer key mismatch",
             ),
             (
                 "forged",
@@ -4985,7 +5078,7 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert!(
-            format!("{error:#}").contains("Connect to the internet and try again"),
+            format!("{error:#}").contains("Check that this computer is online, then try again"),
             "{error:#}"
         );
         assert!(!catalogue.exists());
@@ -5347,7 +5440,7 @@ pub(crate) mod tests {
                         assert!(is(|cause| cause.is::<InstallerRequired>()), "{message}");
                         assert_eq!(
                             error.to_string(),
-                            "ElastOS 0.7.1 needs the install command once; this Home cannot apply it itself. Your current version is unchanged. Run this once: curl -fsSL 'https://publisher.example/install.sh' | bash"
+                            format!("ElastOS 0.7.1 needs the install command once; this Home cannot apply it itself. Your current version is unchanged. Run this once: curl -fsSL 'https://publisher.example/install.sh' | bash -s -- --install-dir '{}'", binary.parent().unwrap().display())
                         );
                         assert!(!message.contains("not valid"), "{message}");
                     }
@@ -5420,6 +5513,51 @@ pub(crate) mod tests {
             );
             assert!(format!("{error:#}").ends_with("release components use schema v2"));
         }
+    }
+
+    /// The installer refuses a Home in a place of its own unless the command names it.
+    #[test]
+    fn the_install_command_names_the_place_of_a_home_that_has_its_own() {
+        for (path, place) in [
+            (String::new(), String::new()),
+            (default_install_path().display().to_string(), String::new()),
+            (
+                "/srv/my tools/it's; $(id)/elastos".into(),
+                r" -s -- --install-dir '/srv/my tools/it'\''s; $(id)'".into(),
+            ),
+        ] {
+            let source: TrustedSource = serde_json::from_value(serde_json::json!({
+                "name":"fixture", "publisher_dids":["did:key:fixture"],
+                "gateways":["https://publisher.example"], "install_path":path
+            }))
+            .unwrap();
+            let command =
+                format!("curl -fsSL 'https://publisher.example/install.sh' | bash{place}");
+            let error = installer_required::<()>(&source, "0.9.0", Err(anyhow::anyhow!("newer")));
+            let told = error.unwrap_err().to_string();
+            assert!(
+                told.ends_with(&format!("Run this once: {command}")),
+                "{told}"
+            );
+            let told = source.no_server_to_ask().unwrap();
+            assert!(told.ends_with(&format!("runs Home: {command}")), "{told}");
+        }
+        // The shell's own parse gives the installer that place as one word.
+        let source: TrustedSource = serde_json::from_value(serde_json::json!({
+            "name":"fixture", "install_path":"/srv/my tools/it's; $(id)/elastos"
+        }))
+        .unwrap();
+        let place = source.install_place();
+        let words = place.strip_prefix(" -s -- ").unwrap();
+        let parsed = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf '%s\n' {words}"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(parsed.stdout).unwrap(),
+            "--install-dir\n/srv/my tools/it's; $(id)\n"
+        );
     }
 
     /// Whatever text a gateway holds, the shell receives the install URL as one
@@ -5682,8 +5820,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn undo_preserves_named_release_refusals() {
         for (case, expected) in [
-            ("wrong-signer-head", "Signer DID mismatch"),
-            ("wrong-signer-release", "Signer DID mismatch"),
+            ("wrong-signer-head", "Signer key mismatch"),
+            ("wrong-signer-release", "Signer key mismatch"),
             ("tampered-binary", "Binary SHA-256 mismatch"),
             ("wrong-platform", "No binary CID for platform"),
             ("wrong-version", "Installed binary version mismatch"),
@@ -6098,6 +6236,7 @@ pub(crate) mod tests {
         let (before, undo) = before.split_once("### Undo an update ").unwrap();
         assert!(before.contains("Copy the whole data directory and the Runtime binary"));
         assert!(undo.contains("This Home cannot go back from 3.0.0 to 2.0.2 with Undo."));
+        assert!(before.contains("This Home cannot go back from 3.0.0 to 2.1.0-rc.4 with Undo."));
         assert!(versioning.contains("Undo to 2.0.2 or older is refused"));
         let (_, plan) = versioning
             .split_once("### If 3.0.0 is the bad release ")
@@ -6597,7 +6736,6 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn staged_executable_refusals_preserve_installation_and_allow_corrected_retry() {
-        const RAN_2_1: &str = "a Home that ran 2.1";
         let correct = b"#!/bin/sh\nprintf 'elastos 0.7.1\\n'\n";
         let components = b"{\"schema\":\"elastos.components/v1\",\"external\":{},\"profiles\":{},\"capsules\":{}}\n";
         let cases = [
@@ -6625,16 +6763,6 @@ pub(crate) mod tests {
                 "nonzero exit with matching stdout",
                 b"#!/bin/sh\nprintf 'elastos 0.7.1\\n'\nexit 23\n".as_slice(),
                 "version check failed",
-            ),
-            (
-                "a new release that cannot read this Home",
-                b"#!/bin/sh\nif [ -n \"$ELASTOS_UPDATE_CANDIDATE\" ]; then echo 'cannot read your payments' >&2; exit 1; fi\nprintf 'elastos 0.7.1\\n'\n".as_slice(),
-                "cannot read your payments",
-            ),
-            (
-                RAN_2_1,
-                correct.as_slice(),
-                "cannot read all of its data yet: your payments. Nothing was changed.",
             ),
             (
                 "loader refusal",
@@ -6751,13 +6879,6 @@ pub(crate) mod tests {
                 for (path, bytes) in preserved {
                     std::fs::write(data.join(path), bytes).unwrap();
                 }
-                let of_2_1 = data.join(
-                    "Users/0123456789abcdef01234567/.AppData/ElastOS/Runtime/transaction-effects-v2.json",
-                );
-                if name.ends_with(RAN_2_1) {
-                    std::fs::create_dir_all(of_2_1.parent().unwrap()).unwrap();
-                    std::fs::write(&of_2_1, b"{}").unwrap();
-                }
 
                 let attempt =
                     apply_signed_fixture_with_mode(&data, &source, executable, components, mode);
@@ -6800,10 +6921,6 @@ pub(crate) mod tests {
                         bytes,
                         "{name}: {path}"
                     );
-                }
-                if name.ends_with(RAN_2_1) {
-                    assert_eq!(std::fs::read(&of_2_1).unwrap(), b"{}");
-                    std::fs::remove_file(&of_2_1).unwrap();
                 }
 
                 apply_signed_fixture_with_mode(&data, &source, correct, components, mode)
@@ -7806,7 +7923,7 @@ pub(crate) mod tests {
                     "wrong signer",
                     std::fs::read(&other[2]).unwrap(),
                     std::fs::read(&other[3]).unwrap(),
-                    "Signer DID mismatch",
+                    "Signer key mismatch",
                 ),
             ] {
                 let directory = candidates.path().join(case);
@@ -8012,10 +8129,10 @@ pub(crate) mod tests {
             }
         }
 
-        /// Data of 2.1 stops the installer before it stops Home or takes a lock,
-        /// also without a record of the release. Without that data it goes on.
+        /// The installer takes a Home that ran 2.1, with and without a record of the
+        /// release, and leaves the payments that 2.1 wrote down as they are.
         #[tokio::test]
-        async fn installer_changes_nothing_in_a_home_that_ran_2_1() {
+        async fn installer_takes_a_home_that_ran_2_1_and_keeps_its_payments() {
             for recorded in [true, false] {
                 let (fixture, data, binary) = empty();
                 let candidates = tempfile::tempdir().unwrap();
@@ -8029,21 +8146,13 @@ pub(crate) mod tests {
                 std::fs::create_dir_all(payments.parent().unwrap()).unwrap();
                 std::fs::write(&payments, "{}").unwrap();
                 let next = candidate(candidates.path(), &binary, "3.0.0", 7);
-                let before = files(fixture.path(), false);
-                for check in [true, false] {
-                    let paths = next.each_ref().map(PathBuf::as_path);
-                    let error = install_release(&data, &binary, paths, check).unwrap_err();
-                    let said = format!("{error:#}");
-                    assert!(
-                        said.contains(
-                            "cannot read all of its data yet: your payments. Nothing was changed."
-                        ),
-                        "{said}"
-                    );
-                    assert_eq!(files(fixture.path(), false), before);
-                }
-                std::fs::remove_file(&payments).unwrap();
+                let before = files(fixture.path(), true);
+                let paths = next.each_ref().map(PathBuf::as_path);
+                install_release(&data, &binary, paths, true).unwrap();
+                assert_eq!(files(fixture.path(), true), before);
                 install(&data, &binary, &next).unwrap();
+                assert_eq!(std::fs::read(&binary).unwrap(), runtime("3.0.0"));
+                assert_eq!(std::fs::read(&payments).unwrap(), b"{}");
             }
         }
 
@@ -8171,7 +8280,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err()
             .to_string();
-            assert!(error.contains("Signer DID mismatch"), "{error}");
+            assert!(error.contains("Signer key mismatch"), "{error}");
             assert!(error.contains("Run the publisher's install.sh"), "{error}");
             assert_eq!(files(fixture.path(), false), old_install);
 
@@ -8292,7 +8401,7 @@ pub(crate) mod tests {
                 .await;
                 if seed == 7 {
                     let error = result.unwrap_err().to_string();
-                    assert!(error.contains("Signer DID mismatch"), "{error}");
+                    assert!(error.contains("Signer key mismatch"), "{error}");
                     assert!(error.contains(&did(7)), "{error}");
                     assert!(error.contains(&did(9)), "{error}");
                     assert!(
@@ -8383,8 +8492,8 @@ pub(crate) mod tests {
             .unwrap();
             for (case, expected) in [
                 ("tampered binary", "differs from its signed checksum"),
-                ("foreign release signer", "Signer DID mismatch"),
-                ("foreign head signer", "Signer DID mismatch"),
+                ("foreign release signer", "Signer key mismatch"),
+                ("foreign head signer", "Signer key mismatch"),
             ] {
                 let next = candidate(candidates.path(), &binary, "0.7.2", 7);
                 let foreign = candidate(candidates.path(), &binary, "0.7.2", 9);

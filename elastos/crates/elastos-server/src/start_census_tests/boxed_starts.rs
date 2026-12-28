@@ -83,6 +83,12 @@ const STARTS: &[(&str, &str, usize, &str)] = &[
         OWN,
     ),
     (
+        "crates/elastos-server/src/custody_cmd.rs",
+        "install_host_components",
+        1,
+        OWN,
+    ),
+    (
         "crates/elastos-server/src/home_cmd.rs",
         "run_action",
         1,
@@ -345,6 +351,12 @@ const STARTS: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "capsules/media-provider/src/lib.rs",
+        "media_tool_runs",
+        1,
+        IN_BOX,
+    ),
+    (
+        "capsules/media-provider/src/lib.rs",
         "run_ffmpeg_observed",
         1,
         IN_BOX,
@@ -397,6 +409,11 @@ const PLANNED: &[(&str, &str, &str)] = &[
         "elastos-server/src/protected_content_config.rs",
         "provision_command",
         ".confined_command(",
+    ),
+    (
+        "elastos-server/src/protected_content_runtime/media_tool_start.rs",
+        "run_version",
+        "plan.command(path)",
     ),
     (
         "elastos-server/src/publish.rs",

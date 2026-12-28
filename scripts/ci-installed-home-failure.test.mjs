@@ -13,7 +13,7 @@ test("model row, detail and Get waits identify the exact step and stop on unavai
       { failure_stage: stage, failure: "timeout", failure_check: check });
   }
   for (const text of ["Models are unavailable. Check your connection and trusted catalog, then retry.",
-    "No verified model is available. Ask your administrator to configure a trusted catalog.",
+    "No verified model is available. This version of Home offers none for this computer.",
     "Models are not available right now."]) {
     assert.throws(() => checkModelAvailability(text), error => {
       assert.deepEqual(publicJourneyFailure(error, stage, "model_detail"),

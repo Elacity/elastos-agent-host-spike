@@ -18812,4 +18812,70 @@ mod tests {
         threaded.start();
         assert!(threaded.owns_thread());
     }
+
+    #[tokio::test]
+    async fn engine_traps_cleanly_and_survives_tokio_child_exits() {
+        let engine = ComponentProvider::engine().unwrap();
+        let module = wasmtime::Module::new(
+            &engine,
+            wat::parse_str(
+                r#"(module
+                (memory 1)
+                (func (export "boom") unreachable)
+                (func (export "oob") (result i32) (i32.load (i32.const 65536)))
+                (func (export "ok") (result i32) (i32.const 42))
+            )"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut store = Store::new(&engine, ());
+        store.set_fuel(COMPONENT_FUEL).unwrap();
+        store.set_epoch_deadline(u64::MAX / 2);
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let err = instance
+            .get_typed_func::<(), ()>(&mut store, "boom")
+            .unwrap()
+            .call(&mut store, ())
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::UnreachableCodeReached)
+        );
+
+        #[cfg(unix)]
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            for _ in 0..40 {
+                let status = tokio::process::Command::new("sh")
+                    .args(["-c", "exit 0"])
+                    .status()
+                    .await
+                    .unwrap();
+                assert!(status.success());
+            }
+        })
+        .await
+        .expect("child exits timed out");
+
+        let mut after_store = Store::new(&engine, ());
+        after_store.set_fuel(COMPONENT_FUEL).unwrap();
+        after_store.set_epoch_deadline(u64::MAX / 2);
+        let after_instance = wasmtime::Instance::new(&mut after_store, &module, &[]).unwrap();
+        let oob_err = after_instance
+            .get_typed_func::<(), i32>(&mut after_store, "oob")
+            .unwrap()
+            .call(&mut after_store, ())
+            .unwrap_err();
+        assert_eq!(
+            oob_err.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::MemoryOutOfBounds)
+        );
+        let value = after_instance
+            .get_typed_func::<(), i32>(&mut after_store, "ok")
+            .unwrap()
+            .call(&mut after_store, ())
+            .unwrap();
+        assert_eq!(value, 42);
+    }
 }

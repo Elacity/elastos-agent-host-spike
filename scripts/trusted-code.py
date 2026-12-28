@@ -109,8 +109,8 @@ def test_file_totals(text):
 
 
 def module_warnings(root, path, mods, listed):
-    """Warnings for a listed file that declares a non-test `mod name;` whose file the manifest does not
-    list: the count does not follow module targets, so that file's code stays out of the count."""
+    """Each non-test `mod name;` of a listed file whose own file the manifest does not list. Its code would
+    be trusted and in no number, so the run is red until the list names it."""
     here = path.rpartition("/")[0]
     owns = path.endswith("/mod.rs") or path.rpartition("/")[2] in ("lib.rs", "main.rs")
     folder = here if owns else path[:-3]
@@ -253,7 +253,7 @@ def text(report):
                f" listed files outside the core {total['listed_outside_core']}")
     out.append("left out of that sum, already counted in the core crate: " +
                (", ".join(total["excluded_in_core"]) or "none"))
-    out.append("module targets not followed (declared by a listed file, not listed):")
+    out.append("modules of a listed file that the list lacks (each one is an error):")
     warnings = [warning for row in report["files"] for warning in row.get("module_warnings", [])]
     for warning in warnings:
         out.append(f"{warning['path']}:{warning['line']}: mod {warning['mod']};"
@@ -300,7 +300,7 @@ def main(argv=None):
         print(f"trusted-code: refused: {error}", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2) if args.json else text(report))
-    missing = (any("error" in row for row in report["files"])
+    missing = (any("error" in row or row.get("module_warnings") for row in report["files"])
                or not all(row["found"] for row in report["libraries"])
                or not all(row["present"] for row in report["host_programs"]))
     return 1 if missing else 0

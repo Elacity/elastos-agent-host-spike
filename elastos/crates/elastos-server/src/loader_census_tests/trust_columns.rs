@@ -638,6 +638,17 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["provision_command(&prep", "ared, data_dir, granted)"].concat(),
             os_path: "",
         },
+        TrustColumn {
+            file: "elastos-server/src/protected_content_runtime/media_tool_start.rs",
+            function: "run_version",
+            call: "spawn()",
+            class: "other",
+            checks: "none",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["command.spa", "wn()"].concat(),
+            os_path: "",
+        },
         // Upstream 2.0.2 moved these starts to protected_content_runtime/custody.rs.
         // Before CORE-1 S7, start_custody_provider_at_boot checked the binary
         // for spawn_custody_provider, while ProviderPlane::register did not.
@@ -975,6 +986,17 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "/bin/ps",
         },
         TrustColumn {
+            file: "elastos-server/src/custody_cmd.rs",
+            function: "install_host_components",
+            call: "command",
+            class: "own-binary",
+            checks: super::own_command_checks(),
+            trust_root: own_command_trust_root(),
+            verified_when: own_command_verified_when(),
+            evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/serve_cmd.rs",
             function: "run_serve",
             call: "content import",
@@ -1149,7 +1171,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/server_infra.rs",
-            function: "setup_server_infrastructure_impl",
+            function: "register_installed_home_media",
             call: "ProviderBridge::spawn_media",
             class: "n/a",
             checks: "CID+DID",
@@ -1473,7 +1495,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/main.rs",
-            function: "run_cli",
+            function: "run_command",
             call: "release install",
             class: "n/a",
             checks: "CID+DID",
@@ -2294,8 +2316,8 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         ),
         (
             "elastos-server/src/server_infra.rs",
-            "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn_media(&path, media_config)"].concat(),
+            "register_installed_home_media",
+            ["ProviderBridge::", "spawn_media(&path, config)"].concat(),
             1,
         ),
         (
@@ -2518,8 +2540,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     // The four rows of the web terminal went with it.
     // hostname, ps and the three page openers are named by their full path:
     // five rows go from other/none/never to os-tool/fixed-os-tool.
+    // `elastos custody host init` starts the running program again as `setup`: one
+    // more own-command row.
+    // Setup's version question to an owner-supplied media tool: its command and
+    // its spawn, other / none / never like the publish tools beside it.
     // Home waits for a page opener to end, so its one row is the command.
-    assert_eq!(columns.len(), 148);
+    assert_eq!(columns.len(), 150);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&4)
@@ -2529,8 +2555,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("fixed-absolute-path"), Some(&14));
     assert_eq!(classes.get("n/a"), Some(&88));
     assert_eq!(classes.get("os-tool"), Some(&17));
-    assert_eq!(classes.get("other"), Some(&23));
-    assert_eq!(classes.get("own-binary"), Some(&5));
+    assert_eq!(classes.get("other"), Some(&24));
+    assert_eq!(classes.get("own-binary"), Some(&6));
     assert_eq!(classes.get("release-component"), Some(&15));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
     assert_eq!(roots.get("content-cid"), Some(&3));
@@ -2541,12 +2567,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&22));
-        assert_eq!(roots.get("release-signature"), Some(&64));
+        assert_eq!(roots.get("none"), Some(&23));
+        assert_eq!(roots.get("release-signature"), Some(&65));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&36));
+        assert_eq!(roots.get("none"), Some(&38));
         assert_eq!(roots.get("release-signature"), Some(&49));
     }
     assert_eq!(
@@ -2558,7 +2584,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("OS-owned /etc/shells class"), None);
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&89));
+    assert_eq!(times.get("at-every-start"), Some(&90));
     #[cfg(windows)]
     {
         assert_eq!(times.get("at-every-start"), Some(&74));
@@ -2566,17 +2592,17 @@ fn trust_column_counts_and_chokepoint_queue() {
             times.get("signed capsule launch verification is unavailable"),
             Some(&5)
         );
-        assert_eq!(times.get(own_command_verified_when()), Some(&3));
+        assert_eq!(times.get(own_command_verified_when()), Some(&4));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&22));
+    assert_eq!(times.get("never"), Some(&23));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 12);
+    assert_eq!(to_gate, 13);
     #[cfg(windows)]
-    assert_eq!(to_gate, 17);
+    assert_eq!(to_gate, 18);
 }
 
 #[test]

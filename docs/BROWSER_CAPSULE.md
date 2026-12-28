@@ -675,6 +675,11 @@ once with the last known state. Browser shows the question and sends the
 person's answer as `page_answer`; until then other input is not accepted. The
 regular poll asks for the stored state (`?fast=1`). A page that is busy gives
 its last known state and stays open.
+`wallet_notice` is part of the same state. It names a chain that the shown site
+asked for and Wallet does not have, or says that the site asked for an address
+and Wallet has none that a site can use. The site gets a true answer of its own,
+and Browser says it to the person once. The site's name comes from Chromium, and
+the notice ends when another site is shown.
 The Browser UI pauses page-status polling while the user is actively editing the
 address bar, so engine status cannot overwrite a typed destination or steal the
 navigation flow; submit and Escape explicitly clear that edit lock.
@@ -897,12 +902,18 @@ Chain selection is Runtime-owned. The Browser Engine Adapter must not choose a
 chain from the website host, URL, connector brand, or dapp-specific rule. Runtime
 builds the wallet bridge from the signed Home principal's linked Wallet provider
 state: `browser_connect` default when present, then the Wallet
-`transaction_intent` default, then the first linked EVM account for that
-principal. If the principal has no EVM account, `eth_requestAccounts` fails
-closed with a no-account error instead of returning an empty connected result.
-Wallet-provider grants a site only a built-in account. When the default is an
-account of another wallet, account access is refused; Wallet says beside "Use by
-default" that sites in Browser need a built-in address.
+`transaction_intent` default, then the first built-in EVM account for that
+principal. Only built-in accounts that can sign count here, because
+wallet-provider grants a site no other: when the default is an account of
+another wallet, the site is offered a built-in one, and Wallet names it before
+the person says yes. Wallet says beside "Use by default" that sites in Browser
+need a built-in address. If the principal has no such account,
+`eth_requestAccounts` fails closed with a no-account error instead of returning
+an empty connected result.
+
+A site's request is called a payment only when it carries an amount and no
+instruction. An instruction to a contract can give away the right to take
+tokens and carry no amount, so its words say "an instruction to a contract".
 
 A page that asks for the same payment again gets the request that is still open,
 also when it is signed and not sent yet. After that one was rejected, ran out of
