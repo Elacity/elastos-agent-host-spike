@@ -218,13 +218,17 @@ fn a_candidate_in_a_box_tells_its_version_and_leaves_the_look_to_the_updater() {
     let checksum = format!("sha256:{}", hex::encode(checksum));
     let plain = place.run(&elastos(), &["--version"], false);
     // The updater runs in a Home, whose limit on crash files everything that it
-    // starts has inherited. A box refuses to change it.
+    // starts has inherited. A box refuses to change it. As in a Home, a lower
+    // limit that the machine gives stays.
     let most = libc::rlim_t::from(cfg!(target_os = "linux"));
-    let limit = libc::rlimit {
-        rlim_cur: most,
-        rlim_max: most,
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
     };
-    // SAFETY: the call only reads the struct that this test owns.
+    // SAFETY: both calls only read or write the struct that this test owns.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+    limit.rlim_max = limit.rlim_max.min(most);
+    limit.rlim_cur = limit.rlim_max;
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) }, 0);
     let in_a_box = || {
         let prepared = VerifiedExecutable::prepare_for_probe(&candidate, &checksum).unwrap();
