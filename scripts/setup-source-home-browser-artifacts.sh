@@ -3,6 +3,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 exec python3 - "$repo_root" "$@" <<'PY'
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -100,6 +101,31 @@ if args.platform.startswith("linux-"):
         plan["bin/crosvm"] = crosvm
     elif not (data / "bin/crosvm").is_file():
         result["missing"] += 1
+# The guest's own programs are inside the image. One that was built from another
+# source starts, but what changed in them since then is missing.
+inputs_script = repo_root / "scripts/browser-vm-image-inputs.py"
+receipt = json.loads(plan[manifest_rel].read_bytes())
+fits = None
+try:
+    spec = importlib.util.spec_from_file_location("guest_inputs", inputs_script)
+    inputs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inputs)
+    inputs.identity()  # this source can be read
+    try:
+        fits = receipt.get("inputs_sha256") == inputs.identity(options=receipt.get("recipe_options"))["sha256"]
+    except ValueError:
+        fits = False  # a receipt of an older builder
+except (OSError, ValueError, subprocess.SubprocessError):
+    pass
+if fits is None:
+    result["detail"] = "It is not known whether this Browser image was built from this source."
+elif not fits:
+    result["detail"] = ("This Browser image was built from another source than this Home, so parts of Browser may not "
+                        "work. Build it again on ARM64 Linux: " + inputs.BUILD_COMMAND)
+result["image_built_from_this_source"] = fits
+if "detail" in result:
+    print(result["detail"], file=sys.stderr)
+
 # Install the receipt last so a first-time consumer cannot admit a partial set.
 # This developer projection is read-only; Runtime package admission owns updates.
 ordered = [rel for rel in plan if rel != manifest_rel] + [manifest_rel]

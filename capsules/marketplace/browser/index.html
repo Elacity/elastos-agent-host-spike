@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="./elastos-ui.css">
   <script type="module" src="./model-management.js?v=download-progress-20261112"></script>
   <script src="./elastos-drawer.js"></script>
-  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261224a">
+  <link rel="stylesheet" href="marketplace.css?v=marketplace-20261226a">
   <link rel="stylesheet" href="media-studio.css?v=marketplace-20261125a">
 </head>
 <body>
@@ -42,6 +42,7 @@
   <div class="store-shell">
     <aside id="store-sidebar" class="store-sidebar" aria-label="Marketplace" data-el-drawer>
       <div class="store-product-name">Marketplace</div>
+      <p class="store-product-context" style="visibility:hidden">Apps on this Home and protected content</p>
       <label class="store-search">
         <span class="store-search-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -92,6 +93,7 @@
           </span>
           <span class="store-nav-label-text">Media</span>
         </button>
+        <p id="media-off-note" class="store-nav-policy-note" hidden>Media is hidden because protected content is turned off in Home configuration.</p>
       </nav>
 
       <div class="store-nav-section-label">Categories</div>
@@ -120,21 +122,21 @@
           <div class="add-field">
             <label class="add-input" for="import-listing-uri">
               <svg class="icon" style="width:16px;height:16px" aria-hidden="true"><use href="#i-link"/></svg>
-              <span class="sr-only">Listing link</span>
+              <span class="sr-only">Open link</span>
               <input
                 id="import-listing-uri"
                 type="text"
                 name="listing_uri"
                 inputmode="url"
-                placeholder="Paste an elastos:// or ipfs:// link to add a listing"
+                placeholder="Paste an elastos:// or base.ela.city link"
                 spellcheck="false"
                 autocomplete="off"
                 aria-describedby="import-listing-hint"
               >
             </label>
-            <p id="import-listing-hint" class="add-hint">Paste the link the creator gave you.</p>
+            <p id="import-listing-hint" class="add-hint">Open link to inspect or buy a listing from its share URL.</p>
           </div>
-          <button id="import-listing-submit" class="btn btn-primary btn-lg" type="submit">Add listing</button>
+          <button id="import-listing-submit" class="btn btn-primary btn-lg" type="submit">Open link</button>
         </form>
       </div>
       <div id="media-toolbar" class="toolbar hidden">
@@ -162,9 +164,25 @@
   <div id="detail-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-label="App details">
     <article id="detail-content" class="app-detail-modal" tabindex="-1"></article>
   </div>
+  <dialog id="fee-replacement-dialog" class="app-detail-modal" aria-labelledby="fee-replacement-title">
+    <form novalidate>
+      <div class="modal-body">
+        <label id="fee-replacement-title" class="modal-section-title" for="fee-replacement-hash">Replacement transaction hash</label>
+        <p class="store-inline-note">Use the new hash from your wallet if you sped up this purchase.</p>
+        <input id="fee-replacement-hash" name="replacement_hash" class="store-import-input" type="text" maxlength="128" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <p class="store-inline-note" role="status"></p>
+      </div>
+      <footer class="modal-footer">
+        <div class="modal-footer-actions">
+          <button class="modal-btn secondary" type="button" data-close-replacement>Cancel</button>
+          <button class="modal-btn primary" type="submit">Check transaction</button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="marketplace.js?v=marketplace-20261225a"></script>
+  <script type="module" src="marketplace.js?v=marketplace-20261226b"></script>
 </body>
 </html>

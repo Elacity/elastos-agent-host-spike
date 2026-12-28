@@ -1059,7 +1059,7 @@ pub(crate) fn read_private_runtime_coord_bytes(_path: &Path) -> Option<Vec<u8>> 
     None
 }
 
-fn read_private_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
+pub(crate) fn read_private_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
     let data = read_private_runtime_coord_bytes(path)?;
     serde_json::from_slice(&data).ok()
 }

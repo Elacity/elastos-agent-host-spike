@@ -1,0 +1,149 @@
+{
+ "password": "a password of 2.0.2",
+ "without_a_password": {
+  "bundle_id": "bundle:64a9ae665b84955094378d86d1a4b202",
+  "created_at": 1798345464,
+  "data_kit": {
+   "created_at": 1798345464,
+   "crypto": {
+    "cipher": "aes-256-gcm",
+    "kems": [
+     "x25519",
+     "ml-kem-768"
+    ],
+    "recovery_kdf": "hkdf-sha256",
+    "signatures": [
+     "ed25519",
+     "ml-dsa-65"
+    ]
+   },
+   "data_key_id": "pdek:a184a4543915f892b182429ebc9f4e73",
+   "encrypted_root_descriptor": "aes-256-gcm:v1:Qv6xKJ-r9-l3V95B:R2gdouRospMTrEdWV81qOP5l1fGdlw2AwsdHJp3sSo5VJpoI0ZYsroSV9BOYLiFm2npS__vUV_3NL1BR7r11itfgGeNT4nOtn7U1sywMf-R6krb88MwWb0VEV5I6Y0Ocf6kFdRUbcl3LEx9XrdLS1j-CBm-y0Mgk7wPVIbf-S3cEhtyIldmWb6i2aXpuH4kt2DFLxt6rGzw92hNqQAHHTYGwmIRyoWQzXcwzZ_cPgW1aPFd_1pPOcgDG83Ytv9Fj-oxqgn5vFHiHwC7vWdDdhdWF2px78rQqw4aEjxt8x9bf7rgAiE7pDorCcujsBENpatAZ9SWhodnUYyoaNuWRNzvWsAjIq9NPWNyL3Q",
+   "instructions": [
+    "Keep this Recovery Kit private and offline. It restores access to encrypted files that you kept separately.",
+    "To use it on a Home you cannot sign in to, use the recovery option on Home's sign-in screen. When signed in, choose Import Recovery Kit in System."
+   ],
+   "kit_id": "kit:6e8d641d734f4e12b428293653bdca21",
+   "localhost_root": "localhost://Users/0f1b3909e69728c65b362c38",
+   "nonce": "uYDFAjSqSoYLTiga",
+   "principal_id": "person:local:138ed42956a598c8e6027fae0d5fc5d3",
+   "protector_id": "protector:recovery:80c8e668ff97920869b0d6544fa50497",
+   "recovery_phrase": "fd9e-af18-2845-0a76-1955-1d3d-c75d-84a0-6164-62b3",
+   "salt": "Fo0AD3R0guGN8XKKC_dhwyRyxk_EV7Jv9gDGFFtRbf4",
+   "schema": "elastos.recovery-kit/v1",
+   "wrapped_data_key": "ashouuhGNze0ajczcmEQ_jLV3SSfar1F76gVYUHYXv5wMnQEdl4RfNIp6oGiBi4T"
+  },
+  "included": {
+   "data_kit": true,
+   "people_identity": true,
+   "wallet_recovery_key_count": 1
+  },
+  "instructions": [
+   "Keep this Recovery Kit private and offline. It restores the included keys and any saved Profile and contacts. Keep copies of your files elsewhere.",
+   "To use it on a Home you cannot sign in to, use the recovery option on Home's sign-in screen. When signed in, choose Import Recovery Kit in System."
+  ],
+  "localhost_root": "localhost://Users/0f1b3909e69728c65b362c38",
+  "people_identity": {
+   "profile_authority_bundle": {
+    "previous_profiles": [],
+    "profile_signing_seed_hex": "c047fa7429312176c5f398336d5dc1ecd69a7c038307c161723e27ac6c5f82b1",
+    "schema": "elastos.profile-authority-bundle/v1",
+    "signed_profile": {
+     "payload": {
+      "collaboration_endpoint": {
+       "bindings": [
+        {
+         "endpoint_did": "did:key:z6MkfvbFiPFs4jdqfPrxB2NK1Ao1L6jCfazis72t8rMdafG6",
+         "profile_revision": 1
+        }
+       ],
+       "generation": 1,
+       "purpose": "collaboration"
+      },
+      "collaboration_signers": [
+       {
+        "delegations": [
+         {
+          "object_types": [
+           "elastos.chat.direct-message/v1",
+           "elastos.chat.message/v1",
+           "elastos.chat.presence/v1",
+           "elastos.collaboration.acceptance-receipt/v1",
+           "elastos.room.accept.v1",
+           "elastos.room.invite.v1",
+           "elastos.room.join-invite.v1"
+          ],
+          "profile_revision": 1,
+          "signer_did": "did:key:z6MkfvbFiPFs4jdqfPrxB2NK1Ao1L6jCfazis72t8rMdafG6"
+         }
+        ],
+        "generation": 1,
+        "service": "chat"
+       },
+       {
+        "delegations": [
+         {
+          "object_types": [
+           "elastos.collaboration.acceptance-receipt/v1",
+           "elastos.people.contact-decision-receipt/v1",
+           "elastos.people.contact-request/v1",
+           "elastos.people.contact-revocation/v1",
+           "elastos.people.discovery.advertisement/v1",
+           "elastos.people.discovery.mailbox-poll/v1",
+           "elastos.people.discovery.withdrawal/v1",
+           "elastos.people.profile-update/v1"
+          ],
+          "profile_revision": 1,
+          "signer_did": "did:key:z6MkfvbFiPFs4jdqfPrxB2NK1Ao1L6jCfazis72t8rMdafG6"
+         }
+        ],
+        "generation": 1,
+        "service": "people"
+       }
+      ],
+      "display_name": "Person of 2.0.2",
+      "profile_did": "did:key:z6MkwUyKiFqJ1QbuC7xAU9pTbK1DLqNuxQQgNfEQHoMNnqhp",
+      "revision": 1,
+      "schema": "elastos.profile-document/v1",
+      "updated_at": 1798345464
+     },
+     "signature": "bf06ad484e5636979e066f08901852128e0024bca403551a116fac0495dcf1039b186fc9aa4a3498ad2a0b7912ae9c023879f2e64dfff4735d4b634088b95c02",
+     "signer_did": "did:key:z6MkwUyKiFqJ1QbuC7xAU9pTbK1DLqNuxQQgNfEQHoMNnqhp"
+    }
+   },
+   "schema": "elastos.people.recovery-identity/v1"
+  },
+  "principal_id": "person:local:138ed42956a598c8e6027fae0d5fc5d3",
+  "schema": "elastos.full-recovery-bundle/v1",
+  "wallet_recovery_keys": [
+   {
+    "account_id": "wallet:eip155:20:0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+    "address": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+    "chain_namespace": "eip155:20",
+    "label": "Recovery test",
+    "note": "This account was created as an encrypted signing key, not a BIP39 seed phrase.",
+    "private_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "schema": "elastos.wallet.recovery-key/v1",
+    "secret_type": "secp256k1_private_key_hex"
+   }
+  ]
+ },
+ "with_a_password": {
+  "bundle_id": "bundle:99797d843c1e3a8bf4ae9475c855a72e",
+  "created_at": 1798345464,
+  "included": {
+   "people_identity": true
+  },
+  "localhost_root": "localhost://Users/0f1b3909e69728c65b362c38",
+  "principal_id": "person:local:138ed42956a598c8e6027fae0d5fc5d3",
+  "protection": {
+   "cipher": "aes-256-gcm",
+   "encrypted_full_recovery_bundle": "tfmRMdLwIOOA9Z1uDhUsrMwNIbryp3fAqfx_pxAt6iPBWLbohttb7cqmkabMeQhWWFVfmSbRC0-bOCOqyZ4OoTv7wn4HX_timu4CtJAjVofQmGhn1qiyUgdiJlOx25cjHAmSWW__mequ3Ydc3BuiFFFuRyvcaDI9BbNZMsKBsSwK1Ye2kHHTjHFNA6nTzlLmJNB05BaQqaQHA2kn5v9iMNjEGoVmDmq3VuRUK3Z1opMNnIXHti_iSktyVqaEzmDF9camCZJgWGhUKTHb982Fn9F026eMx8gMaaVOh34-fQ16ihlQ3J5ziS1Sqk4-Yim6LJWxEpI4zhZ2vtYaQgclfDr5niGBrltfTVEe2VRACWqEMJtXhlGqwfUXUl6DJmClglp0AGDwVU7gSbjMfxN3PQweN77g5v7RBpt0FZUatdqHKGsEMgXxzjK4ltBIPeDUcJNgGKz0-6cKqCtPJEl_Y4cD5N8lSxWKrVfqQNMWro8wzbKH21tTcYSFA3s6CS9TBf3zXPea-FwnRV2ZWpqgIDXZ37tkJ0eUZGLrO1A_jN0cgaLdNRmkPQkGuETCSW0SIvXD0nKmju-WW8N5MxTqAF-aoiyIdorVQ9XrIyHnYPRuGozid-bcmZqeziDztlpG5-rBCtKxBJa8CRbQqi0uVoBr1JykbF5XJ4jlKbW448XvQjGyf1mTammgnWP654cbj4epn0oNID-6ig4hFrrsrDuk3gYiI-bd2BNfMiSBWPQS5QYKYULTCjQ2CTYsKFZed7MLv7RFLL4tUFN-kYVuDyJGxxP9VuvXZ-XVTPIkOMzsYsW01i_w0vcggYhP_rQdeymAudFIbA66p_swc1f-xaCVRi7WTAgLO4Go1Taf-AnCg_jsO5HOX7gFkmKe8VdtjdB8Xqk9EEKX4PPHRaD1lPI2TY1ggsSTmU3pCn1__avxpqkcCZmty3sVuhOtOCqHTbjbzu4SdJ7U1HOaKHLhFPIq6BhXMZ9nIDw-GyH5cRw6gs-Qs-j_WllOkxYVQamrFSzjEn4trOEbXlp_wmPbUbBQGG8lSPZmIAlFwljfjYz2JG-aY1MiWF4OOJ6AxgX6EveWZSGLx_u-Ak0TWQ3RR4oshLAYwPK1g8iwfzlyBgq0Z6IeO8J2h27zZzJXAcS2Pqhha_GUL8oZdTk9dqrc1Cvmfxik46IdNHSMVYr2QKa1CBjp70HcOj-X9rEXN4HD5YsNqFmqMQ6FL3E_I0uufvf6VYcmwbrIh_FVHlXYNqZM-FkF8AwXSgYA83ET5AYyZGId7g4OYVNcw6w-AHAapP84ZYzNeQnItdVHwH3Ktv1w05emOcDEX9w_13Fap2ATrQPe4Lgxh8XMG93AJxQpldr76S0ygrYdJNEPqLVcmwqg5TgzSYsUGYXU6h247U7u8OY6QQj8YDBz3WdYWpSFIPZyqprfCJJ3MnBvfByEwDYNgwgCWeUPAdiOmavCtR0gS1So7-rUcUjRghP_a3ZLA2IfmwezxKBGPKjgNTXgKSMTmNy3Lzfa_tmLjG7c7v1Dm1NQFGmp4p-vLsIvIvtDLlRQWVwpZm0ifIoyb7rJ6hd1vnbIRlrY5zukmLSAo-nMxjAbW6JCOWLoGbRSez7-xZXtLfm30Z6wkJ8iShOFA-WFJYd6H0cSveMTRmdWSK9vGheQpfff5kJLJNKdHNIMEugrNq_MjNidM3rzmxdRbKVOAryln1PHn8QwE-6gDVs5CelEIOwKOHRAINtVqte-JPC3RLn-R-mhWKS_K9VsBY7neNCKqh34oKyFGgptU8iR9iSW14_KWYzCNpTsSALF8C6aAzqHnOLPu7auksFn8y3MICslfnmpnBFlRTuqVmDUjXXwajxC_eu6AP9zK9Srt6HD2o3SFFAIn0oXXmyTjcbvGGpb1M59_CP18g_X3EZPyKXx-jDHFHO6cxIm2S11cZ2FYybP6kB-tuObGpclykuRDhInXE_OkNyd2jn7O6NrPXw-zRQCchczMQ9TCpDbwpWkawtMQIYrytuAiHlxedIzs6azmhzqZo1gAXna9qP0ZuCkcteK5GQIzlYDZA6HNyBcoCIw2eygK7wUnJ4r9pfi_aBWPy7jzLDodtYKKrw-r-KtJA_JOoOwH5KZjkBfBhCgd0kcK0Tifng_VPw1ifjUBgzRaplu9o8VkygfjaNOxiW4ZKpKSVVwN6aK79qBmzgZVbX8gSqTA5UGvRwJ5OzSweu3Ry6_ID99czHwI8FdbXt26A4tejDPjzm_y0VQO00DYTokGD4YvcY8F7CLxiXs0CGqOoaOTxWwh4xIrdEqjSUwGnKh5TQXuO790jnirOLossIpAtny3L2DtMbDtiAjQihGbZGrB8iyZWrFeGnvQkDWYNptXtTYtKuIEpoio0HB3Eshfq5D2Dyi-kopYYczzOu-XAqdpHb2b6ARI2-lV4hVv6XCNpwwVItTEyXvKE-KXDqvMhC0mkK9J94g9cIh_FWklqxGbUsOtQ_cBrki3TXDAXvP-IYqRSX7V4_3tl4hVyQAXfPka9EslJqZc6Z3-zgzLsWuIRKKyey-LS9sDTbwAXY7wyjY6FgNrAgH0mEDRpJwIs1orMS6m20ovolsOPy-gRmBWZmmxYvO1T-NpUHsoAmEySAXrIookTy1Hg7chlo_I5TPoGa8J90vbNGQnMwAhw7jWPnclcTbIW56TWbeXygsqRDb0P2bqMuxBp89izZYSSFa0lEcnKO4FSAbYvytw1oLksIoolsUNBWU81tKTKKGuHcMM0qjCPw2gGE8WPl932BzvPS6oQqbnUF-ei8ItPKNbdWpR4Kgcumi4d74hFPgTj3Oh4t7qoaQxmMxSOt5fAUAWY399qrzb8biBMUgWuPMYn-LKQvKKand8t2Ki4VHQ2T7aEheO-P1coIk4GI9B7cEYzYbZ9pedxPuTbVt_oOhW7d97bMlGZ5EP-NHn4QB98Olq95_9CggMqGNKebIrrp07DFh9CV2Jrm96BC8iTETrY1i3MtNQvN7KP07n0PYl99Zc3D5PGtJQYbStLjf0ACqM4f-aNk6YTDZ1-b3X7QVeyauAPCyVNExif-tvqScZgDkBNpTKY8y0paJ_uRpPggKaz8fLBg0FN-8Ntd8cUkJluZBS5lXZGAG2IuPq7JlmoP3MHmXKOrAiPPTHOD9GiyRAjD9IlmWPJ2fzE_HfG1g92APv-PGYr4rDIkLY24oL1LoEyPSWOenA03Da19GtMpEUNn5igpWCJh_sEX2_gbf5RmT-fco4Th9dgzfu5i3PTyzJI5ei5j5762sIqaINqT9vys62NKeQQNcCbxua6PwaS-JfJl3zoW9-kS3zNR-Wuoi6HkddtGQ2ssTwtcPvP3UonNYimT_4TP-QaGtt2nC7AJmz-1xZIM5BywzUQ92tRGwcKmE_LxYfUi9ZPpyfLIz9Y3C7x-bPKOh1k_ZMy8rBE9U-bNFN6ei5iCZl2Mz5goVTMq3xnOSmRjXEkNZhIJ6RY8aYVpIq-i2her6cGpPj3VcMg9nbEsrFXTod4rd_4vOphaUV51G-eNQ1tcwi5CXdpNJje6Qu3lsPOKlxmDedRC6Igkfrju2OUN5r1R4VDMUqCqNvbmCo8wWCUzgrqcms6jv8V90mMuafMdRkpVoTwrGeewx1C7zVPpfmEOa0PJZI11reMHSDhwpvIJdk1lJH9MoTi5hGZtz57vduplq0qWMB2R3JN4TAaJX6FJfZI2uVhQBNUGVyLZKIBBfVv5JVAYj6yRqk8yvYaJgn9D4OfQZEzxMFcBp3CDjy15sPp_UbT3Vi0wUH1UZQ7XUDiMdh81L5M3srozGc_0THHzEpfaeJoLq2P20QlFCFYJaYncwRRHDZ6EHA3bEn5Gi5BnENh3d6zrWcOUg_tZbMhm2WtTwSbw6t-K63rPV4-CEo8yby24mwMz3tCIO_5z-6UYBNp2hhC3QU2g5Z5fHeSlMvkQsR6QFYP177B-663FvkZhTk0VA2XAIQ3VibzaDpud09cmKhVGC-oSMxrdhZiqTnqTmSnfhLCUTxGKq3RIV-zT4wCcIowbZOc24KPgkuolaeD5NhCtFow_yEHnY5f8-UV1yMCW8kydIooO7iX3WWsrOcDW81ePbeYBeQuAm712g4m3tyHFQGAhVkhVxZzSFnChnZMV4MRD4H2Fw6wEe6KRi-tX6Oal4AI8HCqJglq0nhu6KHKd0yADxKWigR2GCsqpL3Gtp8Dzm-idOBqT5QqJAgDYzk7HBewusxg5a2-dMbCuOBFeH1c61BnOmmfkUHteRWMD4mDzwuI8BSlKBo2CEVEwY2KajzwKWmvbZ_SuDwWj_uX-Jhg4DPFCaY18ulI93Idp8CUpzOjnidPHOaEj1fRGiKO4XgEBi2Bhsg1MkDD2y1zWM1qCB3TYJ5qLssSI5mdp_FLkQg2S6plVmNwOSiZy5ryNEjggUn-8MX64DKkljp2ldNfRFILZPVwY_vwo_quiwTSZswnbOIt3mwN3s7SB8JvSQ_HoGq0Nmj7DzUR_t1oHNINYCunvkw313SMlHdWTozJamucX7yeTyCwBFyRh9TFQ78upVqfVnVjinvqTroZvO-466Xkb0m1VOSXEhMvdAXd5aUiuXAqSf1V6Unw7tSywJj5xKs1sBp68K9opEbOuPbR_WCLOkFW7yJ4d8YpfOOP1Q4v2SIt2fPVvti3vrEeu8BgH63ogGKuYIpqMuhX2tXxojk5tY8gKkPRbKX4BW6Kzfc1eaicGxeg0cvnUhfckiPt8VpBwQHVuE0r_6lCTfN6iLHfDVZybosnngrVPG887f6Lvxg18JygEYhDAcExn9a596bMtXUvYr1JUNhsAVZmN43iHtEoy_UutSX6IwIhgr4E6WaCchZlOFWpSqL7FMo85YTnd1bQM8zQaPjWWsrKxVgoaHEyd1SJR3jZtthxxQxKJxPfAfIuyl0X1-57i8UIOxYLh16vkOAH_wakQYbpkl4eSj9vPtVPIYstKKwIBCZPcR8zoRekxDP35_nN4sUpmRihbgGk1Hgq60SHdSLGH8vo1-FFH7v6JSm3NiSqncflE8zXiKGe0sOVyQt-PiaK-oemz0-bEjpgmTmANR090xeCsHIgGAisSaFy1XYAEuOyZLmMpdn3HZ_Nl8RCgJSbo12Jb9qPfr2DXBe8A60mpCVbA1sG7e1wlSFCKddyA8otAsPrxuXYPnoeQbKVbRE450bvdElhiLvuTIIV_AWvuHICOR2c4QO9mMwGaVSxL4VnRegoZOL5GXhagccKHky0aGhIrfh_FpkXAAzk9DybUnz2qjlfieu_eU5w3lO-e5-4B2CwhvYfxf_O9Fhqz3HFJ31PTkBjU-peHP6nxDCZF8LkpdgmqJtQTCxGZzOzroDP0Zs3G0pvJVWCWzLHAgvmidwKYVuiCbyw5sJN_qiD3_RMI_DZ9hj_uErTzVfubH2p1iGDxOmKMbTg98tROuQ7KBFNB4WnCUALZC2XnryQqyRemc8E_eUZBbc36bxaLNEiBFDW6jwkmw5r8HfG3iDzrJTc508GCYgeD6_LuThvYGOHl5P_NFRsePLImKdGnqf52_ybWnu6Ndk4LNBGmKWnH_xsnw657nrLsk7oPWraX-aPVaN78Cpb5GSMTd3soVLfJr9C4-RmIG06qS7cDajdBqdNmm_QXXRN1yt_xVKnJOMO2Jh5SHYV4-YcAt2HBZ5dPERFoYwNWq-AyfL8pCuOsFZNbvqD_CWVO92X7wtT82ydTcmF7JbDzii48urrs",
+   "kdf": "argon2id",
+   "kdf_params": "m=19456,t=2,p=1,len=32",
+   "nonce": "-w99C0qklmB-W61a",
+   "salt": "ZmTR85kisTyR39VrWB3kioh_E8dDJZVUepi45zw41qU"
+  },
+  "schema": "elastos.full-recovery-bundle.package/v1"
+ }
+}

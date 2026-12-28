@@ -58,6 +58,32 @@ test("an approved payment stays signed when the next read fails", async t => {
   assert.doesNotMatch((await view.said()).join("\n"), SAYS_NO);
 });
 
+const asksFor = async view => (await view.page.evaluate(() => messages.filter(message => message.type === "home:focus-app")));
+
+test("after the last answer Wallet leads back to the site that asked", async t => {
+  // Another request waits: Wallet stays in front.
+  const two = await approve(t, { body: {} });
+  await two.frame.locator('[data-wallet-request-id="request:first"]').waitFor({ state: "detached" });
+  await two.frame.locator("#wallet-total-balance:not(.is-loading)").waitFor();
+  assert.deepEqual(await asksFor(two), []);
+  for (const press of ["Approve", "Reject"]) {
+    const state = { approvals: [payment("request:first")], accounts: [account], requestId: "request:first" };
+    state.answer = path => {
+      if (!path.endsWith("/managed-approvals/request%3Afirst/approve")) return undefined;
+      Object.assign(state.approvals[0], { status: "completed", completed_at: now() });
+      return { body: {} };
+    };
+    const view = await runtimeView(t, "wallet", state);
+    await view.frame.getByRole("button", { name: press, exact: true }).click();
+    await view.page.waitForFunction(() => messages.some(message => message.type === "home:focus-app"));
+    assert.deepEqual(await asksFor(view), [{ type: "home:focus-app", homeToken: "fixture-token", target: "browser" }]);
+  }
+  // Home did not sign, so the person is still needed here.
+  const refused = await approve(t, { status: 400, body: "This request changed. Review it again before you approve it." });
+  await refused.frame.locator("#wallet-status").getByText("This request changed. Review it again before you approve it.", { exact: true }).waitFor();
+  assert.deepEqual(await asksFor(refused), []);
+});
+
 test("an approval without an answer may have been signed", async t => {
   const view = await approve(t, "lost");
   const answer = view.frame.locator("#wallet-modal");
@@ -216,6 +242,7 @@ const NOT_DONE = "Wallet action could not be completed.";
 for (const [status, says, shows = says] of [
   [409, "This payment was not made. The address already used its number for another payment. Start a new one."],
   [400, "This payment is not the one Wallet showed. Review it again."],
+  [400, "Another payment from this address went first. Review this one again."],
   [409, "transaction effect identity was reused with substituted bindings", NOT_DONE],
   [503, "", NOT_DONE],
 ]) {
@@ -224,7 +251,8 @@ for (const [status, says, shows = says] of [
     await view.frame.locator("#wallet-status").getByText(shows, { exact: true }).waitFor();
     // The payment did not leave, so there is a way back to the form.
     await view.flow.getByText(shows, { exact: true }).waitFor();
-    await view.flow.getByRole("button", { name: "Back", exact: true }).waitFor();
+    await view.flow.getByRole("button", { name: "Back", exact: true }).click();
+    assert.deepEqual([await view.flow.getByLabel("Amount").inputValue(), await view.flow.getByLabel("To address").inputValue()], ["1", to]);
   });
 }
 
@@ -366,26 +394,41 @@ test("while Home sends a payment there is no way back to the form", async t => {
     } else {
       await flow.getByText(CLOSED, { exact: true }).waitFor();
       await flow.getByRole("button", { name: "Back", exact: true }).click();
-      await flow.getByLabel("Amount").waitFor();
+      assert.deepEqual([await flow.getByLabel("Amount").inputValue(), await flow.getByLabel("To address").inputValue()], ["1", to]);
     }
     assert.equal(view.calls.filter(call => call.path === "/api/apps/wallet/wallet/send").length, 1);
   }
 });
 
 test("Send names the most that an address can send, and offers no signature for more", async t => {
-  for (const [short, says] of [
+  for (const [short, says, has = "1 ELA"] of [
     [{ balance: "0xde0b6b3a7640000", highest_fee: "0x1319718a5000", most: "0xde0a39a35d9b000" },
       "This address has 1 ELA. The fee can be up to 0.000021 ELA, so the most you can send is 0.999979 ELA."],
     [{ balance: "0x1", highest_fee: "0x1319718a5000", most: "0x0" },
-      "This address has 0.000000000000000001 ELA. That does not cover the fee, which can be up to 0.000021 ELA."],
+      "This address has 0.000000000000000001 ELA. That does not cover the fee, which can be up to 0.000021 ELA.", "less than 0.000001 ELA"],
+    [{ balance: "0x1319718a5000", highest_fee: "0x1319718a5000", most: "0x0", extra_fee_unknown: false },
+      "This address has 0.000021 ELA. The maximum fee is 0.000021 ELA. That leaves nothing for the payment.", "0.000021 ELA"],
+    [{ balance: "0xde0b6b3a7640000", highest_fee: "0x1319718a5000", most: "0xde0a39a35d9b000", extra_fee_unknown: true },
+      "This address has 1 ELA. The fee can be up to 0.000021 ELA and Base's extra charge, which Home could not look up, so you can send less than 0.999979 ELA."],
   ]) {
     const view = await runtimeView(t, "wallet", { accounts: [account], balance: true,
-      answer: path => path.endsWith("/send/review") ? { body: { address, short } } : undefined });
+      answer: (path, input) => path.endsWith("/send/review") ? { body: { address, short } }
+        // Wallet's own look finds what Home found.
+        : input?.network === "esc-mainnet" ? { body: { status: "ok", data: { balance_hex: short.balance } } } : undefined });
     const flow = await reviewSend(view);
     await flow.getByText(says, { exact: true }).waitFor();
     assert.equal(await flow.getByRole("button", { name: /^(Sign$|Send \d)/ }).count(), 0);
-    await flow.getByRole("button", { name: "Back", exact: true }).click();
-    await flow.getByLabel("Amount").waitFor();
+    // It stands on the form, and nothing has to be typed a second time.
+    assert.deepEqual([await flow.getByLabel("Amount").inputValue(), await flow.getByLabel("To address").inputValue()], ["1", to]);
+    assert.equal(await flow.getByRole("button", { name: "Back", exact: true }).count(), 0);
+    assert.equal(await flow.getByText(/You have/).count(), 0, "one balance, not two");
+    // The rest of Wallet names the same balance, and a little is not 0.
+    await view.frame.locator(".wallet-account .wallet-chip", { hasText: has }).first().waitFor({ state: "attached" });
+    await flow.getByRole("button", { name: "Cancel", exact: true }).click();
+    await flow.waitFor({ state: "hidden" });
+    await view.frame.getByRole("button", { name: "↗ Send", exact: true }).click();
+    await flow.getByRole("button", { name: /1 ELA/ }).click();
+    await flow.getByText(`You have ${has} on Elastos Smart Chain.`, { exact: true }).waitFor();
   }
 });
 
@@ -402,6 +445,24 @@ test("Activity asks again about a payment that Home could not confirm", async t 
     const title = view.frame.locator("#wallet-activity-drawer .wallet-activity-row strong");
     await title.filter({ hasText: asks || row.transaction_hash ? "Browser · Sent transaction" : "Browser · Not sent. Another payment used its number." }).waitFor();
     assert.equal(view.calls.filter(call => call.path.endsWith("/activity/check")).length, asks);
+  }
+});
+
+test("while a request waits, Activity still opens for a payment that the chain has not confirmed", async t => {
+  const signed = { ...payment("request:signed"), status: "completed", completed_at: now(), review: undefined, review_hash: undefined, signed_transaction_hash: SENT };
+  const waits = { ...payment("request:waits"), intent: "browser_personal_sign", review: undefined, review_hash: undefined };
+  for (const [row, opens] of [[signed, true], [{ ...signed, wallet_outcome: "number_used" }, false]]) {
+    const view = await runtimeView(t, "wallet", { accounts: [account], approvals: [row, waits] });
+    await view.frame.locator("#wallet-total-balance:not(.is-loading)").waitFor();
+    const asked = view.page.waitForRequest(request => request.url().endsWith("/activity/check"), { timeout: 5000 }).then(() => true, () => false);
+    await view.frame.getByRole("button", { name: "Activity, 1 pending", exact: true }).click();
+    assert.equal(await view.frame.locator("#wallet-activity-drawer").isVisible(), opens);
+    if (opens) {
+      await view.frame.getByText("Browser · Signed. Home cannot confirm it was sent.", { exact: true }).waitFor();
+      assert.equal(await asked, true, "the chain is asked once more");
+    }
+    // Whoever wants to answer finds the request on the page as before.
+    assert.equal(await view.frame.locator(".wallet-request:visible").count(), 1);
   }
 });
 
@@ -428,8 +489,10 @@ test("a balance that a VPN app hides says so, and any other failure does not", a
 
 test("Wallet says that sites in Browser need a built-in address", async t => {
   const linked = { account_id: "linked", chain_namespace: "eip155:20", address, proof_type: "siwe", connector_id: "wallet-metamask", label: "Family" };
-  const row = async accounts => {
-    const view = await runtimeView(t, "wallet", { accounts });
+  const row = async (accounts, leftOut) => {
+    const view = await runtimeView(t, "wallet", { accounts, answer: path => leftOut && path === "GET /api/apps/wallet/wallet/summary"
+      ? { body: { wallet_accounts: { available: true, accounts, default_accounts: [] }, approval_methods: { left_out: leftOut },
+        wallet_approvals: { available: true, pending_count: 0, approval_requests: [] } } } : undefined });
     await view.frame.locator("[data-wallet-account-menu]").first().click();
     const choice = view.frame.locator(".wallet-flow-row").filter({ hasText: "Use by default" });
     return { view, text: await choice.locator("div span").textContent() };
@@ -439,8 +502,154 @@ test("Wallet says that sites in Browser need a built-in address", async t => {
   assert.equal(await one.view.frame.locator('[data-wallet-method-id="passkey"] .wallet-method-head > div > span').textContent(),
     "Passkey-controlled · Wallet Send and sites in Browser need one");
   const both = await row([linked, { ...linked, account_id: "base", chain_namespace: "eip155:8453" }]);
-  assert.equal(both.text, "Choose the exact network. Sites in Browser need a built-in address");
+  assert.equal(both.text, "Choose the chain. Sites in Browser need a built-in address");
   assert.equal((await row([account])).text, "transactions");
+  // A release without Browser speaks of no sites in it.
+  const without = await row([linked], ["browser", "people"]);
+  assert.equal(without.text, "transactions");
+  assert.equal(await without.view.frame.locator('[data-wallet-method-id="passkey"] .wallet-method-head > div > span').textContent(),
+    "Passkey-controlled · Wallet Send needs one");
+});
+
+test("Wallet names Browser only after Home has said that it has one", async t => {
+  const linked = { account_id: "linked", chain_namespace: "eip155:20", address, proof_type: "siwe", connector_id: "wallet-metamask", label: "Family" };
+  for (const leftOut of [undefined, ["browser"]]) {
+    let say; const said = new Promise(done => { say = done; });
+    t.after(() => say());
+    const view = await runtimeView(t, "wallet", { accounts: [linked], answer: async path => {
+      if (path !== "GET /api/apps/wallet/wallet/summary") return undefined;
+      await said;
+      return { body: { wallet_accounts: { available: true, accounts: [linked], default_accounts: [] }, approval_methods: { left_out: leftOut },
+        wallet_approvals: { available: true, pending_count: 0, approval_requests: [] } } };
+    } });
+    // Hiding the balance draws the whole page, also while Home has not answered.
+    const privacy = view.frame.locator("#wallet-privacy");
+    const hint = view.frame.locator('[data-wallet-method-id="passkey"] .wallet-method-head > div > span');
+    await privacy.click(); await hint.waitFor();
+    assert.equal(await hint.textContent(), "Passkey-controlled · Wallet Send needs one");
+    say(); await view.frame.locator("[data-wallet-account-menu]").first().waitFor();
+    assert.equal(await hint.textContent(), leftOut ? "Passkey-controlled · Wallet Send needs one" : "Passkey-controlled · Wallet Send and sites in Browser need one");
+  }
+});
+
+// What the person can see of a node: its box inside the window, and nothing over it.
+const inSight = locator => locator.evaluate(node => {
+  node.style.pointerEvents = "auto"; // The line lets presses through to the page below it.
+  const box = node.getBoundingClientRect(), x = box.left + box.width / 2, y = box.top + box.height / 2;
+  return { inside: box.height > 0 && box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+    front: node.contains(document.elementFromPoint(x, y)) || document.elementFromPoint(x, y)?.contains(node) === true };
+});
+const SEEN = { inside: true, front: true };
+
+for (const [place, viewport] of [["a computer", { width: 1040, height: 520 }], ["a phone", { width: 390, height: 640 }]]) {
+  test(`"Transaction sent" stands where the person is until they close it, on ${place}`, async t => {
+    let arrived, release;
+    const asked = new Promise(resolve => { arrived = resolve; }), held = new Promise(resolve => { release = resolve; });
+    const view = await runtimeView(t, "wallet", { accounts: [account], balance: true, answer: async path => {
+      if (path === "POST /api/apps/wallet/wallet/send/review") return { body: { address, review_hash: HASH, review: { kind: "payment", transaction } } };
+      if (path !== "POST /api/apps/wallet/wallet/send") return undefined;
+      arrived();
+      await held;
+      return { body: { completion_status: "complete", transaction_hash: SENT } };
+    } });
+    await view.page.setViewportSize(viewport);
+    const flow = await reviewSend(view), status = view.frame.locator("#wallet-status");
+    await flow.getByRole("button", { name: "Send 1 ELA", exact: true }).click();
+    await asked;
+    release();
+    const note = view.frame.locator("#wallet-modal");
+    const sentence = note.getByText(`1 ELA went from Main to ${to}.`, { exact: true });
+    await sentence.waitFor();
+    await note.getByRole("heading", { name: "Transaction sent", exact: true }).waitFor();
+    await note.getByText(SENT).waitFor();
+    assert.deepEqual(await inSight(sentence), SEEN);
+    // The line at the top of the page goes by itself. The sheet stays.
+    await status.filter({ hasText: "Transaction sent: 0xcdcd…cdcd" }).waitFor({ state: "attached" });
+    await status.waitFor({ state: "hidden" });
+    assert.deepEqual(await inSight(sentence), SEEN);
+    await note.getByRole("button", { name: "Done", exact: true }).click();
+    await note.waitFor({ state: "hidden" });
+    await view.frame.getByRole("button", { name: "↗ Send", exact: true }).click();
+    await flow.getByRole("button", { name: /1 ELA/ }).waitFor();
+  });
+
+  test(`what Wallet says about a form stands where the person is, on ${place}`, async t => {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    t.after(() => release());
+    const view = await runtimeView(t, "wallet", { accounts: [account], balance: true, answer: async path => {
+      if (path !== "POST /api/apps/wallet/wallet/send/review") return undefined;
+      await held;
+      return "lost";
+    } });
+    await view.page.setViewportSize({ ...viewport, height: 260 });
+    const flow = view.frame.locator("#wallet-hero-back"), status = view.frame.locator("#wallet-status");
+    await view.frame.locator(".wallet-account .wallet-chip").first().waitFor();
+    await view.frame.getByRole("button", { name: "↗ Send", exact: true }).click();
+    await flow.getByRole("button", { name: /1 ELA/ }).click();
+    await flow.getByLabel("Amount").fill("1,234");
+    await view.frame.locator(".wallet-hero.is-morph-back").waitFor();
+    const review = flow.getByRole("button", { name: "Review", exact: true });
+    await review.evaluate(node => { scrollBy(0, node.getBoundingClientRect().top - 40); });
+    assert.ok(await status.evaluate(node => node.parentElement.getBoundingClientRect().top < 0), "the line's own place is out of sight");
+    await review.click();
+    await status.filter({ hasText: "Write the amount like 0.5." }).waitFor();
+    assert.deepEqual(await inSight(status), SEEN);
+    // In its own place it is part of the page again.
+    await view.page.setViewportSize({ width: 1040, height: 900 });
+    await status.evaluate(() => scrollTo(0, 0));
+    await review.click();
+    await status.filter({ hasText: "Write the amount like 0.5." }).waitFor();
+    assert.equal(await status.evaluate(node => getComputedStyle(node).position), "static");
+    // On the page that shows the payment, nothing is left of what was wrong before.
+    await flow.getByLabel("Amount").fill("1");
+    await flow.getByLabel("To address").fill(to);
+    await review.click();
+    await flow.getByText("Preparing the payment.").waitFor();
+    assert.equal(await status.isVisible(), false);
+  });
+}
+
+test("nothing lies over a request that Wallet opens to be read", async t => {
+  const review = { kind: "payment", transaction: { ...transaction, value: "0x0", data: `0x095ea7b3${"f".repeat(128)}` } };
+  const view = await runtimeView(t, "wallet", { approvals: [{ ...payment("request:first"), review }], accounts: [account], requestId: "request:first" });
+  await view.page.setViewportSize({ width: 1040, height: 520 });
+  const status = view.frame.locator("#wallet-status");
+  await view.page.evaluate(() => document.getElementById("app").contentWindow
+    .postMessage({ type: "elastos:runtime-events", events: [{ kind: "wallet.approval.completed", scope: "wallet" }] }, "*"));
+  await view.frame.locator(".wallet-request-danger").evaluate(card => card.scrollIntoView({ block: "start" }));
+  await status.filter({ hasText: "Review this request." }).waitFor({ state: "attached" });
+  await view.page.evaluate(() => document.getElementById("app").contentWindow
+    .postMessage({ type: "elastos:runtime-events", events: [{ kind: "wallet.approval.completed", scope: "wallet" }] }, "*"));
+  await view.frame.locator("#wallet-total-balance:not(.is-loading)").waitFor();
+  assert.ok(await status.evaluate(node => node.parentElement.getBoundingClientRect().top < 0));
+  assert.equal(await status.evaluate(node => getComputedStyle(node).position), "static");
+});
+
+test("a payment that ends while another sheet is open waits until that one is closed", async t => {
+  let arrived, release;
+  const asked = new Promise(resolve => { arrived = resolve; }), held = new Promise(resolve => { release = resolve; });
+  const view = await runtimeView(t, "wallet", { accounts: [account], balance: true, answer: async path => {
+    if (path === "POST /api/apps/wallet/wallet/send/review") return { body: { address, review_hash: HASH, review: { kind: "payment", transaction } } };
+    if (path !== "POST /api/apps/wallet/wallet/send") return undefined;
+    arrived();
+    await held;
+    return { body: { completion_status: "complete", transaction_hash: SENT } };
+  } });
+  const flow = await reviewSend(view), note = view.frame.locator("#wallet-modal"), form = view.frame.locator("#wallet-accounts-back");
+  await flow.getByRole("button", { name: "Send 1 ELA", exact: true }).click();
+  await asked;
+  await view.frame.locator("body").press("Escape");
+  await flow.waitFor({ state: "hidden" });
+  await view.frame.locator("[data-wallet-import-recovery-key]").first().click();
+  await form.getByLabel("Name").fill("My old address");
+  release();
+  await view.frame.locator("#wallet-status").filter({ hasText: "Transaction sent: 0xcdcd…cdcd" }).waitFor();
+  assert.deepEqual(await inSight(view.frame.locator("#wallet-status")), SEEN);
+  assert.equal(await form.getByLabel("Name").inputValue(), "My old address", "nothing takes the form away");
+  assert.equal(await note.isVisible(), false);
+  await form.getByRole("button", { name: "Cancel", exact: true }).click();
+  await note.getByRole("heading", { name: "Transaction sent", exact: true }).waitFor();
 });
 
 // What stands on the page until the person closes it. Other work in Wallet that
@@ -553,6 +762,44 @@ test("an answer that comes late closes no page that was opened after it", async 
   await key.waitFor({ state: "detached" });
 });
 
+// The words of what has the focus, and where it stands: "wallet-modal" is the
+// sentence or a question over the page, "wallet-accounts-back" a page itself.
+const focusOf = view => view.frame.locator("body").evaluate(() => [document.activeElement?.closest("[id^=wallet-]")?.id || "", document.activeElement?.textContent || ""]);
+const ADVICE = "Save a new Recovery Kit";
+async function createAside(view) {
+  await view.frame.locator("[data-wallet-create-account]").first().click();
+  await view.frame.getByRole("button", { name: /^EVM/ }).click();
+  await view.frame.getByRole("button", { name: "Create", exact: true }).click();
+  while (!view.calls.some(call => call.path.endsWith("/wallet/managed"))) await view.page.waitForTimeout(10);
+}
+
+test("Tab and Enter answer the sentence, not the page that changed behind it", async t => {
+  const made = held(), view = await sendAside(t, {}, { "/wallet/managed": made });
+  await createAside(view);
+  view.lose();
+  await view.sentence.waitFor();
+  made.go({ body: {} });
+  const advice = view.frame.locator("#wallet-accounts-back h2").filter({ hasText: ADVICE });
+  await advice.waitFor();
+  assert.deepEqual(await focusOf(view), ["wallet-modal", "Payment not confirmed"], "a page behind the sentence took the focus");
+  // Nothing behind it can be reached, however often Tab is pressed.
+  for (const key of ["Tab", "Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
+    await view.page.keyboard.press(key);
+    const [place, words] = await focusOf(view);
+    assert(place === "wallet-modal" || !place, `${key} reached "${words.slice(0, 40)}" behind the sentence`);
+  }
+  await view.note.getByRole("heading").focus();
+  await view.page.keyboard.press("Tab");
+  assert.deepEqual(await focusOf(view), ["wallet-modal", "Done"]);
+  await view.page.keyboard.press("Enter");
+  await view.note.waitFor({ state: "hidden" });
+  assert(await advice.isVisible(), "Enter closed the page behind the sentence");
+  assert.deepEqual(await focusOf(view), ["wallet-accounts-back", ADVICE]);
+  // And the page is free again.
+  await view.page.keyboard.press("Tab");
+  assert.deepEqual(await focusOf(view), ["wallet-accounts-back", "Done"]);
+});
+
 // A page of Wallet grows into its place. What lay there slides away meanwhile, and
 // a press that began on a button must not end on the section below it.
 for (const presentation of ["window", "rail"]) test(`every button of a page is free from the first moment, in the ${presentation}`, async t => {
@@ -609,42 +856,4 @@ for (const presentation of ["window", "rail"]) test(`every button of a page is f
   for (const name of ["Create", "Review", "Send 1 ELA", ...(presentation === "window" ? ["Import"] : [])]) assert(pages[name]?.looks > 3, `${name} was never looked at`);
   assert.deepEqual(Object.fromEntries(Object.entries(pages).map(([name, page]) => [name, [...new Set(page.covered)]])),
     Object.fromEntries(Object.keys(pages).map(name => [name, []])), "something lay over a button");
-});
-
-// The words of what has the focus, and where it stands: "wallet-modal" is the
-// sentence or a question over the page, "wallet-accounts-back" a page itself.
-const focusOf = view => view.frame.locator("body").evaluate(() => [document.activeElement?.closest("[id^=wallet-]")?.id || "", document.activeElement?.textContent || ""]);
-const ADVICE = "Save a new Recovery Kit";
-async function createAside(view) {
-  await view.frame.locator("[data-wallet-create-account]").first().click();
-  await view.frame.getByRole("button", { name: /^EVM/ }).click();
-  await view.frame.getByRole("button", { name: "Create", exact: true }).click();
-  while (!view.calls.some(call => call.path.endsWith("/wallet/managed"))) await view.page.waitForTimeout(10);
-}
-
-test("Tab and Enter answer the sentence, not the page that changed behind it", async t => {
-  const made = held(), view = await sendAside(t, {}, { "/wallet/managed": made });
-  await createAside(view);
-  view.lose();
-  await view.sentence.waitFor();
-  made.go({ body: {} });
-  const advice = view.frame.locator("#wallet-accounts-back h2").filter({ hasText: ADVICE });
-  await advice.waitFor();
-  assert.deepEqual(await focusOf(view), ["wallet-modal", "Payment not confirmed"], "a page behind the sentence took the focus");
-  // Nothing behind it can be reached, however often Tab is pressed.
-  for (const key of ["Tab", "Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
-    await view.page.keyboard.press(key);
-    const [place, words] = await focusOf(view);
-    assert(place === "wallet-modal" || !place, `${key} reached "${words.slice(0, 40)}" behind the sentence`);
-  }
-  await view.note.getByRole("heading").focus();
-  await view.page.keyboard.press("Tab");
-  assert.deepEqual(await focusOf(view), ["wallet-modal", "Done"]);
-  await view.page.keyboard.press("Enter");
-  await view.note.waitFor({ state: "hidden" });
-  assert(await advice.isVisible(), "Enter closed the page behind the sentence");
-  assert.deepEqual(await focusOf(view), ["wallet-accounts-back", ADVICE]);
-  // And the page is free again.
-  await view.page.keyboard.press("Tab");
-  assert.deepEqual(await focusOf(view), ["wallet-accounts-back", "Done"]);
 });

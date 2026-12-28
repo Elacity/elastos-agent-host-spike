@@ -931,11 +931,7 @@ pub fn upsert_direct_message_notification(
 ) -> anyhow::Result<()> {
     let _store = lock_store(data_dir)?;
     let id = direct_message_notification_id(conversation_id);
-    let path = notifications_path(data_dir)?;
-    let mut store = read_json_or_default::<NotificationStore>(&path)?;
-    if store.schema.trim().is_empty() {
-        store.schema = NOTIFICATIONS_SCHEMA.to_string();
-    }
+    let (path, mut store) = store_to_change(data_dir)?;
     // Entries from before per-account ownership are shown to nobody; drop them.
     store
         .entries
@@ -958,7 +954,8 @@ pub fn upsert_direct_message_notification(
         existing.title = title;
         existing.body = body;
         existing.action_ref = action_ref;
-        existing.created_at = now;
+        // Later than what Inbox showed, also when the clock was put back.
+        existing.created_at = now.max(existing.created_at + 1);
         existing.severity = NotificationSeverity::Attention;
         existing.read = false;
         existing.acted = false;
@@ -1101,8 +1098,8 @@ pub(crate) fn sync_community_message_notification(
     let entry = &mut store.entries[index];
     let mut changed = false;
     if latest_remote_seq > entry.message_seq.unwrap_or(0) {
-        entry.message_seq = Some(latest_remote_seq);
-        entry.created_at = now;
+        let shown = entry.message_seq.replace(latest_remote_seq).is_some();
+        entry.created_at = now.max(entry.created_at + u64::from(shown));
         entry.read = false;
         entry.acted = false;
         entry.dismissed = false;
@@ -1221,12 +1218,8 @@ pub fn upsert_external_http_request(
 ) -> anyhow::Result<()> {
     let _store = lock_store(data_dir)?;
     let id = external_http_request_notification_id(request_id);
-    let path = notifications_path(data_dir)?;
-    let mut store = read_json_or_default::<NotificationStore>(&path)?;
+    let (path, mut store) = store_to_change(data_dir)?;
     let already_exists = store.entries.iter().any(|entry| entry.id == id);
-    if store.schema.trim().is_empty() {
-        store.schema = NOTIFICATIONS_SCHEMA.to_string();
-    }
 
     if let Some(existing) = store.entries.iter_mut().find(|entry| entry.id == id) {
         existing.source_app = source_app.to_string();
@@ -1294,6 +1287,7 @@ pub fn dismiss_external_http_request(data_dir: &Path, request_id: &str) -> anyho
         None,
         true,
         &external_http_request_notification_id(request_id),
+        None,
     )
 }
 
@@ -1308,11 +1302,7 @@ pub fn mark_acted_for_action(
     action_id: &str,
 ) -> anyhow::Result<usize> {
     let _store = lock_store(data_dir)?;
-    let path = notifications_path(data_dir)?;
-    let mut store = read_json_or_default::<NotificationStore>(&path)?;
-    if store.schema.trim().is_empty() {
-        store.schema = NOTIFICATIONS_SCHEMA.to_string();
-    }
+    let (path, mut store) = store_to_change(data_dir)?;
 
     let mut updated = 0usize;
     for entry in &mut store.entries {
@@ -1351,22 +1341,21 @@ pub fn mark_acted_for_action(
     Ok(updated)
 }
 
+/// `seen` is the time of the entry the person saw: a newer one in its place stays unread.
 pub fn mark_read(
     data_dir: &Path,
     viewer: Option<&str>,
     admin: bool,
     id: &str,
+    seen: Option<u64>,
 ) -> anyhow::Result<bool> {
     let _store = lock_store(data_dir)?;
-    let path = notifications_path(data_dir)?;
-    let mut store = read_json_or_default::<NotificationStore>(&path)?;
-    if store.schema.trim().is_empty() {
-        store.schema = NOTIFICATIONS_SCHEMA.to_string();
-    }
+    let (path, mut store) = store_to_change(data_dir)?;
 
     let mut updated = false;
     for entry in &mut store.entries {
-        if entry.id == id && !entry.read && entry.visible_to(viewer, admin) {
+        let shown = entry.id == id && seen.is_none_or(|seen| entry.created_at <= seen);
+        if shown && !entry.read && entry.visible_to(viewer, admin) {
             entry.read = true;
             updated = true;
         }
@@ -1378,22 +1367,21 @@ pub fn mark_read(
     Ok(updated)
 }
 
+/// `seen` as for [`mark_read`]: a newer entry stays.
 pub fn dismiss(
     data_dir: &Path,
     viewer: Option<&str>,
     admin: bool,
     id: &str,
+    seen: Option<u64>,
 ) -> anyhow::Result<bool> {
     let _store = lock_store(data_dir)?;
-    let path = notifications_path(data_dir)?;
-    let mut store = read_json_or_default::<NotificationStore>(&path)?;
-    if store.schema.trim().is_empty() {
-        store.schema = NOTIFICATIONS_SCHEMA.to_string();
-    }
+    let (path, mut store) = store_to_change(data_dir)?;
 
     let mut updated = false;
     for entry in &mut store.entries {
-        if entry.id == id && !entry.dismissed && entry.visible_to(viewer, admin) {
+        let shown = entry.id == id && seen.is_none_or(|seen| entry.created_at <= seen);
+        if shown && !entry.dismissed && entry.visible_to(viewer, admin) {
             record_event(
                 data_dir,
                 NotificationEventRecord {
@@ -1420,6 +1408,16 @@ pub fn dismiss(
         write_json_atomic(&path, &store)?;
     }
     Ok(updated)
+}
+
+/// The store as a writer changes it, under the caller's [`lock_store`].
+fn store_to_change(data_dir: &Path) -> anyhow::Result<(PathBuf, NotificationStore)> {
+    let path = notifications_path(data_dir)?;
+    let mut store = read_json_or_default::<NotificationStore>(&path)?;
+    if store.schema.trim().is_empty() {
+        store.schema = NOTIFICATIONS_SCHEMA.to_string();
+    }
+    Ok((path, store))
 }
 
 fn notifications_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -1565,7 +1563,8 @@ mod tests {
             tmp.path(),
             Some(BOB),
             false,
-            &community_message_notification_id(scope)
+            &community_message_notification_id(scope),
+            None
         )
         .unwrap());
         assert!(!sync(ALICE, scope, 7, Some(7)));
@@ -1679,8 +1678,8 @@ mod tests {
         let alice_id = direct_message_notification_id("direct:alice-x");
         let alice_action = direct_message_notification_action_id("direct:alice-x");
         for viewer in [Some(BOB), None] {
-            assert!(!mark_read(tmp.path(), viewer, false, &alice_id).unwrap());
-            assert!(!dismiss(tmp.path(), viewer, false, &alice_id).unwrap());
+            assert!(!mark_read(tmp.path(), viewer, false, &alice_id, None).unwrap());
+            assert!(!dismiss(tmp.path(), viewer, false, &alice_id, None).unwrap());
             assert_eq!(
                 mark_acted_for_action(tmp.path(), viewer, &alice_action).unwrap(),
                 0
@@ -1719,7 +1718,8 @@ mod tests {
                         )
                         .unwrap();
                         // Reads and clears by another account race the writes.
-                        mark_read(data, Some(&owner), false, "room-access-request:none").unwrap();
+                        mark_read(data, Some(&owner), false, "room-access-request:none", None)
+                            .unwrap();
                     }
                 });
             }
@@ -1817,7 +1817,7 @@ mod tests {
     fn mark_read_updates_entry_state() {
         let tmp = tempfile::tempdir().unwrap();
         sync_room_notifications(tmp.path(), &sample_summary()).unwrap();
-        let updated = mark_read(tmp.path(), None, true, "room-access-request:req-1").unwrap();
+        let updated = mark_read(tmp.path(), None, true, "room-access-request:req-1", None).unwrap();
         assert!(updated);
         let summary = load_summary(tmp.path()).unwrap();
         assert_eq!(summary.unread_count, 0);
@@ -1828,7 +1828,7 @@ mod tests {
     fn dismiss_hides_entry() {
         let tmp = tempfile::tempdir().unwrap();
         sync_room_notifications(tmp.path(), &sample_summary()).unwrap();
-        let updated = dismiss(tmp.path(), None, true, "room-access-request:req-1").unwrap();
+        let updated = dismiss(tmp.path(), None, true, "room-access-request:req-1", None).unwrap();
         assert!(updated);
         let summary = load_summary(tmp.path()).unwrap();
         assert!(summary.entries.is_empty());
@@ -2064,6 +2064,40 @@ mod tests {
     }
 
     #[test]
+    fn reading_or_dismissing_the_old_message_leaves_the_new_one_unread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = direct_message_notification_id("direct:a");
+        let arrive = |now| {
+            upsert_direct_message_notification(tmp.path(), ALICE, "direct:a", "Bob", now).unwrap();
+            owned_summary(tmp.path(), ALICE).entries[0].created_at
+        };
+        let first = arrive(100);
+        // In the same second, and then with a clock that was put back.
+        for now in [100, 40] {
+            let shown = owned_summary(tmp.path(), ALICE).entries[0].created_at;
+            let newer = arrive(now);
+            assert!(newer > shown);
+            assert!(!mark_read(tmp.path(), Some(ALICE), false, &id, Some(shown)).unwrap());
+            assert!(!dismiss(tmp.path(), Some(ALICE), false, &id, Some(first)).unwrap());
+            assert_eq!(owned_summary(tmp.path(), ALICE).unread_count, 1);
+        }
+        let shown = owned_summary(tmp.path(), ALICE).entries[0].created_at;
+        assert!(mark_read(tmp.path(), Some(ALICE), false, &id, Some(shown)).unwrap());
+        assert!(dismiss(tmp.path(), Some(ALICE), false, &id, Some(shown)).unwrap());
+
+        // Community messages keep one entry the same way.
+        let sync = |seq, now| {
+            sync_community_message_notification(tmp.path(), BOB, ("n", "c"), seq, None, now)
+                .unwrap();
+            let path = notifications_path(tmp.path()).unwrap();
+            let store = read_json_or_default::<NotificationStore>(&path).unwrap();
+            store.entries.last().unwrap().created_at
+        };
+        assert_eq!(sync(1, 100), 100);
+        assert!(sync(2, 100) > 100);
+    }
+
+    #[test]
     fn sync_room_notifications_does_not_write_shared_native_chat_state() {
         let tmp = tempfile::tempdir().unwrap();
         sync_room_notifications(tmp.path(), &sample_summary()).unwrap();
@@ -2096,7 +2130,7 @@ mod tests {
     fn dismiss_records_resolved_event() {
         let tmp = tempfile::tempdir().unwrap();
         sync_room_notifications(tmp.path(), &sample_summary()).unwrap();
-        dismiss(tmp.path(), None, true, "room-access-request:req-1").unwrap();
+        dismiss(tmp.path(), None, true, "room-access-request:req-1", None).unwrap();
 
         let events: NotificationEventStore =
             read_json_or_default(&notification_events_path(tmp.path()).unwrap()).unwrap();

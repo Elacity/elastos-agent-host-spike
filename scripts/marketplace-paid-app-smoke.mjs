@@ -20,7 +20,7 @@ const terms = (price) => ({ seller: "0x4444444444444444444444444444444444444444"
 const forSale = (price = "0x2386f26fc10000") => ({ state: "offered", chain: "Base", offers: [terms(price)] });
 
 const home = {};
-const fresh = () => Object.assign(home, { trusted: true, asked: false, installed: false, pass: forSale(), buy: [], calls: [], lost: 0 });
+const fresh = () => Object.assign(home, { trusted: true, asked: false, installed: false, pass: forSale(), buy: [], calls: [], lost: 0, ended: false, late: null });
 const announcement = { payload: { name: "pro-notes" }, signature: "s" };
 const offer = () => ({
   bundle_cid: "bafypro", name: "pro-notes", version: "0.1.0", description: "Notes for work.",
@@ -39,7 +39,7 @@ function answer(path, body) {
   home.calls.push({ path, body });
   if (path === "/api/capsules/catalog") return [200, { capsules: home.installed ? [installedApp] : [] }];
   if (path === "/api/capsules/interfaces") return [200, { interfaces: [] }];
-  if (path === API) return [200, { capsules: [offer()] }];
+  if (path === API) return [200, { capsules: home.ended ? [] : [offer()] }];
   if (path === `${API}/pass`) return [200, home.pass];
   if (path === `${API}/buy`) {
     if (!home.trusted) {
@@ -76,6 +76,8 @@ const server = createServer(async (request, response) => {
     let body = "";
     for await (const part of request) body += part;
     const [status, value] = answer(url.pathname, body);
+    // A list as it was when it was asked for, which arrives later.
+    if (url.pathname === API) await home.late;
     return send(status, "application/json", JSON.stringify(value));
   }
   const file = url.pathname === "/apps/home/home-navigation-client.js"
@@ -91,6 +93,13 @@ await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
 
 const waiting = (stage) => ({ state: "waiting", stage });
 const refused = (code, more = {}) => ({ state: "refused", started: false, code, ...more });
+// Every wait ends: with what it waits for, or with a word.
+const until = async (done, what) => {
+  for (const end = Date.now() + 10_000; !done();) {
+    assert.ok(Date.now() < end, `Timed out: ${what}`);
+    await new Promise((next) => setTimeout(next, 25));
+  }
+};
 const bought = () => home.calls.filter((call) => call.path === `${API}/buy`).map((call) => JSON.parse(call.body));
 
 const { chromium } = requireProductSmokePlaywright();
@@ -163,15 +172,19 @@ try {
     ({ page, app, row, detail, price } = await open());
     await row.locator(".store-row-title").click();
     await price.getByRole("button", { name: /^Buy/ }).click();
-    await price.getByText("You refused the payment in Wallet. Nothing was paid.").waitFor({ timeout: 10000 });
+    await price.getByText("You declined this in your wallet. Nothing was paid.").waitFor({ timeout: 10000 });
     const asked = bought().length;
     await page.waitForTimeout(5000);
     assert.equal(bought().length, asked, `${name}: the page asked again after a refusal`);
     await shot(page, "4-refused");
     // Not enough money, and a price that changed: the new one is on the button.
+    const looks = () => home.calls.filter((call) => call.path === `${API}/pass`).length;
+    const looked = looks();
     home.buy = [refused("not_enough_money")];
     await price.getByRole("button", { name: /^Buy/ }).click();
     await price.getByText("Your wallet has less than the price and the fee. Nothing was paid.").waitFor();
+    // The page asks for the price again after a refusal. That answer still has the old one.
+    await until(() => looks() > looked, "the page asks for the price again");
     home.buy = [refused("terms_changed", { current: terms("0x4") })];
     home.pass = forSale("0x470de4df820000");
     await price.getByRole("button", { name: "Buy for 0.01 ETH" }).click();
@@ -196,6 +209,92 @@ try {
     home.buy = [refused("unavailable", { started: true })];
     await price.getByText("There is no answer yet.").waitFor({ timeout: 10000 });
     assert.doesNotMatch(await detail.innerText(), /Nothing was paid/);
+    await page.close();
+
+    // The offer ends while its details stand open: no button is left that does nothing. A purchase that runs goes on,
+    // and whoever has the pass by then hears that too.
+    fresh();
+    ({ page, app, row, detail, price } = await open());
+    const again = () => app.locator("body").evaluate(() => window.dispatchEvent(new MessageEvent("message",
+      { origin: "null", source: window.parent, data: { type: "elastos:menu-command", cmd: "refresh" } })));
+    await row.locator(".store-row-title").click();
+    home.buy = [waiting("access_evidence")];
+    await price.getByRole("button", { name: /^Buy/ }).click();
+    await price.getByText("The chain has not confirmed it yet.").waitFor({ timeout: 10000 });
+    home.ended = true;
+    await again();
+    await row.waitFor({ state: "detached" });
+    await price.getByText("The chain has not confirmed it yet.").waitFor();
+    assert.equal(await detail.getByText("This offer changed or ended.").count(), 0, `${name}: a purchase that runs is not over`);
+    home.pass = { state: "held" };
+    home.buy = [{ state: "held" }];
+    await app.getByText("You have the pass. This app is no longer offered.").waitFor({ timeout: 10000 });
+    // The details that stand open say the end as well, and wait for nothing.
+    await price.getByText("You have the pass for this app.").waitFor({ timeout: 5000 });
+    await detail.getByText("This offer changed or ended. Close it and look again.", { exact: true }).waitFor();
+    assert.equal(await detail.getByRole("button", { name: /^(Buy|Install|Open|Continue)/ }).count(), 0);
+    assert.doesNotMatch(await detail.innerText(), /Buying|not confirmed/);
+    await page.close();
+    fresh();
+    ({ page, app, row, detail, price } = await open());
+    await row.locator(".store-row-title").click();
+    home.buy = [waiting("access_evidence")];
+    await price.getByRole("button", { name: /^Buy/ }).click();
+    await price.getByText("The chain has not confirmed it yet.").waitFor({ timeout: 10000 });
+    home.ended = true;
+    await again();
+    await row.waitFor({ state: "detached" });
+    home.buy = [refused("declined")];
+    await price.getByText("You declined this in your wallet. Nothing was paid.").waitFor({ timeout: 10000 });
+    assert.equal(await detail.getByRole("button", { name: /^(Buy|Install|Open|Continue)/ }).count(), 0);
+    await page.close();
+
+    // Two looks at the list run at once, and the older answer comes last: it changes nothing.
+    const lists = () => home.calls.filter((call) => call.path === API).length;
+    const overtaken = async (before, after) => {
+      let arrive;
+      Object.assign(home, before, { late: new Promise((done) => { arrive = done; }) });
+      const asked = lists();
+      await again();
+      await until(() => lists() > asked, "the first look");
+      const old = page.waitForResponse((response) => response.url().endsWith(API) && response.request() === first);
+      Object.assign(home, after, { late: null });
+      const second = page.waitForResponse((response) => response.url().endsWith(API), { timeout: 10000 });
+      await again();
+      await (await second).finished();
+      await after.seen();
+      arrive();
+      await (await old).finished();
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    };
+    let first = null;
+    const listAsked = (request) => { if (request.method() === "GET" && request.url().endsWith(API)) first ||= request; };
+    fresh();
+    ({ page, app, row, detail, price } = await open());
+    page.on("request", listAsked);
+    await overtaken({ ended: false }, { ended: true, seen: () => row.waitFor({ state: "detached" }) });
+    assert.equal(await row.count(), 0, `${name}: an older list brought the ended offer back`);
+    await page.close();
+    first = null;
+    fresh();
+    ({ page, app, row, detail, price } = await open());
+    page.on("request", listAsked);
+    await row.locator(".store-row-title").click();
+    await price.getByRole("button", { name: /^Buy/ }).waitFor();
+    await overtaken({ ended: true }, { ended: false, seen: async () => {} });
+    assert.equal(await row.count(), 1, `${name}: an older list took a valid offer away`);
+    assert.equal(await price.getByRole("button", { name: /^Buy/ }).count(), 1);
+    await page.close();
+
+    // Nothing is running any more, and the offer ends.
+    fresh();
+    ({ page, app, row, detail, price } = await open());
+    await row.locator(".store-row-title").click();
+    await price.getByRole("button", { name: /^Buy/ }).waitFor();
+    home.ended = true;
+    await again();
+    await detail.getByText("This offer changed or ended. Close it and look again.", { exact: true }).waitFor();
+    assert.equal(await detail.getByRole("button", { name: /^(Buy|Install)/ }).count(), 0);
     await page.close();
 
     // A new publisher is asked about first, and a no costs nothing.

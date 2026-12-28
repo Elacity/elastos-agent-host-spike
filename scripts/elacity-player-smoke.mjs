@@ -35,7 +35,8 @@ async function flushMicrotasks(rounds = 8) {
   }
 }
 
-async function waitForMicrotaskCondition(check, rounds = 32) {
+// 2.1 gives each request a time limit of its own, which takes a few more turns.
+async function waitForMicrotaskCondition(check, rounds = 64) {
   for (let index = 0; index < rounds; index += 1) {
     if (check()) {
       return;

@@ -258,7 +258,8 @@ mod tests {
         let archive = own().protectors[0].archive.clone().unwrap();
         let kit = crate::auth::recovery_kit_from_archive(dir.path(), &archive).unwrap();
         let later = crate::auth::now_ts() + 60;
-        crate::auth::mark_recovery_kit_handed_to_person(dir.path(), &kit, None, later).unwrap();
+        crate::auth::mark_recovery_kit_handed_to_person(dir.path(), &kit, None, &[], later)
+            .unwrap();
         assert_eq!(own().updated_at, later);
         assert_eq!(remove_cut_saves(dir.path(), SystemTime::now()).unwrap(), 2);
         assert!(seconds.iter().all(|second| !second.exists()));

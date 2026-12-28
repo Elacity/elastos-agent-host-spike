@@ -757,10 +757,11 @@ async fn test_wallet_summary_reports_walletconnect_available_only_when_pinned() 
     seed_walletconnect_connector_config(dir.path());
 
     let with_config = app
+        .clone()
         .oneshot(
             test_browser_request("localhost:61180", "null")
                 .uri("/api/apps/wallet/wallet/summary")
-                .header("x-elastos-home-token", token)
+                .header("x-elastos-home-token", token.clone())
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -776,6 +777,39 @@ async fn test_wallet_summary_reports_walletconnect_available_only_when_pinned() 
         json["approval_methods"]["walletconnect"]["requires_pinned_config"],
         false
     );
+    assert!(json["approval_methods"].get("left_out").is_none());
+
+    // Home's own page asks this catalog before it offers WalletConnect as a way to sign in.
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/wallet-walletconnect/capsule.json"
+        ),
+        dir.path()
+            .join("capsules/wallet-walletconnect/capsule.json"),
+    )
+    .unwrap();
+    let listed = || {
+        (capsule_catalog_summary(dir.path()).capsules.iter())
+            .any(|capsule| capsule.name == WALLET_WALLETCONNECT_CAPSULE_ID)
+    };
+    super::super::release_left_out::install_release_list(dir.path(), None);
+    assert!(listed());
+
+    // A release with a stand-in for the number says so, and Wallet offers no connection that cannot come.
+    let parts = json!(["browser", "walletconnect"]);
+    super::super::release_left_out::install_release_list(dir.path(), Some(parts.clone()));
+    let path = "/api/apps/wallet/wallet/summary";
+    let (_, json) = home_system::home_test_get_json(&app, path, &token, "null").await;
+    let methods = &json["approval_methods"];
+    assert_eq!(methods["walletconnect"]["available"], false);
+    assert_eq!(methods["metamask"]["available"], true);
+    assert_eq!(methods["left_out"], parts);
+    assert!(!listed());
+    assert!(!capsule_is_offered(
+        dir.path(),
+        WALLET_WALLETCONNECT_CAPSULE_ID
+    ));
 }
 
 #[cfg(unix)]
@@ -881,10 +915,11 @@ async fn test_metamask_connector_lists_external_wallet_accounts() {
     let app = gateway_router(state);
 
     let response = app
+        .clone()
         .oneshot(
             test_browser_request("localhost:61180", "null")
                 .uri("/api/apps/wallet-metamask/wallet/accounts")
-                .header("x-elastos-home-token", token)
+                .header("x-elastos-home-token", token.clone())
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -906,6 +941,14 @@ async fn test_metamask_connector_lists_external_wallet_accounts() {
     wallet_provider
         .assert_v2_account_reads(&wallet_read_authority, 1)
         .await;
+
+    // The window leads to a wallet on a phone only where Home can connect one.
+    assert_eq!(json["phone_wallets"], false);
+    seed_walletconnect_connector_config(dir.path());
+    let path = "/api/apps/wallet-metamask/wallet/accounts";
+    let (_, json) = home_system::home_test_get_json(&app, path, &token, "null").await;
+    assert_eq!(json["linked_count"], 1);
+    assert!(json.get("phone_wallets").is_none());
 }
 
 #[cfg(unix)]
@@ -1439,6 +1482,10 @@ async fn test_walletconnect_capsule_completion_enforces_hash_and_request_binding
         "dismissed-pending",
         "dismissed-outside-grace",
         "dismissed-recorded",
+        "not-sent",
+        "not-sent-outside-grace",
+        "not-sent-recorded",
+        "wallet-said-no",
         "hash-text",
         "hash-short",
         "hash-nonhex",
@@ -1464,17 +1511,26 @@ async fn test_walletconnect_capsule_completion_enforces_hash_and_request_binding
         );
         let address = format!("0x{}", "12".repeat(20));
         let payload = format!("0x{}", "ab".repeat(32));
+        // What ended it as not sent: its owner's own word, or the phone's no.
+        let said = match case {
+            "wallet-said-no" => Some(elastos_wallet_contract::CONNECTOR_DECLINED_REASON),
+            _ if case.starts_with("not-sent") => {
+                Some(elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON)
+            }
+            _ => None,
+        };
         let provider = Arc::new(RecordingWalletProvider::new(MockWalletProvider {
             approvals: TokioMutex::new(vec![json!({
-                "request_id":"wallet-approval:wc-complete", "status":if case == "pending" { "pending" } else if case.starts_with("dismissed") { "rejected" } else { "approved" },
+                "request_id":"wallet-approval:wc-complete", "status":if case == "pending" { "pending" } else if case.starts_with("dismissed") || said.is_some() { "rejected" } else { "approved" },
                 "intent":if case == "expired-signature" { "browser_personal_sign" } else { "transaction_intent" }, "requested_by_actor":"documents", "resource":"elastos://transaction", "reason":"Fixture",
                 "account_id":"fixture-account", "address":address, "proof_type":"siwe", "chain_namespace":"eip155:20",
                 "connector_id":if case == "connector" { WALLET_METAMASK_CAPSULE_ID } else { WALLET_WALLETCONNECT_CAPSULE_ID },
                 "principal_id":if case == "principal" { "other-principal" } else { &owner.principal_id },
                 "approved_at":if matches!(case, "dismissed-pending" | "expired-unapproved") { None } else { Some(now_ts()-60) },
-                "rejection_reason":if case.starts_with("dismissed") { Some(elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON) } else { None },
-                "signed_result":if matches!(case, "dismissed-recorded" | "expired-recorded") { json!({"transaction_hash":"recorded"}) } else { Value::Null },
-                "payload_hash":payload, "created_at":now_ts(), "expires_at":if matches!(case, "expired" | "dismissed" | "expired-unapproved" | "expired-signature" | "expired-recorded") { now_ts()-1 } else if matches!(case, "outside-grace" | "dismissed-outside-grace") { now_ts()-elastos_wallet_contract::WALLETCONNECT_TRANSACTION_COMPLETION_GRACE_SECS } else { now_ts()+600 },
+                "rejection_reason":if case.starts_with("dismissed") { Some(elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON) } else { said },
+                "wallet_outcome":said.map(|_| "declined"),
+                "signed_result":if matches!(case, "dismissed-recorded" | "not-sent-recorded" | "expired-recorded") { json!({"transaction_hash":"recorded"}) } else { Value::Null },
+                "payload_hash":payload, "created_at":now_ts(), "expires_at":if matches!(case, "expired" | "dismissed" | "not-sent" | "expired-unapproved" | "expired-signature" | "expired-recorded") { now_ts()-1 } else if matches!(case, "outside-grace" | "dismissed-outside-grace" | "not-sent-outside-grace") { now_ts()-elastos_wallet_contract::WALLETCONNECT_TRANSACTION_COMPLETION_GRACE_SECS } else { now_ts()+600 },
             })]),
             ..Default::default()
         }));
@@ -1495,7 +1551,10 @@ async fn test_walletconnect_capsule_completion_enforces_hash_and_request_binding
             .header("x-elastos-home-token", &connector).header(CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string())).unwrap()).await.unwrap();
         let operations = provider.recorded_v2_operation_kinds().await;
-        if matches!(case, "valid" | "expired" | "outside-grace" | "dismissed") {
+        if matches!(
+            case,
+            "valid" | "expired" | "outside-grace" | "dismissed" | "not-sent"
+        ) {
             assert_eq!(response.status(), StatusCode::OK, "{case}");
             assert!(operations.contains(&WalletOperationKind::CompleteConnectorHandoff));
             let response_body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -1504,7 +1563,7 @@ async fn test_walletconnect_capsule_completion_enforces_hash_and_request_binding
             let response_json: Value = serde_json::from_slice(&response_body).unwrap();
             assert_eq!(
                 response_json["receipt_status"],
-                if case == "dismissed" {
+                if matches!(case, "dismissed" | "not-sent") {
                     "sent_after_dismissal"
                 } else {
                     "completed"
@@ -1521,7 +1580,7 @@ async fn test_walletconnect_capsule_completion_enforces_hash_and_request_binding
                 .unwrap();
             assert_eq!(
                 event.event_type,
-                if case == "dismissed" {
+                if matches!(case, "dismissed" | "not-sent") {
                     "wallet.approval.sent_after_dismissal"
                 } else {
                     "wallet.approval.completed"
@@ -1549,6 +1608,80 @@ async fn test_walletconnect_capsule_completion_enforces_hash_and_request_binding
                 !operations.contains(&WalletOperationKind::CompleteConnectorHandoff),
                 "{case}: refused before provider effect"
             );
+        }
+    }
+}
+
+/// The phone says no, or it was never asked. Home records that in every state in
+/// which it can still come, also after the request's end, and only once.
+#[tokio::test]
+async fn test_walletconnect_no_is_recorded_also_after_the_request_ended() {
+    for (intent, status, over, not_asked, taken) in [
+        ("transaction_intent", "approved", false, false, true),
+        ("transaction_intent", "approved", true, true, true),
+        ("transaction_intent", "rejected", true, false, true),
+        ("browser_personal_sign", "approved", false, true, true),
+        ("browser_personal_sign", "expired", true, false, true),
+        ("browser_personal_sign", "expired", true, true, true),
+        ("browser_personal_sign", "pending", false, true, false),
+    ] {
+        let case = format!("{intent} {status}, over {over}, not asked {not_asked}");
+        let dir = tempfile::tempdir().unwrap();
+        let owner = passkey_authority(dir.path());
+        seed_walletconnect_connector_config(dir.path());
+        let connector = projection_launch_token_for_authority_context(
+            dir.path(),
+            WALLET_WALLETCONNECT_CAPSULE_ID,
+            &owner,
+        );
+        let authority = runtime_wallet_authority_for_app_token(
+            dir.path(),
+            WALLET_WALLETCONNECT_CAPSULE_ID,
+            &connector,
+        );
+        let address = format!("0x{}", "12".repeat(20));
+        let payload = format!("0x{}", "ab".repeat(32));
+        let dismissed = (status == "rejected")
+            .then_some(elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON);
+        let provider = Arc::new(RecordingWalletProvider::new(MockWalletProvider {
+            approvals: TokioMutex::new(vec![json!({
+                "request_id": "wallet-approval:wc-no", "status": status, "intent": intent,
+                "requested_by_actor": "browser", "resource": "elastos://fixture", "reason": "Fixture",
+                "account_id": "fixture-account", "address": address, "proof_type": "siwe",
+                "chain_namespace": "eip155:20", "connector_id": WALLET_WALLETCONNECT_CAPSULE_ID,
+                "principal_id": owner.principal_id,
+                "session_id": authority.verified_context().session_id(),
+                "approved_at": (status != "pending").then(|| now_ts() - 60),
+                "rejection_reason": dismissed, "signed_result": null, "payload_hash": payload,
+                "created_at": now_ts(), "expires_at": if over { now_ts() - 1 } else { now_ts() + 600 },
+            })]),
+            ..Default::default()
+        }));
+        let state = wallet_test_state_with_shared_provider(dir.path(), provider.clone()).await;
+        let app = gateway_router(state);
+        let body = json!({"payload_hash": payload, "signer": address,
+            "declined": true, "not_asked": not_asked});
+        // It is over then: the same no counts once.
+        for taken in [taken, false] {
+            let request = test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/wallet-walletconnect/wallet/approvals/wallet-approval%3Awc-no/complete")
+                .header("x-elastos-home-token", &connector)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status() == StatusCode::OK, taken, "{case}");
+        }
+        let record = provider.provider.approvals.lock().await[0].clone();
+        assert_eq!(record["wallet_outcome"] == "declined", taken, "{case}");
+        if taken {
+            let reason = if not_asked {
+                elastos_wallet_contract::CONNECTOR_NOT_ASKED_REASON
+            } else {
+                elastos_wallet_contract::CONNECTOR_DECLINED_REASON
+            };
+            assert_eq!(record["rejection_reason"], reason, "{case}");
         }
     }
 }
@@ -1834,6 +1967,7 @@ async fn test_wallet_decline_is_bound_to_the_connector_person_session_account_an
             let state = wallet_test_state_with_shared_provider(dir.path(), provider.clone()).await;
             let input = WalletApprovalCompleteRequest {
                 declined: true,
+                not_asked: false,
                 payload_hash: if fault == "payload" {
                     "other".into()
                 } else {

@@ -221,6 +221,13 @@ fn places() -> Vec<Place> {
             1,
             "the running elastos program itself as browser front; no capsule bytes",
         ),
+        place(
+            "elastos-server/src/protected_content_runtime/media_tool_start.rs",
+            "run_version",
+            "spawn()".to_string(),
+            1,
+            "setup's one version question to an owner-supplied media tool",
+        ),
         // The macOS watcher re-execs the running elastos binary itself; the
         // child runs only CheckedExecutable bytes under the admitted Seatbelt plan.
         place(
@@ -385,13 +392,6 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            media_spawn,
-            1,
-            "CID+DID+closure; media: staging root, ffprobe, ffmpeg, no network",
-        ),
-        place(
-            "elastos-server/src/server_infra.rs",
-            "setup_server_infrastructure_impl",
             exit_spawn,
             1,
             "CID+DID+closure; Exit: named unix sockets, TCP, UDP and DNS out",
@@ -416,6 +416,13 @@ fn places() -> Vec<Place> {
             stdio_spawn.clone(),
             1,
             "CID+DID+closure; net provider: stdio-only OS confinement plan",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "register_installed_home_media",
+            media_spawn,
+            1,
+            "CID+DID+closure; media: staging root, ffprobe, ffmpeg, no network",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -695,8 +702,29 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "no app: the verified bytes of an installed program",
     ),
     (
+        "elastos-server/src/protected_content_runtime/publish_engine.rs",
+        "publish_runtime_custody_protected_artifact",
+        "prepare",
+        1,
+        "no app: the pool that will keep a fresh copy",
+    ),
+    (
         "elastos-server/src/protected_content_pool_open.rs",
         "prepare",
+        "prepare",
+        1,
+        "no app: a request to the custody server",
+    ),
+    (
+        "elastos-server/src/custody_cmd.rs",
+        "install_host_components",
+        "prepare",
+        1,
+        "no app: Home's own checked program",
+    ),
+    (
+        "elastos-server/src/api/gateway_public_web_viewer_backend.rs",
+        "prepare_custody_viewer",
         "prepare",
         1,
         "no app: a request to the custody server",
@@ -709,15 +737,15 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "no app: the archives of the release, for a restart",
     ),
     (
-        "elastos-server/src/update_controller.rs",
-        "exec_controller",
+        "elastos-server/src/setup/verified_executable.rs",
+        "prepare_with_any_room",
         "prepare",
         1,
         "no app: Home's own checked program",
     ),
     (
-        "elastos-server/src/update_controller.rs",
-        "spawn",
+        "elastos-server/src/setup/verified_executable_windows.rs",
+        "prepare_with_any_room",
         "prepare",
         1,
         "no app: Home's own checked program",
@@ -959,13 +987,6 @@ const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
         "prepare",
         1,
         "no app: a notice to sign",
-    ),
-    (
-        "elastos-server/src/custody_pool_service.rs",
-        "answer",
-        "prepare",
-        1,
-        "no app: a request to the custody server",
     ),
     (
         "elastos-server/src/protected_content_pool_open.rs",

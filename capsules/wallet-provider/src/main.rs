@@ -37,6 +37,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod account;
 mod approval;
+mod approval_chain;
 mod crypto;
 mod models;
 mod protocol;
@@ -44,6 +45,7 @@ mod storage;
 mod validation;
 
 use approval::*;
+use approval_chain::*;
 use crypto::*;
 use models::*;
 use protocol::*;

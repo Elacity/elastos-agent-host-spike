@@ -37,6 +37,10 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod beside;
+pub(crate) use beside::terminal_writer;
+pub use beside::{refuse_beside_system_update, update_can_roll_back};
+
 use crate::host_lock::FileLock;
 use crate::install_transaction::{InstallTransaction, RestartPhase, RestartPlan, RestartRecord};
 use crate::sources::{load_trusted_sources, TrustedSource};
@@ -230,7 +234,7 @@ fn no_queued_update(data: &Path) -> Result<Option<FileLock>> {
 }
 
 /// The updater beside Home stays the program that Home was started with. One
-/// from 2.0.2 or before knows no wrapped keys, so its update cannot succeed.
+/// from before 3.0 knows no wrapped keys, so its update cannot succeed.
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct UpdaterFromBefore;
@@ -260,10 +264,7 @@ pub(crate) fn require_updater_for_passphrase(data: &Path) -> Result<()> {
         );
         validate_retained_receipt(&receipt)?;
         let started_with = semver::Version::parse(&receipt.trusted_source.installed_version)?;
-        if started_with
-            .cmp_precedence(&semver::Version::new(2, 0, 2))
-            .is_gt()
-        {
+        if started_with.major >= 3 {
             return Ok(true);
         }
         // The very program that Home runs knows what Home knows.
@@ -445,7 +446,7 @@ fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyho
             record.controller == controller,
             "Controller path differs from receipt"
         );
-        crate::setup::verified_executable::VerifiedExecutable::prepare(
+        crate::setup::verified_executable::VerifiedExecutable::prepare_with_any_room(
             controller,
             &format!("sha256:{}", record.controller_sha256),
         )
@@ -729,6 +730,78 @@ pub struct UpdateStatus {
     pub total_bytes: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdatePhase {
+    Ready,
+    Staging,
+    Downloading,
+    Verifying,
+    Restarting,
+    Updated,
+    Restored,
+    Failed,
+    RecoveryRequired,
+    Idle,
+    Unknown,
+}
+
+impl UpdatePhase {
+    fn from_wire(phase: &str) -> Self {
+        match phase {
+            "ready" => Self::Ready,
+            "staging" => Self::Staging,
+            "downloading" => Self::Downloading,
+            "verifying" => Self::Verifying,
+            "restarting" => Self::Restarting,
+            "updated" => Self::Updated,
+            "restored" => Self::Restored,
+            "failed" => Self::Failed,
+            "recovery_required" => Self::RecoveryRequired,
+            "idle" => Self::Idle,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn retains_owner_result(self) -> bool {
+        matches!(
+            self,
+            Self::Staging
+                | Self::Downloading
+                | Self::Verifying
+                | Self::Restarting
+                | Self::Updated
+                | Self::Restored
+                | Self::Failed
+        )
+    }
+
+    fn is_finished_result(self) -> bool {
+        matches!(self, Self::Updated | Self::Restored | Self::Failed)
+    }
+
+    fn allows_update(self) -> bool {
+        self == Self::Ready || self.is_finished_result()
+    }
+
+    fn is_before_restart(self) -> bool {
+        matches!(self, Self::Staging | Self::Downloading | Self::Verifying)
+    }
+
+    fn clears_download_progress(self) -> bool {
+        self.is_finished_result() || matches!(self, Self::RecoveryRequired | Self::Idle)
+    }
+}
+
+impl UpdateStatus {
+    fn update_phase(&self) -> UpdatePhase {
+        UpdatePhase::from_wire(&self.phase)
+    }
+
+    pub(crate) fn allows_update(&self) -> bool {
+        self.update_phase().allows_update()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct DownloadProgress {
     id: String,
@@ -983,16 +1056,7 @@ pub(crate) fn owner_update_is_queued(
                 status.new_version.as_deref() == Some(request.new_version.as_str())
                     && (status.current_version == request.current_version
                         || status.current_version == request.new_version)
-                    && matches!(
-                        status.phase.as_str(),
-                        "staging"
-                            | "downloading"
-                            | "verifying"
-                            | "restarting"
-                            | "updated"
-                            | "restored"
-                            | "failed"
-                    ),
+                    && status.update_phase().retains_owner_result(),
                 "Retained update result differs from the approved intent."
             );
             return Ok(true);
@@ -2130,7 +2194,7 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
         anyhow::ensure!(
             owner.schema == "elastos.home-update-owner/v1"
                 && owner.request == request
-                && matches!(status.phase.as_str(), "updated" | "restored" | "failed")
+                && status.update_phase().is_finished_result()
                 && status.new_version.as_deref() == Some(request.new_version.as_str())
                 && (status.current_version == request.current_version
                     || status.current_version == request.new_version),
@@ -2139,10 +2203,7 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
         return Ok(());
     }
     anyhow::ensure!(
-        matches!(
-            status.phase.as_str(),
-            "ready" | "updated" | "restored" | "failed"
-        ),
+        status.allows_update(),
         "A Home update is already in progress."
     );
     anyhow::ensure!(
@@ -2258,6 +2319,20 @@ struct Controller {
     test_readiness: Option<tests::ReadinessClock>,
 }
 
+/// Endpoint cleanup cannot replace the apply result after it has settled. Keep
+/// that result and report an unexpected cleanup fault.
+fn settled_apply_result(result: Result<()>, cleanup: Result<()>) -> Result<()> {
+    if let Err(error) = cleanup {
+        if !error.is::<crate::update::UpdateSourceUnavailable>() {
+            tracing::warn!(
+                %error,
+                "update endpoint cleanup failed after the update result settled"
+            );
+        }
+    }
+    result
+}
+
 impl Controller {
     fn readiness_now(&self) -> tokio::time::Instant {
         #[cfg(all(test, unix))]
@@ -2343,10 +2418,8 @@ impl Controller {
         )?;
         let expected = installed.binary_sha256;
         drop(writer);
-        // Every earlier Home this controller owned has stopped by now. Fixture Homes
-        // bind an ephemeral port instead.
-        #[cfg(not(test))]
-        refuse_browser_home_port_in_use(&self.receipt.data_dir, BROWSER_HOME_PORT)?;
+        // Every earlier Home this controller owned has stopped by now.
+        beside::refuse_taken_home_port(&self.receipt.data_dir)?;
         let generation = hex::encode(rand::random::<[u8; 16]>());
         println!(
             "Starting Home. This can take up to {} minutes on a slow computer.",
@@ -2416,7 +2489,7 @@ impl Controller {
         let prepared = if in_place {
             VerifiedExecutable::prepare_in_place(&self.receipt.binary, &checksum)?
         } else {
-            VerifiedExecutable::prepare(&self.receipt.binary, &checksum)?
+            VerifiedExecutable::prepare_with_any_room(&self.receipt.binary, &checksum)?
         };
         let log = open_start_log(&self.directory, purpose, generation)?;
         let mut command =
@@ -2601,10 +2674,7 @@ impl Controller {
             },
         )?;
         // Readers see the terminal phase before its advisory progress is removed.
-        if matches!(
-            phase,
-            "updated" | "failed" | "restored" | "recovery_required" | "idle"
-        ) {
+        if UpdatePhase::from_wire(phase).clears_download_progress() {
             *self
                 .download_meter
                 .lock()
@@ -2641,12 +2711,8 @@ impl Controller {
             self.publish("updated", "Home is up to date.")
         } else if self.host_ready
             && !InstallTransaction::has_pending_recovery(&self.receipt.binary)
-            && status(&self.receipt.data_dir)?.is_some_and(|status| {
-                matches!(
-                    status.phase.as_str(),
-                    "staging" | "downloading" | "verifying"
-                )
-            })
+            && status(&self.receipt.data_dir)?
+                .is_some_and(|status| status.update_phase().is_before_restart())
         {
             let failure = classify_apply_failure(result.as_ref().unwrap_err());
             if failure == ApplyFailure::Refused {
@@ -2657,7 +2723,7 @@ impl Controller {
             self.publish("failed", failure.message())
         } else if self.host_ready && !InstallTransaction::has_pending_recovery(&self.receipt.binary)
         {
-            self.publish("restored", "The update could not start. Your previous release is ready. Check the update again.")
+            self.publish("restored", "The updated Home could not start. Your previous release is ready. Check the update again.")
         } else {
             let next = next_step(&self.receipt.binary);
             self.publish("failed", &format!("Home could not restart. {next}"))
@@ -2751,6 +2817,11 @@ impl Controller {
     /// failed, the next start finishes it. That start needs this controller's
     /// lease, so stop Home and end first, and only then tell the owner to run it.
     async fn settle_apply(&mut self, result: Result<()>) -> Result<bool> {
+        // Home can have ended by itself while the update was prepared.
+        let exit = self.child.as_ref().map(|child| child.observed_exit());
+        if matches!(exit, Some(Ok(Some(_)))) {
+            self.host_ready = false;
+        }
         let stopped = if InstallTransaction::has_pending_recovery(&self.receipt.binary) {
             self.stop_child().await
         } else {
@@ -2838,16 +2909,7 @@ impl Controller {
         if self.child.is_none() && !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
             self.start_initial().await?;
         }
-        // A settled update stays successful when only endpoint cleanup times out.
-        // The drain already warns; the new Home has passed readiness.
-        if result.is_ok()
-            && closed
-                .as_ref()
-                .is_err_and(|error| error.is::<crate::update::UpdateSourceUnavailable>())
-        {
-            return Ok(());
-        }
-        result.and(closed)
+        settled_apply_result(result, closed)
     }
 
     async fn reconcile_pending(&mut self) -> Result<()> {
@@ -2862,6 +2924,10 @@ impl Controller {
         if !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
             // A consumed request is never replayed, including a pre-activation crash.
             self.finish_request()?;
+            // A command in a terminal can have installed another version since then.
+            let installed = installed_source(&self.receipt.data_dir)?.installed_version;
+            self.request
+                .take_if(|request| initial_ready_result(Some(request), &installed).is_err());
             return Ok(());
         }
         let transaction =
@@ -2873,11 +2939,7 @@ impl Controller {
         // Before activation no new host has a start claim. Unchanged CLI files
         // recover in their journal namespace under both locks, then retire the request.
         let Some(record) = transaction.restart_record_if_any()? else {
-            let offline = crate::host_lock::acquire_host_process_lock(
-                &self.receipt.data_dir,
-                "update-recovery",
-                "offline",
-            )?;
+            let offline = transaction.recovery_lock()?;
             anyhow::ensure!(
                 transaction.recover_before_restart()?,
                 "Pre-restart recovery state changed."
@@ -2935,11 +2997,7 @@ impl Controller {
             self.finish_request()?;
             return Ok(());
         }
-        let offline = crate::host_lock::acquire_host_process_lock(
-            &self.receipt.data_dir,
-            "update-recovery",
-            "offline",
-        )?;
+        let offline = transaction.recovery_lock()?;
         if matches!(
             record.phase,
             RestartPhase::PreviousStartClaimed | RestartPhase::PreviousRunning
@@ -2981,13 +3039,18 @@ impl Controller {
         );
         // Persist before spawn so an interrupted controller still spends its
         // attempt. Older releases only read the install journal.
-        write_private(
+        let saved = write_private(
             &self.directory.join(RECOVERY_ATTEMPTS),
             &RecoveryAttempts {
                 request_id: request_id.to_owned(),
                 count: count + 1,
             },
-        )
+        );
+        match saved {
+            // A start that is not counted is not repeated here either.
+            Err(error) if controller_space_error(&error) => Ok(()),
+            saved => saved,
+        }
     }
 
     /// Each retry follows a stop that proved the failed generation gone.
@@ -3122,6 +3185,7 @@ impl crate::update::RestartOwner for Controller {
                 );
             }
             if previous {
+                beside::refuse_taken_home_port(&self.receipt.data_dir)?;
                 self.reserve_previous_start(&record.plan.request_id)?;
             }
             self.spawn(
@@ -3337,6 +3401,8 @@ pub(crate) const REFUSED_MESSAGE: &str = "This update was refused because the pu
 enum ApplyFailure {
     SourceUnavailable,
     NotEnoughSpace,
+    /// A command in a terminal has the installation.
+    AnotherWriter,
     DownloadMismatch,
     Refused,
     /// The updater's own plain words, with the install command to run once.
@@ -3349,6 +3415,7 @@ impl ApplyFailure {
         match self {
             Self::SourceUnavailable => "Home could not reach the update source. Your current version is unchanged. Check that the computer that runs Home is online, then select Update again.",
             Self::NotEnoughSpace => "There is not enough free disk space for this update. Your current version is unchanged. Free some space and select Update again.",
+            Self::AnotherWriter => "Another window is changing this installation. Your current version is unchanged. Let it finish, then select Update again.",
             Self::DownloadMismatch => "The downloaded update did not match what the publisher signed. Your current version is unchanged. Select Update again.",
             Self::Refused => REFUSED_MESSAGE,
             Self::InstallerRequired(message) => message,
@@ -3363,6 +3430,8 @@ fn classify_apply_failure(error: &anyhow::Error) -> ApplyFailure {
         ApplyFailure::SourceUnavailable
     } else if controller_space_error(error) {
         ApplyFailure::NotEnoughSpace
+    } else if error.is::<crate::install_transaction::InstallationLockBusy>() {
+        ApplyFailure::AnotherWriter
     } else if error
         .chain()
         .any(|cause| cause.is::<crate::update::DownloadMismatch>())
@@ -3383,7 +3452,7 @@ fn classify_apply_failure(error: &anyhow::Error) -> ApplyFailure {
     }
 }
 
-fn controller_space_error(error: &anyhow::Error) -> bool {
+pub(crate) fn controller_space_error(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<elastos_common::NotEnoughFreeSpace>()
         .is_some()
@@ -3515,16 +3584,6 @@ fn claim_file_move_unix(data_dir: &Path) -> Result<Option<FileMoveGuard>> {
     }
 }
 
-/// In progress only: a journal beside the installed binary, or an active request with the lease
-/// held. A damaged or copied receipt is not one, and this read does not hash the controller binary.
-pub fn update_can_roll_back(data_dir: &Path) -> bool {
-    let dir = data_dir.join(DIRECTORY);
-    let journal =
-        rollback_binary(data_dir).is_some_and(|bin| InstallTransaction::has_pending_recovery(&bin));
-    journal
-        || (fs::symlink_metadata(dir.join(ACTIVE_REQUEST)).is_ok() && controller_lease_held(&dir))
-}
-
 pub(crate) fn rollback_binary(data_dir: &Path) -> Option<PathBuf> {
     if let Ok(receipt) = read_private_json::<Receipt>(&data_dir.join(DIRECTORY).join(RECEIPT)) {
         if fs::canonicalize(data_dir).is_ok_and(|dir| dir == receipt.data_dir) {
@@ -3534,20 +3593,6 @@ pub(crate) fn rollback_binary(data_dir: &Path) -> Option<PathBuf> {
     crate::install_transaction::installed_binary(data_dir, None)
         .ok()
         .flatten()
-}
-
-#[cfg(unix)]
-fn controller_lease_held(directory: &Path) -> bool {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(directory.join("controller.lock"))
-        .is_ok_and(|file| FileLock::try_exclusive(file).is_err())
-}
-
-#[cfg(not(unix))]
-fn controller_lease_held(_: &Path) -> bool {
-    false
 }
 
 /// A Home that was copied here brings the receipt of the controller that ran it
@@ -4224,6 +4269,8 @@ fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
     }
     let temporary = path.with_extension(format!("{}.tmp", hex::encode(rand::random::<[u8; 16]>())));
     let result = (|| {
+        #[cfg(test)]
+        crate::install_transaction::room_for(path)?;
         write_new_private(&temporary, &serde_json::to_vec(value)?, 0o600)?;
         fs::rename(&temporary, path)?;
         File::open(path.parent().unwrap())?.sync_all()?;
@@ -4280,11 +4327,17 @@ fn open_start_log(directory: &Path, purpose: &str, generation: &str) -> Result<F
     let unix_time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
-    writeln!(
+    let header = writeln!(
         file,
         "\n=== {purpose}; generation {generation}; unix time {unix_time} ==="
-    )?;
-    Ok(file)
+    );
+    #[cfg(all(test, unix))]
+    let header = crate::install_transaction::room_for(&path).and(header);
+    match header {
+        // Home starts with a full disk too. Its log goes on when there is room.
+        Err(error) if !storage_full(&error) => Err(error.into()),
+        _ => Ok(file),
+    }
 }
 
 fn process_start(pid: u32) -> Option<String> {

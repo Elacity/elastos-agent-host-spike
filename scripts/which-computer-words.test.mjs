@@ -16,9 +16,11 @@ const IN_THE_HAND = {
   "marketplace/browser/model-management.js": BOTH_CLOCKS,
   "system/browser/model-management.js": BOTH_CLOCKS,
   "home/browser/home-clipboard-host.js": /this device(?:'s)? clipboard/i,
+  "home/browser/home-copied.js": /may still be on this device's clipboard\./,
   "home/browser/shell-auth.js": /This device already has this passkey\./,
   "assistant/browser/index.html": /Choose files on this device…/,
   "browser/browser/browser-remote-display.js": /but this device has no secure display relay|Remote display is unavailable on this device\./,
+  "wallet/browser/wallet-render.js": /requires passkey signing on this device\./,
   "elacity-reader/browser/render.js": /This device cannot show 3D\./,
 };
 

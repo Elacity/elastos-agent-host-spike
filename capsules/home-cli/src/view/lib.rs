@@ -91,6 +91,10 @@ impl Terminal {
         self.first_app = 0;
     }
 
+    fn offers_people(&self) -> bool {
+        self.home.as_ref().is_none_or(Home::has_people)
+    }
+
     fn command(&mut self, line: &str) {
         let line = plain(line, 200).to_lowercase();
         let mut parts = line.split_whitespace();
@@ -105,7 +109,7 @@ impl Terminal {
             ("home" | "status" | "whoami", "") => Page::Home,
             ("apps" | "ls" | "app", "") => Page::Apps,
             ("inbox" | "news" | "requests", "") => Page::Inbox,
-            ("people" | "contacts", "") => Page::People,
+            ("people" | "contacts", "") if self.offers_people() => Page::People,
             ("system" | "settings", "") => Page::System,
             ("help" | "?", "") => Page::Help,
             ("desktop" | "exit" | "quit" | "q", "") => {
@@ -269,8 +273,10 @@ impl Terminal {
     fn help(&self, page: &mut Document) -> Result<(), String> {
         page.heading(1, "Help")?;
         let headers = ["Type", "To see"].map(String::from).to_vec();
-        let rows = COMMANDS.map(|(name, about)| vec![name.into(), about.into()]);
-        page.push(Block::Table(Table(headers, rows.to_vec())))
+        let offered =
+            (COMMANDS.iter()).filter(|(name, _)| *name != "people" || self.offers_people());
+        let rows = offered.map(|(name, about)| vec![name.to_string(), about.to_string()]);
+        page.push(Block::Table(Table(headers, rows.collect())))
     }
 }
 
@@ -284,7 +290,11 @@ impl App for Terminal {
         if !self.notice.is_empty() {
             page.paragraph(&self.notice)?;
         }
-        match self.page {
+        let shown = match self.page {
+            Page::People if !home.has_people() => Page::Home,
+            page => page,
+        };
+        match shown {
             Page::Home => self.welcome(home, &mut page)?,
             Page::Apps => self.apps(home, &mut page)?,
             Page::Inbox => self.inbox(home, &mut page)?,
@@ -293,11 +303,12 @@ impl App for Terminal {
             Page::Help => self.help(&mut page)?,
         }
         page.text_field(COMMAND, "Type a command, or help")?;
-        let selected = PAGES.iter().find(|(_, page)| *page == self.page);
+        let selected = PAGES.iter().find(|(_, page)| *page == shown);
+        let offered = (PAGES.iter()).filter(|(_, page)| *page != Page::People || home.has_people());
         page.push(Block::Choice {
             control: Control::new(SHOW, "Show"),
             state: Choice::Select {
-                options: PAGES.map(|(name, _)| name.to_string()).to_vec(),
+                options: offered.map(|(name, _)| name.to_string()).collect(),
                 selected: selected.map_or("home", |(name, _)| name).to_string(),
             },
         })?;

@@ -64,7 +64,7 @@ The public installer looks up signed releases for Linux x86_64/aarch64 and macOS
 
 The maintainer release DID is
 `did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe`. Compare the
-installer's `Maintainer DID:` line with this complete DID. Stop if they differ.
+installer's `Maintainer key:` line with this complete DID. Stop if they differ.
 
 The maintainer changed the release signing key because the previous key was
 stored on the public server.

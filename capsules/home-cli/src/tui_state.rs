@@ -2,6 +2,7 @@ impl Default for TuiState {
     fn default() -> Self {
         Self {
             tab: Tab::Home,
+            tabs: DEFAULT_TABS,
             home_index: 0,
             inbox_index: 0,
             people_index: 0,
@@ -14,20 +15,27 @@ impl Default for TuiState {
 }
 
 impl TuiState {
+    fn for_home(snapshot: &HomeSnapshot) -> Self {
+        Self {
+            tabs: if has_people(snapshot) {
+                DEFAULT_TABS
+            } else {
+                TABS_ALONE
+            },
+            ..Self::default()
+        }
+    }
+
+    fn current_slot(&self) -> usize {
+        (self.tabs.iter().position(|tab| *tab == self.tab)).unwrap_or(0)
+    }
+
     fn next_tab(&mut self) {
-        let current = DEFAULT_TABS
-            .iter()
-            .position(|tab| *tab == self.tab)
-            .unwrap_or(0);
-        self.tab = DEFAULT_TABS[(current + 1) % DEFAULT_TABS.len()];
+        self.tab = self.tabs[(self.current_slot() + 1) % self.tabs.len()];
     }
 
     fn prev_tab(&mut self) {
-        let current = DEFAULT_TABS
-            .iter()
-            .position(|tab| *tab == self.tab)
-            .unwrap_or(0);
-        self.tab = DEFAULT_TABS[(current + DEFAULT_TABS.len() - 1) % DEFAULT_TABS.len()];
+        self.tab = self.tabs[(self.current_slot() + self.tabs.len() - 1) % self.tabs.len()];
     }
 
     fn move_prev(&mut self, snapshot: &HomeSnapshot) {
@@ -142,10 +150,10 @@ impl TuiState {
                 true
             }
             0 if event.y == TUI_TAB_ROW => {
-                let tab_count = DEFAULT_TABS.len() as u16;
+                let tab_count = self.tabs.len() as u16;
                 let cols = cols.max(tab_count as usize) as u16;
                 let slot = event.x.saturating_sub(1).saturating_mul(tab_count) / cols;
-                self.tab = DEFAULT_TABS[slot.min(tab_count - 1) as usize];
+                self.tab = self.tabs[slot.min(tab_count - 1) as usize];
                 true
             }
             _ => false,

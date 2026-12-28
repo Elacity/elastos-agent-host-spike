@@ -31,7 +31,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { WEB_ACCESS_OPERATION, confirmWebAccess, requestedHosts } from "./web-access-confirm.js";
+import { WEB_ACCESS_OPERATION, askWebAccess, requestedHosts } from "./web-access-confirm.js";
 import { metamaskPayment } from "./transaction-text.js?v=transaction-text-1";
 import { startHomeFrame } from "./home-frame.js?v=home-sixth-1";
 import { createHomeView, homeViewFacts } from "./home-view-frame.js?v=home-sixth-1";
@@ -44,6 +44,7 @@ import {
   newOwnerName,
   clearUnlockStatus,
   lockedHere,
+  recall,
   rememberLockedHere,
   rememberPerson,
   signInOnFace,
@@ -56,6 +57,7 @@ import {
   isHomeAuthError,
   refreshHomeSession,
   renewHomeLockAbort,
+  canRequestAppPasskeyStepUp,
   requestPasskeyStepUp,
   profileReadinessActionTarget,
   showHomeUnlock,
@@ -64,17 +66,20 @@ import {
   signOutHome,
   startHomeCliMintWatch,
   stopHomeCliMintWatch,
+  takeBackCopies,
 } from "./shell-auth.js?v=home-sixth-1";
 import {
   handleHomeWalletConnectorEffect,
   connectInventoryWallet,
   notifyOpenWallets,
   WALLET_CONNECTOR_EFFECT_TYPE,
+  WALLET_CONNECTOR_STOP_TYPE,
 } from "./home-wallet-connector-host.js?v=home-sync202-1";
 import {
   createHomeClipboardFrameState,
   createHomeClipboardHost,
   createHomeClipboardPrompt,
+  COPIED_KEY,
   copyShownText,
   homeClipboardTargetSupported,
 } from "./home-clipboard-host.js?v=home-person-switch-3";
@@ -112,6 +117,8 @@ const SESSION_REFRESH_MS = 10 * 60 * 1000;
 const SESSION_CHECK_MS = 10_000;
 let sessionCheckInFlight = null;
 let sessionCheckStartedAt = 0;
+// Another tab ended the sign-in, and Home has not answered a question from after that yet.
+let signInEndedElsewhere = false;
 const ACTIVE_SHELL_HINT_KEY = "elastos.home.active-shell-hint";
 const ACTIVE_SHELL_READY_TIMEOUT_MS = 5_000;
 const HOME_CLI_SHELL_ID = "home-cli";
@@ -134,6 +141,10 @@ const WALLET_CONNECTOR_TARGET_TITLES = Object.freeze({
 const WALLET_CONNECTOR_TARGETS = new Set(
   Object.keys(WALLET_CONNECTOR_TARGET_TITLES),
 );
+// Wallet opens each of them. Inbox leads back to the one for wallets on a phone
+// after its question, and the MetaMask window leads there from a browser that has no wallet.
+const opensWalletConnector = (from, target) => from === "wallet"
+  || target === "wallet-walletconnect" && ["inbox", "wallet-metamask"].includes(from);
 // Home leaves these out of its list of apps (`is_home_visible_target`). Each
 // opens a window of its own.
 const UNLISTED_WINDOW_TARGETS = new Set([...WALLET_CONNECTOR_TARGETS, "home-agent"]);
@@ -144,12 +155,14 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   "wallet-walletconnect": new Set(["inbox"]),
   "chat-room": new Set(["library", "people", "inbox"]),
   // META-PUBLIC A4: consent and Stop sharing live in Inbox.
-  creator: new Set(["library", "inbox"]),
+  creator: new Set(["library", "inbox", "marketplace", "system"]),
+  "elacity-player": new Set(["library"]),
+  "elacity-reader": new Set(["library"]),
   "gba-emulator": new Set(["library"]),
   "home-cli": "visible-target",
   "home-gui": "visible-target",
   inbox: "visible-target",
-  library: new Set(["archive-manager", "documents", "elacity-player", "elacity-reader", "gba-emulator", "library"]),
+  library: new Set(["archive-manager", "creator", "documents", "elacity-player", "elacity-reader", "gba-emulator", "library"]),
   marketplace: "runtime-target",
   people: new Set(["chat-room", "inbox", "system"]),
   system: "visible-target",
@@ -164,10 +177,9 @@ const SHELL_MESSAGE_DELIVER_TARGET_SOURCES = Object.freeze({
   "chat-room": new Set(["documents"]),
   library: new Set(["browser", "chat-room"]),
 });
-const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", "marketplace", SYSTEM_APP_ID, "wallet"]);
 const launchedAppContexts = new Map();
-// Archive and Sharing are launchable but not in the Home summary, so the GUI
-// may launch one only for the exact open its owner app just asked for.
+// Archive, Sharing and the viewers are launchable but not in the Home summary,
+// so the GUI may launch one only for the exact open its owner app just asked for.
 const ownerLaunchGrants = [];
 const OWNER_LAUNCH_GRANT_MS = 15000;
 const OWNER_LAUNCH_GRANT_LIMIT = 8;
@@ -274,15 +286,27 @@ async function switchToHomeGuiAndOpenTarget(context, target, options = {}) {
   await openTargetFromHomeGui(target, options);
 }
 
-async function launchWalletConnectorFromTrustedSource(context, target) {
+// `start`: the person pressed "Connect" for this wallet, so its window begins with
+// it. A window that opens in any other way waits for a press of its own.
+const connectorStarts = new Map();
+async function launchWalletConnectorFromTrustedSource(context, target, start = false) {
   if (
     context.kind !== "app-frame" ||
-    !(context.targetId === "wallet" || context.targetId === "inbox" && target === "wallet-walletconnect") ||
+    !opensWalletConnector(context.targetId, target) ||
     !WALLET_CONNECTOR_TARGETS.has(target)
   ) {
     throw new Error("Home denied the Wallet connector launch");
   }
-  return openSigninConnector(target);
+  if (!start) return openSigninConnector(target);
+  // A second quick press belongs to the window that is still opening.
+  if (connectorStarts.has(target)) return connectorStarts.get(target);
+  const opening = signinConnectorWindow(target.slice("wallet-".length));
+  connectorStarts.set(target, opening);
+  const opened = await opening.finally(() => connectorStarts.delete(target));
+  if (currentSigninConnector(opened)) {
+    opened.source.postMessage({ type: "home:wallet-connector-event", connectorId: target, event: "start", value: null }, OPAQUE_FRAME_TARGET);
+  }
+  return opened;
 }
 
 async function openSigninConnector(target) {
@@ -339,7 +363,12 @@ const homeView = createHomeView(
   document.getElementById("home-view-frame-status"),
   {
     // The view is never the app that the panel shows.
-    read: (app, signal, after) => readHomeV2Frame(signal, after, app),
+    read: async (app, signal, after) => {
+      const frame = await readHomeV2Frame(signal, after, app);
+      // Home is open when there is something to see.
+      if (frame?.nodes?.length) globalThis.homeArrival?.end();
+      return frame;
+    },
     press: (sent) => pressHomeV2Frame(sent, sent.app),
     submit: (body) => sendFrameInput("submit", body),
     change: (body) => sendFrameInput("change", body),
@@ -398,6 +427,7 @@ function showV2App(id, opening = "", title = "") {
   shownV2App = next;
   if (!next) v2Closings += 1;
   if (!homeV2Frame) return;
+  postToActiveShell({ type: "home:gui-command", command: "covered", covered: next !== "" });
   if (shownV2App) {
     homeV2Frame.dataset.app = shownV2App;
     homeV2Frame.dataset.title = typeof title === "string" ? title : "";
@@ -518,6 +548,34 @@ function bindHomeV2FrameDismiss() {
 }
 
 bindHomeV2FrameDismiss();
+
+// What a person wrote in Chat and did not send. A window that closes takes its
+// page away, so this page remembers it until the sign-in ends, and gives it to
+// the Chat that opens next. It is written nowhere else.
+let chatDrafts = { person: "", pages: new Map() };
+const MAX_CHAT_DRAFTS_LENGTH = 1024 * 1024;
+
+function keepChatDrafts(person, page, drafts) {
+  if (!person) return;
+  if (chatDrafts.person !== person) chatDrafts = { person, pages: new Map() };
+  const { pages } = chatDrafts;
+  if (drafts !== null) {
+    const known = Array.isArray(drafts) && drafts.every((draft) => Array.isArray(draft) && draft.length === 2
+      && (draft[0] === null || typeof draft[0] === "string") && typeof draft[1] === "string");
+    if (known && JSON.stringify(drafts).length <= MAX_CHAT_DRAFTS_LENGTH) pages.set(page, drafts);
+    return;
+  }
+  // A page that has just opened asks. What other open windows hold stays theirs.
+  const left = [...pages].filter(([other]) => other === page || other.closed);
+  for (const [other] of left) pages.delete(other);
+  const kept = left.flatMap(([, written]) => written);
+  pages.set(page, kept);
+  page.postMessage({ type: "home:chat-drafts", drafts: kept }, OPAQUE_FRAME_TARGET);
+}
+
+function chatTextLeft() {
+  return [...chatDrafts.pages.values()].some((written) => written.length > 0);
+}
 
 function retireLaunchedAppContext(homeToken) {
   const context = launchedAppContexts.get(homeToken);
@@ -650,6 +708,8 @@ let signedInRole = "";
 
 function enterHostAuthGate() {
   homeHostLocked = true;
+  // Whoever signs in next, nothing from before comes back.
+  chatDrafts = { person: "", pages: new Map() };
   // A look at Home that was about to be taken belongs to the session that ends.
   window.clearTimeout(shellState.summaryRefreshDebounceTimer);
   globalThis.homeArrival?.end();
@@ -820,28 +880,19 @@ async function writeHomeUiPreference(key, value) {
 function handleHomeUiPreferenceMessage(event, context, data) {
   const requestId = typeof data.requestId === "string" ? data.requestId.trim() : "";
   const action = typeof data.action === "string" ? data.action.trim() : "";
+  const refuse = (words) => replyToShellRequest(event, requestId, null, new Error(words));
   if (
     context.kind !== "shell-frame" ||
     context.targetId !== HOME_GUI_SHELL_ID ||
     !requestId ||
     requestId.length > 128
   ) {
-    replyToShellRequest(
-      event,
-      requestId,
-      null,
-      new Error("Home denied the appearance preference"),
-    );
+    refuse("Home denied the appearance preference");
     return;
   }
   if (action === "read") {
     if (!hasExactMessageKeys(data, ["type", "requestId", "homeToken", "action"])) {
-      replyToShellRequest(
-        event,
-        requestId,
-        null,
-        new Error("Home rejected the appearance preference"),
-      );
+      refuse("Home rejected the appearance preference");
       return;
     }
     try {
@@ -855,12 +906,7 @@ function handleHomeUiPreferenceMessage(event, context, data) {
     action !== "write" ||
     !hasExactMessageKeys(data, ["type", "requestId", "homeToken", "action", "key", "value"])
   ) {
-    replyToShellRequest(
-      event,
-      requestId,
-      null,
-      new Error("Home rejected the appearance preference"),
-    );
+    refuse("Home rejected the appearance preference");
     return;
   }
   const key = typeof data.key === "string" ? data.key.trim() : "";
@@ -871,46 +917,77 @@ function handleHomeUiPreferenceMessage(event, context, data) {
 }
 
 // The first Recovery Kit, with the session that Home renewed when it opened.
-async function saveFirstRecoveryKit(password) {
+async function saveFirstRecoveryKit(password, without) {
   const { saveRecoveryKit } = await import(`./home-recovery-kit.js?try=${Date.now()}`);
   await refreshHomeSession();
-  return saveRecoveryKit({ homeToken: getHomeAuthorityToken(), password, stepUp: requestPasskeyStepUp, fetchJson });
+  return saveRecoveryKit({ homeToken: getHomeAuthorityToken(), password, without, stepUp: requestPasskeyStepUp, fetchJson });
+}
+
+// System has the button. The passphrases are typed on this page only. A Home
+// without one gets its first here.
+async function changePassphrase() {
+  if ((await homeLockStatus())?.kek_backend !== "passphrase-argon2id") return manageHomeKeys(arriveHome, undefined, { saveKit: saveFirstRecoveryKit });
+  const { changeHomePassphrase } = await import(`./home-passphrase-change.js?try=${Date.now()}`);
+  return changeHomePassphrase(requestPasskeyStepUp);
 }
 
 // The owner sets the Home passphrase as the last step of setup and types it
 // after each restart. Everyone else keeps the page as it is.
 async function offerHomeKeys() {
+  const current = createHomeAuthorityCheck();
   try {
     const headers = { "x-elastos-home-token": getHomeAuthorityToken() };
     const { passkeys } = await fetchJson("/api/auth/passkeys", { headers, cache: "no-store", signal: AbortSignal.timeout(10_000) });
     if (!passkeys?.some(row => row.current === true && row.role === "admin")) return;
     if (await homeKeysWanted()) await manageHomeKeys(arriveHome, undefined, { saveKit: saveFirstRecoveryKit });
+  } catch (error) {
+    // No answer is no "no": a new Home can still be without its passphrase.
+    console.warn("home keys check failed", error);
+    window.setTimeout(() => current() && offerHomeKeys(), DESKTOP_ASK_AGAIN_MS);
   } finally {
     releaseHomeUnlock();
   }
 }
 
+// Wallet is loaded ahead, out of sight. It is no window until somebody opens it.
 function appWindowOpen() {
   return Boolean(shownV2App) || [...launchedAppContexts.values()].some((context) =>
-    context.targetId !== HOME_GUI_SHELL_ID && context.source?.closed !== true);
+    ![HOME_GUI_SHELL_ID, shellState.activeShellRootTarget].includes(context.targetId) && !context.ahead && context.source?.closed !== true);
+}
+
+// Lock Screen and Sign Out both close the open windows and forget what was not
+// sent in Chat, so both ask first.
+async function agreesToLeave(name) {
+  const question = document.querySelector("#home-lock");
+  // An open question is not answered yet, whichever of the two it asks.
+  if (question.open) return false;
+  if (!appWindowOpen() && !chatTextLeft()) return true;
+  question.querySelector("h1").textContent = `${name}?`;
+  question.querySelector("[value]").textContent = name;
+  question.returnValue = "";
+  const answered = new Promise((resolve) => question.addEventListener("close", resolve, { once: true }));
+  question.showModal();
+  await answered;
+  return question.returnValue === "lock";
 }
 
 async function showHostAuthGate(options = {}) {
   // Home ends the session first and answers later. That answer would end the next sign-in too.
   if (homeSignsOut) return;
-  const personName = options?.preserveSignedProfileLabel ? currentSignedProfileDisplayName() : "";
   // The first of the checks that find the sign-in over closes the windows.
   if (!homeHostLocked) {
-    ranOutNotice = !homeSignInRanOut() ? "" : appWindowOpen()
-      ? "Your sign-in ended after 12 hours, so Home closed your windows. Text you had not saved or sent is lost."
-      : "Your sign-in ended after 12 hours.";
+    ranOutNotice = "";
+    if (homeSignInRanOut()) {
+      const closed = appWindowOpen();
+      ranOutNotice = `Your sign-in ended after 12 hours${closed ? ", so Home closed your windows" : ""}.`
+        + (closed || chatTextLeft() ? " Text you had not saved or sent is lost." : "");
+    }
   }
   enterHostAuthGate();
   startShellTimers();
   const unlockReady = showHomeUnlock(homeUnlocked, {
     ...options,
     notice: options.notice || ranOutNotice,
-    personName,
     onFace: askKeysOnFace,
   });
   hideHostBootMask();
@@ -949,29 +1026,27 @@ async function homeUnlocked(response, flow) {
   }
 }
 
+// Whose desktop is on the screen. Another tab may have signed in somebody else by now.
+const shownPerson = () => shellState.currentSummary?.authority?.principal_id || "";
+
 // Lock Screen ends the session before the sign-in picture is shown, so a reload
-// or a new tab asks for the passkey too. Open windows close with the session.
+// or a new tab asks for the passkey too. Open windows close with the session,
+// and what was written in Chat and not sent goes, also from a closed window.
 async function lockScreen() {
-  const question = document.querySelector("#home-lock");
-  if (question.open || homeSignsOut) return;
-  if (appWindowOpen()) {
-    question.returnValue = "";
-    const answered = new Promise((resolve) => question.addEventListener("close", resolve, { once: true }));
-    question.showModal();
-    await answered;
-    if (question.returnValue !== "lock" || homeSignsOut) return;
-  }
+  const person = shownPerson();
+  if (homeSignsOut || !await agreesToLeave("Lock Screen") || homeSignsOut) return;
   let notice = "";
   try {
-    notice = await signOutHome();
+    notice = await signOutHome(person);
   } catch (error) {
     showShellHostRecovery(shellState.activeShellRootTarget, error, {
       title: "Home did not lock",
       copy: "You may still be signed in. Reload Home, then choose Lock Screen again.",
+      stays: true,
     });
     return;
   }
-  await showHostAuthGate({ presentation: "prompt", preserveSignedProfileLabel: true, notice });
+  await showHostAuthGate({ presentation: "prompt", notice });
 }
 
 async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}) {
@@ -1460,6 +1535,43 @@ function replyToShellRequest(event, requestId, result, error = null) {
   }, OPAQUE_FRAME_TARGET);
 }
 
+const HOME_OPEN_TARGET_RESULT_TYPE = "home:open-target-result";
+
+function isBoundedOpenTargetRequestId(requestId) {
+  return typeof requestId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(requestId);
+}
+
+function postOpenTargetResult(event, requestId, target, ok, reason = "") {
+  if (!isBoundedOpenTargetRequestId(requestId) || !event?.source) {
+    return;
+  }
+  const message = {
+    type: HOME_OPEN_TARGET_RESULT_TYPE,
+    requestId,
+    target: typeof target === "string" ? target : "",
+    ok: !!ok,
+  };
+  if (!ok && reason) {
+    message.reason = String(reason).slice(0, 256);
+  }
+  try {
+    event.source.postMessage(message, OPAQUE_FRAME_TARGET);
+  } catch (error) {
+    console.warn("home could not return open-target result", error);
+  }
+}
+
+function openTargetMessageData(data) {
+  if (!data || typeof data !== "object" || data.requestId === undefined) {
+    return data;
+  }
+  if (!isBoundedOpenTargetRequestId(data.requestId)) {
+    return data;
+  }
+  const { requestId, ...rest } = data;
+  return rest;
+}
+
 function rememberLaunchedAppContext(launched, readBackgroundImage, authorityCurrent) {
   const token = homeLaunchTokenFromRoute(launched?.route || "");
   if (!token || !launched?.target) {
@@ -1746,6 +1858,7 @@ function activeShellRootHomeToken() {
 function hideShellHostRecovery() {
   if (shellHostRecovery) {
     shellHostRecovery.hidden = true;
+    delete shellHostRecovery.dataset.stays;
   }
   if (shellHostRecoveryTitle) {
     shellHostRecoveryTitle.textContent = "Home didn't open";
@@ -1854,6 +1967,8 @@ function showShellHostRecovery(target, error, options = {}) {
     shellHostRecovery.hidden = false;
     shellHostRecovery.dataset.host = HOME_SHELL_HOST_ID;
     shellHostRecovery.dataset.target = target || "";
+    if (options.stays) shellHostRecovery.dataset.stays = "true";
+    else delete shellHostRecovery.dataset.stays;
   }
   if (shellHostRecoveryTitle) {
     shellHostRecoveryTitle.textContent = options.title || `Could not start ${shellDisplayName(target)}`;
@@ -1913,9 +2028,10 @@ async function reloadOnceHomeHasItsPage() {
 // Home locked behind this page. A reload shows only the unlock prompt. While this
 // page changes the keys itself, the lock is a part of that, so it asks Home again.
 // A page that shows nothing of a person stays, with what somebody types in it.
+// So does Home's answer about a new passphrase, until it is read.
 function showLockedHomeAgain(reload) {
   if (!homeSummarySignedIn(shellState.currentSummary)) return;
-  if (!homeKeysChanging()) return reload();
+  if (!homeKeysChanging() && !document.querySelector("#home-passphrase[data-told]")) return reload();
   requestShellSummaryRefresh({ reason: "locked", delay: SUMMARY_REFRESH_RETRY_MS });
 }
 
@@ -1989,20 +2105,26 @@ async function signOutFromShellHostRecovery() {
 }
 
 async function signOutFromRootShell() {
-  if (homeSignsOut) return;
+  const person = shownPerson();
+  if (homeSignsOut || !await agreesToLeave("Sign Out") || homeSignsOut) return;
   document.body.dataset.homeStatus = "booting";
   try {
     clearLaunchedAppContexts();
-    const notice = await signOutHome();
+    const notice = await signOutHome(person);
+    chatDrafts = { person: "", pages: new Map() };
     // A reload clears the page of the person who left. What Home still has to say
     // about its lock would go with it, so then the sign-in picture shows that.
-    if (!notice) return reloadHomeShellHost();
+    if (!notice) {
+      await takeBackCopies();
+      return reloadHomeShellHost();
+    }
     await showHostAuthGate({ presentation: "prompt", notice });
   } catch (error) {
     console.error("home shell sign out failed", error);
     showShellHostRecovery(shellState.activeShellRootTarget, error, {
       title: "Could not sign out",
       copy: "Reload Home and try again.",
+      stays: true,
     });
   }
 }
@@ -2155,6 +2277,7 @@ async function syncActiveShellRoot(summary, options = {}) {
     return target === HOME_GUI_SHELL_ID ? "desktop" : "alternate";
   }
 
+  globalThis.homeArrival?.wait();
   const launchSeq = shellState.activeShellRootLaunchSeq + 1;
   shellState.activeShellRootLaunchSeq = launchSeq;
   shellState.activeShellRootTarget = target;
@@ -2246,7 +2369,15 @@ boot().catch((error) => {
 });
 
 registerHomeServiceWorker();
-bindHomeUnlock({openTarget:openTargetFromHomeGui});
+bindHomeUnlock({openTarget:openTargetFromHomeGui, signInEnded: () => {
+  signInEndedElsewhere = true;
+  void (homeHostLocked ? openWithOtherSignIn() : checkSignedHomeSession());
+}});
+// Whose sign-in ended is not who asks now.
+document.querySelector("#home-unlock-not-me")?.addEventListener("click", () => {
+  if (ranOutNotice) clearUnlockStatus(ranOutNotice);
+  ranOutNotice = "";
+});
 
 shellHostRecoveryHomeButton?.addEventListener("click", () => {
   recoverToHomeGui().catch((error) => {
@@ -2283,6 +2414,7 @@ window.addEventListener("message", (event) => {
     authorityToken: getHomeAuthorityToken,
     authorityCurrent: createHomeAuthorityCheck,
     sessionMethodId:()=>shellState.currentSummary?.authority?.proof_binding_id||'',
+    summary:()=>shellState.currentSummary,
     api: (path, body, token) => ["/api/auth/passkeys", "/api/apps/wallet/wallet/inventory"].includes(path)
       ? fetchJson(path, {headers:{"x-elastos-home-token":token}}) : walletSigninApi(path, body, token),
     manage: manageWalletSignin,
@@ -2313,6 +2445,13 @@ window.addEventListener("message", (event) => {
         requestId: data.requestId, blob }, OPAQUE_FRAME_TARGET);
     };
     launched.readBackgroundImage().then(reply, () => reply(null));
+    return;
+  }
+  if (data.type === "home:chat-drafts") {
+    if (context.kind === "app-frame" && context.targetId === "chat-room"
+      && hasExactMessageKeys(data, ["type", "homeToken", "drafts"])) {
+      keepChatDrafts(shellState.currentSummary?.authority?.principal_id, event.source, data.drafts);
+    }
     return;
   }
   if (data.type === "home:navigation-hint") {
@@ -2467,7 +2606,10 @@ window.addEventListener("message", (event) => {
       };
     }).catch(failed);
   }
-  if (handleHomeWalletConnectorEffect(event, context, data)) {
+  if (handleHomeWalletConnectorEffect(event, context, data, () => {
+    notifyOpenWallets(context, broadcastHomeRuntimeEvents);
+    requestShellSummaryRefresh({ reason: "wallet-connected" });
+  })) {
     return;
   }
   if (data.type === BROWSER_AUTHORITY_RENEWAL_REQUEST_TYPE) {
@@ -2602,11 +2744,19 @@ window.addEventListener("message", (event) => {
       renewHomeToken = data.renewHomeToken;
     }
     launchHomeTarget(target, query, { renewHomeToken })
-      .then((launched) => replyToShellRequest(event, requestId, launched))
+      .then((launched) => {
+        const app = launchedAppContexts.get(homeLaunchTokenFromRoute(launched?.route || ""));
+        if (app) app.ahead = data.ahead === true;
+        replyToShellRequest(event, requestId, launched);
+      })
       .catch((error) => replyToShellRequest(event, requestId, null, error));
     return;
   }
   if (acceptDesktopEscape(context, data)) {
+    return;
+  }
+  if (data.type === "home:app-shown") {
+    if (context.kind === "shell-frame") for (const app of launchedAppContexts.values()) app.ahead = false;
     return;
   }
   if (data.type === "home:request-unlock") {
@@ -2627,12 +2777,14 @@ window.addEventListener("message", (event) => {
       lockScreen().catch((error) => console.error("home lock screen failed", error));
       return;
     }
-    showHostAuthGate({
-      presentation: "prompt",
-      preserveSignedProfileLabel: true,
-    }).catch((error) => {
+    showHostAuthGate({ presentation: "prompt" }).catch((error) => {
       console.error("home unlock failed", error);
     });
+    return;
+  }
+  if (data.type === "home:change-passphrase" && context.kind === "app-frame" && context.targetId === SYSTEM_APP_ID) {
+    changePassphrase().then(() => replyToShellRequest(event, data.requestId, true),
+      (error) => replyToShellRequest(event, data.requestId, null, error));
     return;
   }
   if (data.type === "home:refresh-summary") {
@@ -2682,7 +2834,7 @@ window.addEventListener("message", (event) => {
       : null;
     if (
       context.kind !== "app-frame"
-      || !PASSKEY_STEP_UP_TARGETS.has(context.targetId)
+      || !canRequestAppPasskeyStepUp(context.targetId, operation)
       || !hasExactMessageKeys(data, ["type", "requestId", "homeToken", "operation", "request"])
       || !requestId
       || requestId.length > 128
@@ -2711,26 +2863,10 @@ window.addEventListener("message", (event) => {
       reply({ error: "Web access was not allowed." });
       return;
     }
-    const agreed = hosts.length
-      ? confirmWebAccess(document.querySelector("#home-web-access"), context.targetId, hosts)
-      : Promise.resolve(true);
-    const signal = homeLockSignal();
-    agreed
-      .then((yes) => {
-        if (!yes) throw new Error("Web access was not allowed.");
-        if (signal.aborted) {
-          const error = new Error("Passkey verification was cancelled.");
-          error.name = "AbortError";
-          throw error;
-        }
-        return requestPasskeyStepUp(context.homeToken, operation, request, {
-          signal,
-        });
-      })
+    const ask = (signal) => requestPasskeyStepUp(context.homeToken, operation, request, { signal });
+    (hosts.length ? askWebAccess(document.querySelector("#home-web-access"), context.targetId, hosts, ask) : Promise.resolve(homeLockSignal()).then(ask))
       .then((stepUpToken) => reply({ stepUpToken }))
-      .catch((error) => reply({
-        error: error instanceof Error ? error.message : "Passkey verification failed.",
-      }));
+      .catch((error) => reply(passkeyStepUpResultErrorPayload(error)));
     return;
   }
   if (data.type === "elastos.home.passkey-add.request/v1") {
@@ -2876,6 +3012,17 @@ window.addEventListener("message", (event) => {
     });
     return;
   }
+  if (data.type === "home:focus-app") {
+    // Wallet leads back to the app that asked. It opens nothing: an app whose
+    // window is gone stays closed.
+    if (context.kind !== "app-frame" || context.targetId !== "wallet"
+      || !hasExactMessageKeys(data, ["type", "homeToken", "target"])
+      || typeof data.target !== "string" || data.target === "wallet") return;
+    const asker = [...launchedAppContexts.entries()].findLast(([, app]) => app.targetId === data.target
+      && app.source && !app.source.closed && app.expiresAt > Date.now());
+    if (asker) postToActiveShell({ type: "home:gui-command", command: "focus-window", homeToken: asker[0] });
+    return;
+  }
   if (data.type === "home:focus-browser") {
     if (context.kind === "app-frame" && context.targetId === "inbox"
       && hasExactMessageKeys(data, ["type", "homeToken", "requestId"])
@@ -2898,24 +3045,66 @@ window.addEventListener("message", (event) => {
     return;
   }
   const target = typeof data.target === "string" ? data.target.trim() : "";
+  const openTargetRequestId = isBoundedOpenTargetRequestId(data.requestId) ? data.requestId : "";
+  if (data.requestId !== undefined && !openTargetRequestId) {
+    return;
+  }
+  const openValidateData = openTargetMessageData(data);
+  const refuseOpenTarget = (reason) => {
+    postOpenTargetResult(event, openTargetRequestId, target, false, reason);
+  };
   if (!target) {
+    refuseOpenTarget("Open target is missing.");
     return;
   }
   if (context.kind === "app-frame" && context.targetId === "system" && target === "wallet") {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || !hasExactMessageKeys(data.query, ["wallet_entry"])
       || typeof data.query.wallet_entry !== "string" || data.query.wallet_entry.length > 256
       || !/^(eip155:[1-9][0-9]*:0x[0-9a-f]{40}|bip122:[a-zA-Z0-9]+:[a-zA-Z0-9]+)$/.test(data.query.wallet_entry)) return;
   }
   if (context.kind === "app-frame" && context.targetId === "wallet" && target === "system") {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || !hasExactMessageKeys(data.query, ["settings"]) || data.query.settings !== "account") return;
+  }
+  if (context.kind === "app-frame" && context.targetId === "creator" && target === "system") {
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
+      || !data.query || !hasExactMessageKeys(data.query, ["settings"]) || data.query.settings !== "security") {
+      refuseOpenTarget("Home refused this System settings open.");
+      return;
+    }
+  }
+  if (context.kind === "app-frame" && context.targetId === "creator" && target === "marketplace") {
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
+      || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
+      || !hasExactMessageKeys(data.query, ["listing_uri"])
+      || typeof data.query.listing_uri !== "string" || !data.query.listing_uri.trim()
+      || data.query.listing_uri.length > 2048) {
+      refuseOpenTarget("Home refused this Marketplace listing.");
+      return;
+    }
+  }
+  if (context.kind === "app-frame" && ["elacity-player", "elacity-reader"].includes(context.targetId)
+    && target === "library" && !hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"])) {
+    refuseOpenTarget("Open Library without a query.");
+    return;
+  }
+  const marketplaceViewer = context.kind === "app-frame" && context.targetId === "marketplace"
+    && (target === "elacity-player" || target === "elacity-reader");
+  if (marketplaceViewer && (
+    !hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
+    || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
+    || !hasExactMessageKeys(data.query, ["mint_id"])
+    || typeof data.query.mint_id !== "string" || !/^[0-9a-f]{64}$/.test(data.query.mint_id)
+  )) {
+    refuseOpenTarget("Home refused this Marketplace viewer open.");
+    return;
   }
   // Marketplace selects a connection window; Wallet remains its launch owner.
   // Home constructs the payload, so app queries cannot become Wallet commands.
   if (context.kind === "app-frame" && context.targetId === "marketplace" && target === "wallet"
     && Object.hasOwn(data, "query")) {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
       || !hasExactMessageKeys(data.query, ["connect"])
       || !WALLET_CONNECTOR_TARGETS.has(data.query.connect)) return;
@@ -2925,12 +3114,13 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (context.kind === "app-frame" && WALLET_CONNECTOR_TARGETS.has(context.targetId) && target === "wallet") {
-    if (!hasExactMessageKeys(data, ["type", "target", "homeToken"]) || !targetById(shellState.currentSummary, target)) return;
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"]) || !targetById(shellState.currentSummary, target)) return;
     openTargetFromHomeGui("wallet", {query:{}}).catch(error => console.error("home Wallet recovery open failed", error));
     return;
   }
   if (!canOpenTargetFromHomeMessage(context, target)) {
     console.warn("home ignored unauthorized open-target message", context.targetId, target);
+    refuseOpenTarget("Home denied this open target.");
     return;
   }
   const part = partOfApp(context, target);
@@ -2949,7 +3139,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (context.targetId === "browser" && target === "inbox") {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
       || !hasExactMessageKeys(data.query, data.query.browser_request_id === undefined
         ? ["notification_id"] : ["notification_id", "browser_request_id"])
@@ -2963,13 +3153,13 @@ window.addEventListener("message", (event) => {
     }
   }
   if (context.targetId === "wallet-walletconnect" && target === "inbox") {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
       || !hasExactMessageKeys(data.query, ["notification_id"])
       || data.query.notification_id !== "walletconnect-internet:permission") return;
   }
   if (context.targetId === "chat-room" && ["people", "inbox"].includes(target)) {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)) return;
     const keys = Object.keys(data.query);
     const peopleDid = target === "people" && keys.length === 1 && keys[0] === "did"
@@ -2979,7 +3169,7 @@ window.addEventListener("message", (event) => {
     if (keys.length !== 0 && !peopleDid) return;
   }
   if (["assistant", "home-agent"].includes(context.targetId)) {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])) return;
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])) return;
     const marketplace = data.target === "marketplace" && assistantModelsMarketplaceQuery(data.query);
     const settings = data.target === "system" && assistantAiProviderSettingsQuery(data.query);
     const inbox = data.target === "inbox" && data.query && typeof data.query === "object"
@@ -2989,25 +3179,40 @@ window.addEventListener("message", (event) => {
   if (context.targetId === "marketplace" && target === "assistant") {
     // The app card opens Assistant without selecting a model. Model cards use
     // the separate, bounded handoff contract.
-    const plainOpen = hasExactMessageKeys(data, ["type", "target", "homeToken"]);
-    const modelOpen = hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    const plainOpen = hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"]);
+    const modelOpen = hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       && marketplaceAssistantHandoffQuery(data.query);
     if (!plainOpen && !modelOpen) return;
   }
+  if (context.targetId === "library" && target === "creator") {
+    const plainOpen = hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"]);
+    const handoffOpen = hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
+      && libraryCreatorHandoffQuery(data.query);
+    if (!plainOpen && !handoffOpen) {
+      refuseOpenTarget("Home refused this Creator handoff.");
+      return;
+    }
+  }
   if (
     context.kind === "app-frame" &&
-    (context.targetId === "wallet" || context.targetId === "inbox" && target === "wallet-walletconnect") &&
+    opensWalletConnector(context.targetId, target) &&
     WALLET_CONNECTOR_TARGETS.has(target)
   ) {
-    const inboxReturn = context.targetId === "inbox";
-    if (!hasExactMessageKeys(data, inboxReturn ? ["type", "target", "homeToken", "query"] : ["type", "target", "homeToken"])
-      || inboxReturn && (!data.query || typeof data.query !== "object" || Array.isArray(data.query) || Object.keys(data.query).length !== 0)) {
+    const inboxReturn = context.targetId === "inbox", connect = context.targetId === "wallet" && Object.hasOwn(data, "query");
+    if (!hasExactMessageKeys(openValidateData, inboxReturn || connect ? ["type", "target", "homeToken", "query"] : ["type", "target", "homeToken"])
+      || (inboxReturn || connect) && (!data.query || typeof data.query !== "object" || Array.isArray(data.query)
+        || !hasExactMessageKeys(data.query, connect ? ["start"] : []) || connect && data.query.start !== "1")) {
       console.warn("home ignored malformed Wallet connector launch", target);
       return;
     }
-    launchWalletConnectorFromTrustedSource(context, target).catch((error) => {
-      console.error("home Wallet connector launch failed", error);
-    });
+    // From a browser without a wallet, "Use a wallet on your phone" is that press.
+    launchWalletConnectorFromTrustedSource(context, target, connect || context.targetId === "wallet-metamask").then(
+      () => postOpenTargetResult(event, openTargetRequestId, target, true),
+      (error) => {
+        console.error("home Wallet connector launch failed", error);
+        postOpenTargetResult(event, openTargetRequestId, target, false, error.message);
+      },
+    );
     return;
   }
   const query = context.targetId === "browser" && target === "inbox"
@@ -3019,24 +3224,42 @@ window.addEventListener("message", (event) => {
     });
     return;
   }
+  const acknowledgeOpenTarget = (opened, error = null) => {
+    if (!openTargetRequestId) {
+      return;
+    }
+    if (opened) {
+      postOpenTargetResult(event, openTargetRequestId, target, true);
+      return;
+    }
+    const reason = error instanceof Error ? error.message : String(error || "Open target failed.");
+    postOpenTargetResult(event, openTargetRequestId, target, false, reason);
+  };
   if (context.kind === "shell-frame") {
     if (context.targetId === HOME_GUI_SHELL_ID) {
-      openTargetFromHomeGui(target, { query }).catch((error) => {
-        console.error("home shell open-target failed", error);
-      });
+      openTargetFromHomeGui(target, { query })
+        .then(() => acknowledgeOpenTarget(true))
+        .catch((error) => {
+          console.error("home shell open-target failed", error);
+          acknowledgeOpenTarget(false, error);
+        });
     } else {
       console.warn("home ignored non-graphical shell open-target message", context.targetId, target);
+      acknowledgeOpenTarget(false, "Home denied this open target.");
     }
     return;
   }
   if (context.kind === "app-frame" &&
-      (part || SHELL_MESSAGE_OPEN_TARGET_SOURCES[context.targetId] instanceof Set) &&
+      (part || marketplaceViewer || SHELL_MESSAGE_OPEN_TARGET_SOURCES[context.targetId] instanceof Set) &&
       !targetById(shellState.currentSummary, target)) {
     grantOwnerLaunch(target, query);
   }
-  openTargetFromHomeGui(target, { query }).catch((error) => {
-    console.error("home open-target failed", error);
-  });
+  openTargetFromHomeGui(target, { query })
+    .then(() => acknowledgeOpenTarget(true))
+    .catch((error) => {
+      console.error("home open-target failed", error);
+      acknowledgeOpenTarget(false, error);
+    });
 });
 
 // An app says that its own question may stand in its own window now. It names no
@@ -3087,7 +3310,7 @@ function homeMessageContext(event, data) {
       ? { kind: "home", targetId: HOME_GUI_SHELL_ID }
       : null;
   }
-  const walletConnectorEffect = data.type === WALLET_CONNECTOR_EFFECT_TYPE;
+  const walletConnectorEffect = [WALLET_CONNECTOR_EFFECT_TYPE, WALLET_CONNECTOR_STOP_TYPE].includes(data.type);
   const tokenValue = walletConnectorEffect
     ? data.connectorToken
     : data.homeToken;
@@ -3216,11 +3439,70 @@ function marketplaceAssistantHandoffQuery(query) {
     && MODEL_OFFER_ID.test(query.offer_id);
 }
 
+function libraryHandoffUriWithinBounds(uri) {
+  return creatorHandoffUriWithinBoundsForHost(uri);
+}
+
+function creatorHandoffUriWithinBoundsForHost(uri) {
+  const prefix = "localhost://";
+  if (typeof uri !== "string" || uri.length > 512 || uri.length <= prefix.length) {
+    return false;
+  }
+  if (!uri.startsWith(prefix)) {
+    return false;
+  }
+  if (/[\x00-\x1F\x7F-\u009F]/.test(uri)) {
+    return false;
+  }
+  const path = uri.slice(prefix.length);
+  if (!path || path.startsWith("/") || /(?:^|\/)\.\.(?:\/|$)/.test(path)) {
+    return false;
+  }
+  return true;
+}
+
+function libraryCreatorHandoffQuery(query) {
+  if (!query || typeof query !== "object" || Array.isArray(query)) {
+    return false;
+  }
+  const keys = Object.keys(query);
+  if (keys.length === 0) {
+    return true;
+  }
+  const allowedKeys = new Set(["library_uri", "library_revision", "library_name"]);
+  if (keys.some((key) => !allowedKeys.has(key))) {
+    return false;
+  }
+  if (!libraryHandoffUriWithinBounds(query.library_uri)) {
+    return false;
+  }
+  const revision = typeof query.library_revision === "string" ? query.library_revision.trim() : "";
+  if (!revision || revision.length > 128) {
+    return false;
+  }
+  if (query.library_name !== undefined
+      && (typeof query.library_name !== "string" || query.library_name.length > 256)) {
+    return false;
+  }
+  return true;
+}
+
 function hasExactMessageKeys(message, expectedKeys) {
   const actual = Object.keys(message).sort();
   const expected = [...expectedKeys].sort();
   return actual.length === expected.length
     && actual.every((key, index) => key === expected[index]);
+}
+
+export function passkeyStepUpResultErrorPayload(error) {
+  const name = error instanceof Error ? String(error.name || "") : "";
+  const message = error instanceof Error ? String(error.message || "") : String(error || "");
+  if (name === "NotAllowedError" || name === "AbortError"
+    || /cancelled|canceled|not allowed/i.test(message)
+    || message.includes("w3.org") || message.includes("webauthn")) {
+    return { error: "Passkey verification was cancelled." };
+  }
+  return { error: message || "Passkey verification failed." };
 }
 
 function isBoundedStepUpRequest(request) {
@@ -3287,8 +3569,7 @@ function canOpenTargetFromHomeMessage(context, target) {
     return true;
   }
   if (WALLET_CONNECTOR_TARGETS.has(target)) {
-    return context.kind === "app-frame" && (context.targetId === "wallet"
-      || context.targetId === "inbox" && target === "wallet-walletconnect");
+    return context.kind === "app-frame" && opensWalletConnector(context.targetId, target);
   }
   const policy = SHELL_MESSAGE_OPEN_TARGET_SOURCES[context.targetId];
   if (!policy) {
@@ -3396,7 +3677,11 @@ async function boot() {
   let there;
   shellState.shellIsThere = new Promise((resolve) => { there = resolve; });
   try {
+    globalThis.homeArrival?.wait();
     return await bootShell();
+  } catch (error) {
+    globalThis.homeArrival?.end();
+    throw error;
   } finally {
     if (activeShellFrame?.dataset.route) activeShellFrame.addEventListener("load", there, { once: true });
     else there();
@@ -3494,7 +3779,7 @@ async function bootShell() {
   });
   startShellTimers();
   startHomeCliMintWatch();
-  offerHomeKeys().catch((error) => console.warn("home keys check failed", error));
+  void offerHomeKeys();
 }
 
 function startShellTimers() {
@@ -3504,6 +3789,7 @@ function startShellTimers() {
     window.addEventListener("home:session-check", () => checkSignedHomeSession());
     window.setInterval(() => {
       if (!document.hidden) void (homeHostLocked ? openWithOtherSignIn() : checkSignedHomeSession());
+      else if (signInEndedElsewhere) void checkSignedHomeSession();
     }, SESSION_CHECK_MS);
   }
   if (!shellState.sessionRefreshTimer) {
@@ -3645,9 +3931,12 @@ function renewExpiringFrames() {
 
 function checkSignedHomeSession() {
   if (homeHostLocked) return Promise.resolve(null);
-  if (document.body.dataset.homeAuthority !== "signed" || !getHomeAuthorityToken()) return Promise.resolve(null);
-  if (sessionCheckInFlight) return sessionCheckInFlight;
-  if (Date.now() - sessionCheckStartedAt < 1000) return Promise.resolve(null);
+  if (!getHomeAuthorityToken()) return Promise.resolve(null);
+  // An answer to an older question says nothing about a sign-in that ended since.
+  const anew = signInEndedElsewhere;
+  if (!anew && sessionCheckInFlight) return sessionCheckInFlight;
+  if (!anew && Date.now() - sessionCheckStartedAt < 1000) return Promise.resolve(null);
+  signInEndedElsewhere = false;
   sessionCheckStartedAt = Date.now();
   const current = createHomeAuthorityCheck();
   // This authority-checked read validates the session without renewing it or writing an audit event.
@@ -3660,7 +3949,10 @@ function checkSignedHomeSession() {
     if (isHomeAuthError(error)) {
       clearHomeAuthorityToken();
       await showHostAuthGate({ presentation: "prompt" });
-    } else console.error("home session check failed", error);
+    } else {
+      signInEndedElsewhere ||= anew;
+      console.error("home session check failed", error);
+    }
   }).finally(() => { sessionCheckInFlight = null; });
   return sessionCheckInFlight;
 }
@@ -3669,9 +3961,11 @@ let otherSignInCheck = null;
 
 // One browser has one sign-in. A page at the sign-in picture opens with the one
 // made in another tab, so nobody has to sign in here again and close the
-// windows there. The sign-in that this lock closed does not open it.
+// windows there. The sign-in that this lock closed does not open it. Once
+// nobody is signed in, what Home copied in that tab goes from here too.
 function openWithOtherSignIn() {
-  if (otherSignInCheck || !homeSignInIsIdle()) return otherSignInCheck;
+  const copied = recall(COPIED_KEY);
+  if (otherSignInCheck || !copied && !homeSignInIsIdle()) return otherSignInCheck;
   otherSignInCheck = fetchJson("/api/apps/home/summary", { cache: "no-store", signal: AbortSignal.timeout(10_000) })
     .then((summary) => {
       const newer = homeSummarySignedIn(summaryBeforeLock)
@@ -3679,7 +3973,7 @@ function openWithOtherSignIn() {
       if (newer && homeHostLocked && homeSignInIsIdle()) reloadHomeShellHost();
     })
     // Nobody is signed in, or Home is locked or away. The next look asks again.
-    .catch(() => {})
+    .catch((error) => { if (homeHostLocked && isHomeAuthError(error)) void takeBackCopies(copied); })
     .finally(() => { otherSignInCheck = null; });
   return otherSignInCheck;
 }
@@ -3750,6 +4044,10 @@ async function refreshShellSummaryNow({
     renewHomeLockAbort();
   }
   const personChanged = signedHomePersonChanged(previousSummary, summary);
+  // Home did not lock, and whoever pressed has to read that. A look does not open the desktop again over it.
+  if (shellHostRecovery?.dataset.stays && homeSummarySignedIn(summary) && !personChanged) {
+    return shellState.currentSummary;
+  }
   // Home answers before it has read the Desktop folder when its files are busy.
   // What was shown stays, and this page asks again.
   if (homeSummarySignedIn(summary) && summary.desktop_objects?.stale === true) {
@@ -3778,7 +4076,7 @@ async function refreshShellSummaryNow({
     retireSignedInHostPrompts();
   }
   shellState.currentSummary = summary;
-  rememberPerson(currentSignedProfileDisplayName());
+  rememberPerson(currentSignedProfileDisplayName(), summary.authority?.principal_id);
   syncHomeUpdateBar(summary);
   shellState.requestSummaryRefresh = refreshShellSummary;
   document.body.dataset.homeAuthority = homeSummarySignedIn(summary) ? "signed" : "unsigned";

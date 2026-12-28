@@ -575,6 +575,18 @@ fn rows() -> Vec<Row> {
             "CORE-1 S7",
             1,
         ),
+        // Setup asks a media tool the owner supplied for its version, in a box
+        // and before its bytes are recorded. Every later start is held to that
+        // record.
+        row(
+            "elastos-server/src/protected_content_runtime/media_tool_start.rs",
+            "run_version",
+            "spawn()",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
         // Upstream 2.0.2's public metadata IPFS store starts its own
         // ipfs-provider from the checked, held executable.
         row(
@@ -902,7 +914,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/server_infra.rs",
-            "setup_server_infrastructure_impl",
+            "register_installed_home_media",
             "ProviderBridge::spawn_media",
             "confined provider",
             "CID+DID",
@@ -984,6 +996,16 @@ fn rows() -> Vec<Row> {
             "native provider",
             "CID+DID+closure",
             "CORE-1 S7",
+            1,
+        ),
+        // `elastos custody host init` starts this same program again as `setup`.
+        row(
+            "elastos-server/src/custody_cmd.rs",
+            "install_host_components",
+            "command",
+            "host process",
+            own_command_checks(),
+            "P2-8",
             1,
         ),
         // The local Exit helper starts through the confined helper plan.
@@ -1224,7 +1246,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/main.rs",
-            "run_cli",
+            "run_command",
             "release install",
             "release executable",
             "CID+DID",
@@ -2309,9 +2331,10 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     // G2a the shared admission call of `run_signer` and G2b that of
     // `close_walked_launch`. `checked_host_tool` and
     // `installed_component_digest`, the pin of the app worker, add one each.
-    // The boxes list six provider starts of the setup by name and the file
+    // The boxes list five provider starts of the setup by name and the file
     // helper's start once per system; the Home CLI has one row in place of two.
-    assert_eq!(closure, 62, "a closure row was added or dropped");
+    // The media helper starts from a function of its own, from a host-only row.
+    assert_eq!(closure, 61, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2319,7 +2342,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        62,
+        61,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(

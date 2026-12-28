@@ -142,6 +142,12 @@ jobs:
         env:
           CI_APT_PACKAGES: musl-tools
         run: bash scripts/ci-apt-prerequisites.sh
+      - name: install the compiler of the earlier release that path 10 starts from
+        # CLI_SOURCE_RELEASE in scripts/update-hop-compare.py: its source asks for this Rust. Without it one half of UPG-1
+        # has no result.
+        continue-on-error: true
+        timeout-minutes: 13
+        run: python3 -I scripts/repeat-download.py rustup toolchain install 1.91.0 --profile minimal --target ${{ matrix.target }}
       - name: build the programs and put them into one file
         id: build
         env:

@@ -27,7 +27,7 @@ async function openCreator(t) {
     if (request.method !== "GET") for await (const chunk of request) body += chunk;
     if (url.pathname === "/api/apps/creator/public-ipfs") return json({ admin: true, gate_open: false, store: {} });
     if (url.pathname === "/api/creator/channels") {
-      return json({ channels: [{ address: CHANNEL, name: "Mine" }], payTokens: home.payTokens, pools: [], stale: true });
+      return json({ channels: [{ address: CHANNEL, name: "Mine" }], payTokens: home.payTokens, pools: [{ pool_did: "did:key:pool", label: "Main pool" }], stale: true });
     }
     if (url.pathname === "/api/provider/object/upload") {
       home.uploads += 1;
@@ -116,6 +116,10 @@ test("Creator sells in the currency that was chosen, or not at all", { timeout: 
   assert.equal(await currency.inputValue(), "");
   assert.equal(await submit.isEnabled(), false);
   await currency.selectOption("USDC");
+  // The price was meant in the currency that is gone, so it is asked again.
+  assert.equal(await page.locator("#price-input").inputValue(), "");
+  assert.equal(await submit.isEnabled(), false);
+  await page.locator("#price-input").fill("2");
   assert.equal((await list()).pay_token, USDC.address);
 });
 
@@ -133,13 +137,13 @@ test("Creator sends every share that the form shows, or says which row it cannot
   await row(2).locator(".ry-addr").fill(partner);
   await row(2).locator(".ry-pct").fill("30");
   assert.equal(await submit.isEnabled(), false);
-  assert.equal(await said.textContent(), "Total royalty is 100.0%. The share of 65% for “You” needs a 0x… address.");
+  assert.equal(await said.textContent(), "Payee 1 needs a valid 0x address.");
   await row(0).locator(".ry-addr").fill(mine);
   assert.equal(await said.textContent(), "Total royalty is 100% ✓");
   // All shares have to be named before anything goes.
   await row(2).locator(".ry-pct").fill("20");
   assert.equal(await submit.isEnabled(), false);
-  assert.equal(await said.textContent(), "Total royalty is 90.0%. All shares together must be 100%.");
+  assert.equal(await said.textContent(), "Creator and collaborator split is 850 of 950 units.");
   await row(2).locator(".ry-pct").fill("30");
   assert.deepEqual((await list()).listing.royalties, [
     { address: mine.toLowerCase(), units: 650 }, { address: partner, units: 300 },

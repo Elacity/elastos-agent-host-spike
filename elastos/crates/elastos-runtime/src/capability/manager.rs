@@ -536,6 +536,13 @@ impl CapabilityManager {
             }
         }
 
+        // 13. The epoch once more: after its new one, a revoke-all begins the lists
+        // of 8 and 12 anew, and they do not name an ended token any more.
+        if !self.store.is_epoch_valid(token.constraints.epoch) {
+            self.audit_validation_failure(token, caller_capsule_id, "epoch_revoked");
+            return Err(ValidationError::TokenRevoked);
+        }
+
         // SUCCESS - emit audit event (recurring callers coalesce successes)
         if principal.audit_success {
             self.audit_log.capability_use(
@@ -633,11 +640,12 @@ impl CapabilityManager {
         let max_uses = token.constraints.max_uses.unwrap_or(u32::MAX);
         let spent = self.store.has_exceeded_uses(&token.id, max_uses).await;
         let expired = token.expiry.is_some_and(|expiry| expiry.is_expired());
+        // The epoch comes last: a revoke-all begins both lists anew.
         token.version == CapabilityToken::CURRENT_VERSION
-            && self.store.is_epoch_valid(token.constraints.epoch)
-            && !self.store.is_token_revoked(&token.id).await
             && !spent
             && !expired
+            && !self.store.is_token_revoked(&token.id).await
+            && self.store.is_epoch_valid(token.constraints.epoch)
     }
 
     /// Whether `token` could still validate, read-only, for `caller_capsule_id`:
@@ -2573,5 +2581,70 @@ mod tests {
             crate::primitives::audit::AuditEvent::SecurityWarning { details, .. }
                 if details.contains("use_count_persistence_failed")
         )));
+    }
+
+    /// A revoke-all ends every token by its epoch and then begins the lists of ended
+    /// tokens anew. A check that is under way meanwhile brings none of them back.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn a_revoke_all_during_a_check_brings_no_ended_token_back() {
+        let file = ResourceId::new("localhost://Local/a.md");
+        // How often it may be used, and whether it was used or taken back before.
+        for (max_uses, used, taken_back) in [
+            (Some(1), true, false),
+            (Some(2), false, true),
+            (None, false, true),
+            (Some(2), false, false),
+        ] {
+            let mut stops = [0, 0];
+            for (asks, free_locks) in [0, 1]
+                .into_iter()
+                .flat_map(|asks| (0..6).map(move |n| (asks, n)))
+            {
+                let case =
+                    format!("{max_uses:?}, used {used}, taken back {taken_back}, {free_locks}");
+                let dir = tempfile::tempdir().unwrap();
+                let store = Arc::new(CapabilityStore::with_persistence(dir.path()).await.unwrap());
+                let (audit, metrics) = (Arc::new(AuditLog::new()), Arc::new(MetricsManager::new()));
+                let manager = CapabilityManager::new(Arc::clone(&store), audit, metrics);
+                let limits = TokenConstraints::new(0, false, None, max_uses);
+                let token = manager.grant("app", file.clone(), Action::Read, limits, None);
+                let check = || manager.validate(&token, "app", Action::Read, &file, None);
+                if used {
+                    check().await.unwrap();
+                }
+                if taken_back {
+                    manager.revoke(*token.id(), "taken back").await.unwrap();
+                }
+                let ended = used || taken_back;
+                // Tokio stops a task after 128 locks, also at one that is free. So the
+                // check stops at its own lock number `free_locks`, and no other holds it.
+                tokio::task::yield_now().await;
+                for _ in free_locks..128 {
+                    store.get_use_count(&TokenId([0; 16])).await;
+                }
+                let mut passes = std::pin::pin!(async {
+                    match asks {
+                        0 => check().await.is_ok(),
+                        _ => manager.can_still_validate(&token).await,
+                    }
+                });
+                let first = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::future::Future::poll(passes.as_mut(), cx))
+                });
+                let first = first.await;
+                assert_eq!(manager.revoke_all("test").unwrap(), 1);
+                let passed = match first {
+                    std::task::Poll::Ready(passed) => passed && ended,
+                    std::task::Poll::Pending => {
+                        stops[asks] += 1;
+                        passes.await
+                    }
+                };
+                assert!(!passed, "{case}, asks {asks}");
+                assert_eq!(check().await, Err(ValidationError::TokenRevoked), "{case}");
+            }
+            assert!(stops.iter().all(|stops| *stops > 0), "{stops:?}");
+        }
     }
 }

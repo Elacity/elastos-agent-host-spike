@@ -368,9 +368,7 @@ async fn provider_install_missing_pending_refuses_before_spending_the_proof() {
         .call(&home.token, Some(("approve", Some(&token))))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body
-        .to_string()
-        .contains("provider install request is not pending"));
+    assert!(body.to_string().contains("This question is over."));
     home.plant();
     assert_eq!(
         home.call(&home.token, Some(("approve", Some(&token))))

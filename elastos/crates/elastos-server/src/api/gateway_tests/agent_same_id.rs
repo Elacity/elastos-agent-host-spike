@@ -86,7 +86,14 @@ async fn owner_recovery_route_leaves_the_agent_file_and_ids() {
             json!({
                 "ceremony_id": begin["ceremony_id"],
                 "response": attestation,
-                "bundle": { "data_kit": kit }
+                "bundle": {
+                    "schema": "elastos.full-recovery-bundle/v1",
+                    "bundle_id": "bundle:agent-recovery",
+                    "principal_id": kit.principal_id,
+                    "localhost_root": kit.localhost_root,
+                    "data_kit": kit,
+                    "wallet_recovery_keys": [],
+                }
             }),
         ))
         .await

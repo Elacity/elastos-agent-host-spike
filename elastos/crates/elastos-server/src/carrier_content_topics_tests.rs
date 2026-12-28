@@ -96,18 +96,17 @@ impl Home {
     async fn holds(&self, items: usize, named: usize) {
         let state = self.node.gossip_state.lock().await;
         assert_eq!(state.content_topics.len(), items);
-        assert_eq!(state.joined_topics.len(), items + named);
+        assert_eq!(state.joined_topic_count(), items + named);
         // The notices of new apps have one more that nobody joins by name.
-        let own = usize::from(state.senders.contains_key(TOPIC));
-        assert_eq!(state.senders.len(), items + named + own);
-        assert_eq!(state.receiver_tasks.len(), items + named + own);
-        assert_eq!(state.topic_joins.len(), items + named + own);
+        let own = usize::from(state.topics.contains_key(TOPIC));
+        assert_eq!(state.topics.len(), items + named + own);
+        assert!(state.topics.values().all(TopicEntry::is_active));
         assert_eq!(state.buffers.lock().await.len(), items + named + own);
     }
 
     async fn has(&self, number: u32) -> bool {
         let state = self.node.gossip_state.lock().await;
-        state.senders.contains_key(&topic(number))
+        state.is_topic_active(&topic(number))
     }
 
     async fn end(self) {
@@ -202,7 +201,7 @@ async fn an_item_in_use_keeps_its_topic() {
     {
         let mut state = home.node.gossip_state.lock().await;
         for number in 0..MAX_CONTENT_TOPICS as u32 {
-            state.joined_topics.insert(topic(number));
+            state.insert_detached_topic_for_test(&topic(number));
             state.content_topics.joined(&topic(number));
             state.content_topics.set_announced(&topic(number), true);
             held.push(state.content_topics.begin(&topic(number)));
@@ -226,15 +225,15 @@ async fn an_item_in_use_keeps_its_topic() {
     {
         let mut state = home.node.gossip_state.lock().await;
         assert!(make_room(&mut state).await);
-        assert!(!state.joined_topics.contains(&topic(3)));
-        assert!(state.joined_topics.contains(&topic(2)));
+        assert!(!state.is_topic_joined(&topic(3)));
+        assert!(state.is_topic_joined(&topic(2)));
     }
     home.fetch(1000).await;
     home.fetch(1001).await;
     let state = home.node.gossip_state.lock().await;
-    assert!(!state.joined_topics.contains(&topic(1000)));
+    assert!(!state.is_topic_joined(&topic(1000)));
     for number in [0, 1, 2, 4, 5] {
-        assert!(state.joined_topics.contains(&topic(number)), "{number}");
+        assert!(state.is_topic_joined(&topic(number)), "{number}");
     }
     drop(state);
     drop(held);

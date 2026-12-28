@@ -119,7 +119,7 @@ def options(line):
              re.findall(r"""(?:"[^"]*"|'[^']*'|[^\s"';|]|["'])+|[;|]""", line[line.index("curl ") + 5:])]
     result = []
     values = {"--connect-timeout", "--max-time", "--retry", "--retry-delay", "--retry-max-time", "--speed-time",
-              "--speed-limit", "--proto", "--proto-redir", "-o", "--output"}
+              "--speed-limit", "--max-filesize", "--proto", "--proto-redir", "-o", "--output"}
     while words and words[0] not in (";", "|", "||", "&&", "}"):
         word = words.pop(0)
         if word in values:
@@ -362,7 +362,7 @@ class ServerTest(unittest.TestCase):
 class CurlTest(ServerTest):
     def fetch(self, given, breaks, seconds=60):
         """Run curl with these options for one file; (exit status, whether the file is whole, requests)."""
-        body = os.urandom(300_000)
+        body = os.urandom(int(dict(given).get("--max-filesize", 300_000)))
         self.server.files["file"], self.server.breaks["file"], self.server.asked[:] = body, breaks, []
         words = []
         for name, value in given:

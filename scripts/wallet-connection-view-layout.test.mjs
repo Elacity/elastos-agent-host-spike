@@ -133,14 +133,14 @@ for (const engine of ['chromium','webkit']) test(`extension_request_feedback_in_
           let expectedControls=labels.map(s=>({label:normalized(s.replace(/ \[(primary|quiet secondary|bordered secondary)\]$/,'')),primary:s.endsWith('[primary]')}));
           if(['walletconnect','metamask','unisat'].includes(row.window)&&['linked','linked-multiple'].includes(row.stage)){
             expectedControls=expectedControls.map(c=>c.label==='Open Wallet'?{label:'Close window',primary:true}:c);
-            if(row.window==='walletconnect')expectedControls.push({label:'Add address',primary:false});
+            expectedControls.push({label:'Add address',primary:false});
           }
           if(['request-cancelled','transaction-cancelled'].includes(row.stage))expectedControls=[{label:'Open Wallet',primary:true},{label:'Close window',primary:false}];
           const paymentRecovery=row.window==='walletconnect'&&row.local.paymentPending===true&&['transaction-timeout','transaction-cancelled','transaction-wallet-error','transaction-reopened','transaction-wallet-removed'].includes(row.stage);
           if(paymentRecovery)expectedControls=[{label:'Open Wallet',primary:true},{label:'Close window',primary:false}];
           if(row.window==='walletconnect'&&row.stage==='internet-ready')expectedControls=expectedControls.filter(c=>c.label!=='Manage in Inbox');
           if(row.window==='walletconnect'&&['internet-refused','internet-off','internet-expired','internet-clearing','request-internet-off'].includes(row.stage))expectedControls=[{label:'Open Inbox',primary:true}];
-          if(row.window==='metamask'&&['extension-missing','extensions-unavailable','other-ethereum-wallet','request-unsendable','link-error'].includes(row.stage))expectedControls=[{label:'Check again',primary:true},{label:'Close window',primary:false}];
+          if(row.window==='metamask'&&['extension-missing','extensions-unavailable','other-ethereum-wallet','request-unsendable','link-error'].includes(row.stage))expectedControls=[{label:'Check again',primary:true},...(row.stage==='extension-missing'&&!facts.payment&&!facts.capability?[{label:'Use a wallet on your phone',primary:false}]:[]),{label:'Close window',primary:false}];
           const fallbackClose=!expectedControls.length&&row.window==='metamask'&&expected?.inventory.some(s=>s.startsWith('WalletConnect [primary]'))&&(facts.payment||facts.capability);
           if(fallbackClose)expectedControls=[{label:'Close window',primary:true}];
           if(facts.approval){const main=expectedControls.filter(c=>c.primary),close=expectedControls.find(c=>['Close window','Cancel'].includes(c.label)),other=expectedControls.filter(c=>!c.primary&&!['Close window','Cancel'].includes(c.label));expectedControls=[...other.filter(c=>c.label==='View requests'),...main,...other.filter(c=>!c.label.startsWith('View request')),close?{...close,primary:false}:{label:'Cancel',primary:false},...other.filter(c=>c.label==='View request')];}

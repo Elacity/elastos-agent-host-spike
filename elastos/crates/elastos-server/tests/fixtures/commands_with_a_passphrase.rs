@@ -17,6 +17,7 @@ use Expect::{AsAlways, Refused, RefusedOnceRead, WhileHomeIsOpen};
 /// things that the test makes.
 const COMMANDS: &[(Expect, &[&str])] = &[
     (Refused, &[]),
+    (Refused, &["--data-dir", "DATA"]),
     (Refused, &["home"]),
     (AsAlways, &["home", "--browser"]),
     (AsAlways, &["home", "--browser", "--no-open"]),

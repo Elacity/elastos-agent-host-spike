@@ -94,10 +94,7 @@ struct JobCreateReservation(JobCreateKey);
 
 impl Drop for JobCreateReservation {
     fn drop(&mut self) {
-        job_creates()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&self.0);
+        job_creates().remove(&self.0);
     }
 }
 
@@ -1155,8 +1152,9 @@ fn current_grant_for(
     Ok(())
 }
 
-fn job_creates() -> &'static Mutex<HashSet<JobCreateKey>> {
-    JOB_CREATES.get_or_init(|| Mutex::new(HashSet::new()))
+fn job_creates() -> std::sync::MutexGuard<'static, HashSet<JobCreateKey>> {
+    let creates = JOB_CREATES.get_or_init(|| Mutex::new(HashSet::new()));
+    creates.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 fn job_bindings(data_dir: &Path) -> anyhow::Result<JobBindingsFile> {
@@ -1216,6 +1214,12 @@ fn job_binding_id(request: &EffectRequest) -> anyhow::Result<String> {
     }
 }
 
+fn is_job_of(binding: &JobBinding, request: &EffectRequest) -> bool {
+    binding.offer_id == request.offer_id
+        && binding.run_id == request.run_id
+        && binding.request_id == request.request_id
+}
+
 fn current_job_binding(
     data_dir: &Path,
     request: &EffectRequest,
@@ -1227,9 +1231,7 @@ fn current_job_binding(
     let file = job_bindings(data_dir)?;
     anyhow::ensure!(
         file.bindings.iter().any(|binding| {
-            binding.offer_id == request.offer_id
-                && binding.run_id == request.run_id
-                && binding.request_id == request.request_id
+            is_job_of(binding, request)
                 && binding.job_id.as_deref() == Some(job_id.as_str())
                 && binding.backend_id == backend_id
                 && binding.recorded_at_ms <= now
@@ -1247,11 +1249,7 @@ fn recorded_job_create(
 ) -> anyhow::Result<Option<String>> {
     let now = job_binding_time_ms()?;
     let file = job_bindings(data_dir)?;
-    let Some(binding) = file.bindings.iter().find(|binding| {
-        binding.offer_id == request.offer_id
-            && binding.run_id == request.run_id
-            && binding.request_id == request.request_id
-    }) else {
+    let Some(binding) = file.bindings.iter().find(|one| is_job_of(one, request)) else {
         return Ok(None);
     };
     let job_id = binding
@@ -1271,15 +1269,11 @@ fn job_create_has_capacity(
     data_dir: &Path,
     request: &EffectRequest,
     pending: usize,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<JobBindingsFile> {
     let now = job_binding_time_ms()?;
     let mut file = job_bindings(data_dir)?;
     anyhow::ensure!(
-        !file.bindings.iter().any(|binding| {
-            binding.offer_id == request.offer_id
-                && binding.run_id == request.run_id
-                && binding.request_id == request.request_id
-        }),
+        !file.bindings.iter().any(|one| is_job_of(one, request)),
         "hosted job create already recorded"
     );
     // Unknown attempts stay until upstream settlement can be reconciled. The
@@ -1301,7 +1295,7 @@ fn job_create_has_capacity(
             <= MAX_JOB_BINDINGS_BYTES,
         "hosted job bindings full"
     );
-    Ok(())
+    Ok(file)
 }
 
 fn reserve_job_create(
@@ -1313,9 +1307,7 @@ fn reserve_job_create(
         request.run_id.clone(),
         request.request_id.clone(),
     );
-    let mut pending = job_creates()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut pending = job_creates();
     anyhow::ensure!(
         !pending.contains(&key),
         "hosted job create already in flight"
@@ -1331,17 +1323,9 @@ fn mark_job_create_attempt(
     backend_id: &str,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(backend_id.len() == 64, "invalid hosted job backend");
-    let _pending = job_creates()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    job_create_has_capacity(data_dir, request, 0)?;
-    let mut file = job_bindings(data_dir)?;
+    let _pending = job_creates();
+    let mut file = job_create_has_capacity(data_dir, request, 0)?;
     let now = job_binding_time_ms()?;
-    file.bindings.retain(|binding| {
-        binding.job_id.is_none()
-            || (binding.recorded_at_ms <= now
-                && now - binding.recorded_at_ms <= JOB_BINDING_LIFETIME_MS)
-    });
     file.bindings.push(JobBinding {
         offer_id: request.offer_id.clone(),
         run_id: request.run_id.clone(),
@@ -1350,6 +1334,15 @@ fn mark_job_create_attempt(
         backend_id: backend_id.to_string(),
         recorded_at_ms: now,
     });
+    write_hosted_job_bindings(data_dir, &serde_json::to_vec(&file)?)
+}
+
+/// For an attempt that reached nobody: the same request may be made again.
+fn forget_job_create_attempt(data_dir: &Path, request: &EffectRequest) -> anyhow::Result<()> {
+    let _pending = job_creates();
+    let mut file = job_bindings(data_dir)?;
+    file.bindings
+        .retain(|one| one.job_id.is_some() || !is_job_of(one, request));
     write_hosted_job_bindings(data_dir, &serde_json::to_vec(&file)?)
 }
 
@@ -1366,19 +1359,13 @@ fn record_job_create(
         .ok_or_else(|| anyhow::anyhow!("hosted create result has no job id"))?;
     anyhow::ensure!(valid_job_id(job_id), "invalid hosted create job id");
     anyhow::ensure!(backend_id.len() == 64, "invalid hosted job backend");
-    let _pending = job_creates()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let _pending = job_creates();
     let mut file = job_bindings(data_dir)?;
     let now = job_binding_time_ms()?;
     let binding = file
         .bindings
         .iter_mut()
-        .find(|binding| {
-            binding.offer_id == request.offer_id
-                && binding.run_id == request.run_id
-                && binding.request_id == request.request_id
-        })
+        .find(|one| is_job_of(one, request))
         .ok_or_else(|| anyhow::anyhow!("hosted job create attempt unavailable"))?;
     anyhow::ensure!(
         binding.job_id.is_none() && binding.backend_id == backend_id,
@@ -1508,9 +1495,14 @@ async fn forward(
     };
     drop(admission);
     let mut response = match sent {
-        None => return unavailable(stream).await,
         Some(Ok(response)) if !response.status().is_redirection() => response,
-        _ => return unavailable(stream).await,
+        ended => {
+            // Without a connection nothing was sent. Any other end is unknown and stays recorded.
+            if request.effect == "job_create" && matches!(&ended, Some(Err(e)) if e.is_connect()) {
+                let _ = forget_job_create_attempt(data_dir, request);
+            }
+            return unavailable(stream).await;
+        }
     };
     let status = response.status();
     let content_type = response
@@ -2437,6 +2429,19 @@ mod tests {
                 .is_err()
         );
         assert!(model_provider_egress_decision::approve(dir.path(), &id, "wrong-proof").is_err());
+        // What somebody else asked waits on for them, so it is not over.
+        let mut theirs = scope.clone();
+        theirs.configuration_id = "c".repeat(64);
+        let other = Some("proof:passkey:somebody-else");
+        let theirs = model_provider_egress_decision::request(dir.path(), &theirs, other).unwrap();
+        let said = model_provider_egress_decision::approve(dir.path(), &theirs, &proof);
+        assert_eq!(
+            said.unwrap_err().to_string(),
+            "This question cannot be answered right now. Look at Inbox again."
+        );
+        model_provider_egress_decision::deny(dir.path(), &theirs, &proof).unwrap();
+        let said = model_provider_egress_decision::approve(dir.path(), &theirs, &proof);
+        assert!(said.unwrap_err().to_string().ends_with("no longer pending"));
         model_provider_egress_decision::deny(dir.path(), &id, &proof).unwrap();
         assert!(model_provider_egress_decision::approve(dir.path(), &id, &proof).is_err());
         assert!(model_provider_egress_decision::request(dir.path(), &scope, Some(&proof)).is_err());
@@ -3015,6 +3020,106 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// The other computer does not answer at all, so it got nothing. The same request
+    /// goes out as soon as it is there again, and no such try takes a place for ever.
+    #[tokio::test]
+    async fn a_hosted_job_that_reached_nobody_can_be_asked_for_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof = admin_proof(dir.path());
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            dir.path(),
+            vec![],
+        )
+        .unwrap();
+        // The port is taken, but nobody listens yet.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/create");
+        write_private(
+            &dir.path()
+                .join("providers/model-provider/validate-fixtures.json"),
+            json!({
+                "openrouter_models_url":format!("http://127.0.0.1:{port}/models"),
+                "venice_rate_limits_url":format!("http://127.0.0.1:{port}/limits"),
+                "venice_models_url":format!("http://127.0.0.1:{port}/venice-models"),
+                "openrouter_chat_url":url
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let request = |request_id: &str| EffectRequest {
+            offer_id: "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            effect: "job_create".into(),
+            run_id: format!("run:sha256:{}", "0".repeat(64)),
+            request_id: request_id.into(),
+            job_id: None,
+            method: reqwest::Method::POST,
+            body: json!({ "request_id": request_id }).to_string().into_bytes(),
+        };
+        let (lost, again) = (request("request-lost"), request("request-again"));
+        let backend_id = "a".repeat(64);
+        let destination = Destination {
+            url: Url::parse(&url).unwrap(),
+            grant_url: url,
+            credential: None,
+            job_backend_id: Some(backend_id.clone()),
+            provider: "Fixture".into(),
+            configuration_id: "a".repeat(64),
+            fixture_ca_pem: None,
+        };
+        approve_fixture(
+            dir.path(),
+            &again.offer_id,
+            "job_create",
+            "POST",
+            &destination,
+            &proof,
+            Some((&again.run_id, &again.request_id)),
+        );
+        // Beside it stands a request whose end is not known.
+        mark_job_create_attempt(dir.path(), &lost, &backend_id).unwrap();
+        let ask = || async {
+            let (mut broker, mut provider) = UnixStream::pair().unwrap();
+            forward(&mut broker, dir.path(), &again, &destination, || true)
+                .await
+                .unwrap();
+            broker.shutdown().await.unwrap();
+            let mut answer = String::new();
+            provider.read_to_string(&mut answer).await.unwrap();
+            answer
+        };
+        for _ in 0..2 {
+            let answer = ask().await;
+            assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+            let kept = job_bindings(dir.path()).unwrap().bindings;
+            assert_eq!(kept.len(), 1, "a try that reached nobody keeps a place");
+            assert_eq!(kept[0].request_id, "request-lost");
+        }
+
+        let sink = socket.listen(1).unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut socket, _) = sink.accept().await.unwrap();
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\"request-again\"}") {
+                let mut chunk = [0u8; 1024];
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0 && asked.len() + count <= 4096);
+                asked.extend_from_slice(&chunk[..count]);
+            }
+            let body = r#"{"job_id":"job-1"}"#;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close";
+            let answer = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let answer = ask().await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+        upstream.await.unwrap();
+        let known = recorded_job_create(dir.path(), &again, &backend_id).unwrap();
+        assert_eq!(known.as_deref(), Some("job-1"));
+        assert!(recorded_job_create(dir.path(), &lost, &backend_id).is_err());
     }
 
     #[tokio::test]

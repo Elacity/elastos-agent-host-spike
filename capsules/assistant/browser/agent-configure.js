@@ -30,7 +30,7 @@ export function bindAgentConfigure(nextCtx, nextHost = {}) {
 export const HARNESS_PAGES = {
   configure: {
     title: "Settings",
-    sub: "What this AI needs on this machine.",
+    sub: "Its model, and what it is told first.",
   },
 };
 export const CONFIGURE_SECTIONS = new Set(["models", "prompt"]);
@@ -182,6 +182,9 @@ function renderModelSelectionFacts() {
 
 /** The harness calls this when the model list or the choice changes. */
 export function syncConfigureModels() {
+  // Only a model that runs on this Home gets the notes, and a release can leave those models out.
+  const notes = document.querySelector("[data-notes-part]");
+  if (notes) notes.hidden = !getLiveInferenceState().localModels;
   if (harnessPage !== "configure" || configureSection !== "models") return;
   const label = harnessPageEl()?.querySelector("[data-current-model-label]");
   if (label) label.textContent = selectedModelName() || modelUnknownWord() || getLiveInferenceState().model || "No model selected";
@@ -218,6 +221,7 @@ export function renderHarnessPage() {
     if (configureSection === "models") {
       renderConfigureModels();
     } else if (configureSection === "prompt") {
+      syncConfigureModels();
       renderPromptPanel();
     }
   }

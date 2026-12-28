@@ -320,6 +320,9 @@ pub(crate) fn unlock_checked(
         #[cfg(test)]
         stop::here("archive removed");
     }
+    if let Err(error) = remove_files(&enc, unfinished) {
+        tracing::warn!(%error, "an unfinished copy of the wrapped key stays on disk");
+    }
     Ok((
         HomeKeyVault {
             kek,
@@ -340,6 +343,62 @@ fn open_with_any(envelope: &Envelope, did: &str, keks: Vec<Key>) -> Result<(Key,
         }
     }
     Err(refused)
+}
+
+/// A copy of the wrapped key that a stopped write left.
+fn unfinished(name: &str) -> bool {
+    name.starts_with(".recovery-archive.key.enc.") && name.ends_with(".tmp")
+}
+
+/// The salt of Home's own file, which its passphrase needs.
+pub(crate) fn wrapped_salt(dir: &Path) -> Result<[u8; 16]> {
+    let path = recovery_archive_key_path(dir)?;
+    let _guard = lock_directory(dir, &path)?;
+    Ok(Envelope::read(&path.with_extension("key.enc"), PURPOSE)?.salt)
+}
+
+/// Write Home's own file for the next passphrase, whose key is `next`. Nobody
+/// reads it until `publish` has given this process that key. When a step fails,
+/// the file is as it was.
+pub(crate) fn rewrap(
+    dir: &Path,
+    (did, kek, archive): (&str, &Key, &Key),
+    (file, next): (&Envelope, &Key),
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let path = recovery_archive_key_path(dir)?;
+    let _guard = lock_directory(dir, &path)?;
+    ensure!(
+        !observe_key_file(&path, PURPOSE)?,
+        RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE
+    );
+    let enc = path.with_extension("key.enc");
+    // A copy that the old passphrase opens would outlive the change.
+    remove_files(&enc, unfinished)?;
+    let opens = |with: &Key| {
+        Envelope::read(&enc, PURPOSE)
+            .and_then(|file| file.open(did, with))
+            .is_ok_and(|key| key.ct_eq(archive))
+    };
+    let before = Envelope::read(&enc, PURPOSE)?;
+    ensure!(
+        opens(kek),
+        "the wrapped recovery archive key does not match the open Home key"
+    );
+    let changed = write_secret_json_atomic(&enc, file).and_then(|()| {
+        #[cfg(test)]
+        stop::here("archive rewrapped");
+        ensure!(
+            opens(next),
+            "the saved key differs from the recovery archive key"
+        );
+        publish()
+    });
+    if changed.is_err() && !opens(kek) {
+        let back = write_secret_json_atomic(&enc, &before);
+        ensure!(back.is_ok() && opens(kek), CHANGE_UNSURE);
+    }
+    changed
 }
 
 /// Setting the passphrase failed, so the Home goes on with the keys it has.

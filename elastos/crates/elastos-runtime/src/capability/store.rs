@@ -26,6 +26,10 @@ pub(crate) enum TryUseFailure {
     PersistenceFailed(String),
 }
 
+/// The most a saved list may hold. ElastOS 2.1 has the same limit and does not
+/// start with a longer one.
+const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024;
+
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 #[cfg(unix)]
 const LIST_WAIT: Duration = Duration::from_secs(30);
@@ -216,7 +220,33 @@ impl CapabilityStore {
         // sync then fails, so this process refuses what the next start refuses.
         self.set_epoch(epoch);
         sync_folder(&dir)?;
+        if advance {
+            self.begin_lists_anew(path, dir);
+        }
         Ok(epoch)
+    }
+
+    /// After a revoke-all every token in the lists is refused by its epoch, so the
+    /// lists begin anew. The folder stays locked from the new epoch on, and a use
+    /// or a revocation of this process holds a list: nothing of the new epoch goes.
+    /// The old lines do no harm, so a failure does not undo the revoke-all.
+    fn begin_lists_anew(&self, path: &Path, _dir: fs::File) {
+        let lists = (self.revoked_tokens.try_write(), self.use_counts.try_write());
+        let (Ok(mut revoked), Ok(mut counts)) = lists else {
+            return;
+        };
+        let folder = SavedLists {
+            path,
+            #[cfg(unix)]
+            dir: _dir,
+        };
+        let cleared = folder
+            .persist_revoked_tokens(&HashSet::new(), &UseCounts::new())
+            .and_then(|()| folder.persist_use_counts(&UseCounts::new()));
+        match cleared {
+            Ok(()) => (*revoked, *counts) = Default::default(),
+            Err(error) => tracing::warn!(%error, "the lists of ended permissions were not cleared"),
+        }
     }
 
     /// Advance the epoch only after the revocation is durable.
@@ -284,7 +314,12 @@ impl CapabilityStore {
         let mut revoked = self.revoked_tokens.write().await;
         let mut counts = self.use_counts.write().await;
         left(&counts)?;
+        let epoch = self.current_epoch();
         let folder = self.open_lists(&mut revoked, &mut counts).map_err(failed)?;
+        // Another store revoked all: the token was looked at before that.
+        if self.current_epoch() != epoch {
+            return Err(TryUseFailure::Revoked);
+        }
         let used = left(&counts)?;
         // Also one that was revoked, here or by another store, a moment ago.
         if revoked.contains(token_id) {
@@ -313,10 +348,11 @@ impl CapabilityStore {
     pub async fn revoke_token(&self, token_id: TokenId) -> std::io::Result<()> {
         let mut revoked = self.revoked_tokens.write().await;
         let mut counts = self.use_counts.write().await;
-        revoked.insert(token_id);
         // Serialize the snapshot and its replacement under the same lock.
         // An I/O error still leaves the token revoked in this process.
-        match self.open_lists(&mut revoked, &mut counts)? {
+        let folder = self.open_lists(&mut revoked, &mut counts);
+        revoked.insert(token_id);
+        match folder? {
             Some(folder) => folder.persist_revoked_tokens(&revoked, &counts),
             None => Ok(()),
         }
@@ -377,6 +413,11 @@ impl CapabilityStore {
             #[cfg(unix)]
             dir: open_store_dir(path)?,
         };
+        // Another store revoked all: what is known here of before has ended with it.
+        let saved = read_epoch(path)?;
+        if self.epoch.fetch_max(saved, Ordering::SeqCst) < saved {
+            (*revoked, *counts) = Default::default();
+        }
         read_lists(path, revoked, counts)?;
         Ok(Some(folder))
     }
@@ -416,6 +457,9 @@ impl SavedLists<'_> {
     /// Atomic write via temp + rename.
     fn replace(&self, name: &str, body: String) -> io::Result<()> {
         let path = self.path.join(name);
+        if body.len() as u64 > MAX_LIST_BYTES {
+            return Err(bad(&path, "too long"));
+        }
         let tmp_path = self.path.join(format!("{name}.tmp"));
         check_state_path(&path).and_then(|()| check_state_path(&tmp_path))?;
         let mut options = fs::OpenOptions::new();
@@ -549,7 +593,10 @@ fn check_state_path(path: &Path) -> io::Result<()> {
 fn read_state_file(path: &Path) -> io::Result<Option<String>> {
     let unreadable = |e| bad(path, format_args!("unreadable: {e}"));
     match open_regular(path, fs::OpenOptions::new().read(true)) {
-        Ok(file) => io::read_to_string(file).map(Some).map_err(unreadable),
+        Ok(file) if file.metadata()?.len() > MAX_LIST_BYTES => Err(bad(path, "too long")),
+        Ok(file) => io::read_to_string(file.take(MAX_LIST_BYTES))
+            .map(Some)
+            .map_err(unreadable),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(e),
         Err(e) => Err(unreadable(e)),
@@ -1009,5 +1056,177 @@ mod tests {
         drop(held);
         assert_eq!(writer.join().unwrap().unwrap(), 3);
         assert_eq!(open().await.unwrap().current_epoch(), 3);
+    }
+
+    /// As in ElastOS 2.1, which does not start with a longer list.
+    #[tokio::test]
+    async fn a_list_takes_no_more_than_2_1_reads_and_a_revoke_all_makes_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (list, line) = (dir.path().join("revoked_tokens"), 33);
+        let full = MAX_LIST_BYTES as usize / line;
+        let id = |n: usize| TokenId::from_bytes((n as u128).to_be_bytes());
+        let body: String = (0..full).map(|n| hex::encode(id(n).0) + "\n").collect();
+        fs::write(&list, &body).unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let error = store.revoke_token(id(full)).await.unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
+        // It is not saved, so this process refuses the token for as long as it runs.
+        assert!(store.is_token_revoked(&id(full)).await);
+        assert_eq!(fs::metadata(&list).unwrap().len(), body.len() as u64);
+
+        assert_eq!(store.advance_epoch().unwrap(), 1);
+        assert_eq!(fs::read(&list).unwrap(), b"");
+        store.revoke_token(id(full)).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(&list).unwrap(),
+            hex::encode(id(full).0) + "\n"
+        );
+
+        for name in ["revoked_tokens", "use_counts"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(name), body.clone() + &hex::encode([7; 16])).unwrap();
+            let said = refusal(dir.path()).await;
+            assert!(said.contains("too long"), "{name}: {said}");
+        }
+    }
+
+    /// The lines of ended tokens go, and nothing of a token that came after.
+    #[tokio::test]
+    async fn a_revoke_all_clears_the_lists_and_counts_in_every_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let (revoked, used) = (TokenId::from_bytes([1; 16]), TokenId::from_bytes([2; 16]));
+        let first = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let second = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        first.revoke_token(revoked).await.unwrap();
+        assert_eq!(first.try_use_token_durable(&used, 3).await, Ok(1));
+        assert_eq!(first.advance_epoch().unwrap(), 1);
+        for name in ["revoked_tokens", "use_counts"] {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"", "{name}");
+        }
+        assert!(!first.is_token_revoked(&revoked).await);
+        assert_eq!(first.get_use_count(&used).await, 0);
+
+        // The other store looked at its token before the revoke-all.
+        assert_eq!(
+            second.try_use_token_durable(&used, 3).await,
+            Err(TryUseFailure::Revoked)
+        );
+        assert!(!second.is_epoch_valid(0));
+        assert_eq!(fs::read(dir.path().join("use_counts")).unwrap(), b"");
+        // What it counts from now on is a token of the new epoch.
+        assert_eq!(second.try_use_token_durable(&used, 3).await, Ok(1));
+        assert_eq!(first.try_use_token_durable(&used, 3).await, Ok(2));
+    }
+
+    /// A store that knew ended tokens brings none of their lines back after another
+    /// store has revoked all, and has the room that this made.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn a_store_forgets_what_another_store_has_ended_with_a_revoke_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("revoked_tokens");
+        let id = |n: usize| TokenId::from_bytes((n as u128).to_be_bytes());
+        let full = MAX_LIST_BYTES as usize / 33;
+        let body: String = (0..full).map(|n| hex::encode(id(n).0) + "\n").collect();
+        fs::write(&list, &body).unwrap();
+        let used = TokenId([0xbb; 16]);
+        fs::write(
+            dir.path().join("use_counts"),
+            format!("{}:1:0\n", hex::encode(used.0)),
+        )
+        .unwrap();
+        let open = || CapabilityStore::with_persistence(dir.path());
+        let (first, second, third) = (
+            open().await.unwrap(),
+            open().await.unwrap(),
+            open().await.unwrap(),
+        );
+        assert_eq!(first.advance_epoch().unwrap(), 1);
+
+        // A token of the new epoch is taken back, and only that one is written.
+        let later = id(full);
+        second.revoke_token(later).await.unwrap();
+        assert!(second.is_token_revoked(&later).await);
+        assert_eq!(
+            fs::read_to_string(&list).unwrap(),
+            hex::encode(later.0) + "\n"
+        );
+        assert!(!second.is_token_revoked(&id(0)).await);
+        // The same for a use: the first one tells that all was revoked.
+        let refused = third.try_use_token_durable(&used, 3).await;
+        assert_eq!(refused, Err(TryUseFailure::Revoked));
+        assert_eq!(
+            third.try_use_token_durable(&TokenId([0xcc; 16]), 3).await,
+            Ok(1)
+        );
+        let counts = fs::read_to_string(dir.path().join("use_counts")).unwrap();
+        assert_eq!(counts, format!("{}:1:0\n", "cc".repeat(16)));
+        assert!(third.is_token_revoked(&later).await);
+
+        // One that could not be saved because the new list cannot be read is refused here.
+        let fourth = open().await.unwrap();
+        assert_eq!(first.advance_epoch().unwrap(), 2);
+        fs::write(&list, "damaged").unwrap();
+        assert!(fourth.revoke_token(id(7)).await.is_err());
+        assert!(fourth.is_token_revoked(&id(7)).await);
+        fs::remove_file(&list).unwrap();
+        fourth.revoke_token(id(8)).await.unwrap();
+        assert!(open().await.unwrap().is_token_revoked(&id(7)).await);
+    }
+
+    /// The lists cannot be cleared, and a use that is being counted keeps them:
+    /// the revoke-all counts all the same.
+    #[tokio::test]
+    async fn a_revoke_all_counts_when_the_lists_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+        let id = TokenId::from_bytes([3; 16]);
+        store.revoke_token(id).await.unwrap();
+        fs::create_dir(dir.path().join("revoked_tokens.tmp")).unwrap();
+        assert_eq!(store.advance_epoch().unwrap(), 1);
+        assert!(store.is_token_revoked(&id).await);
+        fs::remove_dir(dir.path().join("revoked_tokens.tmp")).unwrap();
+        let counting = store.use_counts.write().await;
+        assert_eq!(store.advance_epoch().unwrap(), 2);
+        drop(counting);
+        assert!(store.is_token_revoked(&id).await);
+        assert_eq!(store.advance_epoch().unwrap(), 3);
+        assert!(!store.is_token_revoked(&id).await);
+    }
+
+    /// 2.1 also writes `state_epoch`. This version neither needs nor changes it:
+    /// an older one there makes 2.1 keep every line, also after the way back.
+    #[tokio::test]
+    async fn a_store_of_2_1_keeps_its_uses_and_revocations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (revoked, counted, spent) = ([41; 16], [42; 16], [43; 16]);
+        for (name, body) in [
+            ("epoch", "2".into()),
+            ("state_epoch", "1".into()),
+            (
+                "revoked_tokens",
+                format!("{}\n{}\n", hex::encode(revoked), hex::encode(spent)),
+            ),
+            (
+                "use_counts",
+                format!("{}:1:0\n{}:2:1\n", hex::encode(counted), hex::encode(spent)),
+            ),
+        ] {
+            fs::write(dir.path().join(name), body).unwrap();
+        }
+        for _ in 0..2 {
+            let store = CapabilityStore::with_persistence(dir.path()).await.unwrap();
+            assert_eq!(store.current_epoch(), 2);
+            assert!(store.is_token_revoked(&TokenId(revoked)).await);
+            assert!(!store.is_token_revoked(&TokenId(spent)).await);
+            assert_eq!(store.get_use_count(&TokenId(counted)).await, 1);
+            assert_eq!(
+                store.try_use_token_durable(&TokenId(spent), 2).await,
+                Err(TryUseFailure::LimitExceeded(2))
+            );
+            store.persist().await.unwrap();
+        }
+        let left = fs::read_to_string(dir.path().join("state_epoch")).unwrap();
+        assert_eq!(left, "1");
     }
 }

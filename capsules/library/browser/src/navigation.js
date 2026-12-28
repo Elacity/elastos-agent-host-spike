@@ -20,14 +20,10 @@ export function createLibraryNavigation({
     upButton.disabled = !root || state.currentUri === root.uri;
   }
 
-  // On a phone stage the shell owns the system Back: an entry of this frame's
-  // own would take Back before the shell sees it (joint session history). The
-  // shell's layout message (elastos-theme.js) names the stage, so an embedded
-  // Library adds no entry until it knows it is not on a phone, and when the
-  // shell resets its stage to a phone it drops the entries it made (the
-  // in-app Back and Forward keep their stacks). It acknowledges once its
-  // traversal landed, and answers the shell's drop request ({ drop: true })
-  // the same way, so the shell arms its own Back only after that
+  // On a phone the shell owns the system Back, and an entry of this frame would take
+  // it. So an embedded Library adds none until the shell's layout message has named
+  // the stage, and drops its own when that becomes a phone. It says when this is done,
+  // also when the shell asks ({ drop: true }), and only then the shell arms its Back
   // (APP_HISTORY_MESSAGE in home-gui/browser/shell-phone-stage.js).
   const APP_HISTORY_MESSAGE = "elastos:app-history";
   let dropping = false;
@@ -97,8 +93,7 @@ export function createLibraryNavigation({
     });
   }
 
-  // Steps back over every entry this frame pushed, onto the entry it had
-  // when it loaded (the guard); handleBrowserPopState finishes the drop.
+  // Back to the entry this frame had when it loaded; handleBrowserPopState ends it.
   function dropBrowserHistory() {
     if (dropping || state.historyIndex < 0) return;
     dropping = true;
@@ -112,17 +107,14 @@ export function createLibraryNavigation({
     announceHistory(false);
   }
 
-  // The drop has landed once the current entry is no longer one this frame
-  // pushed (it is the guard, or older). A pop onto one of its own entries
-  // (a Back pressed meanwhile) is not the drop.
+  // The drop has landed once the current entry is none that this frame pushed.
+  // A Back pressed meanwhile lands on one of those.
   function dropLanded(entryState) {
     return entryState?.schema !== LIBRARY_HISTORY_SCHEMA;
   }
 
-  // The shell asks again when an acknowledgement is late: answer from this
-  // frame's own history, never from a guess. Nothing held: say so again. The
-  // traversal already landed: finish the drop now. Otherwise start it (a
-  // no-op while one is in flight; its popstate answers).
+  // The shell asks again when an acknowledgement is late. This frame's own
+  // history answers: nothing is held, the traversal has landed, or it starts now.
   function answerDropRequest() {
     if (state.historyIndex < 0) {
       announceHistory(false);

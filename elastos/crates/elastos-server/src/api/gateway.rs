@@ -42,6 +42,9 @@ use url::form_urlencoded;
 
 #[path = "gateway_agents.rs"]
 mod gateway_agents;
+use super::gateway_public_web_viewer;
+#[cfg(unix)]
+use super::home_lock_gateway as keys;
 #[cfg(unix)]
 pub(in crate::api) use gateway_agents::finish_task_ended;
 pub(in crate::api) use gateway_agents::stop_agents_after_admin_lost;
@@ -113,6 +116,8 @@ mod gateway_home_update;
 mod gateway_home_wallet_connector;
 #[path = "gateway_inbox.rs"]
 mod gateway_inbox;
+#[path = "gateway_inbox_refusals.rs"]
+mod gateway_inbox_refusals;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "gateway_web_access.rs"]
 mod gateway_web_access;
@@ -121,6 +126,9 @@ pub(in crate::api) use gateway_inbox::grant_answer_gate;
 #[cfg(test)]
 pub(crate) use gateway_inbox::inbox_request_entries_for_test;
 pub use gateway_inbox::preview_inbox;
+pub(crate) use gateway_inbox_refusals::NO_ANSWER_NOW;
+pub use gateway_inbox_refusals::QUESTION_OVER;
+use gateway_inbox_refusals::{inbox_audit_refusal, inbox_error_response};
 
 pub(crate) fn forget_plane_shell(api_url: &str) {
     gateway_inbox::forget_shell_url(api_url);
@@ -149,19 +157,23 @@ pub(in crate::api) use gateway_inspect_actions::{
     clear_plan_dispatch_wait_for_test, set_plan_dispatch_wait_for_test,
 };
 pub(crate) use gateway_inspect_actions::{
-    note_refused_plan, pick_model, plan_asks_model, ASK_MODEL,
+    model_answer, note_refused_plan, plan_asks_model, plan_model, ASK_MODEL,
 };
 #[cfg(test)]
 pub(crate) use gateway_tests::seams;
+#[path = "gateway_marketplace.rs"]
+mod gateway_marketplace;
 #[path = "gateway_marketplace_buy.rs"]
 mod gateway_marketplace_buy;
+#[path = "gateway_marketplace_buy_reconcile.rs"]
+mod gateway_marketplace_buy_reconcile;
 #[path = "gateway_marketplace_capsules.rs"]
 mod gateway_marketplace_capsules;
 use gateway_marketplace_capsules::{capsules, installing_runtime, refusal, refused};
 #[path = "gateway_marketplace_directory.rs"]
 mod gateway_marketplace_directory;
 #[path = "gateway_marketplace_listing.rs"]
-mod gateway_marketplace_listing;
+pub(crate) mod gateway_marketplace_listing;
 #[path = "gateway_marketplace_pass.rs"]
 mod gateway_marketplace_pass;
 #[path = "gateway_model_remote.rs"]
@@ -193,6 +205,10 @@ pub(crate) use gateway_provider_proxy::{
 };
 #[path = "gateway_public_ipfs.rs"]
 mod gateway_public_ipfs;
+#[path = "gateway_public_web_viewer_backend.rs"]
+mod gateway_public_web_viewer_backend;
+#[cfg(test)]
+pub(crate) use gateway_public_web_viewer_backend::wallet_request_for_rights_for_test;
 #[path = "gateway_room.rs"]
 mod gateway_room;
 #[path = "gateway_server.rs"]
@@ -356,10 +372,14 @@ pub(super) use gateway_home_token::{
     require_internal_shell_launch_grant_principal, require_internal_shell_projection_context,
     require_internal_shell_resident_principal, require_internal_shell_runtime_wallet_authority,
     require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
-    take_back_home_session_cookies, HomeLaunchContext, RequiredHomeLaunchToken,
+    runtime_wallet_authority_for_system_grant, take_back_home_session_cookies, HomeLaunchContext,
+    RequiredHomeLaunchToken,
 };
 pub(crate) use gateway_home_token::{RuntimeWalletAuthority, VerifiedLaunchGrant};
 use gateway_home_update::*;
+pub(super) use gateway_wallet::provision_default_evm_wallet_on_enrollment;
+#[cfg(unix)]
+pub(super) use gateway_wallet::provision_deferred_default_evm_wallet;
 
 #[cfg(test)]
 pub(super) use gateway_home_system_ai_provider::{
@@ -397,10 +417,12 @@ pub(in crate::api) use gateway_home_token::{
 use gateway_home_wallet_connector::*;
 use gateway_inbox::*;
 use gateway_inspect_actions::*;
+use gateway_marketplace::protected_content_default_pool_connect;
 use gateway_marketplace_buy::*;
 pub(crate) use gateway_marketplace_buy::{
     runtime_custody_buy_offer_via_gateway, RuntimeMarketBuyRefusal,
 };
+use gateway_marketplace_buy_reconcile::*;
 use gateway_marketplace_directory::*;
 use gateway_marketplace_listing::*;
 use gateway_origin::*;
@@ -417,7 +439,9 @@ pub(super) use gateway_passkey_step_up::{
 };
 use gateway_provider_proxy::*;
 pub(crate) use gateway_provider_proxy::{
-    bus_model_provider_request, end_library_uploads, place_runtime_custody_listing_copies,
+    advance_aborted_escrow_for_resume, bus_model_provider_request,
+    complete_runtime_custody_quorum_listing, creator_publish_continuation_completed,
+    end_library_uploads, place_runtime_custody_listing_copies,
     resolve_runtime_custody_creator_publish_binding, runtime_custody_buy_via_gateway,
     runtime_custody_download_owned_copy_via_gateway, runtime_custody_publish_object_via_gateway,
     runtime_custody_publish_via_gateway, ResolvedProtectedContentMintReceipt,
@@ -450,8 +474,8 @@ pub(crate) use gateway_wallet::{
 };
 
 /// A capsule this Home does not offer is absent everywhere: not served, not
-/// launchable and not in the catalog. WalletConnect waits for an
-/// operator-pinned config.
+/// launchable and not in the catalog. WalletConnect waits for an operator-pinned
+/// config, and a release can leave an app out itself.
 // Async callers yield while synchronous inventory reads verify pinned assets.
 pub(crate) async fn blocking_capsule_inventory<T: Send + 'static>(
     read: impl FnOnce() -> T + Send + 'static,
@@ -462,13 +486,61 @@ pub(crate) async fn blocking_capsule_inventory<T: Send + 'static>(
 }
 
 pub(crate) async fn capsule_is_offered_async(data_dir: &std::path::Path, name: &str) -> bool {
-    ensure_wallet_connector_configured_async(data_dir, name)
-        .await
-        .is_ok()
+    capsule_visibility_policy(data_dir, name)
+        && ensure_wallet_connector_configured_async(data_dir, name)
+            .await
+            .is_ok()
 }
 
 pub(crate) fn capsule_is_offered(data_dir: &std::path::Path, name: &str) -> bool {
-    ensure_wallet_connector_configured(data_dir, name).is_ok()
+    capsule_visibility_policy(data_dir, name)
+        && ensure_wallet_connector_configured(data_dir, name).is_ok()
+}
+
+fn capsule_visibility_policy(data_dir: &std::path::Path, name: &str) -> bool {
+    if name != CUSTODY_CAPSULE_ID {
+        return !crate::release_left_out::leaves_out_app(data_dir, name);
+    }
+    let wci_operated = crate::host_trust::host_trusted(data_dir);
+    let pool_installed = match crate::custody_pool_setup::pool_installed(data_dir) {
+        Ok(installed) => installed,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "Custody installation state is unreadable; keeping Custody visible"
+            );
+            return true;
+        }
+    };
+    let pool_served =
+        match crate::protected_content_config::served_custody_pool_configured_read_only(data_dir) {
+            Ok(served) => served,
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Custody served-pool state is unreadable; keeping Custody visible"
+                );
+                return true;
+            }
+        };
+    let operator_enabled = std::env::var("ELASTOS_CUSTODY_UI")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "enabled"
+            )
+        });
+    custody_capsule_visible(wci_operated, pool_installed, pool_served, operator_enabled)
+}
+
+fn custody_capsule_visible(
+    wci_operated: bool,
+    pool_installed: bool,
+    pool_served: bool,
+    operator_enabled: bool,
+) -> bool {
+    wci_operated || pool_installed || pool_served || operator_enabled
 }
 pub(super) use gateway_wallet_adapter::{RuntimeWalletAdapter, WalletLockedError};
 
@@ -508,32 +580,36 @@ const CREATOR_CHANNELS_SOURCE_ENV: &str = "ELASTOS_CREATOR_CHANNELS_SOURCE";
 /// Named for what it is rather than for the first question asked of it or for
 /// whoever runs it today: the channel list is one query at this endpoint, and
 /// anything else this Runtime later reads about chain state is the same
-/// address. Each such use keeps its OWN approval -- one endpoint is not one
-/// consent.
+/// address. Creator and Marketplace share its read-only public-directory
+/// grant; wallet, signing and write authority stay separate.
 ///
 /// It indexes ONE chain, so a Home minting somewhere else must point this at
 /// that chain's index; the default is the one this deployment settles on.
 const ONCHAIN_GRAPHQL_URL_ENV: &str = "ELASTOS_ONCHAIN_GRAPHQL_URL";
 const ONCHAIN_GRAPHQL_DEFAULT_URL: &str = "https://base.ela.city/api/2.0/graphql";
 const CREATOR_CHANNELS_HTTP_APPROVED_ENV: &str = "ELASTOS_CREATOR_CHANNELS_HTTP_APPROVED";
-const CREATOR_CHANNELS_POLICY_SCHEMA: &str = "elastos.creator.channel-directory-policy/v1";
-const CREATOR_CHANNELS_POLICY_ROOT: &str = "localhost://Local/Shared/System/Creator";
-const CREATOR_CHANNELS_POLICY_FILE: &str = "channel-directory-policy.json";
+const PUBLIC_DIRECTORY_POLICY_SCHEMA: &str = "elastos.public-directory-policy/v1";
+const PUBLIC_DIRECTORY_POLICY_ROOT: &str = "localhost://Local/Shared/System/Catalog";
+const PUBLIC_DIRECTORY_POLICY_FILE: &str = "public-directory-policy.json";
+const CREATOR_CHANNELS_LEGACY_POLICY_SCHEMA: &str = "elastos.creator.channel-directory-policy/v1";
+const CREATOR_CHANNELS_LEGACY_POLICY_ROOT: &str = "localhost://Local/Shared/System/Creator";
+const CREATOR_CHANNELS_LEGACY_POLICY_FILE: &str = "channel-directory-policy.json";
 const CREATOR_CHANNELS_HTTP_REQUEST_ID: &str = "creator-channels";
 const CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID: &str =
     "creator-channels-http-approve:onchain-graphql";
 const CREATOR_CHANNELS_HTTP_DENY_ACTION_PREFIX: &str = "creator-channels-http-deny:";
 
 // The Marketplace reads the same index the Creator's picker reads, to list
-// the channels that publish protected items. Its approval is separate from the
-// Creator's, for the reason that comment states: one endpoint is not one
-// consent, and approving a picker in one app must not quietly enable another.
+// the channels that publish protected items. Either surface may request the
+// shared read-only directory grant; their requests and audit streams remain
+// distinct.
 const MARKETPLACE_DIRECTORY_CACHE_TTL_SECS: u64 = 5 * 60;
 const MARKETPLACE_DIRECTORY_SOURCE_ENV: &str = "ELASTOS_MARKETPLACE_DIRECTORY_SOURCE";
 const MARKETPLACE_DIRECTORY_HTTP_APPROVED_ENV: &str = "ELASTOS_MARKETPLACE_DIRECTORY_HTTP_APPROVED";
-const MARKETPLACE_DIRECTORY_POLICY_SCHEMA: &str = "elastos.marketplace.directory-policy/v1";
-const MARKETPLACE_DIRECTORY_POLICY_ROOT: &str = "localhost://Local/Shared/System/Marketplace";
-const MARKETPLACE_DIRECTORY_POLICY_FILE: &str = "market-directory-policy.json";
+const MARKETPLACE_DIRECTORY_LEGACY_POLICY_SCHEMA: &str = "elastos.marketplace.directory-policy/v1";
+const MARKETPLACE_DIRECTORY_LEGACY_POLICY_ROOT: &str =
+    "localhost://Local/Shared/System/Marketplace";
+const MARKETPLACE_DIRECTORY_LEGACY_POLICY_FILE: &str = "market-directory-policy.json";
 const MARKETPLACE_DIRECTORY_HTTP_REQUEST_ID: &str = "marketplace-directory";
 const MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID: &str =
     "marketplace-directory-http-approve:onchain-graphql";
@@ -572,8 +648,7 @@ const INBOX_CAPSULE_ID: &str = "inbox";
 const PEOPLE_CAPSULE_ID: &str = "people";
 const CUSTODY_CAPSULE_ID: &str = "custody";
 
-/// Announce this Home's people from the Runtime. See
-/// `gateway_collaboration_presence::publish_runtime_owned_presence`.
+/// Announce this Home's people from the Runtime.
 pub async fn publish_runtime_owned_presence(
     data_dir: &std::path::Path,
     port: &crate::collaboration_presence::CollaborationPresenceProductPort,
@@ -1005,8 +1080,12 @@ async fn refresh_home_catalog(
         return StatusCode::FORBIDDEN.into_response();
     }
     let carrier = state.carrier_endpoint.as_ref();
-    let result = refresh_catalog(&state.data_dir, carrier, &request).await;
-    match result {
+    // Looked at by itself: inside the types of its route the compiler counts the network's
+    // types too deep on Linux, in a build folder that had another version before.
+    type Refresh<'a> = dyn std::future::Future<Output = anyhow::Result<u64>> + Send + 'a;
+    let refresh = refresh_catalog(&state.data_dir, carrier, &request);
+    let refresh: std::pin::Pin<Box<Refresh<'_>>> = Box::pin(refresh);
+    match refresh.await {
         Ok(sequence) => Json(serde_json::json!({"sequence": sequence})).into_response(),
         Err(error) => {
             let (status, reason) = match error.downcast_ref::<RefreshError>() {
@@ -1288,6 +1367,62 @@ fn gateway_routes(
     if state.data_dir.is_symlink() {
         state.data_dir = crate::auth_state_files::home_key(&state.data_dir);
     }
+    let public_viewer_config =
+        crate::protected_content_config::load_public_web_viewer_config(&state.data_dir)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = ?error,
+                    "public web viewer configuration failed closed"
+                );
+                gateway_public_web_viewer::PublicWebViewerConfig::default()
+            });
+    let public_viewer_backend: Arc<dyn gateway_public_web_viewer::PublicWebViewerBackend> =
+        Arc::new(
+            gateway_public_web_viewer_backend::GatewayPublicWebViewerBackend::new(
+                state.data_dir.clone(),
+                state.provider_registry.clone(),
+            ),
+        );
+    let public_viewer =
+        gateway_public_web_viewer::router(public_viewer_config, public_viewer_backend.clone())
+            .unwrap_or_else(|error| {
+                tracing::warn!(error = ?error, "public web viewer failed closed");
+                gateway_public_web_viewer::router(
+                    gateway_public_web_viewer::PublicWebViewerConfig::default(),
+                    public_viewer_backend,
+                )
+                .expect("the safe-off public web viewer configuration is valid")
+            });
+    gateway_routes_with_public_viewer(
+        state,
+        gateway_api_url,
+        #[cfg(unix)]
+        key_tasks,
+        public_viewer,
+    )
+}
+
+#[cfg(test)]
+fn gateway_router_with_public_viewer(
+    state: GatewayState,
+    gateway_api_url: String,
+    public_viewer: Router,
+) -> Router {
+    gateway_routes_with_public_viewer(
+        state,
+        gateway_api_url,
+        #[cfg(unix)]
+        Default::default(),
+        public_viewer,
+    )
+}
+
+fn gateway_routes_with_public_viewer(
+    state: GatewayState,
+    gateway_api_url: String,
+    #[cfg(unix)] key_tasks: super::home_lock_gateway::KeyTasks,
+    public_viewer: Router,
+) -> Router {
     let frontdoor = gateway_frontdoor::GatewayFrontDoor::load(&state.data_dir, &gateway_api_url)
         .unwrap_or_default();
     let admission_state = state.clone();
@@ -1339,23 +1474,21 @@ fn gateway_routes(
         );
     #[cfg(unix)]
     let key_routes = Router::new()
-        .route(
-            "/api/auth/home/lock-status",
-            get(super::home_lock_gateway::lock_status),
-        )
+        .route("/api/auth/home/lock-status", get(keys::lock_status))
         .route(
             "/api/auth/home/unlock",
-            post(super::home_lock_gateway::unlock).layer(DefaultBodyLimit::max(2048)),
+            post(keys::unlock).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
             "/api/auth/home/wrap-keys",
-            post(super::home_lock_gateway::unlock).layer(DefaultBodyLimit::max(2048)),
+            post(keys::unlock).layer(DefaultBodyLimit::max(2048)),
         )
+        .route("/api/auth/home/later", post(keys::later))
         .route(
-            "/api/auth/home/later",
-            post(super::home_lock_gateway::later),
+            "/api/auth/home/change-passphrase",
+            post(keys::change_passphrase).layer(DefaultBodyLimit::max(40 * 1024)),
         )
-        .route("/api/auth/home/lock", post(super::home_lock_gateway::lock));
+        .route("/api/auth/home/lock", post(keys::lock));
     #[cfg(unix)]
     let routes = routes.merge(key_routes.layer(Extension(key_tasks)));
     #[cfg(test)]
@@ -1366,7 +1499,7 @@ fn gateway_routes(
         .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let save_www = post(|| async { StatusCode::NOT_IMPLEMENTED });
-    routes
+    let home_router = routes
         .route(
             "/api/auth/sessions/refresh",
             post(super::auth_gateway::refresh_session),
@@ -1389,10 +1522,23 @@ fn gateway_routes(
             post(super::auth_gateway::recovery_kit_saved),
         )
         .route(
-            "/api/auth/recovery/full-import",
-            post(super::auth_gateway::full_recovery_bundle_import).layer(DefaultBodyLimit::max(
-                super::auth_gateway::RECOVERY_KIT_BODY_LIMIT,
-            )),
+            "/api/auth/recovery/local-archives/remove",
+            post(super::auth_recovery_local::remove_local_recovery_archives),
+        )
+        .merge(
+            Router::new()
+                .route(
+                    "/api/auth/recovery/full-import",
+                    post(super::auth_gateway::full_recovery_bundle_import_upload),
+                )
+                .route(
+                    "/api/auth/owner-recovery/complete",
+                    post(super::auth_gateway::owner_recovery_complete_upload),
+                )
+                .layer(DefaultBodyLimit::max(
+                    super::auth_gateway::MAX_RECOVERY_KIT_REQUEST_BYTES,
+                ))
+                .layer(Extension(Arc::new(tokio::sync::Semaphore::new(2)))),
         )
         .route(
             "/api/auth/passkeys/:proof_binding_id/revoke",
@@ -1427,12 +1573,6 @@ fn gateway_routes(
         .route(
             "/api/auth/owner-recovery/begin",
             post(super::auth_gateway::owner_recovery_begin),
-        )
-        .route(
-            "/api/auth/owner-recovery/complete",
-            post(super::auth_gateway::owner_recovery_complete).layer(DefaultBodyLimit::max(
-                super::auth_gateway::RECOVERY_KIT_BODY_LIMIT,
-            )),
         )
         .route(
             "/api/auth/passkey/authenticate/begin",
@@ -1707,6 +1847,7 @@ fn gateway_routes(
             let route = post(|| async { StatusCode::NOT_IMPLEMENTED });
             route
         })
+        .route("/api/apps/wallet/view", post(wallet_app_view_save))
         .route("/api/apps/wallet/web-access", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let route = get(gateway_web_access::wallet_read)
@@ -1805,6 +1946,10 @@ fn gateway_routes(
             post(gateway_walletconnect::admission),
         )
         .route("/api/creator/channels", get(creator_channels))
+        .route(
+            "/api/protected-content/default-pool/connect",
+            post(protected_content_default_pool_connect),
+        )
         .route("/api/wallet/qr", post(wallet_receive_qr))
         .route(
             "/api/apps/wallet/wallet/managed",
@@ -2227,10 +2372,15 @@ fn gateway_routes(
             crate::custody_surface::ROUTE_PUBLIC_IPFS,
             get(creator_public_ipfs_read),
         )
+        .route("/api/apps/creator/recovery", get(creator_recovery_status))
+        .route(
+            "/api/apps/protected-content/fee-replacement",
+            post(protected_content_fee_replacement),
+        )
         .route("/api/apps/chat-room/summary", get(chat_room_summary))
         .route(
             "/api/apps/chat-room/direct/conversations",
-            get(chat_direct_conversations),
+            get(chat_conversations_of_this_home),
         )
         .route(
             "/api/apps/chat-room/direct/conversations/:conversation_id/messages",
@@ -2408,7 +2558,11 @@ fn gateway_routes(
                 }
                 response
             },
-        ))
+        ));
+    // The public viewer has its own admission and never sees a Home session.
+    Router::new()
+        .nest("/public/viewer", public_viewer)
+        .merge(home_router)
 }
 
 // ---------------------------------------------------------------------------
@@ -2572,42 +2726,6 @@ fn gateway_provider_error_status(scheme: &str, err: &anyhow::Error) -> StatusCod
     }
 }
 
-/// An Inbox grant or plan audit failed. The path stays in the log. The person
-/// reads one sentence: nothing ran, and what to do next for this action.
-pub(super) fn inbox_audit_refusal(error: anyhow::Error, next: &'static str) -> anyhow::Error {
-    tracing::warn!("inbox decision was not recorded: {error:#}");
-    anyhow::anyhow!("Nothing ran. {next}")
-}
-
-fn bundle_refusal_inbox_response(err: &anyhow::Error) -> Option<Response> {
-    use crate::bundle_admission::BundleRefusal;
-    let mut chain = err.chain();
-    let refusal = chain.find_map(|cause| cause.downcast_ref::<BundleRefusal>())?;
-    let mut cause = refusal;
-    while let BundleRefusal::Requirement { refusal, .. } = cause {
-        cause = refusal;
-    }
-    let code = refusal.code();
-    let (status, message) = match cause {
-        BundleRefusal::Revoked { reason, .. } => (
-            StatusCode::FORBIDDEN,
-            format!("Revoked by publisher: {reason}"),
-        ),
-        BundleRefusal::Store(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "App update could not be verified; the Runtime log has the cause.".into(),
-        ),
-        _ => {
-            let general = || format!("This app update cannot be approved by this Home ({code}).");
-            (
-                StatusCode::FORBIDDEN,
-                cause.advice().unwrap_or_else(general),
-            )
-        }
-    };
-    Some((status, message).into_response())
-}
-
 fn wallet_locked_conflict() -> (StatusCode, String) {
     (
         StatusCode::CONFLICT,
@@ -2618,64 +2736,6 @@ fn wallet_locked_conflict() -> (StatusCode, String) {
 pub(super) fn wallet_locked_response(err: &anyhow::Error) -> Option<Response> {
     err.is::<WalletLockedError>()
         .then(|| wallet_locked_conflict().into_response())
-}
-
-fn inbox_error_response(err: anyhow::Error) -> Response {
-    if let Some(response) = wallet_locked_response(&err) {
-        return response;
-    }
-    if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
-        return response;
-    }
-    if let Some(response) = protected_record_kept_elsewhere_response(&err) {
-        return response;
-    }
-    if let Some(response) = bundle_refusal_inbox_response(&err) {
-        return response;
-    }
-    let profile_required = gateway_home_system::profile_required_message(&err);
-    let text = profile_required
-        .map(str::to_string)
-        .unwrap_or_else(|| err.to_string());
-    let shown = gateway_shown_text("inbox", text.clone(), &err);
-    let status = if text.contains("home launch token")
-        || text.contains("admin passkey required")
-        || text.contains("the agent's owner is not an admin")
-        || text.contains("fresh passkey")
-        || text.contains("passkey step-up")
-        || text.contains("auth session is not active")
-        || text.contains("auth session not found")
-        || text.contains("belongs to a different principal")
-        || text.contains("agent plan is approved by its owner")
-        || text.contains("not signed by its agent")
-        || text.contains("only the person who opened this app")
-        || text.contains("only the person whose files or identity this is")
-    {
-        StatusCode::FORBIDDEN
-    } else if profile_required.is_some()
-        || text == crate::collaboration_release_network::COMMUNITY_LEFT_DETAIL
-        || text.contains("the asking session has ended")
-        || text.contains("the grant was already given")
-        || text.contains("provider_scheme_held")
-    {
-        StatusCode::CONFLICT
-    } else if text.contains("service access request delivery failed") {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else if text.contains("unknown inbox action")
-        || text.contains("Open Wallet")
-        || text.contains("is not pending")
-        || text.contains("cannot be rejected")
-        || text.contains("is no longer pending")
-        || text.contains("cannot be approved")
-        || text.contains("changed before Inbox approval")
-        || text.contains("card binding")
-        || text.contains("service access request")
-    {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    };
-    (status, shown).into_response()
 }
 
 /// The response for a held-root write that refused because the person's
@@ -2809,6 +2869,363 @@ pub mod browser_vm_joined_launch;
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod buyer_gateway_policy_tests {
+    use super::*;
+
+    struct CustodyUiEnvRestore(Option<std::ffi::OsString>);
+
+    impl CustodyUiEnvRestore {
+        fn clear() -> Self {
+            let previous = std::env::var_os("ELASTOS_CUSTODY_UI");
+            std::env::remove_var("ELASTOS_CUSTODY_UI");
+            Self(previous)
+        }
+    }
+
+    impl Drop for CustodyUiEnvRestore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                std::env::set_var("ELASTOS_CUSTODY_UI", previous);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custody_capsule_visibility_matches_home_ownership() {
+        let _custody_ui = CustodyUiEnvRestore::clear();
+        assert!(!custody_capsule_visible(false, false, false, false));
+        assert!(custody_capsule_visible(true, false, false, false));
+        assert!(custody_capsule_visible(false, true, false, false));
+        assert!(custody_capsule_visible(false, false, true, false));
+        assert!(custody_capsule_visible(false, false, false, true));
+
+        let data_dir = tempfile::tempdir().unwrap();
+        assert!(!capsule_is_offered(data_dir.path(), "custody"));
+        for capsule in ["creator", "elacity-player", "elacity-reader"] {
+            assert!(capsule_is_offered(data_dir.path(), capsule));
+        }
+
+        let corrupt = tempfile::tempdir().unwrap();
+        let protected = corrupt.path().join("protected-content");
+        std::fs::create_dir(&protected).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let served = protected.join(crate::custody_consent::SERVED_POOLS_FILE);
+        std::fs::write(&served, b"{not-json").unwrap();
+        std::fs::set_permissions(&served, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            capsule_is_offered(corrupt.path(), "custody"),
+            "corrupt custody state must keep Custody visible for repair"
+        );
+
+        let legacy_grants = tempfile::tempdir().unwrap();
+        let protected = legacy_grants.path().join("protected-content");
+        std::fs::create_dir(&protected).unwrap();
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let served = protected.join(crate::custody_consent::SERVED_POOLS_FILE);
+        std::fs::write(
+            &served,
+            br#"{"schema":"elastos.protected-content.custody-served-pools/v2","entries":{},"replica_grant_owners":["did:example:legacy-owner"]}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&served, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = std::fs::read(&served).unwrap();
+        assert!(!capsule_is_offered(legacy_grants.path(), "custody"));
+        assert_eq!(
+            std::fs::read(&served).unwrap(),
+            before,
+            "a visibility read must not migrate legacy replica grants"
+        );
+
+        let unreadable = tempfile::tempdir().unwrap();
+        let data_file = unreadable.path().join("data-file");
+        std::fs::write(&data_file, b"not a data directory").unwrap();
+        assert!(
+            capsule_is_offered(&data_file, "custody"),
+            "unreadable installation state must keep Custody visible for repair"
+        );
+    }
+}
+
+#[cfg(test)]
+mod public_web_viewer_gateway_tests {
+    use super::*;
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Method, Request};
+    use k256::ecdsa::SigningKey;
+    use serde_json::{json, Value};
+    use sha3::Keccak256;
+    use tower::ServiceExt as _;
+
+    const ORIGIN: &str = "https://base.ela.city";
+    const MINT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn test_state(data_dir: &FsPath) -> GatewayState {
+        GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(OnceLock::new()),
+            cache_dir: data_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+
+    fn wallet_key(byte: u8) -> (SigningKey, String) {
+        let key = SigningKey::from_bytes((&[byte; 32]).into()).unwrap();
+        let point = key.verifying_key().to_encoded_point(false);
+        let wallet = format!(
+            "0x{}",
+            hex::encode(&Keccak256::digest(&point.as_bytes()[1..])[12..])
+        );
+        (key, wallet)
+    }
+
+    fn sign(key: &SigningKey, message: &str) -> String {
+        let hash = elastos_runtime::auth::ethereum_signed_message_hash(message.as_bytes());
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&hash).unwrap();
+        let mut bytes = signature.to_bytes().to_vec();
+        bytes.push(recovery_id.to_byte() + 27);
+        format!("0x{}", hex::encode(bytes))
+    }
+
+    fn request(method: Method, uri: &str, origin: Option<&str>, body: Value) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost:61180");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        request
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    async fn json_body(response: Response) -> Value {
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn safe_off_mount_is_hidden_and_home_health_is_unchanged() {
+        let data = tempfile::tempdir().unwrap();
+        let app = gateway_router_with_api_url(
+            test_state(data.path()),
+            "http://localhost:61180".to_string(),
+        );
+        for (method, path) in [
+            (Method::GET, "/public/viewer/health"),
+            (Method::POST, "/public/viewer/siwe/challenge"),
+            (Method::POST, "/public/viewer/custody/prepare"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(method, path, None, json!({})))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        }
+        let health = app
+            .oneshot(request(Method::GET, "/healthz", None, json!({})))
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn custody_routes_bypass_only_viewer_admission_and_close_revokes_reads() {
+        let data = tempfile::tempdir().unwrap();
+        let config = gateway_public_web_viewer::PublicWebViewerConfig {
+            enabled: true,
+            allowed_web_origins: vec![ORIGIN.to_string()],
+            ..gateway_public_web_viewer::PublicWebViewerConfig::default()
+        };
+        let backend = gateway_public_web_viewer::tests::MockBackend::new(true);
+        let public_viewer = gateway_public_web_viewer::router(config, backend).unwrap();
+        let app = gateway_router_with_public_viewer(
+            test_state(data.path()),
+            "http://localhost:61180".to_string(),
+            public_viewer,
+        );
+        let (key, wallet) = wallet_key(24);
+        let challenge = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/public/viewer/siwe/challenge",
+                Some(ORIGIN),
+                json!({ "wallet": wallet }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(challenge.status(), StatusCode::OK);
+        let challenge = json_body(challenge).await;
+        let message = challenge["message"].as_str().unwrap();
+        let verified = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/public/viewer/siwe/verify",
+                Some(ORIGIN),
+                json!({ "message": message, "signature": sign(&key, message) }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(verified.status(), StatusCode::OK);
+        let session = json_body(verified).await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let with_session = |mut request: Request<Body>| {
+            request
+                .headers_mut()
+                .insert(AUTHORIZATION, format!("Bearer {session}").parse().unwrap());
+            request
+        };
+
+        let health = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/public/viewer/health",
+                Some(ORIGIN),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let evil = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/public/viewer/custody/prepare",
+                Some("https://evil.example"),
+                json!({ "wallet": wallet, "mint_id": MINT }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(evil.status(), StatusCode::FORBIDDEN);
+
+        let prepared = app
+            .clone()
+            .oneshot(with_session(request(
+                Method::POST,
+                "/public/viewer/custody/prepare",
+                Some(ORIGIN),
+                json!({ "wallet": wallet, "mint_id": MINT }),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(prepared.status(), StatusCode::OK);
+        let prepared = json_body(prepared).await;
+        let signing_message = prepared["signing_message"].as_str().unwrap();
+        let opened = app
+            .clone()
+            .oneshot(with_session(request(
+                Method::POST,
+                "/public/viewer/custody/open",
+                Some(ORIGIN),
+                json!({
+                    "prepare_id": prepared["prepare_id"],
+                    "signature": sign(&key, signing_message),
+                }),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+        let opened = json_body(opened).await;
+        let token = opened["token"].as_str().unwrap();
+
+        let object = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/public/viewer/object/{MINT}/2"))
+                    .header("host", "localhost:61180")
+                    .header("origin", ORIGIN)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(object.status(), StatusCode::OK);
+        assert_eq!(object.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(object.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(to_bytes(object.into_body(), 64).await.unwrap(), "chunk-2");
+
+        let media = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/public/viewer/media/{MINT}?part=init"))
+                    .header("host", "localhost:61180")
+                    .header("origin", ORIGIN)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(RANGE, "bytes=1-3")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(media.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(media.headers()[CONTENT_RANGE], "bytes 1-3/8");
+        assert_eq!(to_bytes(media.into_body(), 64).await.unwrap(), "bcd");
+
+        let home_cross_origin = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/apps/marketplace/catalog",
+                Some(ORIGIN),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(home_cross_origin.status(), StatusCode::FORBIDDEN);
+
+        let close = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/public/viewer/custody/close")
+                    .header("host", "localhost:61180")
+                    .header("origin", ORIGIN)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(close.status(), StatusCode::NO_CONTENT);
+        let revoked = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/public/viewer/object/{MINT}/2"))
+                    .header("host", "localhost:61180")
+                    .header("origin", ORIGIN)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+    }
+}
 
 #[cfg(test)]
 #[path = "gateway_browser_tests.rs"]

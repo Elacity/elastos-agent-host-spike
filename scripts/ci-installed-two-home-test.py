@@ -24,6 +24,18 @@ ROOT = Path(__file__).resolve().parent.parent
 JOURNEY = runpy.run_path(str(ROOT / 'scripts/ci-installed-journeys.py'))
 
 
+@contextlib.contextmanager
+def alarm_of_caller(seconds):
+    """The alarm that the tested code finds. The one over this whole file goes on afterwards."""
+    started = time.monotonic()
+    left, interval = signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,
+                         max(.001, left - (time.monotonic() - started)) if left else 0, interval)
+
+
 class GraceClock:
     """Real time that stands still until `seen` answers yes, in the first wait on it."""
     def __init__(self, seen):
@@ -1105,11 +1117,17 @@ class TwoHomeReceiptTests(unittest.TestCase):
 
     def test_work_deadline_interrupts_a_hung_phase_and_restores_the_timer(self):
         before = signal.getsignal(signal.SIGALRM)
-        with self.assertRaises(JOURNEY['MessageDeadline']):
-            with JOURNEY['message_timeout'](.05):
-                time.sleep(1)
-        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0,0))
-        self.assertEqual(signal.getsignal(signal.SIGALRM), before)
+        for seconds in (0, 30):
+            with self.subTest(alarm_of_caller=seconds), alarm_of_caller(seconds):
+                started = time.monotonic()
+                with self.assertRaises(JOURNEY['MessageDeadline']):
+                    with JOURNEY['message_timeout'](.05):
+                        time.sleep(1)
+                left, interval = signal.getitimer(signal.ITIMER_REAL)
+                self.assertEqual(interval, 0)
+                self.assertLessEqual(left, max(0, seconds - .05))
+                self.assertGreaterEqual(left, max(0, seconds - (time.monotonic() - started) - .1))
+                self.assertEqual(signal.getsignal(signal.SIGALRM), before)
 
     def test_deadline_cannot_be_swallowed_by_an_oserror_handler(self):
         swallowed = []

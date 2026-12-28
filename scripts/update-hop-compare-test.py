@@ -5,6 +5,7 @@ import copy
 import contextlib
 import base64
 import errno
+import gzip
 import hashlib
 import http.client
 import http.server
@@ -18,6 +19,7 @@ import resource
 import shlex
 import socket
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -900,10 +902,78 @@ class CliFixtureTests(unittest.TestCase):
                 observer.cli_state(self.manifest, home)
         self.assertEqual(observer.cli_coordination(home)["status"], "released")
 
+    def test_the_variable_names_another_start_and_the_update_job_never_sets_it(self):
+        stable = Path(observer.__file__).with_name("update-hop-stable-release.json")
+        self.assertEqual(observer.cli_previous_pin(stable)["version"], "2.0.2")
+        with patch.dict(os.environ, {observer.CLI_PIN_ENV: str(stable)}):
+            self.assertEqual(observer.cli_previous_pin(), observer.cli_previous_pin(stable))
+            # A path that somebody names goes first.
+            self.assertNotEqual(observer.cli_previous_pin(observer.CLI_PREVIOUS_PIN)["version"], "2.0.2")
+        for workflow in (Path(observer.__file__).resolve().parents[1] / ".github/workflows").glob("*.yml"):
+            for variable in (observer.CLI_PIN_ENV, observer.CLI_BROKEN_ONCE_ENV):
+                self.assertNotIn(variable, workflow.read_text(), workflow.name)
+
+    def test_the_start_from_source_is_the_source_that_the_published_release_signs(self):
+        """Two commits called themselves 2.1.0-rc.4. The lab built the earlier one, which made another wallet at sign-up, so
+        its path was green where the published release stopped."""
+        signed = Path(observer.__file__).resolve().parents[1] / (
+            "elastos/crates/elastos-server/tests/fixtures/release-" + observer.CLI_SOURCE_RELEASE["version"] + ".json.gz")
+        raw = gzip.decompress(signed.read_bytes())
+        release = json.loads(raw)
+        self.assertEqual({"version": release["payload"]["version"], "signer": release["signer_did"], "source": release["payload"]["source"]},
+                         observer.CLI_SOURCE_RELEASE)
+        # The file is the published one, as long as GitHub's own update job starts from that version too.
+        pin = observer.cli_previous_pin(observer.CLI_PREVIOUS_PIN)
+        if pin["version"] == observer.CLI_SOURCE_RELEASE["version"]:
+            self.assertEqual((hashlib.sha256(raw).hexdigest(), release["signer_did"]), (pin["release_sha256"], pin["signer_did"]))
+
+    def test_a_release_from_source_is_built_once_and_counts_only_with_its_hash(self):
+        cache, work, built = self.root / "cache", self.root / "work", []
+
+        def build(folder, output, _kubo):
+            self.assertFalse(folder.exists())
+            built.append(folder)
+            output.mkdir()
+            (output / "pin.json").write_text(str(len(built)))
+        work.mkdir()  # a build that was stopped left it
+        with patch.object(observer, "cli_build_source_release", build):
+            def kept():
+                told = observer.cli_keep_source_release(cache, work, self.root / "kubo")
+                file = Path(told["folder"]) / "release.tar"
+                self.assertEqual((told["sha256"], file.parent.name), (observer.digest(file), observer.CLI_SOURCE_RELEASE["source"]["commit"]))
+                self.assertEqual(sorted(path.name for path in file.parent.iterdir()), ["release.sha256", "release.tar"])
+                self.assertTrue(os.access(file, os.X_OK))
+                with tarfile.open(file) as archive:
+                    return archive.extractfile("./pin.json").read(), file
+            self.assertEqual(kept()[0], b"1")
+            said, file = kept()
+            self.assertEqual((said, len(built)), (b"1", 1))
+            file.write_bytes(file.read_bytes() + b"x")
+            self.assertEqual(kept()[0], b"2")
+
+        def fail(folder, *_):
+            folder.mkdir()
+            raise ValueError("no crates here")
+        file.unlink()
+        with patch.object(observer, "cli_build_source_release", fail), self.assertRaisesRegex(ValueError, "no crates here"):
+            observer.cli_keep_source_release(cache, work, self.root / "kubo")
+        self.assertFalse(work.exists())
+        self.assertEqual([path.name for path in file.parent.iterdir()], ["release.sha256"])
+        # The real one starts with nothing that is there already.
+        with self.assertRaisesRegex(ValueError, "fresh work and output folders"):
+            observer.cli_build_source_release(self.root, self.root / "new", self.root / "kubo")
+        # Without node it does not begin to compile.
+        with patch.object(observer.shutil, "which", return_value=None), self.assertRaisesRegex(ValueError, "node is required"):
+            observer.cli_build_source_release(self.root / "work-2", self.root / "new", self.root / "kubo")
+        self.assertFalse((self.root / "work-2").exists())
+
     def test_coordination_refuses_malformed_metadata_and_unsafe_mode(self):
         home, lock = self.coordination_fixture()
         valid = {"pid": 12345, "role": "principal-root-upgrade", "addr": "offline"}
+        observer.write(lock, {**valid, "process_birth": "12345:987654"})
+        self.assertEqual(observer.cli_coordination(home)["status"], "released")
         malformed = [{**valid, "pid": value} for value in (True, 0, -1, "12345", 0x100000000)]
+        malformed += [{**valid, "process_birth": value} for value in ("", None, 123, True)]
         malformed += [{**valid, "role": "gateway"}, {**valid, "addr": "127.0.0.1:1"}, {**valid, "extra": True}, {"pid": 12345}]
         for metadata in malformed:
             with self.subTest(metadata=metadata), self.assertRaisesRegex(ValueError, "metadata differs"):
@@ -4045,7 +4115,7 @@ class CliFixtureTests(unittest.TestCase):
     CONTACT = "c" * 64  # update-hop-kept.test.mjs has the contact and the apps; the page test has a stand-in for them.
     # update-hop-made.test.mjs has what the person made; the page test has a stand-in for it.
     MADE = {name + "_sha256": str(at) * 64 for at, name in enumerate(("talk", "published", "large_file", "photo", "linked_wallet"))}
-    WALLET_ACCOUNT = hashlib.sha256(b'["wallet:one","eip155:20","0xowner",5]').hexdigest()
+    WALLET_ACCOUNT = hashlib.sha256(b'[["wallet:one","eip155:20","0xowner",5]]').hexdigest()
     # The one chat that the page test saves: its id, its title, and who said what.
     def hop_result(self, pinned="0.8.0-alpha.8", new="0.8.0-alpha.9", following="0.8.0-alpha.10", platform="x86_64-linux", staging="restored",
                    rehearsal=False):
@@ -4193,6 +4263,11 @@ class CliFixtureTests(unittest.TestCase):
                 "user_data": {"before_update": sorted(["capsules/sentinel", "config", "fixture-tools", "state", *v3_data]),
                               "after_update": ["state/written-after-update", "capsules/by-cid/" + app]},
                 "account": {"written": {"theme": "light", "revision": 2}, "after_undo": {"theme": "light", "revision": 2, "same_account": True}}}}
+        # The lock of a Home that 2.0.2 set up does not say when its program was born, until the first update.
+        since_2_0_2 = ("m2-check", "m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop")
+        early = observer.cli_version_order(pinned) <= observer.cli_version_order("2.0.2")
+        born = lambda label: {} if early and (label in since_2_0_2 or not label.startswith(("m2-", "seed-", "ubuntu-"))) \
+            else {"process_birth": "linux:0b107-dd2a:24703471"}
         return {
             "schema": "elastos.update-hop.result/v1", "status": "passed", "platform": platform, **target, "mode": "cli-install-update",
             "proof_kind": "real-runtime", "proof_scope": "local-rehearsal" if rehearsal else "ci-rehearsal", "signer_did": "did:key:z6MksYrZzad7EnByyws8hXBqPEvE3apwtqpj15dwebAymbZd",
@@ -4212,7 +4287,7 @@ class CliFixtureTests(unittest.TestCase):
                       "new": {"version": new, "sha256": "b" * 64, "source": source, "version_environment": new},
                       "next": {"version": following, "sha256": "c" * 64, "source": source, "version_environment": following}},
             "setup": {label: reply(label, status="passed", release=release) for label, release in setups.items()},
-            "coordination": {**{label: {"addr": "offline", "pid": holders[label], "role": "principal-root-upgrade", "status": "released"} for label in locked},
+            "coordination": {**{label: {"addr": "offline", "pid": holders[label], "role": "principal-root-upgrade", "status": "released", **born(label)} for label in locked},
                              **{"m1-" + case: {"status": "absent"} for case in refused}},
             "transport": {"m2_http_fallback_requests": 0, "installer_bootstrap_closed": True, "bootstrap_errors": 0},
             "holder_output": [{"label": label, "clean": True, "stdout_sha256": "1" * 64, "stderr_sha256": "2" * 64} for label in ("holder-2", "holder-9")],
@@ -4255,15 +4330,39 @@ class CliFixtureTests(unittest.TestCase):
         home = result["paths"]["m1-install"]["checks"]["initial-home"]
         offer = home["system"]["stages"]["next-offer"]
         said = {**offer, "changes": "Fixture never-ready", "same_window": False, "status":
-                "The update could not start. Your previous release is ready. Check the update again."}
+                "The updated Home could not start. Your previous release is ready. Check the update again."}
         home["never_ready"] = {**home["post_update_rollback"], "elapsed_ms": 128_000, "system": said}
         home["never_ready_first"] = {"from": "3.0.1", "to": self.v3_start(), "elapsed_ms": 131_000, "authenticated_health": True, "preserved": True,
-                                     "system": {**said, "current_version": self.v3_start(), "installed_version": self.v3_start()}}
+                                     "system": {**said, "current_version": self.v3_start(), "installed_version": self.v3_start(),
+                                                "status": observer.cli_never_ready_status(self.v3_start())}}
         return result
+
+    def test_check_result_knows_which_locks_say_when_their_program_was_born(self):
+        stable = str(Path(observer.__file__).with_name("update-hop-stable-release.json"))
+        for pin, silent in (("", ()), (stable, ("m1-install", "m2-apply"))):
+            with self.subTest(pin), patch.dict(os.environ, {observer.CLI_PIN_ENV: pin}):
+                good = self.hop_result(self.v3_start(), "3.0.0", "3.0.1", platform="aarch64-linux", rehearsal=True)
+                observer.cli_check_result(good, "aarch64-linux")
+                for label in ("m1-install", "m2-apply", "seed-version-tampered-binary"):
+                    bad = copy.deepcopy(good)
+                    lock = bad["coordination"][label]
+                    self.assertEqual("process_birth" not in lock, label in silent)
+                    lock.pop("process_birth", None) or lock.update(process_birth="1:2")
+                    with self.assertRaisesRegex(ValueError, f"coordination.{label}.process_birth"):
+                        observer.cli_check_result(bad, "aarch64-linux")
 
     def test_check_result_holds_a_run_to_the_release_that_never_becomes_ready(self):
         good = self.never_ready_result()
         self.assertEqual(observer.cli_check_result(good, "aarch64-linux")["proof_scope"], "local-rehearsal")
+        # Without the second broken release a result is good only for whoever asked for one, and then it may not have two.
+        once = copy.deepcopy(good)
+        del once["paths"]["m1-install"]["checks"]["initial-home"]["never_ready"]
+        with self.assertRaisesRegex(ValueError, "never_ready"):
+            observer.cli_check_result(once, "aarch64-linux")
+        with patch.dict(os.environ, {observer.CLI_BROKEN_ONCE_ENV: "old"}):
+            observer.cli_check_result(once, "aarch64-linux")
+            with self.assertRaisesRegex(ValueError, "never_ready"):
+                observer.cli_check_result(good, "aarch64-linux")
         text = json.dumps(good)
         def home(result):
             return result["paths"]["m1-install"]["checks"]["initial-home"]
@@ -5162,6 +5261,24 @@ echo '{"ready":true}'
                 self.assertEqual(set(json.loads(raw)["authority"]), {"reason", "capabilities", "audit_events"},
                                  f"v2.0.2 rejects {name} authority before cutover")
 
+    def test_the_page_is_told_of_a_release_when_it_can_be_had(self):
+        """The time in which System has to offer a release begins with this file."""
+        told, seen = self.root / "published.json", []
+
+        def publish(phase):
+            seen.append((phase, observer.cli_json(told)["publication"] if told.exists() else "nothing yet"))
+            if phase == "broken":
+                raise ValueError("the publisher did not start")
+
+        published = observer.cli_publish_and_tell(publish, self.root)
+        for phase in ("new", None, "next"):
+            published(phase)
+            self.assertEqual(observer.cli_json(told), {"publication": phase})
+        with self.assertRaisesRegex(ValueError, "did not start"):
+            published("broken")
+        self.assertEqual(observer.cli_json(told), {"publication": "next"})
+        self.assertEqual(seen, [("new", "nothing yet"), (None, "new"), ("next", None), ("broken", "next")])
+
     def test_system_reads_the_original_document_after_each_restart(self):
         source = Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs").read_text()
         # The smoke helper keeps details on the error. Node 26 appends extra arguments to the message.
@@ -5177,7 +5294,8 @@ echo '{"ready":true}'
         script = available + r"""
 import check from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
+let SYSTEM_UPDATE_CURRENT = "2.0.2";
+const SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
 const request_id = "a".repeat(32);
 const HOME_PASSPHRASE = "the phrase of the page test", HOME_URL = "http://localhost:8090/home/";
 const launchTokenFromRoute = route => new URLSearchParams(route.split("#")[1]).get("home_token");
@@ -5223,8 +5341,21 @@ const refreshCurrentHomeToken = () => {
   check(!(missing() && ["signed_out", "locked"].includes(corrupt)), "refreshed before signed Home");
   return { ok: !(missing() && corrupt === "refresh_failed"), homeToken: "home" };
 };
-const markers = [], waitForJourneyEvidence = async (read, predicate) => check(predicate(await read()));
+const markers = [], waitForJourneyEvidence = async (read, predicate, label, limit) => {
+  for (const end = now + limit; label.startsWith("publish ") && !predicate(await read()) && now < end;) await delay(200);
+  check(predicate(await read()), label);
+};
+// The runner needs longer for each release than System has to offer it: until then only the one before can be had.
+const RUNNER_WORKS = 200_000;
+let slowRunner = false, publication, publishes;
+const runner = () => {
+  const next = states[0]?.changes?.replace("Fixture ", "");
+  if (!next || next === publication) return publishes = undefined;
+  publishes ??= now + (slowRunner ? RUNNER_WORKS : 0);
+  if (now >= publishes) publication = next;
+};
 const existsSync = name => {
+  if (name === "published.json") return true;
   // Home has restarted when the runner says so, and is locked if it has a passphrase.
   if (name.startsWith("restart-") && phrase) [locked, reloaded] = [corrupt !== "stays_open", false];
   if (name.startsWith("controller-never-ready")) {
@@ -5255,7 +5386,7 @@ const homeUrl = "http://localhost:8090/home/#home_token=fixture";
 const otherUrl = "http://localhost:8090/home/#home_token=changed";
 const page = { url: () => moved() ? otherUrl : homeUrl,
   screenshot: async () => {}, reload: async () => {
-    reloaded = true; newPage ||= "updated.json" in files;
+    reloaded = finishing = true; newPage ||= "updated.json" in files;
     if (!aborted) return;
     aborted = false;
     throw new Error("page.reload: net::ERR_ABORTED; maybe frame was detached?");
@@ -5309,18 +5440,20 @@ const updated = installed_version => ({ shown: true, installed_version, current_
   same_window: false, status: `Updated to ${installed_version}. Reload Home to finish.` });
 const kept = { shown: true, same_window: true, can_apply: true, installed_version: "3.0.0", current_version: "3.0.0" };
 function journeyStates() {
-  const first = offer("new", "2.0.2", "3.0.0");
-  return [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
+  const first = offer("new", SYSTEM_UPDATE_CURRENT, "3.0.0");
+  return [{shown:true, installed_version:SYSTEM_UPDATE_CURRENT, status:"Home is up to date."}, first, first, updated("3.0.0"),
     offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
     offer("next"), updated("3.0.1"), offer("next")];
 }
 // Home keeps the update from the published updater once it has a passphrase.
 const updaterStates = () => [offer("tampered-binary"), {...kept, status: "Stop Home and start it again, then select Update."}];
 let navigated, loading = false, cutLook = false, cutOff = false, uncounted = 0, aborted = false;
-let locked = false, wallets = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
+let locked = false, wallets = 0, late = 0, finishing = false, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks, guests = false, returned = false, messages = [];
 const readSystemUpdateState = () => {
   check(!locked, "read System of a locked Home");
+  runner();
+  if (publishes !== undefined && now < publishes) return shownState;
   return shownState = states.length === 1 ? states[0] : states.shift();
 };
 // A page that loads again has lost its windows before its load is counted.
@@ -5370,6 +5503,10 @@ let looked = [], shownState;
 process.env.HOME_VIRTUAL_AUTH_UPDATE_CONTACT = "contact";
 let trusted = [];
 const readFileSync = name => {
+  if (name === "published.json") {
+    runner();
+    return JSON.stringify({publication});
+  }
   check.equal(name, "publisher-request.json");
   return JSON.stringify({fingerprint: "87cb-1b77"});
 };
@@ -5403,6 +5540,9 @@ function browserApi(_, token, path, opts) {
     protection_configured: true, root_encrypted: !(corrupt === "encryption" && rows.before),
     recovery_configured: true, recovery_download_available: true, required_actions: actions}};
 }
+// A Home that starts after an update first looks through its programs. System gets no summary before the end of that look,
+// shows that, and loads its page when it is over. Until then every question for the summary is too early.
+const systemHasLoaded = async () => { finishing = false; };
 async function checkSystemRecoveryExport(_, frame, user, bind) {
   recoveryExports += 1;
   const expected = {principal_id: user.principal_id, localhost_root: root};
@@ -5437,13 +5577,24 @@ async function fetch(path, options) {
     check.deepEqual(JSON.parse(options.body), {chain_namespace: "eip155:20"});
     if (locked && corrupt !== "wallet_open") return Response.json({code: "home_locked"}, {status: 423});
     wallets++;
-    if (rows.before && corrupt === "wallet_closed") return Response.json({available: false, accounts: []});
+    // A Home that answers only when it is asked again did not have its wallet at once.
+    // Its first answer is right in everything but its status, so only the look at the status can refuse it.
+    const cutover = rows.rollback && !rows.cutover;
+    const status = corrupt === (cutover ? "wallet_late_cutover" : rows.before ? "wallet_late" : "wallet_late_first") && !late++ ? 503 : 200;
     const account = {account_id: "wallet:one", chain_namespace: "eip155:20", address: "0xowner", linked_at: 5};
     if (rows.before && corrupt === "wallet_changed") account.address = "0xother";
     const second = rows.before && corrupt === "wallet_second" ? [{...account, address: "0xother"}] : [];
+    // Since 2.1.0-rc.4 a new owner has a second row for the same key. The order of the rows says nothing.
+    const base = {...account, account_id: "wallet:base", chain_namespace: "eip155:8453"};
+    if (rows.before && corrupt === "wallet_base_changed") base.linked_at = 6;
+    if (rows.before && corrupt === "wallet_base_moved") base.address = "0xother";
+    const gone = corrupt === "wallet_base_never" || rows.before && corrupt === "wallet_base_lost";
+    if (corrupt === "wallet_early" || SYSTEM_UPDATE_CURRENT !== "2.0.2" && !gone) second.unshift(base);
     // The wallet of another program that the person linked stands beside Home's own.
     const linked = {...account, account_id: "wallet:linked", address: "0xLinked", connector_id: "wallet-metamask"};
-    return Response.json({available: true, accounts: [account, ...(rows.before ? [linked] : []), ...second]});
+    // Rows that Home itself does not vouch for are no answer, however right they look.
+    const closed = rows.before && corrupt === "wallet_closed" || cutover && corrupt === "wallet_closed_cutover";
+    return Response.json({available: !closed, accounts: [...second, account, ...(rows.before ? [linked] : [])]}, {status});
   }
   if (path === "http://localhost:8090/api/apps/system/access/guest-registration") {
     guests = JSON.parse(options.body).enabled;
@@ -5462,6 +5613,7 @@ async function fetch(path, options) {
     return Response.json(path.endsWith("/poll") ? {objects: changed.slice(lost)} : {});
   }
   if (path === "http://localhost:8090/api/apps/system/summary") {
+    if (finishing || rows.before && corrupt === "no_summary") return new Response("Home is finishing the update.", {status: 503});
     return Response.json({access: {guest_registration_enabled: guests && !(rows.before && corrupt === "guests_lost")}});
   }
   if (String(path).startsWith("http://localhost:8090/api/")) {
@@ -5501,12 +5653,23 @@ const launchFailures = {
   no_runtime: {launch_status: "failed", launch_detail: "managed local runtime could not start"}};
 const notOpened = (launch_status, why) => 'Home did not open people at cutover, seen ' + JSON.stringify({status: 200,
   attach_kind: "component", launch_status, why, held: ["attach_kind", "launch_detail", "launch_status", "target"]});
-const failures = {app_refused: notOpened("failed", ["runtime launch failed (400", "app_not_prepared"]),
+const walletSeen = (name, chains, addresses, available, status = 200) => `Home did not show its own wallet accounts at ${name}, seen `
+  + JSON.stringify({status, available, chains, addresses});
+// The update that stays: the wallet is there at once in the new release too, whichever release the Home began with.
+const walletAtCutover = chains => ({wallet_late_cutover: walletSeen("cutover", chains, 1, true, 503),
+  wallet_closed_cutover: walletSeen("cutover", chains, 1, false)});
+// What only a Home that began with 2.1.0-rc.4 can lose.
+const twoRows = {...walletAtCutover(["eip155:20", "eip155:8453"]), wallet_base_never: walletSeen("before", ["eip155:20"], 1, true), wallet_base_lost: walletSeen("rollback", ["eip155:20"], 1, true),
+  wallet_base_moved: walletSeen("rollback", ["eip155:20", "eip155:8453"], 2, true), wallet_base_changed: /^Home changed the wallet account at rollback$/};
+const failures = {...walletAtCutover(["eip155:20"]), app_refused: notOpened("failed", ["runtime launch failed (400", "app_not_prepared"]),
   app_unanswered: notOpened("unconfirmed", ["launch_unconfirmed"]),
   no_runtime: notOpened("failed", ["managed local runtime could not start"]), contact_lost: /^Home lost the contact at rollback$/, document_lost: /^Library lost the publication of the person's document at rollback$/, message_lost: /^Chat did not show the person's two messages at rollback$/,
-  message_changed: /^Chat changed the person's messages at rollback$/, guests_lost: /^Home lost the owner's permission for guests at rollback$/, wallet_changed: /^Home changed the wallet account at rollback$/,
-  wallet_closed: /^Home did not show its one wallet account at rollback$/,
-  wallet_second: /^Home did not show its one wallet account at rollback$/,
+  message_changed: /^Chat changed the person's messages at rollback$/, guests_lost: /^Home lost the owner's permission for guests at rollback$/,
+  no_summary: 'Home gave System no summary at rollback, seen {"status":503}', wallet_changed: /^Home changed the wallet account at rollback$/,
+  wallet_early: walletSeen("before", ["eip155:20", "eip155:8453"], 1, true),
+  wallet_closed: walletSeen("rollback", ["eip155:20"], 1, false),
+  wallet_late: walletSeen("rollback", ["eip155:20"], 1, true, 503), wallet_late_first: walletSeen("before", ["eip155:20"], 1, true, 503),
+  wallet_second: walletSeen("rollback", ["eip155:20", "eip155:20"], 2, true),
   wallet_open: /^a locked Home did not refuse its wallet$/, wrap: /^Home did not wrap its recovery key$/, unlock: /^the passphrase question stayed$/,
   stays_open: /^Home did not refuse its apps before the owner unlocked it at fresh-start$/,
   reloads: /^the page of a locked Home loaded itself again and again for 60s$/,
@@ -5521,9 +5684,11 @@ const failures = {app_refused: notOpened("failed", ["runtime launch failed (400"
   phrase_changed: /authority changed/, salt: /salt/, nonce: /nonce/, encrypted_root_descriptor: /root descriptor/,
   signature: /Profile signature/, salt_changed: /authority changed at cutover/, nonce_changed: /authority changed at cutover/,
   encrypted_root_descriptor_changed: /authority changed at cutover/, signature_changed: /authority changed at cutover/};
-for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
+for ([SYSTEM_UPDATE_CURRENT, corrupt] of [...[null, 2, ...Object.keys(twoRows)].map(name => ["2.1.0-rc.4", name]),
+  ...[null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)].map(name => ["2.0.2", name])]) {
   [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, 0];
   const retry = corrupt !== null;
+  [late, finishing, slowRunner, publication, publishes] = [0, false, !endless(), undefined, undefined];
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
   [phrase, approved, unlocks, locked, wallets, guests, messages] = [null, false, 0, false, 0, false, []];
@@ -5539,7 +5704,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   looked = [];
   const run = checkSystemUpdate(page, passkey);
   if (corrupt) {
-    await check.rejects(run, {message: failures[corrupt] ?? /document changed/});
+    await check.rejects(run, {message: (SYSTEM_UPDATE_CURRENT === "2.0.2" ? failures : twoRows)[corrupt] ?? /document changed/});
     check(!endless() || now < 100_000, "the journey asked a page without end");
   }
   else {
@@ -5564,6 +5729,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   }
 }
 process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = "0";
+slowRunner = false;
 // System may reload, be restored by the shell, or disappear before the first sample.
 for (const next of [false, true]) {
   dropAt = next ? 5 : 2;
@@ -5627,10 +5793,11 @@ for (const next of [false, true]) {
     }
   }
 }
-const comesBack = "The update could not start. Your previous release is ready. Check the update again.";
+const olderSays = "The update could not start. Your previous release is ready. Check the update again.";
+const comesBack = olderSays + "\nThe updated Home could not start. Your previous release is ready. Check the update again.";
 for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesBack], ["system", "Another sentence."]]) {
   process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY = neverReady;
-  returned = false;
+  [returned, slowRunner, publication, publishes] = [false, true, undefined, undefined];
   markers.length = 0;
   // Three crash retries come before the first cutover.
   [nextFrom, dropAt] = [neverReady ? 8 : 7, null];
@@ -5643,7 +5810,7 @@ for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesB
   const first = offer("new", "2.0.2", "3.0.0");
   const broken = version => {
     const seen = offer("never-ready", version);
-    return neverReady ? [seen, {...seen, installed_version: version, status: comesBack}] : [];
+    return neverReady ? [seen, {...seen, installed_version: version, status: comesBack.split("\n")[Number(version !== "2.0.2")]}] : [];
   };
   states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, ...Array(5).fill(first), ...broken("2.0.2"),
     ...(neverReady ? [first] : []), updated("3.0.0"), ...updaterStates(), offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"),

@@ -86,6 +86,15 @@ export function nameEnding(name) {
   return String(name || "").match(/(?<=.)(?:\.tar)?\.(?=[^.]*[a-z])[a-z0-9]{1,10}$/i)?.[0] || "";
 }
 
+// A name that nobody else has, cut because a name has at most 255 bytes.
+export function nameOfItsOwn(name) {
+  const ending = nameEnding(name), start = [...name.slice(0, name.length - ending.length)];
+  return `${start.slice(0, 40).join("")} ${crypto.randomUUID()}${ending}`;
+}
+
+// A window stands there, or somebody types a name.
+export const isTaken = (dialog) => !dialog.classList.contains("hidden") || dialog.ownerDocument.activeElement?.matches(".rename-input");
+
 export function isDirectory(object) {
   return object && object.kind === "directory";
 }
@@ -103,7 +112,19 @@ export function copiedText(message, results) {
   return `${message} ${links === 1 ? "1 link was" : `${links} links were`} not copied.`;
 }
 
-export function movedText(message, results) {
+// Where an earlier try was stopped, Library does not know what is missing: it says
+// where to look. Places in different folders are named with their folder.
+function secondPlaceText(result, done) {
+  const { object, stopped_in: earlier } = result || {};
+  if (!earlier?.length) return "";
+  const beside = earlier.every((place) => parentUri(place) === parentUri(object.uri));
+  const shown = (place) => beside ? baseName(place) : place.replace(/^localhost:\/\/[^/]+\/[^/]+\//, "");
+  return `${done} as ${shown(object.uri)}. An earlier try was stopped. If something is missing, look in ${earlier.map(shown).join(" and ")} too.`;
+}
+
+export function movedText(message, results, done = "Moved") {
+  const second = results.map((result) => secondPlaceText(result, done)).filter(Boolean);
+  if (second.length) message = [...(results.length > 1 ? [message] : []), ...second].join(" ");
   const links = results.reduce((sum, result) => sum + Number(result?.links_left_behind || 0), 0);
   if (!links) return message;
   return `${message} ${links === 1 ? "1 link" : `${links} links`} stayed in the old folder.`;
@@ -147,8 +168,12 @@ export function isWebSpaceUri(uri) {
   return value === "localhost://WebSpaces" || value.startsWith("localhost://WebSpaces/");
 }
 
+// Documents reads a text of up to 16 KiB. Library shows a longer one itself.
+const DOCUMENTS_MAX_BYTES = 16 * 1024;
+
 export function viewerOptions(object) {
-  return Array.isArray(object && object.viewers) ? object.viewers : [];
+  const viewers = Array.isArray(object && object.viewers) ? object.viewers : [];
+  return Number(object?.size || 0) > DOCUMENTS_MAX_BYTES ? viewers.filter((viewer) => viewer?.id !== "documents") : viewers;
 }
 
 export function isArchiveObject(object) {
@@ -172,8 +197,7 @@ export function publishedCid(object) {
   return String(object?.published_cid || "").trim();
 }
 
-// The recorded publication's link. It names the published version, never the
-// file's current bytes, so a later save does not change what was shared.
+// The link names the published version, never the file's current bytes.
 export function publishedLink(object) {
   const cid = publishedCid(object);
   return cid ? `elastos://${cid}` : "";
@@ -197,8 +221,7 @@ export function markPublishedDocuments(objects, documents) {
 
 export const PUBLISH_CONFIRM_BODY = "Your contacts can get it while your Home is open.";
 
-// A shared file whose last repair could not pin it again. Library's record
-// is the last known state; it does not check the pin itself.
+// A shared file whose last repair could not pin it again, as last known.
 export function isSharingBroken(object) {
   const availability = object?.availability;
   const status = typeof availability === "string" ? availability : availability?.status;
@@ -222,6 +245,8 @@ const LIBRARY_ERROR_TEXT = {
   empty_file: "Empty files can't be shared.",
   too_large: "This file is too large to share. Files up to 8 MiB can be shared.",
   stale_revision: "This file changed. Refresh Library and try again.",
+  not_enough_space: "There is not enough free space on this computer. Make room, then upload again.",
+  name_taken: "Something with this name is already there. Choose another name, or try again.",
   unsupported: "This file can't be shared from here.",
   unavailable: "Sharing isn't available right now. Try again.",
   changed_since_publish: "This file changed after you shared it. Stop sharing it first, then share it again.",
@@ -255,7 +280,8 @@ const TECHNICAL_TEXT = /\b(schema|projection|provider|adapter|capability|afforda
 // that is in the way, and a name says nothing about the text around it.
 export function homeErrorText(error, fallback = "Library action failed.") {
   const message = libraryErrorText(error) || String(error?.message || "").trim() || fallback;
-  const judged = message.replace(/^(Home cannot open ).*(, so nothing )/s, "$1$2");
+  const judged = message.replace(/^(Home cannot open ).*(, so nothing )/s, "$1$2")
+    .replace(/^((?:Extraction stopped: )?A file or folder named ").*(", so )|( Files extracted before this stay in ).*$/gs, "$1$2$3");
   return TECHNICAL_TEXT.test(judged) ? "Library action could not be completed." : message;
 }
 
@@ -303,9 +329,7 @@ export function canPreviewObject(object) {
   return !!previewKind(object);
 }
 
-// A type the publish side cannot place. It refuses these before any listing
-// work rather than sealing something no viewer could ever open, so Library
-// must not offer the action for them either.
+// The publish side refuses this type, so Library does not offer it either.
 const UNPLACEABLE_PROTECTED_CONTENT_MIME = "application/octet-stream";
 
 // Which protected item a file becomes once it is listed: "media" is the
@@ -333,10 +357,8 @@ export function isRuntimeCustodyProtectable(object) {
   );
 }
 
-// A minted item is a `.ddrm` capsule, so its own mime says "application/json"
-// and tells us nothing about what it protects. The gateway records the asset's
-// real mime on the protected-content identity; prefer that, and fall back to
-// the object's own mime for anything published before capsules existed.
+// A minted item's own mime is that of its capsule. The gateway records the
+// asset's real one; what is older than capsules has only its own.
 export function assetMimeForProtectedContent(object) {
   const recorded = object?.metadata?.protected_content?.asset_mime;
   return typeof recorded === "string" && recorded.trim() !== ""
@@ -348,21 +370,6 @@ export function viewerForProtectedContent(object) {
   return protectedContentKindFor(assetMimeForProtectedContent(object)) === "media"
     ? "elacity-player"
     : "elacity-reader";
-}
-
-const MAX_UINT256 = (1n << 256n) - 1n;
-const POSITIVE_DECIMAL_INTEGER_RE = /^[0-9]+$/;
-
-export function decimalIntegerToHexQuantity(value) {
-  const text = String(value ?? "").trim();
-  if (!POSITIVE_DECIMAL_INTEGER_RE.test(text)) {
-    throw new Error("Enter a positive whole number.");
-  }
-  const parsed = BigInt(text);
-  if (parsed <= 0n || parsed > MAX_UINT256) {
-    throw new Error("Enter a whole number from 1 to 2^256-1.");
-  }
-  return `0x${parsed.toString(16)}`;
 }
 
 export function iconFor(object) {
@@ -413,6 +420,8 @@ const KIND_WORDS = [
   ["Document", /wordprocessing|msword|opendocument\.text|\/rtf$/, /\.(docx?|odt|rtf|pages)$/],
 ];
 
+export const itemsText = (count) => `${count} item${count === 1 ? "" : "s"}`;
+
 /** What a file is, in a word a person uses. Its exact type stands under Properties. */
 export function kindWord(object) {
   if (isDirectory(object)) return "Folder";
@@ -443,23 +452,6 @@ export function formatTime(timestamp) {
   const value = Number(timestamp || 0);
   if (!value) return "-";
   return new Date(value * 1000).toLocaleString();
-}
-
-export function fileToBase64(file, onProgress) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Could not read file."));
-    reader.onprogress = (event) => {
-      if (event.lengthComputable && typeof onProgress === "function") {
-        onProgress(event.loaded / Math.max(event.total, 1));
-      }
-    };
-    reader.onload = () => {
-      const dataUrl = String(reader.result || "");
-      resolve(dataUrl.split(",", 2)[1] || "");
-    };
-    reader.readAsDataURL(file);
-  });
 }
 
 export function base64ToBlob(data, mime) {

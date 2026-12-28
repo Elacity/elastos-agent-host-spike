@@ -15,7 +15,7 @@ pub(super) const MAX_CONTENT_TOPICS: usize = MAX_TOPICS + 28;
 /// Counts the finished uses, so that two of them have an order.
 static FINISHED: AtomicU64 = AtomicU64::new(1);
 
-/// The joined topics of items. Each one is in `GossipState::joined_topics` too.
+/// The joined topics of items. Each one is in `GossipState::topics` too.
 #[derive(Default)]
 pub(super) struct ContentTopics(HashMap<String, ContentTopic>);
 
@@ -83,7 +83,10 @@ pub(super) async fn make_room(state: &mut GossipState) -> bool {
         let Some(topic) = state.content_topics.first_finished() else {
             return false;
         };
-        leave_gossip_topic(state, &topic).await;
+        if let Err(error) = leave_gossip_topic(state, &topic).await {
+            warn!("carrier: the topic of an item could not be left: {error:#}");
+            return false;
+        }
     }
     true
 }

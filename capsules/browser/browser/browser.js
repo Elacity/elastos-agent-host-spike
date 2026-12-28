@@ -28,6 +28,7 @@ import { bindBrowserInputSurface, focusKeyboardField } from "./browser-input-sur
 import { createPageQuestion } from "./browser-page-question.js?v=browser-20261224a";
 import {
   browserMetricsText,
+  createWalletNotice,
   friendlyOpenError,
   isAuthoritySessionError,
   isMissingRuntimePageError,
@@ -37,6 +38,8 @@ import { createBrowserRemoteDisplay } from "./browser-remote-display.js?v=browse
 import { engineChoiceHidden, renderServiceSelection } from "./browser-service-selection.js?v=browser-20261015a";
 
 const STATUS_TTL_MS = 4200;
+// It has two sentences, and the person looks at the site's own button.
+const WALLET_NOTICE_MS = 12_000;
 const PAGE_STATUS_INTERVAL_MS = 2_500;
 const PAGE_STATUS_FIRST_POLL_MS = 1200;
 const PAGE_STATUS_AFTER_INPUT_DELAY_MS = 650;
@@ -419,7 +422,7 @@ const {
   syncBrowserLocation,
 } = browserLocation;
 
-function showStatus(message, { sticky = false } = {}) {
+function showStatus(message, { sticky = false, forMs = STATUS_TTL_MS } = {}) {
   window.clearTimeout(statusTimer);
   statusNode.replaceChildren();
   const textNode = document.createElement("span");
@@ -453,7 +456,7 @@ function showStatus(message, { sticky = false } = {}) {
   if (!sticky) {
     statusTimer = window.setTimeout(() => {
       statusNode.dataset.visible = "false";
-    }, STATUS_TTL_MS);
+    }, forMs);
   }
 }
 
@@ -1812,7 +1815,14 @@ function updateNavState() {
     document.body.dataset.loading === "true" || !currentPage;
 }
 
+const sayWalletNotice = createWalletNotice((text, gone) => {
+  if (text) showStatus(text, { forMs: WALLET_NOTICE_MS });
+  // Another sentence that came since then is not this notice's to take away.
+  else if (statusNode.querySelector(".browser-status-message")?.textContent === gone) showStatus("");
+});
+
 function syncViewFromResponse(response, { dimensions = true } = {}) {
+  if (response && Object.hasOwn(response, "wallet_notice")) sayWalletNotice(response.wallet_notice);
   if (response && Object.hasOwn(response, "page_question")) {
     pageQuestion.show(response.page_question);
     if (response.page_question && response.accepted === false) {

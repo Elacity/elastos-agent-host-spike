@@ -513,10 +513,11 @@ def of_path_9():
 
 
 def what_they_have(home):
-    """The address of the person's Wallet account, which Home makes when there is none, and whom they have as contacts."""
+    """The networks and the address of the person's Wallet account, which Home makes when there is none, and whom they have
+    as contacts. As in 2.1, the account that a new owner gets has one address on two networks."""
     account = home.app("/api/apps/system/wallet/managed", {"chain_namespace": "eip155:20"})
     assert account.status == 200, f"the person's Wallet account does not open: {account}"
-    return [row["address"] for row in account.json["accounts"]], [
+    return sorted((row["chain_namespace"], row["address"]) for row in account.json["accounts"]), [
         (row["display_name"], row["contact_id"]) for row in of_path_9()["contacts_of"](home)]
 
 
@@ -581,7 +582,7 @@ def person_half(case, home, done, bundle, look):
     assert status.status == 200, f"System does not say how this person can recover: {status}"
     kit = {"principal_id": status.json["principal_id"], "localhost_root": status.json["localhost_root"]}
     theirs = what_they_have(home)
-    assert len(theirs[0]) == len(theirs[1]) == 1, f"the person has no Wallet account or no contact to bring: {theirs}"
+    assert len({address for _, address in theirs[0]}) == len(theirs[1]) == 1, f"the person has no Wallet account or no contact to bring: {theirs}"
     wanted = dict(kit, label="Recovery Kit", download_password=KIT_PASSWORD)
     proof = home.step_up("auth.full-recovery-bundle.export", wanted, app_token=system)
     saved = home.app("/api/auth/recovery/full-export", dict(

@@ -108,6 +108,7 @@ try {
     {
       offers = [offer("chosen", "Prepared model")];
       await menu.getByRole("button", { name: "Refresh models", exact: true }).click();
+      await menu.getByRole("option", { name: "Hosted service, This Home · local", exact: true }).waitFor({ state: "detached" });
       const selected = menu.locator(`[data-model-cid="${cid}"][aria-selected="true"]`);
       await menu.getByRole("option", { name: "Hosted service, This Home · local", exact: true }).waitFor({ state: "detached" });
       await selected.waitFor({ state: "visible" });

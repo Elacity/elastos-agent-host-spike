@@ -661,7 +661,26 @@ async fn test_chat_room_summary_requires_signed_launch_authority() {
     assert_eq!(payload["transport"]["available"], false);
     assert_eq!(
         payload["transport"]["status"],
-        "Collaboration is isolated on this Runtime."
+        "This Home has no chats with other people."
+    );
+    // It says so once. The list of conversations is empty, and no fault that passes.
+    let direct = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/chat-room/direct/conversations?community_status=true")
+                .header("x-elastos-home-token", token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(direct.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"conversations": [], "community_unread": false})
     );
 }
 #[cfg(unix)]

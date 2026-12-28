@@ -608,6 +608,48 @@ async fn a_late_answer_to_a_sign_out_keeps_the_next_person_and_only_them() {
     }
 }
 
+/// Somebody else signed in from another tab. A press on Lock Screen or Sign Out
+/// in the older tab names the person it shows, so the newer sign-in stays. The
+/// same person with a newer sign-in is signed out: who locks Home finds it locked.
+#[tokio::test]
+async fn an_older_tab_signs_out_only_the_person_it_shows() {
+    let mut home = opened().await;
+    let press = |browser: &Browser, person: Option<&str>| {
+        let mut request = super::test_browser_request("localhost:61180", "http://localhost:61180")
+            .method("POST")
+            .uri(SIGN_OUT)
+            .header("cookie", &browser.cookie);
+        if let Some(person) = person {
+            request = request.header("x-elastos-home-person", person);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        browser.app.clone().oneshot(request)
+    };
+    let (_, credential) = install_real_approver(&home.root, "person:local:bob", b"one-tab-other");
+    home.browser.app = router(&home.root).0;
+    let bob = home.browser.sign_in(&credential, 1).await;
+    let refused = press(&home.browser, Some(OWNER)).await.unwrap();
+    assert!(refused.headers().get("set-cookie").is_none());
+    let (status, words) = read(refused).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{words}");
+    let words = words.as_str().unwrap();
+    assert!(words.contains("Their Home stays open."), "{words}");
+    assert!(active(&home.root, &bob));
+    assert_eq!(home.browser.loaded_again().await.as_ref(), Ok(&bob));
+
+    let next = home.browser.sign_in(&credential, 2).await;
+    let person = Some("person:local:bob");
+    let ended = press(&home.browser, person).await.unwrap();
+    assert_eq!(ended.status(), StatusCode::OK);
+    assert!(!active(&home.root, &next) && !active(&home.root, &bob));
+
+    // A page from before the update names nobody.
+    let next = home.browser.sign_in(&credential, 3).await;
+    let ended = press(&home.browser, None).await.unwrap();
+    assert_eq!(ended.status(), StatusCode::OK);
+    assert!(!active(&home.root, &next));
+}
+
 /// The answer to a sign-out never comes, so its cookies stay in the browser.
 /// They open nothing, also after a restart, and the next sign-in clears them.
 #[tokio::test]

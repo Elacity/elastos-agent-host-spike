@@ -133,11 +133,7 @@ pub(in crate::api::gateway) async fn gateway_library_upload(
     .await
     {
         Ok(value) => value,
-        Err(err) => serde_json::json!({
-            "status": "error",
-            "code": "library_error",
-            "message": err.to_string(),
-        }),
+        Err(err) => crate::library::upload_refusal(&err),
     };
     let completed = response.get("status").and_then(|value| value.as_str()) == Some("ok");
     let transfer_receipt = if completed {
@@ -290,11 +286,7 @@ pub(in crate::api::gateway) async fn gateway_library_upload_start(
         updated_at: now,
     };
     if let Err(err) = create_library_upload_session(&state.data_dir, &session) {
-        return library_upload_json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "upload_session_error",
-            err.to_string(),
-        );
+        return library_upload_not_kept(&err);
     }
     let _ = append_provider_effect_audit(
         &state.data_dir,
@@ -399,11 +391,7 @@ pub(in crate::api::gateway) async fn gateway_library_upload_chunk(
         return refusal;
     }
     if let Err(err) = append_library_upload_chunk(&state.data_dir, &mut session, &body) {
-        return library_upload_json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "upload_session_error",
-            err.to_string(),
-        );
+        return library_upload_not_kept(&err);
     }
     Json(serde_json::json!({
         "status": "ok",
@@ -522,11 +510,7 @@ pub(in crate::api::gateway) async fn gateway_library_upload_finish(
     .await
     {
         Ok(value) => value,
-        Err(err) => serde_json::json!({
-            "status": "error",
-            "code": "library_error",
-            "message": err.to_string(),
-        }),
+        Err(err) => crate::library::upload_refusal(&err),
     };
     let completed = response.get("status").and_then(|value| value.as_str()) == Some("ok");
     let transfer_receipt = if completed {
@@ -1260,6 +1244,16 @@ fn library_upload_without_space(data_dir: &FsPath, bytes: u64) -> Option<Respons
         "not_enough_space",
         refused.to_string(),
     ))
+}
+
+/// Why Home could not keep a part. A disk that filled while it wrote is the same
+/// refusal as one that was full before: what arrived earlier waits there.
+fn library_upload_not_kept(error: &anyhow::Error) -> Response {
+    let (status, code) = match crate::library::upload_refusal(error)["code"].as_str() {
+        Some("not_enough_space") => (StatusCode::INSUFFICIENT_STORAGE, "not_enough_space"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "upload_session_error"),
+    };
+    library_upload_json_error(status, code, error.to_string())
 }
 
 fn library_upload_json_error(

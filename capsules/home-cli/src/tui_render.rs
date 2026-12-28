@@ -17,7 +17,7 @@ fn build_tui_screen(snapshot: &HomeSnapshot, state: &TuiState, cols: usize, rows
     // alternate screen. This avoids old tail lines surviving shorter frames without
     // bringing back the heavier full-screen clear on every keypress.
     screen.push_str("\x1b[H\x1b[J");
-    push_screen_line(&mut screen, &render_tabs(state.tab, cols));
+    push_screen_line(&mut screen, &render_tabs(state, cols));
     push_screen_line(&mut screen, &rule(cols));
 
     if state.show_help {
@@ -419,10 +419,9 @@ fn push_screen_blank(buf: &mut String) {
     buf.push_str("\r\n");
 }
 
-fn render_tabs(active: Tab, cols: usize) -> String {
-    let tabs = DEFAULT_TABS
-        .iter()
-        .map(|tab| render_tab(active == *tab, tab.label()))
+fn render_tabs(state: &TuiState, cols: usize) -> String {
+    let tabs = (state.tabs.iter())
+        .map(|tab| render_tab(state.tab == *tab, tab.label()))
         .collect::<Vec<_>>()
         .join("  ");
     pad_ansi_line(&tabs, cols)
@@ -837,6 +836,9 @@ fn network_summary(snapshot: &HomeSnapshot) -> String {
     if !snapshot.runtime.running {
         return "home session not running yet".to_string();
     }
+    if !has_people(snapshot) {
+        return "this version does not connect to other Homes".to_string();
+    }
 
     match snapshot.runtime.peer_count {
         None => "starting up".to_string(),
@@ -921,6 +923,9 @@ fn source_update_policy_label(snapshot: &HomeSnapshot) -> String {
     };
     if snapshot.version.contains("dev") {
         return "disabled in dev builds; use explicit source/update commands".to_string();
+    }
+    if leaves_out(snapshot, "updates") {
+        return "no check by itself; System > About names the command".to_string();
     }
     let channel = if source.channel.trim().is_empty() {
         "stable"

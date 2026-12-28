@@ -311,7 +311,7 @@ mod r3_tests {
         let route_error =
             require_home_launch_token_context(dir.path(), &headers, "home-agent").unwrap_err();
         assert!(
-            route_error.to_string().contains("Signer DID mismatch"),
+            route_error.to_string().contains("Signer key mismatch"),
             "{route_error}"
         );
         let uri = home_agent_workspace_uri(&context);

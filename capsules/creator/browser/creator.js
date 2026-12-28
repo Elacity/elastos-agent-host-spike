@@ -48,10 +48,13 @@ import "./yes-no-sheet.js?v=yes-no-sheet-1";
 // approving in a connector means leaving this page, finding the wallet and
 // coming back. The chain budget is short because nothing is being asked of
 // anyone — if Base has not produced evidence in two minutes, something is
-// wrong and saying so beats spinning.
+// wrong and saying so beats spinning. Finality is different: the transaction
+// is already confirmed and Base finalizes it in about 15 minutes, so that wait
+// gets a budget well past it.
 const PENDING_POLL_INTERVAL_MS = 3000;
 const PENDING_PERSON_BUDGET_MS = 5 * 60 * 1000;
 const PENDING_CHAIN_BUDGET_MS = 2 * 60 * 1000;
+const PENDING_FINALITY_BUDGET_MS = 30 * 60 * 1000;
 
 const CHUNKED_UPLOAD_THRESHOLD_BYTES = 512 * 1024;
 const CHUNKED_UPLOAD_BYTES = 512 * 1024;
@@ -59,6 +62,10 @@ const CHUNKED_UPLOAD_TRANSPORT = "http-chunk-session";
 // This Home's public metadata sharing status (read-only; consent and Stop
 // live in Inbox).
 const PUBLIC_IPFS_API = "/api/apps/creator/public-ipfs";
+const CREATOR_RECOVERY_API = "/api/apps/creator/recovery";
+const DEFAULT_POOL_CONNECT_API = "/api/protected-content/default-pool/connect";
+const DEFAULT_POOL_CONNECT_OPERATION = "protected_content.default_pool.connect";
+const DEFAULT_POOL_CONNECT_SCHEMA = "elastos.protected-content.default-pool.connect/v1";
 
 const MAX_UINT256 = (1n << 256n) - 1n;
 const POSITIVE_DECIMAL_INTEGER_RE = /^[0-9]+$/;
@@ -150,6 +157,205 @@ const NATIVE_PRICE_DECIMALS = 18;
 // the list has not surfaced should not be stopped by the list.
 const MANUAL_CHANNEL_VALUE = "__manual__";
 
+export const RECOVERY_BUNDLE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-bundle-nudge.dismissed/v1";
+export const RECOVERY_COVERAGE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-coverage-nudge.dismissed/v1";
+
+export function creatorRecoveryCoverageNotice(coverage) {
+  if (!coverage || typeof coverage !== "object") {
+    return null;
+  }
+  const status = String(coverage.status || "").trim();
+  const missingCount = Number(coverage.missing_count) || 0;
+  const finalizedCount = Number(coverage.finalized_count) || 0;
+  const unavailableCount = Number(coverage.unavailable_count) || 0;
+  if (status === "outdated") {
+    const items = missingCount === 1 ? "1 minted item" : `${missingCount} minted items`;
+    return {
+      fingerprint: `outdated:${missingCount}:${finalizedCount}:${unavailableCount}`,
+      eyebrow: "Update Recovery Kit",
+      text: `Recovery records for ${items} are missing from your last Recovery Kit. Save a new Recovery Kit to include them. Keep copies of your files backed up separately.`,
+    };
+  }
+  if (status === "unknown" && finalizedCount > 0) {
+    return {
+      fingerprint: `unknown:${missingCount}:${finalizedCount}:${unavailableCount}`,
+      eyebrow: "Update Recovery Kit",
+      text: "Home cannot verify which creator recovery records your earlier Recovery Kit includes. Save a new Recovery Kit to record its coverage. Keep copies of your files backed up separately.",
+    };
+  }
+  if (status === "unavailable") {
+    const text = unavailableCount > 0
+      ? `Recovery records for ${unavailableCount === 1 ? "1 minted item" : `${unavailableCount} minted items`} are unavailable on this Home. A new Recovery Kit can include the other available records. Keep copies of your files backed up separately.`
+      : "Home could not check creator Recovery Kit coverage. Refresh System and try again.";
+    return {
+      fingerprint: `unavailable:${missingCount}:${finalizedCount}:${unavailableCount}`,
+      eyebrow: "Recovery Kit check",
+      text,
+    };
+  }
+  return null;
+}
+
+const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
+const LOCALHOST_LIBRARY_URI_PREFIX = "localhost://";
+const LOCALHOST_LIBRARY_URI_MAX_LEN = 512;
+const LOCALHOST_HANDOFF_CONTROL_CHARS = /[\x00-\x1F\x7F-\u009F]/;
+const LISTING_URI_RE = /^(?:elastos|ipfs):\/\//i;
+
+/** Total Library handoff URI length including the `localhost://` prefix (max 512). */
+export function creatorHandoffUriWithinBounds(uri) {
+  if (typeof uri !== "string" || uri.length > LOCALHOST_LIBRARY_URI_MAX_LEN) {
+    return false;
+  }
+  if (uri.length <= LOCALHOST_LIBRARY_URI_PREFIX.length) {
+    return false;
+  }
+  if (!uri.startsWith(LOCALHOST_LIBRARY_URI_PREFIX)) {
+    return false;
+  }
+  if (LOCALHOST_HANDOFF_CONTROL_CHARS.test(uri)) {
+    return false;
+  }
+  const path = uri.slice(LOCALHOST_LIBRARY_URI_PREFIX.length);
+  if (!path || path.startsWith("/") || /(?:^|\/)\.\.(?:\/|$)/.test(path)) {
+    return false;
+  }
+  return true;
+}
+
+/** Parse a Library handoff query object from Home shell navigation. */
+export function libraryHandoffFromQueryObject(query) {
+  if (!query || typeof query !== "object" || Array.isArray(query)) {
+    return null;
+  }
+  return libraryHandoffFromSearchParams({
+    get(key) {
+      const value = query[key];
+      return value == null ? null : String(value);
+    },
+  });
+}
+
+/** Merge unfinished-protection answers from multiple Library folders. */
+export function mergeUnfinishedProtectionAnswers(answers) {
+  const seen = new Set();
+  const unfinished = [];
+  for (const answer of answers || []) {
+    const entries = answer && Array.isArray(answer.unfinished) ? answer.unfinished : [];
+    for (const entry of entries) {
+      const uri = typeof entry?.uri === "string" ? entry.uri : "";
+      if (!uri || seen.has(uri)) continue;
+      seen.add(uri);
+      unfinished.push(entry);
+    }
+  }
+  return { unfinished };
+}
+
+const UNFINISHED_FOLDER_MAX_DEPTH = 3;
+const UNFINISHED_FOLDER_MAX_DIRS = 32;
+
+function libraryListObjectIsDirectory(object) {
+  return object && object.kind === "directory";
+}
+
+/** Discover Library folder URIs for unfinished-protection scans (bounded BFS). */
+export async function collectUnfinishedProtectionFolderUris(roots, listFolder) {
+  const folders = new Set();
+  const queue = [];
+  let listedDirs = 0;
+
+  for (const root of roots || []) {
+    const uri = typeof root === "string" ? root : root?.uri;
+    if (!uri) continue;
+    const trimmed = String(uri).replace(/\/+$/, "");
+    folders.add(trimmed);
+    folders.add(`${trimmed}/Creator`);
+    queue.push({ uri: trimmed, depth: 0 });
+  }
+
+  while (queue.length > 0 && listedDirs < UNFINISHED_FOLDER_MAX_DIRS) {
+    const { uri, depth } = queue.shift();
+    if (depth >= UNFINISHED_FOLDER_MAX_DEPTH) continue;
+    listedDirs += 1;
+    let data;
+    try {
+      data = await listFolder(uri);
+    } catch {
+      continue;
+    }
+    const objects = Array.isArray(data?.objects) ? data.objects : [];
+    for (const object of objects) {
+      if (!libraryListObjectIsDirectory(object) || !object.uri) continue;
+      const child = String(object.uri).replace(/\/+$/, "");
+      if (folders.has(child)) continue;
+      folders.add(child);
+      queue.push({ uri: child, depth: depth + 1 });
+    }
+  }
+  return [...folders];
+}
+
+export const LIBRARY_HANDOFF_BUSY_MESSAGE =
+  "Finish the current publish before opening another file.";
+
+export function libraryHandoffApplyPlan({ submitting, listed }) {
+  if (submitting) {
+    return { action: "refuse", message: LIBRARY_HANDOFF_BUSY_MESSAGE };
+  }
+  if (listed) {
+    return { action: "reset" };
+  }
+  return { action: "apply" };
+}
+
+/** Copy text inside the sandboxed frame via hidden-field selection. */
+export async function copyTextToClipboard(text, doc = document) {
+  const value = String(text ?? "");
+  if (!value) return false;
+  try {
+    const area = doc.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.left = "-9999px";
+    doc.body.append(area);
+    area.select();
+    const ok = doc.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Use the server's typed failure to name the step that needs attention. */
+export function creatorPublicErrorMessage(message, error) {
+  if (error?.handoffRecovery) {
+    return "Your mint settled. Ask the custody pool operator to recover delivery " +
+      error.handoffRecovery + " before finishing the listing.";
+  }
+  switch (error?.poolNodeRefused?.code) {
+    case "provisioning_refused":
+      return "A custody Home in this hosting pool declined the key share for this file.";
+    case "storage_full":
+      return "A custody Home in this hosting pool has run out of storage.";
+    case "storage_max_unset":
+      return "A custody Home in this hosting pool needs a storage limit before it can accept this file.";
+  }
+  if (error?.walletDefault) {
+    return "Open Wallet and check the default account for this network, then try again.";
+  }
+  if (error?.walletDrift) {
+    return "This file was started with a different account. Open Wallet and select its original account as the default.";
+  }
+  const text = String(message || "").trim();
+  if (!text || /\beip155:\d+/i.test(text) || /\bruntime custody\b/i.test(text)) {
+    return "This Home could not protect the file.";
+  }
+  return text;
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers — exported and covered by creator.test.mjs with `node --test`.
 // ---------------------------------------------------------------------------
@@ -186,7 +392,213 @@ export function classifyProtection(mime) {
   return "object";
 }
 
-/** Verbatim copy of Library's model.js decimalIntegerToHexQuantity. */
+/** Read localStorage safely in sandboxed Home iframes where the getter throws SecurityError. */
+export function safeLocalStorage(win = globalThis) {
+  try {
+    return win?.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the Recovery Kit nudge (or outdated coverage warning) should show. */
+export function recoveryBundleNudgeVisible(
+  storage,
+  { listed = false, recoveryConfigured = false, creatorKitCoverage = null } = {},
+) {
+  const coverageNotice = creatorRecoveryCoverageNotice(creatorKitCoverage);
+  if (coverageNotice) {
+    try {
+      return storage?.getItem(RECOVERY_COVERAGE_NUDGE_STORAGE_KEY) !== coverageNotice.fingerprint;
+    } catch {
+      return true;
+    }
+  }
+  if (listed || recoveryConfigured) {
+    return false;
+  }
+  try {
+    return storage?.getItem(RECOVERY_BUNDLE_NUDGE_STORAGE_KEY) !== "1";
+  } catch {
+    return true;
+  }
+}
+
+export function dismissRecoveryBundleNudge(storage, creatorKitCoverage = null) {
+  try {
+    const coverageNotice = creatorRecoveryCoverageNotice(creatorKitCoverage);
+    if (coverageNotice) {
+      storage?.setItem(RECOVERY_COVERAGE_NUDGE_STORAGE_KEY, coverageNotice.fingerprint);
+      return;
+    }
+    storage?.setItem(RECOVERY_BUNDLE_NUDGE_STORAGE_KEY, "1");
+  } catch {
+    // localStorage may be unavailable in some frames.
+  }
+}
+
+/** Parse a Library → Creator launch handoff from URL search params. */
+export function libraryHandoffFromSearchParams(params) {
+  const source = params && typeof params.get === "function" ? params : null;
+  if (!source) {
+    return null;
+  }
+  const uri = String(source.get("library_uri") || source.get("objectUri") || "").trim();
+  if (!creatorHandoffUriWithinBounds(uri)) {
+    return null;
+  }
+  const nameRaw = String(source.get("library_name") || "").trim() || uri.split("/").pop() || "File";
+  if (nameRaw.length > 256) {
+    return null;
+  }
+  const revision = String(source.get("library_revision") || "").trim();
+  if (!revision || revision.length > 128) {
+    return null;
+  }
+  return { uri, name: nameRaw, revision };
+}
+
+/** Plain message when a Library handoff revision no longer matches the object. */
+export function libraryHandoffRevisionRefusal(handoffRevision, currentRevision) {
+  const expected = String(handoffRevision || "").trim();
+  const actual = String(currentRevision || "").trim();
+  if (!expected) {
+    return "This Library handoff has no revision. Open the file from Library again.";
+  }
+  if (expected === actual) {
+    return "";
+  }
+  return "This Library file changed after you opened it from Library. Open it from Library again, then protect and list.";
+}
+
+/** Stat revision to publish, or throws when the handoff revision drifted. */
+export function statRevisionForLibraryHandoff(handoffRevision, statRevision) {
+  const refusal = libraryHandoffRevisionRefusal(handoffRevision, statRevision);
+  if (refusal) {
+    throw new Error(refusal);
+  }
+  return statRevision;
+}
+
+/** Revision passed to publish: enforce Library handoff binding only when that flow is active. */
+export function revisionForPublish(libraryHandoffActive, handoffRevision, statRevision) {
+  if (libraryHandoffActive) {
+    return statRevisionForLibraryHandoff(handoffRevision, statRevision);
+  }
+  return statRevision;
+}
+
+export function creatorSystemSecurityOpenMessage(homeParentOrigin, topIsSelf) {
+  if (!homeParentOrigin || topIsSelf) {
+    return "Open Creator from Home to change Recovery settings.";
+  }
+  return "";
+}
+
+export function creatorSystemSecurityOpenPayload(homeToken, requestId) {
+  return {
+    type: "home:open-target",
+    target: "system",
+    query: { settings: "security" },
+    homeToken,
+    ...(typeof requestId === "string" && requestId ? { requestId } : {}),
+  };
+}
+
+const HOME_OPEN_TARGET_RESULT_TYPE = "home:open-target-result";
+const HOME_OPEN_TARGET_ACK_MS = 35_000;
+
+/** Post an open-target intent and resolve when Home acknowledges it. */
+export function awaitHomeOpenTargetAck({
+  homeParentOrigin = "",
+  homeToken = "",
+  target = "",
+  query = {},
+  topWindow = null,
+  selfWindow = null,
+  randomUUID = () => crypto.randomUUID(),
+  timeoutMs = HOME_OPEN_TARGET_ACK_MS,
+} = {}) {
+  if (!homeParentOrigin || !homeToken || !target || !topWindow || topWindow === selfWindow) {
+    return Promise.resolve(false);
+  }
+  const requestId = randomUUID();
+  return new Promise((resolve) => {
+    const hostWindow = topWindow;
+    const finish = (ok) => {
+      selfWindow?.clearTimeout?.(timer);
+      selfWindow?.removeEventListener?.("message", receive);
+      selfWindow?.removeEventListener?.("pagehide", cancel);
+      resolve(!!ok);
+    };
+    const receive = (event) => {
+      if (event.source !== hostWindow || event.origin !== homeParentOrigin) {
+        return;
+      }
+      if (event.data?.type !== HOME_OPEN_TARGET_RESULT_TYPE || event.data.requestId !== requestId) {
+        return;
+      }
+      finish(event.data.ok === true);
+    };
+    const cancel = () => finish(false);
+    const timer = selfWindow?.setTimeout?.(cancel, timeoutMs);
+    selfWindow?.addEventListener?.("message", receive);
+    selfWindow?.addEventListener?.("pagehide", cancel);
+    const payloadQuery = query && typeof query === "object" && !Array.isArray(query) ? query : {};
+    try {
+      hostWindow.postMessage(
+        { type: "home:open-target", target, query: payloadQuery, homeToken, requestId },
+        homeParentOrigin,
+      );
+    } catch {
+      cancel();
+    }
+  });
+}
+
+/** Shareable listing link once a mint is sealed (prefers published listing_uri). */
+export function listingShareLink(contentSecurity, published) {
+  const direct = String(published?.listing_uri || published?.published?.listing_uri || "").trim();
+  if (LISTING_URI_RE.test(direct)) {
+    return direct;
+  }
+  const mintId = String(contentSecurity?.mint_id || published?.content_security?.mint_id || "").trim().toLowerCase();
+  if (MINT_ID_HEX_RE.test(mintId)) {
+    return `elastos://${mintId}`;
+  }
+  return "";
+}
+
+/** Submit control while finality is still pending (wallet or chain wait included). */
+export function protectSubmitDisabled({
+  submitting = false,
+  finalityPending = false,
+  listed = false,
+  sourceReady = false,
+  termsValid = true,
+  resellerValid = true,
+  royaltiesValid = true,
+  poolReady = true,
+  fileRefusal = false,
+} = {}) {
+  return Boolean(
+    submitting ||
+    finalityPending ||
+    listed ||
+    fileRefusal ||
+    !sourceReady ||
+    !termsValid ||
+    !resellerValid ||
+    !royaltiesValid ||
+    !poolReady,
+  );
+}
+
+export function defaultPoolConnectIntent() {
+  return { schema: DEFAULT_POOL_CONNECT_SCHEMA };
+}
+
+/** The number of copies in the form that the chain takes. */
 export function decimalIntegerToHexQuantity(value) {
   const text = String(value ?? "").trim();
   if (!POSITIVE_DECIMAL_INTEGER_RE.test(text)) {
@@ -289,6 +701,57 @@ export function summarizeRoyaltyRows(rows) {
   return { sum, target: ROYALTY_TOTAL_TARGET_PERCENT, ok, overLimit };
 }
 
+export function royaltySplitValidation(rows) {
+  const entries = Array.isArray(rows) ? rows : [];
+  const creatorRows = entries.filter((row) => row?.protocol !== true);
+  const protocolRows = entries.filter((row) => row?.protocol === true);
+  const untouched =
+    creatorRows.length === 1 &&
+    creatorRows[0]?.address === "You" &&
+    Number(creatorRows[0]?.royalty) === DEFAULT_CREATOR_ROYALTY_PERCENT &&
+    protocolRows.length === 1 &&
+    protocolRows[0]?.address === "Elacity" &&
+    Number(protocolRows[0]?.royalty) === DEFAULT_PROTOCOL_ROYALTY_PERCENT;
+  if (untouched) {
+    return { ok: true, royalties: null, message: "" };
+  }
+  if (!creatorRows.length) {
+    return { ok: false, royalties: null, message: "Add at least one royalty payee." };
+  }
+  const royalties = [];
+  for (let index = 0; index < creatorRows.length; index += 1) {
+    const row = creatorRows[index] || {};
+    const address = String(row.address || "").trim().toLowerCase();
+    const percentText = String(row.royalty ?? "").trim();
+    const percent = Number(percentText);
+    if (!EVM_ADDRESS_RE.test(address)) {
+      return {
+        ok: false,
+        royalties: null,
+        message: `Payee ${index + 1} needs a valid 0x address.`,
+      };
+    }
+    const units = percent * 10;
+    if (!percentText || !Number.isInteger(units) || units <= 0) {
+      return {
+        ok: false,
+        royalties: null,
+        message: `Payee ${index + 1} needs a percentage in 0.1% steps.`,
+      };
+    }
+    royalties.push({ address, units });
+  }
+  const total = royalties.reduce((sum, row) => sum + row.units, 0);
+  if (total !== CREATOR_ROYALTY_UNITS) {
+    return {
+      ok: false,
+      royalties: null,
+      message: `Creator and collaborator split is ${total} of ${CREATOR_ROYALTY_UNITS} units.`,
+    };
+  }
+  return { ok: true, royalties, message: "" };
+}
+
 /**
  * Scales a human-entered decimal amount (e.g. "0.001") into the integer
  * base-units string for the given currency, using exact string/BigInt
@@ -334,6 +797,26 @@ export function scaleAmountToBaseUnits(amount, decimals, label = "This token") {
     throw new Error("Enter an amount greater than zero.");
   }
   return scaled;
+}
+
+export function resolveOfferedPayToken(payTokens, displayedSymbol) {
+  const list = Array.isArray(payTokens) ? payTokens : [];
+  const selected = String(displayedSymbol || "");
+  if (!selected) return null;
+  return list.find((token) => token && token.symbol === selected) || null;
+}
+
+export function nextCurrencyAfterReset(payTokens, currentSymbol) {
+  const list = Array.isArray(payTokens) ? payTokens : [];
+  const existing = resolveOfferedPayToken(list, currentSymbol);
+  if (existing) return existing.symbol;
+  return list[0]?.symbol || "";
+}
+
+export function displayedCurrencyMatchesTerms(payTokens, displayedSymbol, terms) {
+  const token = resolveOfferedPayToken(payTokens, displayedSymbol);
+  if (!token || !terms) return false;
+  return String(terms.payToken || "").toLowerCase() === String(token.address || "").toLowerCase();
 }
 
 /**
@@ -490,9 +973,9 @@ export function creatorMintFrom(envelope) {
 
 /**
  * Reads the refusal of an earlier attempt that cannot continue as it stands:
- * the file changed, the account or deployment it started under changed, or a
- * request it sent has an unknown outcome. Each stays refused, and each is
- * answered by Start over.
+ * the file changed, the account or deployment it started under changed, a
+ * request it sent has an unknown outcome, or its media preparation failed.
+ * Each stays refused, and each is answered by Start over.
  */
 export function attemptConflictFrom(envelope) {
   const conflict = envelope && envelope.attempt_conflict;
@@ -513,17 +996,12 @@ export function attemptConflictFrom(envelope) {
   return read;
 }
 
-/**
- * STAB-33: reads the server's typed refusal of a pool node that would not
- * keep the mint's key share for its host storage (full, or no maximum set).
- * Returns null when the envelope carries no such refusal.
- */
+/** Read the share refusal the pool adapter reported to Creator. */
 export function poolNodeRefusedFrom(envelope) {
-  const refused = envelope && envelope.pool_node_refused;
-  if (!refused || typeof refused !== "object" || Array.isArray(refused)) return null;
-  const code = textOf(refused.code);
-  if (!code) return null;
-  return { code, poolDid: textOf(refused.pool_did), action: textOf(refused.action) };
+  const refused = envelope?.pool_node_refused;
+  if (refused?.code === "provisioning_refused") return { code: refused.code };
+  if (refused?.code !== "storage_full" && refused?.code !== "storage_max_unset") return null;
+  return { code: refused.code, poolDid: textOf(refused.pool_did), action: textOf(refused.action) };
 }
 
 /**
@@ -541,7 +1019,7 @@ export function recoveryActionsFor(error) {
   }
   // STAB-33: nothing was minted; once the pool node's host has room, the same
   // publish goes through.
-  if (error?.poolNodeRefused) {
+  if (error?.poolNodeRefused?.action === "host_storage") {
     return ["retry"];
   }
   if (error?.creatorMint) {
@@ -549,12 +1027,27 @@ export function recoveryActionsFor(error) {
   }
   const conflict = error?.attemptConflict;
   if (conflict) {
+    if (["custody_saved", "custody_holder_update_required", "remote_seal_shares_pending"].includes(conflict.reason) && conflict.canResume) return ["retry"];
     const actions = [];
     if (conflict.canResume) actions.push("resume");
     if (conflict.canStartOver) actions.push("start_over");
     return actions;
   }
   return [];
+}
+
+export function custodyMintReadinessText(redundancy) {
+  if (redundancy?.acknowledged !== 2 || redundancy.total !== 3 ||
+      redundancy.state !== "reduced" || redundancy.observed_at !== "mint") return "";
+  const atMint = "2 of 3 custody Homes confirmed their shares and copies at mint.";
+  switch (redundancy.catch_up) {
+    case "delivered": return atMint + " The third Home confirmed delivery of its share and copy.";
+    case "pending": return atMint + " Delivery to the third Home is pending.";
+    case "recovery_reported": return atMint + " One custody Home reports an expired delivery. Contact the pool operator.";
+    case "recovery_required": return atMint + " Contact the pool operator to recover the outstanding delivery.";
+    case "unknown": return atMint + " The latest delivery status is unavailable.";
+    default: return atMint;
+  }
 }
 
 /**
@@ -580,11 +1073,56 @@ export function effectPendingFrom(envelope) {
   if (!pending || typeof pending !== "object") {
     return null;
   }
+  const effectId = pending.fee_replacement?.effect_id;
   return {
     reason: String(pending.reason || ""),
     awaitsPerson: pending.awaits_person === true,
     connectorId: pending.connector_id ? String(pending.connector_id) : "",
+    ...(typeof effectId === "string" && /^transaction-effect:sha256:[0-9a-f]{64}$/.test(effectId)
+      ? { feeReplacementEffectId: effectId }
+      : {}),
+    // A confirmed transaction waiting for finality, with the server's
+    // estimate (unix seconds) of when the listing completes, when it has one.
+    finality: pending.wait === "finality",
+    readyAt:
+      Number.isSafeInteger(pending.ready_at) && pending.ready_at > 0 ? pending.ready_at : null,
   };
+}
+
+export const FEE_REPLACEMENT_GENERIC_COPY =
+  "Runtime could not verify this replacement. Check the hash and try again.";
+
+/** Safe copy for `/api/apps/protected-content/fee-replacement` without upstream text. */
+export function feeReplacementStatusCopy(body) {
+  if (body?.status === "verified") return "";
+  const typed = body?.status;
+  if (
+    (typed === "awaiting_confirmation" || typed === "rejected_candidate" || typed === "unavailable")
+    && typeof body?.message === "string"
+    && body.message
+  ) {
+    return body.message;
+  }
+  return FEE_REPLACEMENT_GENERIC_COPY;
+}
+
+/**
+ * What a finality wait says: the transaction is confirmed, the network is
+ * finalizing it, and roughly when the listing completes on its own.
+ */
+export function finalityWaitText(pending, nowMs) {
+  const readyAt = pending && pending.readyAt;
+  let when = "usually about 15 min";
+  if (readyAt) {
+    const leftMs = readyAt * 1000 - nowMs;
+    when =
+      leftMs <= 0
+        ? "any moment now"
+        : leftMs < 60_000
+          ? "under a minute left"
+          : `about ${Math.round(leftMs / 60_000)} min left`;
+  }
+  return `Confirmed on chain. The network is finalizing it (${when}); the listing completes on its own and you can leave this page.`;
 }
 
 /**
@@ -603,18 +1141,35 @@ export function effectPendingFrom(envelope) {
  * inheriting the time spent waiting for something else.
  */
 export function pendingPhase(previous, pending, nowMs) {
-  const reason = pending && pending.awaitsPerson ? "person" : "chain";
+  const reason = pending?.awaitsPerson ? "person"
+    : pending?.reason === "handoff_listing" ? "handoff_listing"
+    : pending?.finality ? "finality" : "chain";
   const startedAt = previous && previous.reason === reason ? previous.startedAt : nowMs;
   return { reason, startedAt, waitedMs: Math.max(0, nowMs - startedAt) };
+}
+
+/**
+ * Query parameters for opening Library directly to a published `.ddrm` capsule's
+ * parent folder (e.g. `Pictures`) and highlighting that object.
+ */
+export function libraryOpenQueryForObjectUri(objectUri) {
+  const trimmed = String(objectUri || "").trim();
+  if (!trimmed.startsWith("localhost://")) return null;
+  const rest = trimmed.slice("localhost://".length);
+  const slash = rest.lastIndexOf("/");
+  if (slash <= 0 || slash === rest.length - 1) return null;
+  const uri = `localhost://${rest.slice(0, slash)}`;
+  return { uri, objectUri: trimmed };
 }
 
 /**
  * How long this page will keep asking, for the wait it is actually in.
  */
 export function pendingBudgetMs(phase) {
-  return phase && phase.reason === "person"
-    ? PENDING_PERSON_BUDGET_MS
-    : PENDING_CHAIN_BUDGET_MS;
+  if (phase && phase.reason === "person") {
+    return PENDING_PERSON_BUDGET_MS;
+  }
+  return phase && phase.reason === "finality" ? PENDING_FINALITY_BUDGET_MS : PENDING_CHAIN_BUDGET_MS;
 }
 
 /**
@@ -666,6 +1221,10 @@ export function mintPoolChoices(pools) {
     }));
 }
 
+export function poolRowHidden(pools) {
+  return !Array.isArray(pools) || pools.length === 0;
+}
+
 export function channelBlockerHint(reason) {
   return Object.hasOwn(CHANNEL_BLOCKER_HINTS, reason)
     ? CHANNEL_BLOCKER_HINTS[reason]
@@ -712,7 +1271,7 @@ export function failureDetailRows(error) {
   const stages = stagesFromProgress(error?.progress);
   if (stages.length) {
     const naming = {
-      encrypt: "Encrypt & escrow",
+      encrypt: "Encrypt and protect access",
       publish: "Store on your Home",
       public_metadata: "Publish metadata on IPFS",
       assemble: "Assemble listing",
@@ -720,7 +1279,13 @@ export function failureDetailRows(error) {
     const reading = { pending: "not started", active: "in progress", done: "done", err: "failed" };
     push(
       "Progress",
-      stages.map((stage) => `${naming[stage.name] || stage.name}: ${reading[stage.state] || stage.state}`).join(", "),
+      stages
+        .map((stage) => {
+          const label = Object.hasOwn(naming, stage.name) ? naming[stage.name] : "Publishing step";
+          const status = Object.hasOwn(reading, stage.state) ? reading[stage.state] : "not complete";
+          return `${label}: ${status}`;
+        })
+        .join(", "),
     );
   }
 
@@ -728,24 +1293,24 @@ export function failureDetailRows(error) {
   if (publicMetadata) {
     const reading = Object.hasOwn(PUBLIC_METADATA_FAILURES, publicMetadata.code)
       ? PUBLIC_METADATA_FAILURES[publicMetadata.code]
-      : publicMetadata.code;
+      : "the metadata could not be published";
     push("Public metadata", `${reading}. No approval was raised, so you can try again`);
   }
 
   const poolNodeRefused = error?.poolNodeRefused;
-  if (poolNodeRefused) {
+  if (poolNodeRefused?.action === "host_storage") {
     const why =
       poolNodeRefused.code === "storage_full"
         ? "its host storage is full"
         : poolNodeRefused.code === "storage_max_unset"
           ? "its host has no storage maximum set"
-          : poolNodeRefused.code;
+          : "its storage needs attention";
     push(
-      "Pool node",
-      `a node in this item's pool refused the key share: ${why}. ` +
-        "Ask that node's Home to free storage or raise its storage maximum, then try again",
+      "Custody Home",
+      `a custody Home in this item's hosting pool refused the key share: ${why}. ` +
+        "Ask that custody Home to free storage or raise its storage maximum, then try again",
     );
-    push("Pool", poolNodeRefused.poolDid);
+    push("Hosting pool", poolNodeRefused.poolDid);
   }
 
   const mint = error?.creatorMint;
@@ -755,7 +1320,7 @@ export function failureDetailRows(error) {
       approval_outstanding: "waiting for a wallet approval already raised",
       already_minted: "already minted and listed",
     };
-    push("Existing attempt", states[mint.state] || mint.state);
+    push("Existing attempt", Object.hasOwn(states, mint.state) ? states[mint.state] : "recorded on this Home");
     push("Its listing id", mint.mintId);
     if (mint.recordedCopies || mint.recordedPrice) {
       push("Its recorded terms", `${mint.recordedCopies} copies at ${mint.recordedPrice}`);
@@ -764,7 +1329,7 @@ export function failureDetailRows(error) {
       push(
         "Differs in",
         mint.differingTerms
-          .map((term) => (Object.hasOwn(TERM_NAMES, term) ? TERM_NAMES[term] : term))
+          .map((term) => (Object.hasOwn(TERM_NAMES, term) ? TERM_NAMES[term] : "terms"))
           .join(", "),
       );
     }
@@ -774,7 +1339,11 @@ export function failureDetailRows(error) {
   if (pending) {
     push(
       "Waiting for",
-      pending.reason === "chain_settlement"
+      pending.reason === "handoff_listing"
+        ? "custody Homes to retain the listing for recovery"
+        : pending.finality
+        ? "the network to finalize the confirmed transaction"
+        : pending.reason === "chain_settlement"
         ? "the network to confirm the transaction"
         : `a wallet approval${pending.connectorId ? ` in ${pending.connectorId}` : ""}`,
     );
@@ -792,27 +1361,35 @@ export function failureDetailRows(error) {
       source_changed: "this file is not the one it started from",
       authority_changed: "it started under another account or setup",
       dispatch_uncertain: "a request it sent has an unknown outcome",
+      custody_saved: "this attempt is saved while custody Homes finish. Choose Resume when they are ready",
+      transaction_reverted: "the chain finalized the failed transaction",
+      transaction_cannot_land: "its wallet nonce was already used",
       approval_open: "its approval is still open. Decline it in Wallet, then try again, or resume it",
       listing_unreadable: "its listing could not be read, so it is kept as it is",
+      media_preparation_failed: "its media preparation failed",
     };
     // Why an approval could not be confirmed closed changes what helps.
     const causes = {
       wallet_unreachable: "Wallet could not be reached to confirm its approval. Resume it to continue",
       not_on_record: "its approval is not on record here. Resume it to continue",
     };
-    let why = Object.hasOwn(reasons, conflict.reason) ? reasons[conflict.reason] : conflict.reason;
+    let why = Object.hasOwn(reasons, conflict.reason)
+      ? reasons[conflict.reason]
+      : "a previous protection attempt exists for this file";
     if (conflict.reason === "approval_open" && Object.hasOwn(causes, conflict.cause)) {
       why = causes[conflict.cause];
     }
     if (conflict.reason === "approval_in_connector") {
       why = `its approval went to ${conflict.connector || "an external wallet"}, which may have signed it. Resume it to finish`;
     }
-    push(
-      "Earlier attempt",
-      conflict.canStartOver
+    const summary = conflict.reason === "custody_saved"
+      ? (conflict.canStartOver
+        ? `${why}, or Start over to protect it again`
+        : why)
+      : (conflict.canStartOver
         ? `cannot continue: ${why}. Start over to protect it again`
-        : `cannot continue: ${why}`,
-    );
+        : `cannot continue: ${why}`);
+    push("Earlier attempt", summary);
   }
   if (error?.approvalClosed) {
     push("Approval", "closed without completing, so this attempt can never settle");
@@ -835,7 +1412,7 @@ export async function discardProtectionAndRetry(uri, request, retry) {
 // Where an unfinished mint stopped, in the names this page's own progress
 // list uses, so "stopped at" points at a row the creator can see.
 const UNFINISHED_STAGE_LABELS = {
-  escrow_incomplete: "Encrypt & escrow",
+  escrow_incomplete: "Encrypt and protect access",
   publish_incomplete: "Store on your Home",
   approval_pending: "Wallet approval",
   approval_in_connector: "Wallet approval",
@@ -843,6 +1420,8 @@ const UNFINISHED_STAGE_LABELS = {
   transaction_sent: "Chain confirmation",
   transaction_unconfirmed: "Chain confirmation",
   transaction_mined: "Assemble listing",
+  transaction_reverted: "Transaction failed",
+  transaction_cannot_land: "Transaction cannot land",
   listing_not_assembled: "Assemble listing",
 };
 
@@ -952,11 +1531,11 @@ export function unfinishedDialogModel(answer, payTokens) {
       : `${mints.length} protections did not finish`,
     items: mints.map((entry) => ({
       entry,
-      line: `${entry.name} — protection stopped at ${
+      line: `For ${entry.name}, protection stopped at ${
         Object.hasOwn(UNFINISHED_STAGE_LABELS, entry.stage)
           ? UNFINISHED_STAGE_LABELS[entry.stage]
           : "an unfinished step"
-      }.`,
+      }.${entry.stage === "escrow_incomplete" ? " This attempt is saved. Choose Resume to continue." : ""}`,
       termsText: entry.resume === "recorded_terms"
         ? formatRecordedTerms(entry.terms, payTokens)
         : "Its terms were not recorded yet, so you will enter them again.",
@@ -991,12 +1570,17 @@ export function renderUnfinishedDialog(doc, model, { onResume, onStartOver }) {
     }
     const actions = doc.createElement("div");
     actions.className = "success-actions";
-    const resume = doc.createElement("button");
-    resume.className = "btn";
-    resume.type = "button";
-    resume.textContent = "Resume";
-    resume.addEventListener("click", () => onResume(item.entry));
-    actions.append(resume);
+    if (
+      item.entry.stage !== "transaction_reverted"
+      && item.entry.stage !== "transaction_cannot_land"
+    ) {
+      const resume = doc.createElement("button");
+      resume.className = "btn";
+      resume.type = "button";
+      resume.textContent = "Resume";
+      resume.addEventListener("click", () => onResume(item.entry));
+      actions.append(resume);
+    }
     if (item.canStartOver) {
       const startOver = doc.createElement("button");
       startOver.className = "btn btn-secondary";
@@ -1029,6 +1613,26 @@ function textOf(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+// Typed `store.unavailable_reason` codes from GET /api/apps/creator/public-ipfs.
+export const PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT = {
+  waiting_for_peers: "Waiting for a network peer before minting can use public IPFS.",
+  swarm_port_in_use: "The configured public IPFS swarm port is in use on this machine.",
+  repo_locked: "The public IPFS repo is locked by another process on this machine.",
+  store_stopping: "The public IPFS node is still stopping from an earlier run.",
+  store_down: "The public IPFS node is not running.",
+  status_pending: "The public IPFS node status is still being read.",
+  store_start_failed: "The public IPFS node did not start.",
+};
+
+/** User detail for a `store` block from the Creator status API. */
+export function publicIpfsStoreUnavailableDetail(store) {
+  const block = store && typeof store === "object" ? store : {};
+  const code = textOf(block.unavailable_reason);
+  if (textOf(block.detail)) return textOf(block.detail);
+  if (!code || !Object.hasOwn(PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT, code)) return "";
+  return PUBLIC_IPFS_STORE_UNAVAILABLE_TEXT[code];
+}
+
 /**
  * The screen a public-IPFS status calls for. A withdrawal comes first, so a
  * Home that is stopping is never offered Agree; then the admin; then consent.
@@ -1045,6 +1649,15 @@ export function publicIpfsGate(status) {
   if (value.consent_enabled !== true) return "consent";
   const store = value.store && typeof value.store === "object" ? value.store : {};
   return store.liveness === "running" && store.ready === true ? "ready" : "starting";
+}
+
+export function publicIpfsPortNotice(status) {
+  const store = status && typeof status === "object" && status.store && typeof status.store === "object"
+    ? status.store
+    : {};
+  if (store.preferred_port_busy !== true || !store.swarm_port) return "";
+  const preferred = store.preferred_swarm_port || 4001;
+  return `Public IPFS is listening on fallback port ${store.swarm_port} because preferred port ${preferred} was in use. External fetch requires port ${store.swarm_port} or NAT traversal/relay.`;
 }
 
 /**
@@ -1180,10 +1793,15 @@ export function createPublicIpfsGateFlow({
 
   function showNotReady() {
     retryWith = () => {
-      view("starting", PUBLIC_IPFS_TEXT.starting);
+      view("starting", PUBLIC_IPFS_TEXT.starting, [], publicIpfsStoreUnavailableDetail(status?.store));
       return waitFor("ready", "starting");
     };
-    view("timeout", PUBLIC_IPFS_TEXT.notReady, ["retry"]);
+    view(
+      "timeout",
+      PUBLIC_IPFS_TEXT.notReady,
+      ["retry"],
+      publicIpfsStoreUnavailableDetail(status?.store),
+    );
   }
 
   function route(next) {
@@ -1195,7 +1813,7 @@ export function createPublicIpfsGateFlow({
         openCreator(next);
         return Promise.resolve();
       case "ready":
-        view("ready", "");
+        view("ready", "", [], publicIpfsPortNotice(next));
         openCreator(next);
         return Promise.resolve();
       case "consent":
@@ -1206,7 +1824,12 @@ export function createPublicIpfsGateFlow({
         view("admin_required", PUBLIC_IPFS_TEXT.adminRequired);
         return Promise.resolve();
       case "starting":
-        view("starting", PUBLIC_IPFS_TEXT.starting);
+        view(
+          "starting",
+          PUBLIC_IPFS_TEXT.starting,
+          [],
+          publicIpfsStoreUnavailableDetail(next.store),
+        );
         return waitFor("ready", "starting");
       default:
         if (textOf(next.stop_pending)) showStillStopping(next);
@@ -1237,6 +1860,9 @@ export function createPublicIpfsGateFlow({
             abort.abort();
           } else if (current === "stopping" && textOf(next.stop_pending)) {
             showStillStopping(next);
+          } else if (current === "starting") {
+            const detail = publicIpfsStoreUnavailableDetail(next.store);
+            if (detail) view("starting", PUBLIC_IPFS_TEXT.starting, [], detail);
           }
         },
       });
@@ -1341,6 +1967,13 @@ function bootCreatorApp() {
     lockedShell: document.querySelector("#locked-shell"),
     shell: document.querySelector("#creator-shell"),
 
+    recoveryBundleNudge: document.querySelector("#recovery-bundle-nudge"),
+    recoveryBundleNudgeHeading: document.querySelector("#recovery-bundle-nudge-heading"),
+    recoveryBundleNudgeText: document.querySelector("#recovery-bundle-nudge-text"),
+    recoveryBundleOpenSystem: document.querySelector("#recovery-bundle-open-system"),
+    recoveryBundleOpenSystemAfterMint: document.querySelector("#recovery-bundle-open-system-after-mint"),
+    recoveryBundleDismiss: document.querySelector("#recovery-bundle-dismiss"),
+
     drop: document.querySelector("#drop"),
     dropTitle: document.querySelector("#drop-title"),
     dropMetaText: document.querySelector("#drop-meta-text"),
@@ -1364,6 +1997,10 @@ function bootCreatorApp() {
     currency: document.querySelector("#currency"),
     poolRow: document.querySelector("#pool-row"),
     poolSelect: document.querySelector("#pool-select"),
+    poolReadiness: document.querySelector("#pool-readiness"),
+    poolConnectButton: document.querySelector("#pool-connect-button"),
+    poolRefresh: document.querySelector("#pool-refresh"),
+    poolRefreshButton: document.querySelector("#pool-refresh-button"),
 
     copiesInput: document.querySelector("#copies-input"),
     category: document.querySelector("#category"),
@@ -1401,8 +2038,13 @@ function bootCreatorApp() {
     successPanel: document.querySelector("#success-panel"),
     successTitle: document.querySelector("#success-title"),
     successDetail: document.querySelector("#success-detail"),
+    custodyStatus: document.querySelector("#custody-delivery-status"),
+    checkCustody: document.querySelector("#check-custody-delivery"),
     mintIdText: document.querySelector("#mint-id-text"),
+    listingUriText: document.querySelector("#listing-uri-text"),
+    copyListingLinkButton: document.querySelector("#copy-listing-link-button"),
     openLibraryButton: document.querySelector("#open-library-button"),
+    openMarketplaceButton: document.querySelector("#open-marketplace-button"),
     resetButton: document.querySelector("#reset-button"),
 
     unfinishedDialog: document.querySelector("#unfinished-dialog"),
@@ -1425,27 +2067,42 @@ function bootCreatorApp() {
   // The currency the creator chose, kept for the next file and when the list
   // is read again. Empty until then: the host's first one is the default.
   let chosenCurrency = "";
+  let offeredPools = [];
+  let poolsReady = false;
+  let confirmedPoolMessage = "";
   let customThumbnail = null;
   // All three are connected. The method travels with the listing terms and
   // decides the channel's `opType`: free creates no operative at all, buy once
   // creates one, and buy and resell creates one that also carries a resale cut.
   let accessMethod = "buy_once";
   let submitting = false;
+  // Covers wallet approval, chain settlement, and in-flight publish work.
+  let finalityPending = false;
+  let recoveryConfigured = false;
+  let recoveryStatusRequest = 0;
+  const firstMintRecoveryText = els.recoveryBundleNudgeText?.textContent || "";
+  let creatorKitCoverage = null;
   // Interval id while a publish is in flight, so the side-channel progress
   // poll is stopped whether the publish succeeds, fails or throws.
   let progressPoll = null;
   let listed = false;
+  let recoveryBundleNudgeDismissed = false;
+  let lastListingShareLink = "";
   let homeChromeReady = false;
   let activeStageName = "";
   // The object this run is protecting, so a recovery action targets the same
   // one the failure was about.
   let lastTargetUri = "";
+  let lastPublishedObjectUri = "";
+  let libraryHandoffRevision = "";
+  let libraryHandoffActive = false;
   // A file already in the Library whose unfinished mint the creator chose to
   // continue: protecting it skips the upload, since its bytes are the ones
   // the mint was started from.
   let resumeTarget = null;
   // Asks for the last run again ("Check again"), whichever kind it was.
   let retryLast = null;
+  let feeReplacement = null;
   // Settles once the host has said which tokens a price may be in, which is
   // what a recorded price is read back in.
   let channelsReady = Promise.resolve();
@@ -1479,6 +2136,206 @@ function bootCreatorApp() {
         }),
     });
     void publicIpfs.start();
+    applyLibraryHandoff(libraryHandoffFromSearchParams(query));
+    void refreshRecoveryConfigured();
+    window.addEventListener("focus", () => void refreshRecoveryConfigured());
+    window.addEventListener("message", handleCreatorShellNavigate);
+  }
+
+  async function refreshRecoveryConfigured() {
+    const request = ++recoveryStatusRequest;
+    try {
+      const response = await fetch(CREATOR_RECOVERY_API, {
+        headers: { accept: "application/json", "x-elastos-home-token": homeToken },
+      });
+      const body = await response.json().catch(() => ({}));
+      if (request !== recoveryStatusRequest) return;
+      recoveryConfigured = response.ok && body.recovery_configured === true;
+      creatorKitCoverage = response.ok && body.creator_kit_coverage && typeof body.creator_kit_coverage === "object"
+        ? body.creator_kit_coverage
+        : null;
+    } catch {
+      if (request !== recoveryStatusRequest) return;
+      recoveryConfigured = false;
+      creatorKitCoverage = null;
+    }
+    refreshRecoveryBundleNudge();
+  }
+
+  function requestHomePasskeyStepUp(operation, request) {
+    return new Promise((resolve, reject) => {
+      if (!homeToken || !homeParentOrigin || !window.top || window.top === window) {
+        reject(new Error("Open Creator from Home to confirm this action."));
+        return;
+      }
+      const requestId = window.crypto?.randomUUID?.()
+        || `passkey-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const finish = (error, token) => {
+        window.removeEventListener("message", receive);
+        window.clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(token);
+      };
+      const receive = (event) => {
+        if (event.origin !== homeParentOrigin || event.source !== window.top) return;
+        const result = event.data;
+        if (
+          result?.type !== "elastos.home.passkey-step-up.result/v1" ||
+          result.requestId !== requestId
+        ) return;
+        const stepUpToken = typeof result.stepUpToken === "string" ? result.stepUpToken.trim() : "";
+        const expectedKeys = stepUpToken
+          ? ["requestId", "stepUpToken", "type"]
+          : ["error", "requestId", "type"];
+        const actualKeys = result && typeof result === "object" && !Array.isArray(result)
+          ? Object.keys(result).sort()
+          : [];
+        if (
+          actualKeys.length !== expectedKeys.length ||
+          !actualKeys.every((key, index) => key === expectedKeys[index])
+        ) {
+          finish(new Error("Passkey confirmation returned an invalid result."));
+          return;
+        }
+        finish(
+          stepUpToken ? null : new Error(result.error || "Passkey confirmation was refused."),
+          stepUpToken,
+        );
+      };
+      window.addEventListener("message", receive);
+      const timer = window.setTimeout(
+        () => finish(new Error("Passkey confirmation timed out.")),
+        120000,
+      );
+      window.top.postMessage({
+        type: "elastos.home.passkey-step-up.request/v1",
+        homeToken,
+        operation,
+        request,
+        requestId,
+      }, homeParentOrigin);
+    });
+  }
+
+  async function connectDefaultHostingPool() {
+    if (submitting || els.poolConnectButton?.disabled) return;
+    const request = defaultPoolConnectIntent();
+    els.poolConnectButton.disabled = true;
+    setStatus("Confirm the default hosting pool with your passkey...");
+    try {
+      const stepUpToken = await requestHomePasskeyStepUp(DEFAULT_POOL_CONNECT_OPERATION, request);
+      const response = await fetch(DEFAULT_POOL_CONNECT_API, {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          "x-elastos-home-token": homeToken,
+        },
+        body: JSON.stringify({ ...request, step_up_token: stepUpToken }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok || body.configured !== true) {
+        throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
+      }
+      confirmedPoolMessage = body.connected === true
+        ? "Default hosting pool connected."
+        : "This Home already uses the default hosting pool.";
+      els.poolReadiness.classList.add("hidden");
+      els.poolRefresh.classList.remove("hidden");
+      await refreshConnectedPool();
+    } catch (error) {
+      setStatus(String(error?.message || "The default hosting pool could not be connected."), "err");
+    } finally {
+      if (els.poolConnectButton) els.poolConnectButton.disabled = false;
+      refreshSubmitEnabled();
+    }
+  }
+
+  async function refreshConnectedPool() {
+    if (!confirmedPoolMessage || els.poolRefreshButton.disabled) return;
+    els.poolRefreshButton.disabled = true;
+    setStatus("Refreshing hosting pools...");
+    try {
+      await loadChannels();
+      if (confirmedPoolMessage) {
+        setStatus(confirmedPoolMessage + " The pool is not in Creator’s list yet.");
+      }
+    } catch {
+      if (confirmedPoolMessage) {
+        renderChannels("Channel list unavailable. Type the address instead.", "Unavailable");
+        setStatus(confirmedPoolMessage + " Creator couldn’t refresh the hosting pool list.", "err");
+      }
+    } finally {
+      els.poolRefreshButton.disabled = false;
+    }
+  }
+
+  function handleCreatorShellNavigate(event) {
+    if (event.origin !== "null" || event.source !== window.parent) return;
+    const data = event.data;
+    if (data?.type !== "elastos.creator.navigate/v1") return;
+    const keys = data && typeof data === "object" ? Object.keys(data).sort() : [];
+    if (data.homeToken !== homeToken || keys.join(",") !== "homeToken,query,type") return;
+    const entry = libraryHandoffFromQueryObject(data.query);
+    if (entry) applyLibraryHandoff(entry);
+  }
+
+  function refreshRecoveryBundleNudge() {
+    if (!els.recoveryBundleNudge) {
+      return;
+    }
+    const coverageNotice = creatorRecoveryCoverageNotice(creatorKitCoverage);
+    els.recoveryBundleNudgeHeading.textContent = coverageNotice?.eyebrow || "Before your first mint";
+    els.recoveryBundleNudgeText.textContent = coverageNotice?.text || firstMintRecoveryText;
+    const show =
+      !recoveryBundleNudgeDismissed &&
+      recoveryBundleNudgeVisible(safeLocalStorage(window), {
+        listed,
+        recoveryConfigured,
+        creatorKitCoverage,
+      });
+    els.recoveryBundleNudge.classList.toggle("hidden", !show);
+  }
+
+  async function openRecoverySettingsFromHome() {
+    const refusal = creatorSystemSecurityOpenMessage(homeParentOrigin, window.top === window);
+    if (refusal) {
+      setStatus(refusal, "err");
+      return;
+    }
+    setStatus("Opening Recovery settings...", "ok");
+    const opened = await awaitHomeOpenTargetAck({
+      homeParentOrigin,
+      homeToken,
+      target: "system",
+      query: { settings: "security" },
+      topWindow: window.top,
+      selfWindow: window,
+    });
+    if (!opened) {
+      setStatus("Could not open Recovery settings. Open System from Home.", "err");
+      return;
+    }
+    setStatus("Recovery settings are open in System.", "ok");
+  }
+
+  function applyLibraryHandoff(entry) {
+    if (!entry) {
+      return;
+    }
+    const plan = libraryHandoffApplyPlan({ submitting, listed });
+    if (plan.action === "refuse") {
+      setStatus(plan.message, "err");
+      return;
+    }
+    if (plan.action === "reset") {
+      resetForAnotherFile();
+    }
+    finalityPending = false;
+    libraryHandoffRevision = String(entry.revision || "").trim();
+    prepareEnterTerms({ uri: entry.uri, name: entry.name, revision: entry.revision });
+    libraryHandoffActive = true;
+    setStatus("Opened from Library. Enter listing terms, then choose Protect and list.");
   }
 
   // -- Public metadata on IPFS ------------------------------------------
@@ -1512,7 +2369,13 @@ function bootCreatorApp() {
     els.shell.classList.toggle("gated", !open);
     els.publicIpfsGate.classList.toggle("hidden", open);
     els.publicMetadataStage?.classList.toggle("hidden", view.gate === "off");
-    if (open) return;
+    if (open) {
+      if (view.gate === "ready" && view.detail && !els.statusText?.textContent?.trim()) {
+        setStatus(view.detail, "ok");
+      }
+      return;
+    }
+
     els.publicIpfsGateText.textContent = view.text || "";
     els.publicIpfsGateDetail.textContent = view.detail || "";
     els.publicIpfsGateDetail.classList.toggle("hidden", !view.detail);
@@ -1549,10 +2412,14 @@ function bootCreatorApp() {
   // way, so a new mint of those files simply proceeds.
   async function offerUnfinished() {
     const roots = await providerApi("roots", {});
-    const homeRoot = (roots.roots || []).find((root) => root.id === "home");
-    if (!homeRoot) return;
-    const folder = `${String(homeRoot.uri).replace(/\/+$/, "")}/Creator`;
-    const answer = await providerApi("unfinished_protections", { uri: folder });
+    const folders = await collectUnfinishedProtectionFolderUris(
+      roots.roots || [],
+      (uri) => providerApi("list", { uri }).catch(() => null),
+    );
+    const answers = await Promise.all(
+      folders.map((uri) => providerApi("unfinished_protections", { uri }).catch(() => null)),
+    );
+    const answer = mergeUnfinishedProtectionAnswers(answers.filter(Boolean));
     await channelsReady;
     const model = unfinishedDialogModel(answer, offeredPayTokens);
     if (!model || !els.unfinishedDialog) return;
@@ -1601,9 +2468,6 @@ function bootCreatorApp() {
     }
     showResumeTarget(entry, "Already in your Library · enter its terms, then choose Protect and list");
     prefillTerms(entry.terms);
-    if (!els.title.value.trim()) {
-      els.title.value = entry.name.replace(/\.[^.]+$/, "");
-    }
     const refusal = fileTypeRefusal(entry.name);
     if (refusal) setStatus(`The earlier attempt was set aside. ${refusal}`, "err");
     else setStatus("The earlier attempt was set aside. Review the terms, then choose Protect and list.");
@@ -1635,8 +2499,14 @@ function bootCreatorApp() {
   // Show which file a continued mint is about, in the same place a picked
   // file shows.
   function showResumeTarget(entry, meta) {
+    if (feeReplacement?.uri !== entry.uri) showFeeReplacement();
     selectedFile = null;
-    resumeTarget = { uri: entry.uri, name: entry.name };
+    libraryHandoffActive = false;
+    resumeTarget = {
+      uri: entry.uri,
+      name: entry.name,
+      revision: String(entry.revision || "").trim(),
+    };
     lastTargetUri = entry.uri;
     listed = false;
     clearFailureDetails();
@@ -1672,9 +2542,6 @@ function bootCreatorApp() {
   function prepareEnterTerms(entry) {
     if (submitting) return;
     showResumeTarget(entry, "Already in your Library · enter its terms, then choose Protect and list");
-    if (!els.title.value.trim()) {
-      els.title.value = entry.name.replace(/\.[^.]+$/, "");
-    }
     const refusal = fileTypeRefusal(entry.name);
     setStatus(refusal, refusal ? "err" : "");
     refreshSubmitEnabled();
@@ -1750,6 +2617,12 @@ function bootCreatorApp() {
     });
 
     els.royaltyAdd.addEventListener("click", () => addRoyaltyRow("", ""));
+    els.poolConnectButton?.addEventListener("click", () => {
+      void connectDefaultHostingPool();
+    });
+    els.poolRefreshButton.addEventListener("click", () => {
+      void refreshConnectedPool();
+    });
 
     els.previewEnabled.addEventListener("change", () => {
       els.previewControls.classList.toggle("hidden", !els.previewEnabled.checked);
@@ -1810,15 +2683,60 @@ function bootCreatorApp() {
         }
       });
     });
+    els.recoveryBundleOpenSystem?.addEventListener("click", () => {
+      openRecoverySettingsFromHome();
+    });
+    els.recoveryBundleOpenSystemAfterMint?.addEventListener("click", () => {
+      openRecoverySettingsFromHome();
+    });
+    els.recoveryBundleDismiss?.addEventListener("click", () => {
+      recoveryBundleNudgeDismissed = true;
+      dismissRecoveryBundleNudge(safeLocalStorage(window), creatorKitCoverage);
+      refreshRecoveryBundleNudge();
+    });
+    els.copyListingLinkButton?.addEventListener("click", () => {
+      copyListingLink();
+    });
     els.openLibraryButton.addEventListener("click", openLibrary);
+    els.openMarketplaceButton?.addEventListener("click", openMarketplace);
     els.resetButton.addEventListener("click", resetForAnotherFile);
+  }
+
+  async function copyListingLink() {
+    if (!lastListingShareLink) {
+      return;
+    }
+    const copied = await copyTextToClipboard(lastListingShareLink);
+    if (copied) {
+      setStatus("Listing link copied.", "ok");
+      return;
+    }
+    if (els.listingUriText) {
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(els.listingUriText);
+        const selection = window.getSelection?.();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        setStatus("Press Ctrl+C or Cmd+C to copy the selected link.", "ok");
+        return;
+      } catch {
+        // Fall through.
+      }
+    }
+    setStatus("Select and copy the listing link from the success panel.", "err");
   }
 
   function onFile(file) {
     if (!file || submitting) return;
+    showFeeReplacement();
     selectedFile = file;
     resumeTarget = null;
+    libraryHandoffRevision = "";
+    libraryHandoffActive = false;
     lastTargetUri = "";
+    lastPublishedObjectUri = "";
+    finalityPending = false;
     clearFailureDetails();
     listed = false;
     const mime = resolveMime(file);
@@ -1829,9 +2747,6 @@ function bootCreatorApp() {
     els.dropMetaText.textContent = `${humanSize(file.size)} · ${mime}${refusal ? "" : opensIn}`;
     els.dropBadge.textContent = kind;
     els.dropBadge.classList.remove("hidden");
-    if (!els.title.value.trim()) {
-      els.title.value = file.name.replace(/\.[^.]+$/, "");
-    }
     const isMedia = kind === "media";
     els.previewSettings.classList.toggle("hidden", !isMedia);
     els.previewEnabled.checked = isMedia;
@@ -1857,7 +2772,7 @@ function bootCreatorApp() {
   // sending them as entered would describe a payout the chain will not make.
   async function collectListing() {
     const listing = {
-      title: els.title.value.trim(),
+      title: els.title.value.trim() || "Protected content",
       description: els.desc.value.trim(),
       category: els.category.value.trim(),
       tags: [],
@@ -1903,45 +2818,11 @@ function bootCreatorApp() {
    * the creator. Only a split naming real addresses is worth sending.
    */
   function collectRoyaltyUnits() {
-    const rows = Array.from(els.royaltyRows.querySelectorAll(".royalty-row"))
-      .filter((row) => row.dataset.protocol !== "true")
-      .map((row) => ({
-        address: row.querySelector(".ry-addr").value.trim().toLowerCase(),
-        units: Math.round((Number.parseFloat(row.querySelector(".ry-pct").value) || 0) * 10),
-      }));
-    if (!rows.length || !rows.every((row) => EVM_ADDRESS_RE.test(row.address))) {
-      return null;
+    const validation = royaltySplitValidation(collectRoyaltyRows());
+    if (!validation.ok) {
+      throw new Error(validation.message);
     }
-    const total = rows.reduce((sum, row) => sum + row.units, 0);
-    if (total !== CREATOR_ROYALTY_UNITS) {
-      return null;
-    }
-    return rows;
-  }
-
-  /**
-   * Why the rows cannot be sent as they stand, or "". The rows as they came
-   * ("You" with the whole share) need nothing: the chain pays the creator.
-   * Every other split goes out as shown or not at all.
-   */
-  function royaltyProblem() {
-    if (!isPaidMethod()) return "";
-    const rows = Array.from(els.royaltyRows.querySelectorAll(".royalty-row"))
-      .filter((row) => row.dataset.protocol !== "true")
-      .map((row) => ({
-        name: row.querySelector(".ry-addr").value.trim(),
-        units: Math.round((Number.parseFloat(row.querySelector(".ry-pct").value) || 0) * 10),
-      }));
-    if (!rows.length || (rows.length === 1 && rows[0].name === "You" && rows[0].units === CREATOR_ROYALTY_UNITS)) {
-      return "";
-    }
-    const unnamed = rows.find((row) => !EVM_ADDRESS_RE.test(row.name.toLowerCase()));
-    if (unnamed) {
-      return `The share of ${unnamed.units / 10}% for “${unnamed.name || "nobody"}” needs a 0x… address.`;
-    }
-    const empty = rows.find((row) => row.units <= 0);
-    if (empty) return `The row of ${shortAddress(empty.name)} has no share.`;
-    return collectRoyaltyUnits() ? "" : "All shares together must be 100%.";
+    return validation.royalties;
   }
 
   // Base64 without a data: URL round trip, and in chunks: a single
@@ -2079,9 +2960,9 @@ function bootCreatorApp() {
     return Array.from(els.royaltyRows.querySelectorAll(".royalty-row"))
       .map((row) => ({
         address: row.querySelector(".ry-addr").value.trim(),
-        royalty: Number.parseFloat(row.querySelector(".ry-pct").value) || 0,
-      }))
-      .filter((row) => row.address || row.royalty);
+        royalty: row.querySelector(".ry-pct").value,
+        protocol: row.dataset.protocol === "true",
+      }));
   }
 
   // Reverts a percent field to its last accepted value if the committed edit
@@ -2112,16 +2993,16 @@ function bootCreatorApp() {
       refreshSubmitEnabled();
       return;
     }
+    // A free item has no shares to split.
+    const validation = isPaidMethod() ? royaltySplitValidation(rows) : { ok: true };
     const { sum, ok, overLimit } = summarizeRoyaltyRows(rows);
-    const problem = royaltyProblem();
-    refreshSubmitEnabled();
     let text;
     let variant = "";
-    if (overLimit) {
-      text = `Total royalty is ${sum.toFixed(1)}% — must not exceed 100%.`;
+    if (!validation.ok) {
+      text = validation.message;
       variant = "bad";
-    } else if (problem) {
-      text = `Total royalty is ${sum.toFixed(1)}%. ${problem}`;
+    } else if (overLimit) {
+      text = `Total royalty is ${sum.toFixed(1)}% — must not exceed 100%.`;
       variant = "bad";
     } else if (ok) {
       text = "Total royalty is 100% ✓";
@@ -2131,6 +3012,7 @@ function bootCreatorApp() {
     }
     els.royaltyTotal.textContent = text;
     els.royaltyTotal.className = `royalty-total ${variant}`.trim();
+    refreshSubmitEnabled();
   }
 
   // -- Submission gate -------------------------------------------------------
@@ -2154,14 +3036,12 @@ function bootCreatorApp() {
       // capability comes from the token, never from the route.
       headers: { accept: "application/json", "x-elastos-home-token": homeToken },
     });
-    if (!response.ok) {
-      renderChannels("Channel list unavailable — type the address instead.");
-      return;
-    }
+    if (!response.ok) throw new Error("Channel list unavailable.");
     const answer = await response.json();
     offeredChannels = Array.isArray(answer.channels) ? answer.channels : [];
+    const previousToken = selectedPayToken();
     offeredPayTokens = Array.isArray(answer.payTokens) ? answer.payTokens : [];
-    renderPayTokens();
+    renderPayTokens(previousToken);
     renderPools(mintPoolChoices(answer.pools));
     if (typeof answer.reason === "string" && answer.reason) {
       offerChannelRecheck();
@@ -2240,7 +3120,11 @@ function bootCreatorApp() {
 
   // The currencies the host offers, in its order: the first is the default,
   // which is a product decision the host makes rather than this page.
-  function renderPayTokens() {
+  function renderPayTokens(previousToken) {
+    const retainedToken = previousToken && offeredPayTokens.find((token) =>
+      token.address === previousToken.address && token.decimals === previousToken.decimals
+    );
+    if (previousToken && !retainedToken) els.priceInput.value = "";
     if (!offeredPayTokens.length) {
       // Nothing to price in, and nothing this page may invent: say so where
       // the creator is looking rather than refusing at the end.
@@ -2261,16 +3145,19 @@ function bootCreatorApp() {
     }
     // A chosen currency that is not offered any more leaves the field empty.
     // The amount beside it was meant in that one and in no other.
-    els.currency.value = chosenCurrency || offeredPayTokens[0].symbol;
+    els.currency.value = retainedToken?.symbol || chosenCurrency || offeredPayTokens[0].symbol;
     refreshSubmitEnabled();
   }
 
-  // Plan B POOL-MINT: the pools this Home mints into. Shown only when there
-  // is a choice to make; one pool needs no picker.
+  // Plan B POOL-MINT: the pools this Home mints into. Shown whenever at least one
+  // connected hosting pool is available so creators can see and confirm it.
   function renderPools(pools) {
     if (!els.poolSelect || !els.poolRow) {
       return;
     }
+    const previousPoolDid = els.poolSelect.value;
+    offeredPools = pools;
+    poolsReady = true;
     els.poolSelect.replaceChildren();
     for (const pool of pools) {
       const option = document.createElement("option");
@@ -2278,7 +3165,18 @@ function bootCreatorApp() {
       option.textContent = pool.label;
       els.poolSelect.append(option);
     }
-    els.poolRow.classList.toggle("hidden", pools.length < 2);
+    if (pools.length > 0) {
+      const retained = pools.find((pool) => pool.poolDid === previousPoolDid);
+      els.poolSelect.value = retained ? retained.poolDid : pools[0].poolDid;
+    }
+    els.poolRow.classList.toggle("hidden", poolRowHidden(pools));
+    if (pools.length && confirmedPoolMessage) {
+      setStatus(confirmedPoolMessage, "ok");
+      confirmedPoolMessage = "";
+    }
+    els.poolReadiness?.classList.toggle("hidden", pools.length > 0 || Boolean(confirmedPoolMessage));
+    els.poolRefresh.classList.toggle("hidden", !confirmedPoolMessage);
+    refreshSubmitEnabled();
   }
 
   function selectedPoolDid() {
@@ -2310,9 +3208,9 @@ function bootCreatorApp() {
   // eighteen-decimal mint.
   function selectedPayToken() {
     const selected = els.currency ? els.currency.value : "";
-    const found = offeredPayTokens.find((token) => token.symbol === selected);
     // A free mint has no price, so it has no currency to choose.
-    return found || (isPaidMethod() ? null : offeredPayTokens[0]) || null;
+    if (!selected && !isPaidMethod()) return offeredPayTokens[0] || null;
+    return resolveOfferedPayToken(offeredPayTokens, selected);
   }
 
   function resellerCutDeciPercent() {
@@ -2368,14 +3266,17 @@ function bootCreatorApp() {
 
   function refreshSubmitEnabled() {
     const source = selectedFile || resumeTarget;
-    els.submitButton.disabled =
-      submitting ||
-      !source ||
-      !!fileTypeRefusal(source.name) ||
-      listed ||
-      !validResellerCut() ||
-      !!royaltyProblem() ||
-      !validCopiesAndPrice();
+    els.submitButton.disabled = protectSubmitDisabled({
+      submitting,
+      finalityPending,
+      listed,
+      sourceReady: Boolean(source),
+      fileRefusal: source ? Boolean(fileTypeRefusal(source.name)) : false,
+      termsValid: Boolean(validCopiesAndPrice()),
+      resellerValid: validResellerCut(),
+      royaltiesValid: !isPaidMethod() || royaltySplitValidation(collectRoyaltyRows()).ok,
+      poolReady: poolsReady && offeredPools.length > 0,
+    });
   }
 
   // -- Progress tracker -------------------------------------------------------
@@ -2408,6 +3309,14 @@ function bootCreatorApp() {
   // which the server does not describe at all.
   function applyServerProgress(progress) {
     const mapped = stagesFromProgress(progress);
+    const readiness = custodyMintReadinessText(progress?.custody_redundancy);
+    let note = els.progressSteps.parentElement.querySelector("[data-custody-readiness]");
+    if (readiness && !note) {
+      note = document.createElement("p");
+      note.dataset.custodyReadiness = "";
+      els.progressSteps.parentElement.append(note);
+    }
+    if (note) { note.textContent = readiness; note.hidden = !readiness; }
     if (!mapped.length) return;
     // "Transcode & fragment" has no stage of its own on the server, and it does
     // not need one: a mint record exists only once protection produced an
@@ -2424,6 +3333,7 @@ function bootCreatorApp() {
 
   function resetStages() {
     activeStageName = "";
+    els.progressSteps.parentElement.querySelector("[data-custody-readiness]")?.remove();
     ["analyze", "transcode", "encrypt", "publish", "public_metadata", "assemble"].forEach((stage) =>
       setStage(stage, ""),
     );
@@ -2436,16 +3346,35 @@ function bootCreatorApp() {
 
   async function protectAndList() {
     const source = selectedFile || resumeTarget;
-    if (submitting || !source || fileTypeRefusal(source.name)) return;
+    if (
+      finalityPending ||
+      submitting ||
+      !source ||
+      fileTypeRefusal(source.name)
+    ) {
+      return;
+    }
+    if (!poolsReady || offeredPools.length === 0) {
+      setStatus("Connect a hosting pool before uploading this file.", "err");
+      return;
+    }
     const terms = validCopiesAndPrice();
     if (!terms) return;
-    if (!els.title.value.trim()) {
+    // An empty field takes the name that stands in it. Spaces are no name.
+    if (els.title.value && !els.title.value.trim()) {
       setStatus("Give this listing a title.", "err");
       els.title.focus();
       return;
     }
+    if (isPaidMethod()
+      && !displayedCurrencyMatchesTerms(offeredPayTokens, els.currency ? els.currency.value : "", terms)) {
+      setStatus("Displayed currency does not match the selected payment token.", "err");
+      return;
+    }
+    finalityPending = true;
     submitting = true;
     refreshSubmitEnabled();
+    refreshRecoveryBundleNudge();
     setStatus("");
     clearFailureDetails();
 
@@ -2488,6 +3417,7 @@ function bootCreatorApp() {
       setStage("analyze", "done");
     } catch (error) {
       submitting = false;
+      finalityPending = false;
       refreshSubmitEnabled();
       throw error;
     }
@@ -2538,8 +3468,9 @@ function bootCreatorApp() {
       setStage("assemble", "done");
 
       const mintId = published?.content_security?.mint_id || "";
+      lastPublishedObjectUri = String(published?.object?.uri || "").trim();
       resumeTarget = null;
-      showSuccess(mintId, settledFrom(published?.content_security));
+      showSuccess(mintId, settledFrom(published?.content_security), listingShareLink(published?.content_security, published), published?.content_security?.custody_redundancy);
     } finally {
       if (progressPoll !== null) {
         window.clearInterval(progressPoll);
@@ -2583,6 +3514,7 @@ function bootCreatorApp() {
         // escrow as still running, because the budget happened to be spent, is
         // how a finished stage came to look unfinished.
         applyServerProgress(error.progress);
+        showFeeReplacement(pending.feeReplacementEffectId, targetUri);
         phase = pendingPhase(phase, pending, Date.now());
         if (phase.waitedMs >= pendingBudgetMs(phase)) {
           // Say what actually happened: this page stopped asking. The wait may
@@ -2604,6 +3536,12 @@ function bootCreatorApp() {
       const where = pending.connectorId || "your wallet";
       return `Waiting for you to approve this transaction in ${where}${elapsed}...`;
     }
+    if (pending.reason === "handoff_listing") {
+      return `Custody Homes are retaining the listing for recovery${elapsed}...`;
+    }
+    if (pending.finality) {
+      return finalityWaitText(pending, Date.now());
+    }
     if (pending.reason === "chain_settlement") {
       return `Approved. Waiting for the network to confirm the transaction${elapsed}...`;
     }
@@ -2616,14 +3554,24 @@ function bootCreatorApp() {
 
   async function publishWithRevisionRetry(targetUri, terms) {
     const stat = await providerApi("stat", { uri: targetUri });
+    const boundRevision = revisionForPublish(
+      libraryHandoffActive,
+      libraryHandoffRevision,
+      stat.object?.revision,
+    );
     try {
-      return await publishOnce(targetUri, stat.object?.revision, terms);
+      return await publishOnce(targetUri, boundRevision, terms);
     } catch (error) {
-      if (!/revision/i.test(String(error?.message || ""))) {
+      if (libraryHandoffActive || !/revision/i.test(String(error?.message || ""))) {
         throw error;
       }
       const freshStat = await providerApi("stat", { uri: targetUri });
-      return await publishOnce(targetUri, freshStat.object?.revision, terms);
+      const freshRevision = revisionForPublish(
+        libraryHandoffActive,
+        libraryHandoffRevision,
+        freshStat.object?.revision,
+      );
+      return await publishOnce(targetUri, freshRevision, terms);
     }
   }
 
@@ -2658,6 +3606,11 @@ function bootCreatorApp() {
       }
       if (response.wallet_drift) {
         error.walletDrift = response.wallet_drift;
+      }
+      if (response.code === "custody_handoff_recovery_required" &&
+          typeof response.provisioning_id === "string" && /^[0-9a-f]{64}$/.test(response.provisioning_id)) {
+        error.handoffRecovery = response.provisioning_id;
+        throw error;
       }
       const attemptConflict = attemptConflictFrom(response);
       if (attemptConflict) {
@@ -2711,8 +3664,20 @@ function bootCreatorApp() {
   // creator has to be able to tell the two apart, especially since a mint
   // keeps the account it started with and that account may no longer be the
   // one they would choose today.
-  function showSuccess(mintId, settled) {
+  function showSuccess(mintId, settled, shareLink = "", redundancy = null) {
+    showFeeReplacement();
     listed = true;
+    finalityPending = false;
+    refreshRecoveryBundleNudge();
+    lastListingShareLink = String(shareLink || listingShareLink({ mint_id: mintId }, null)).trim();
+    if (els.copyListingLinkButton) {
+      els.copyListingLinkButton.classList.toggle("hidden", !lastListingShareLink);
+      els.copyListingLinkButton.disabled = !lastListingShareLink;
+    }
+    if (els.openMarketplaceButton) {
+      els.openMarketplaceButton.classList.toggle("hidden", !lastListingShareLink);
+      els.openMarketplaceButton.disabled = !lastListingShareLink;
+    }
     if (settled && settled.before) {
       setStatus("Already listed.", "ok");
       els.successTitle.textContent = "Already listed.";
@@ -2724,7 +3689,31 @@ function bootCreatorApp() {
       els.successDetail.textContent = "";
       els.successDetail.hidden = true;
     }
+    const readiness = custodyMintReadinessText(redundancy);
+    els.custodyStatus.textContent = readiness;
+    els.custodyStatus.hidden = !readiness;
+    els.checkCustody.hidden = !readiness;
+    els.checkCustody.disabled = false;
+    const sourceUri = lastTargetUri;
+    els.checkCustody.onclick = async () => {
+      els.checkCustody.disabled = true;
+      const buttonAction = els.checkCustody.onclick;
+      let observation;
+      try {
+        const answer = await providerApi("publish_progress", { uri: sourceUri, custody_mint_id: mintId });
+        observation = answer?.custody_redundancy;
+      } catch { /* The mint observation remains available while its holders are offline. */ }
+      if (!listed || els.checkCustody.onclick !== buttonAction) return;
+      els.custodyStatus.textContent = custodyMintReadinessText(observation) ||
+        custodyMintReadinessText({ ...redundancy, catch_up: "unknown" });
+      els.checkCustody.disabled = false;
+    };
     els.mintIdText.textContent = mintId ? `Listing ${mintId}` : "";
+    if (els.listingUriText) {
+      els.listingUriText.textContent = lastListingShareLink;
+      els.listingUriText.hidden = !lastListingShareLink;
+      els.listingUriText.classList.toggle("hidden", !lastListingShareLink);
+    }
     els.successPanel.classList.remove("hidden");
     refreshSubmitEnabled();
   }
@@ -2755,6 +3744,8 @@ function bootCreatorApp() {
   // protecting the same file again picks the same mint back up — the mint
   // keeps its identity across retries, which is what makes that safe.
   function showPending(pending, error) {
+    finalityPending = true;
+    refreshSubmitEnabled();
     // This page stopped asking; that is not the same as the wait still being
     // on. The last answer is as old as the moment polling stopped, and stating
     // it as current is how a creator was told to approve a transaction that had
@@ -2765,32 +3756,99 @@ function bootCreatorApp() {
     const was =
       pending && pending.awaitsPerson
         ? `an approval in ${where}`
-        : "the network to confirm the transaction";
+        : pending?.reason === "handoff_listing"
+          ? "custody Homes to retain the listing for recovery"
+        : pending && pending.finality
+          ? "the network to finalize the confirmed transaction"
+          : "the network to confirm the transaction";
     if (paused) {
       setStatus(
         `Checking paused. The last thing this was waiting for was ${was}; it may have finished since. Check again to pick up the same listing.`,
       );
     } else if (pending && pending.awaitsPerson) {
       setStatus(`Waiting for ${was}. The listing continues on its own once you approve it.`);
+    } else if (pending?.reason === "handoff_listing") {
+      setStatus("Custody Homes are retaining the listing for recovery. Runtime will check again.");
+    } else if (pending && pending.finality) {
+      setStatus(finalityWaitText(pending, Date.now()));
     } else {
       setStatus("The transaction is approved and the network has not confirmed it yet.");
     }
     clearFailureDetails();
     renderFailureDetails(error);
     renderResumeAction();
+    showFeeReplacement(pending?.feeReplacementEffectId, lastTargetUri);
+  }
+
+  function showFeeReplacement(effectId, uri) {
+    if (effectId && uri && feeReplacement?.effectId === effectId && feeReplacement.uri === uri) return;
+    const panel = document.querySelector("#fee-replacement");
+    if (!panel) return;
+    panel.hidden = !effectId || !uri;
+    const form = panel.querySelector("form");
+    form.reset();
+    form.querySelector("button").disabled = false;
+    form.querySelector("[role=status]").textContent = "";
+    panel.open = false;
+    const pending = panel.hidden ? null : { effectId, uri };
+    feeReplacement = pending;
+    form.onsubmit = pending ? async (event) => {
+      event.preventDefault();
+      const button = form.querySelector("button");
+      if (button.disabled || feeReplacement !== pending || lastTargetUri !== uri) return;
+      const status = form.querySelector("[role=status]");
+      const replacementHash = form.elements.replacement_hash.value.trim();
+      if (!/^0x[0-9a-fA-F]{64}$/.test(replacementHash)) {
+        status.textContent = "Enter a transaction hash with 0x followed by 64 hexadecimal characters.";
+        return;
+      }
+      button.disabled = true;
+      status.textContent = "Checking the replacement transaction…";
+      try {
+        const response = await fetch("/api/apps/protected-content/fee-replacement", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-elastos-home-token": homeToken },
+          body: JSON.stringify({ effect_id: effectId, replacement_hash: replacementHash }),
+        });
+        const body = await response.json();
+        if (!response.ok || body.status !== "verified") {
+          if (feeReplacement !== pending) return;
+          status.textContent = feeReplacementStatusCopy(body);
+          button.disabled = false;
+          return;
+        }
+      } catch {
+        if (feeReplacement !== pending) return;
+        status.textContent = feeReplacementStatusCopy(null);
+        button.disabled = false;
+        return;
+      }
+      if (feeReplacement !== pending || lastTargetUri !== uri) return;
+      status.textContent = "Replacement verified. Checking the listing…";
+      // The active publish already checks this effect. A paused one uses the
+      // same retry that Check again uses.
+      if (!submitting && retryLast) {
+        try {
+          await retryLast();
+        } catch (error) {
+          if (error?.pending) showPending(error.pending, error);
+          else showFailure(error);
+        }
+      }
+    } : null;
   }
 
   // Resuming is protecting the same file again, which picks the same mint back
   // up: the mint keeps its identity across retries, so this raises no second
   // effect and signs nothing new. That is what makes offering it safe, and it
   // is what the old message asked the creator to do by hand.
-  function renderResumeAction() {
+  function renderResumeAction(label = "Check again") {
     const retry = retryLast;
     if (!retry) return;
     const resume = document.createElement("button");
     resume.className = "btn";
     resume.type = "button";
-    resume.textContent = "Check again";
+    resume.textContent = label;
     resume.addEventListener("click", () => {
       resume.disabled = true;
       void Promise.resolve(retry())
@@ -2857,7 +3915,7 @@ function bootCreatorApp() {
     // Nothing was raised for approval, so asking for the same publish again
     // is the way on.
     if (actions.includes("retry")) {
-      renderResumeAction();
+      renderResumeAction(error?.attemptConflict?.canResume ? "Resume" : undefined);
       return;
     }
     // The earlier attempt is the one that holds this file now, so the way on
@@ -2887,6 +3945,13 @@ function bootCreatorApp() {
     discard.addEventListener("click", () => {
       void discardAndRetry(discard, targetUri, sourceFile);
     });
+    if (error?.attemptConflict?.reason !== "transaction_reverted") {
+      const warning = document.createElement("p");
+      warning.className = "hint";
+      warning.textContent =
+        "Check Wallet first. If you already confirmed the transaction, starting over can mint the file twice.";
+      els.recoveryActions.append(warning);
+    }
     els.recoveryActions.append(discard);
     els.recoveryActions.classList.remove("hidden");
   }
@@ -2924,27 +3989,37 @@ function bootCreatorApp() {
   // tells the creator nothing they can act on. Everything else the server said
   // goes behind the disclosure rather than into the sentence.
   function showFailure(error) {
+    showFeeReplacement();
+    if (!error?.pending) {
+      finalityPending = false;
+    }
+    refreshSubmitEnabled();
     // Paint how far it got before blaming a stage, so the stages that did
     // finish keep saying so.
     applyServerProgress(error?.progress);
     const failed = failedStageFrom(error?.progress);
     if (failed) setStage(failed, "err");
-    const actionable = error?.detail || error?.message;
-    setStatus(String(actionable || error || "Protecting this file failed."), "err");
+    const actionable = creatorPublicErrorMessage(error?.detail || error?.message, error);
+    setStatus(String(actionable || "Protecting this file failed."), "err");
     clearFailureDetails();
     renderFailureDetails(error);
     renderRecoveryActions(error);
   }
 
   function resetForAnotherFile() {
-    if (submitting) return;
+    if (submitting || finalityPending) return;
+    showFeeReplacement();
     selectedFile = null;
     resumeTarget = null;
     retryLast = null;
+    libraryHandoffRevision = "";
+    libraryHandoffActive = false;
     listed = false;
+    lastListingShareLink = "";
+    finalityPending = false;
     els.fileInput.value = "";
     els.dropTitle.textContent = "Choose a file";
-    els.dropMetaText.textContent = "Any file · click or drop";
+    els.dropMetaText.textContent = "Supported file types · click or drop";
     els.dropBadge.textContent = "";
     els.dropBadge.classList.add("hidden");
     els.drop.classList.remove("over");
@@ -2959,6 +4034,7 @@ function bootCreatorApp() {
 
     els.copiesInput.value = "";
     els.priceInput.value = "";
+    els.currency.value = nextCurrencyAfterReset(offeredPayTokens, els.currency.value);
     els.resellerCut.value = "90";
     seedDefaultRoyaltyRows();
 
@@ -2976,17 +4052,46 @@ function bootCreatorApp() {
     if (transcodeStage) transcodeStage.classList.add("hidden");
 
     els.successPanel.classList.add("hidden");
+    if (els.copyListingLinkButton) {
+      els.copyListingLinkButton.classList.add("hidden");
+      els.copyListingLinkButton.disabled = true;
+    }
+    if (els.openMarketplaceButton) {
+      els.openMarketplaceButton.classList.add("hidden");
+      els.openMarketplaceButton.disabled = true;
+    }
+    if (els.listingUriText) {
+      els.listingUriText.textContent = "";
+      els.listingUriText.hidden = true;
+      els.listingUriText.classList.add("hidden");
+    }
     lastTargetUri = "";
+    lastPublishedObjectUri = "";
     clearFailureDetails();
     resetStages();
     setStatus("");
     refreshSubmitEnabled();
+    refreshRecoveryBundleNudge();
   }
 
   function openLibrary() {
     if (homeParentOrigin && window.top && window.top !== window) {
-      window.top.postMessage({ type: "home:open-target", target: "library", homeToken }, homeParentOrigin);
+      const query = libraryOpenQueryForObjectUri(lastPublishedObjectUri || lastTargetUri);
+      window.top.postMessage(
+        { type: "home:open-target", target: "library", ...(query ? { query } : {}), homeToken },
+        homeParentOrigin,
+      );
     }
+  }
+
+  function openMarketplace() {
+    if (!lastListingShareLink || !homeParentOrigin || !window.top || window.top === window) return;
+    window.top.postMessage({
+      type: "home:open-target",
+      target: "marketplace",
+      query: { listing_uri: lastListingShareLink },
+      homeToken,
+    }, homeParentOrigin);
   }
 
   // -- Library upload transport, copied verbatim (see file header) --------

@@ -355,8 +355,7 @@ struct DirectAuthorityContext {
     context: HomeLaunchTokenContext,
     service: crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
     authority: super::gateway_home_system::ConfiguredContactAuthority,
-    // The authority actor the validated launch token proved against the
-    // session grant — "home" for browser chat windows.
+    // Who the launch token acts for: "home" for browser chat windows.
     authority_app: String,
 }
 
@@ -381,6 +380,7 @@ fn direct_authority(
     )
     .map_err(|_| DirectApiError::Internal)?
     .ok_or(DirectApiError::Authority)?;
+    keep_contact_sync(&service, &context, &authority);
     Ok(DirectAuthorityContext {
         context,
         service,
@@ -883,9 +883,9 @@ pub(super) async fn chat_room_session_start(
     };
     let context = launch.context.clone();
     // Chat asks once, on Community open; a refusal or an open card is kept.
-    let _ = gateway_collaboration_presence::request_community_presence(&state, &context, false);
-    let community_presence =
-        gateway_collaboration_presence::community_presence_state(&state, &context);
+    use gateway_collaboration_presence::{community_presence_state, request_community_presence};
+    let _ = request_community_presence(&state, &context, false).await;
+    let community_presence = community_presence_state(&state, &context);
     let secure = request_uses_tls(&headers);
     let data_dir = state.data_dir.clone();
     let transport = room_transport_view(&state);
@@ -1594,7 +1594,7 @@ fn room_transport_view(state: &GatewayState) -> crate::room_service::RoomTranspo
             available: false,
             community_joined: None,
             community_state: Some("isolated".to_string()),
-            status: Some("Collaboration is isolated on this Runtime.".to_string()),
+            status: Some("This Home has no chats with other people.".to_string()),
             history: None,
         })
 }

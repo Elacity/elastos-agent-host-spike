@@ -78,7 +78,14 @@ pub(in crate::api::gateway) async fn wallet_connector_accounts(
             && account.connector_id.as_deref() == Some(wallet_connector.as_str())
     });
     summary.linked_count = summary.accounts.len();
-    Json(summary).into_response()
+    let mut told = serde_json::json!(summary);
+    // Without WalletConnect this window offers no wallet on a phone.
+    let phone_wallets =
+        ensure_wallet_connector_configured_async(&state.data_dir, WALLET_WALLETCONNECT_CAPSULE_ID);
+    if phone_wallets.await.is_err() {
+        told["phone_wallets"] = false.into();
+    }
+    Json(told).into_response()
 }
 
 pub(in crate::api::gateway) async fn wallet_connector_approvals(
@@ -201,7 +208,9 @@ pub(in crate::api::gateway) async fn wallet_connector_approval_complete(
         Err(err) => return system_error_response(err),
     };
     let context = authority.home_launch_context();
-    if wallet_connector == WALLET_WALLETCONNECT_CAPSULE_ID {
+    // A no, or a stop before the wallet was asked, signs nothing. It is bound to
+    // its request where it is recorded, and counts after the request's end too.
+    if wallet_connector == WALLET_WALLETCONNECT_CAPSULE_ID && !input.declined {
         let binding = match walletconnect_request_binding(
             &state,
             &authority,
@@ -221,11 +230,9 @@ pub(in crate::api::gateway) async fn wallet_connector_approval_complete(
                 .transaction_hash
                 .as_deref()
                 .is_some_and(|hash| !walletconnect_hash(hash))
-            || (!input.declined
-                && binding["intent"] == "transaction_intent"
+            || (binding["intent"] == "transaction_intent"
                 && (input.transaction_hash.is_none() || input.signature.is_some()))
-            || (!input.declined
-                && binding["intent"] != "transaction_intent"
+            || (binding["intent"] != "transaction_intent"
                 && (input.signature.is_none() || input.transaction_hash.is_some()))
         {
             return system_error_response(anyhow::anyhow!(
@@ -391,6 +398,11 @@ pub(crate) fn ensure_wallet_connector_configured(
     if connector_id != WALLET_WALLETCONNECT_CAPSULE_ID {
         return Ok(());
     }
+    use crate::release_left_out::{leaves_out, WALLETCONNECT};
+    anyhow::ensure!(
+        !leaves_out(data_dir, WALLETCONNECT),
+        "WalletConnect connector is not configured: this release leaves it out"
+    );
     static CACHE: std::sync::OnceLock<std::sync::Mutex<SdkCache>> = std::sync::OnceLock::new();
     ensure_wallet_connector_configured_with_cache(data_dir, CACHE.get_or_init(Default::default))
 }
@@ -522,8 +534,10 @@ async fn walletconnect_request_binding(
         && request["approved_at"].as_u64().is_some()
         && request["intent"] == "transaction_intent"
         && request["signed_result"].is_null()
-        && request["wallet_outcome"].is_null()
-        && request["rejection_reason"] == elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON;
+        && elastos_wallet_contract::payment_given_up_here(
+            request["rejection_reason"].as_str(),
+            !request["wallet_outcome"].is_null(),
+        );
     // Wallet retains the original approved send until its first outcome.
     // Completion uses that stored authority even after the prompt expires.
     let awaiting_transaction_outcome = status == "approved"

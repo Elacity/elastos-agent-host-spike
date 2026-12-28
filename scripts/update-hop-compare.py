@@ -651,8 +651,22 @@ CLI_NEVER_READY_PLANT = ("elastos/crates/elastos-server/src/gateway_entry.rs",
                          "    open_home(\n        no_open,\n        elastos_server::update_controller::BROWSER_HOME_PORT,\n",
                          "    eprintln!(\"PLANTED TEST FAULT: this Home never becomes ready.\");\n"
                          "    std::future::pending::<()>().await;\n")
-# What System says once the release before is back.
-CLI_NEVER_READY_STATUS = "The update could not start. Your previous release is ready. Check the update again."
+
+# Set to "old" when another journey with the same programs has tried this source's own updater on the broken release: then
+# only the old release's meets it, and the four minutes of the second time are saved. GitHub's update job never sets it.
+CLI_BROKEN_ONCE_ENV = "ELASTOS_UPDATE_HOP_NEVER_READY"
+
+
+def cli_meets_never_ready():
+    return ("old",) if os.environ.get(CLI_BROKEN_ONCE_ENV) == "old" else ("old", "new")
+
+
+def cli_never_ready_status(version):
+    """What the updater of this version says once the release before is back. 2.1 has other words than 2.0.2."""
+    what = "updated Home" if cli_version_order(version) > cli_version_order("2.0.2") else "update"
+    return "The " + what + " could not start. Your previous release is ready. Check the update again."
+
+
 CLI_FUTURE_COMPONENT, CLI_FUTURE_KIND = "update-hop-future", "update-hop-future-kind"
 # install_command() names only an https gateway; .invalid never resolves, so it adds no request.
 CLI_INSTALL_GATEWAY = "https://publisher.invalid"
@@ -1911,6 +1925,7 @@ def cli_verify_setup_support(root, manifest, home_path):
 # its maintainer-signed release by CID and SHA-256; pin-previous-release moves it.
 CLI_TARGET_ENV = "ELASTOS_UPDATE_HOP_TARGET_VERSION"
 CLI_PREVIOUS_PIN = Path(__file__).with_name("update-hop-previous-release.json")
+CLI_PIN_ENV = "ELASTOS_UPDATE_HOP_PREVIOUS_PIN"
 CLI_PREVIOUS_ORIGIN = "https://elastos.elacitylabs.com"
 CLI_PREVIOUS_ASSETS_ORIGIN = "https://github.com/elastos/elastos-runtime/releases/download"
 # The Home profile the journey installs, plus custody, which a release lists outside it (#238).
@@ -2019,7 +2034,8 @@ def cli_release_pin_fields(pin, schema, extra, label):
 
 
 def cli_previous_pin(path=None):
-    return cli_release_pin_fields(cli_json(path or CLI_PREVIOUS_PIN), "elastos.update-hop.previous-release/v1", (), "previous release")
+    """The release that the journey starts from. The variable names another one: path 10 starts from two of its own."""
+    return cli_release_pin_fields(cli_json(Path(path or os.environ.get(CLI_PIN_ENV) or CLI_PREVIOUS_PIN)), "elastos.update-hop.previous-release/v1", (), "previous release")
 
 
 def cli_previous_release(path, pin):
@@ -2290,15 +2306,9 @@ CLI_PREVIOUS_SOURCE_REPOSITORIES = {
     "did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe": "https://github.com/elastos/elastos-runtime.git"}
 
 
-def cli_previous_layout(output, release, component_platform, artifact, executable, receipt, signer_did):
-    """Complete a previous release output that holds its admitted release.json, elastos and
-    components.json: add the installer of its signed source, and lay its Home support out like
-    a source Home so a fixture can publish it. artifact(selected) returns the path of a signed
-    artifact's verified bytes; executable(descriptor, selected, target) writes the executable
-    a signed archive installs."""
-    (output / "elastos").chmod(0o755)
-    # A release signs its source; its installer is that source's install.sh.
-    source, repository = release["source"], Path(__file__).resolve().parents[1]
+def cli_have_source(source, signer_did):
+    """Git has the source of an earlier release, or fetches it from the repository that its signer publishes from."""
+    repository = Path(__file__).resolve().parents[1]
     if subprocess.run(["git", "cat-file", "-e", source["commit"] + "^{commit}"], cwd=repository, capture_output=True).returncode:
         need(signer_did in CLI_PREVIOUS_SOURCE_REPOSITORIES, "previous release signer has no source repository")
         remote = CLI_PREVIOUS_SOURCE_REPOSITORIES[signer_did]
@@ -2310,6 +2320,18 @@ def cli_previous_layout(output, release, component_platform, artifact, executabl
              "previous release source fetch differs from its signed commit")
     need(subprocess.check_output(["git", "rev-parse", source["commit"] + "^{tree}"], cwd=repository, text=True).strip() == source["tree"],
          "previous release source tree differs")
+
+
+def cli_previous_layout(output, release, component_platform, artifact, executable, receipt, signer_did):
+    """Complete a previous release output that holds its admitted release.json, elastos and
+    components.json: add the installer of its signed source, and lay its Home support out like
+    a source Home so a fixture can publish it. artifact(selected) returns the path of a signed
+    artifact's verified bytes; executable(descriptor, selected, target) writes the executable
+    a signed archive installs."""
+    (output / "elastos").chmod(0o755)
+    # A release signs its source; its installer is that source's install.sh.
+    source, repository = release["source"], Path(__file__).resolve().parents[1]
+    cli_have_source(source, signer_did)
     installer = subprocess.check_output(["git", "show", source["commit"] + ":scripts/install.sh"], cwd=repository)
     need(installer.count(b"__MAINTAINER_DID__") == 1 and installer.count(b"__HEAD_CID__") == 1,
          "previous installer stamp placeholders differ")
@@ -2425,6 +2447,172 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
           "components.json")
     return cli_previous_layout(output, release, cli_component_platform(release_platform), artifact, executable, receipt,
                                pin["signer_did"])
+
+
+# A start that needs no published file: this release, compiled from its own source with its own lock files and packed by
+# its own script. Its publisher is a key that nobody has when the build is over. The source is the one that the published
+# release signs: an earlier commit with the same version number made another Home, and the lab saw nothing.
+CLI_SOURCE_RELEASE = {"version": "2.1.0-rc.4", "signer": "did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe", "source": {
+    "commit": "bfeefa0ff55efa95f86d4a3dda86907ab436bc0d", "tree": "def3514eb3969197276c20587d421e04f3a1c9d0"}}
+CLI_SOURCE_PACK = """set -euo pipefail
+source scripts/publish-release.sh
+for name in "$@"; do
+  if [[ "$name" == localhost-provider ]]; then build_packaged_provider_capsule_metadata_archive "$name"
+  else build_packaged_capsule_archive any "$name"; fi
+done
+"""
+
+
+def cli_build_source_release(work, output, kubo_cache):
+    """Compile CLI_SOURCE_RELEASE in `work` and leave in `output` what fetch-previous-release leaves, and beside it pin.json,
+    which ELASTOS_UPDATE_HOP_PREVIOUS_PIN names to every later step. Kubo is the pinned upstream one, as in a release."""
+    need(all(path.is_absolute() and not path.exists() and path.parent.is_dir() for path in (work, output)),
+         "fresh work and output folders required")
+    version, source = CLI_SOURCE_RELEASE["version"], CLI_SOURCE_RELEASE["source"]
+    repository, release_platform = Path(__file__).resolve().parents[1], cli_host_platform()
+    platform_name = cli_component_platform(release_platform)
+    # Its script packs Wallet's connection with node, which a shell that nobody logged in to does not have on its PATH. Asked
+    # before a quarter of an hour of compiling.
+    paths = os.pathsep.join((os.environ["PATH"], f"{Path.home()}/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"))
+    need(shutil.which("node", path=paths) is not None, "node is required to pack the earlier release")
+    cli_have_source(source, CLI_SOURCE_RELEASE["signer"])
+    work.mkdir(mode=0o700)
+    output.mkdir(mode=0o700)
+    tree, packed, target = work / "source", work / "packed", work / "target"
+    for folder in (tree, packed, output / "artifacts"):
+        folder.mkdir(mode=0o700)
+    subprocess.run(["git", "archive", "--output", str(work / "source.tar"), source["commit"]], cwd=repository, check=True)
+    subprocess.run(["tar", "-xf", str(work / "source.tar"), "-C", str(tree)], check=True)
+    # Nothing of this build comes from the settings of the build around it, but where its tools and crates are.
+    env = {name: value for name, value in os.environ.items() if name in
+           ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_AUTO_INSTALL", "CARGO_NET_OFFLINE", "CARGO_BUILD_JOBS")}
+    env.update(PATH=paths, CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(target / "build"), ELASTOS_RELEASE_VERSION=version,
+               TMPDIR=str(packed), COPYFILE_DISABLE="1")
+    # A release's target, when this computer's Rust has it. Without it the programs need this system's own C library.
+    triple = None
+    if release_platform.endswith("-linux"):
+        triple = release_platform.split("-")[0] + "-unknown-linux-musl"
+        libraries = subprocess.check_output(["rustc", "--print", "target-libdir", "--target", triple], cwd=tree, env=env, text=True)
+        triple = triple if Path(libraries.strip()).is_dir() else None
+        env["CARGO_TARGET_" + (triple or "none").upper().replace("-", "_") + "_LINKER"] = "musl-gcc"
+    else:
+        env["MACOSX_DEPLOYMENT_TARGET"] = "11.0"
+    made = target / (triple or "") / "release"
+
+    def compile_program(folder, *names):
+        subprocess.run(["cargo", "build", "--locked", "--release", *(("--target", triple) if triple else ()), *names],
+                       cwd=folder, env=env, check=True, stdout=sys.stderr)
+
+    template = cli_json(tree / "components.json")
+    names = cli_previous_components(template)
+    natives = [name for name in names if name not in (*CLI_WEB_CAPSULES, "kubo")]
+    compile_program(tree / "elastos", "-p", "elastos-server", "--bin", "elastos")
+    for name in natives:
+        folder = tree / "capsules" / name
+        compile_program(folder if folder.is_dir() else tree / "elastos/capsules" / name)
+    # A release gets the number of its Wallet project from whoever makes it. This one asks no relay.
+    (work / "project").write_text("update-journey-without-a-relay")
+    env["ELASTOS_WALLETCONNECT_PROJECT_FILE"] = str(work / "project")
+    pages = [name for name in names if name in CLI_WEB_CAPSULES]
+    archives = subprocess.check_output(["bash", "-c", CLI_SOURCE_PACK, "pack", *pages, "localhost-provider"], cwd=tree, env=env, text=True)
+    kubo, inputs = work / "kubo", work / "kubo-inputs"
+    subprocess.run([sys.executable, str(repository / "scripts/ci-kubo-cache.py"), "fetch", platform_name, str(kubo_cache)],
+                   check=True, stdout=sys.stderr)
+    shutil.copytree(kubo_cache, inputs, ignore=shutil.ignore_patterns("capsules"))
+    kubo.mkdir(mode=0o700)
+    subprocess.run([str(tree / "scripts/seed-kubo-cache.sh"), str(inputs), str(kubo), platform_name], cwd=tree, env=env, check=True, stdout=sys.stderr)
+    identity = {**cli_environment(work), "IPFS_PATH": str(work / "ipfs-repo")}
+    subprocess.run([str(kubo / "bin/kubo"), "init", "--profile=test"], env=identity, check=True, capture_output=True)
+
+    def binding(path):
+        cid = subprocess.check_output([str(kubo / "bin/kubo"), "add", "--offline", "-Q", "--only-hash", "--cid-version=1", str(path)],
+                                      env=identity, text=True).strip()
+        return {"cid": cid, "checksum": "sha256:" + digest(path), "size": path.stat().st_size}
+
+    def row(path, release_path, install_path, extract_path=None):
+        shutil.copyfile(path, output / "artifacts" / release_path)
+        return {**binding(path), "release_path": release_path, "install_path": install_path,
+                **({"extract_path": extract_path} if extract_path else {})}
+
+    external = {name: dict(template["external"][name]) for name in names}
+    for name in natives:
+        external[name]["platforms"] = {platform_name: row(made / name, name + "-" + platform_name, "bin/" + name)}
+    kubo_archive = "kubo-" + platform_name + ".tar.gz"
+    external["kubo"]["platforms"] = {platform_name: row(inputs / "capsules" / kubo_archive, kubo_archive, "bin/kubo", "kubo/ipfs")}
+    for name, archive in zip((*pages, "localhost-provider"), archives.splitlines()):
+        kept = row(Path(archive), CLI_LOCALHOST_METADATA if name == "localhost-provider" else name + ".tar.gz", "capsules/" + name, name)
+        if name == "localhost-provider":
+            external[name]["capsule_metadata"] = {"install_path": "capsules/" + name, "platforms": {"*": kept}}
+        else:
+            external[name]["platforms"] = {"*": kept}
+    write(output / "components.json", {**template, "capsules": {}, "external": external})
+    shutil.copyfile(made / "elastos", output / "elastos")
+    (output / "elastos").chmod(0o755)
+
+    key = work / "publisher.key"
+    key.write_text(os.urandom(32).hex())
+    key.chmod(0o600)
+
+    def signed(payload, domain, name):
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        reply = json.loads(subprocess.run([str(output / "elastos"), "sign-payload", "--domain", domain, "--key", str(key)],
+                                          input=canonical, env=cli_environment(work), check=True, capture_output=True).stdout)
+        write(output / name, {"payload": payload, "signature": reply["signature"], "signer_did": reply["signer_did"]})
+        return reply["signer_did"], (output / name).read_bytes()
+
+    bindings = {}
+    for key_name, path in (("binary", output / "elastos"), ("components", output / "components.json")):
+        bound = binding(path)
+        bindings[key_name] = {"cid": bound["cid"], "sha256": bound["checksum"].removeprefix("sha256:"), "size": bound["size"]}
+    try:
+        release = {"schema": "elastos.release/v1", "channel": "canary", "version": version, "source": source,
+                   "changes": ["Built from its source for the update journey"], "platforms": {release_platform: bindings}}
+        signer, raw = signed(release, "elastos.release.v1", "release.json")
+        head = {"schema": "elastos.release.head/v1", "channel": "canary", "version": version, "updated_at": 1,
+                "latest_release_cid": cli_v0_cid(raw), "release_sha256": hashlib.sha256(raw).hexdigest()}
+        _, head_raw = signed(head, "elastos.release.head.v1", "release-head.json")
+    finally:
+        key.unlink()
+    pin = {"schema": "elastos.update-hop.previous-release/v1", "version": version, "release_cid": head["latest_release_cid"],
+           "release_sha256": head["release_sha256"], "head_cid": cli_v0_cid(head_raw), "signer_did": signer}
+    write(output / "pin.json", pin)
+
+    def artifact(selected):
+        return output / "artifacts" / selected["release_path"]
+
+    def executable(descriptor, selected, place):
+        cli_previous_members(artifact(selected), selected["extract_path"], place.parent)
+        os.replace(place.parent / Path(selected["extract_path"]).name, place)
+
+    receipt = {"schema": "elastos.update-hop.previous-release-build/v1", "pin": pin, "target": triple or "this computer's own",
+               "compiler": subprocess.check_output(["rustc", "--version"], cwd=tree, env=env, text=True).strip()}
+    receipt = cli_previous_layout(output, cli_previous_release(output / "release.json", pin), platform_name, artifact, executable,
+                                  receipt, signer)
+    shutil.rmtree(work)
+    return receipt
+
+
+def cli_keep_source_release(cache, work, kubo_cache):
+    """The release of cli_build_source_release as one file, release.tar, in a folder of `cache` that names its source. It is
+    built when it is not there, and it counts only with the SHA-256 that stands beside it."""
+    folder = cache / CLI_SOURCE_RELEASE["source"]["commit"]
+    kept, note = folder / "release.tar", folder / "release.sha256"
+    if not (kept.is_file() and note.is_file() and digest(kept) == note.read_text().strip()):
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # What a build that was stopped left behind.
+        shutil.rmtree(work, ignore_errors=True)
+        with tempfile.TemporaryDirectory(dir=folder) as fresh:
+            made, packed = Path(fresh) / "release", Path(fresh) / "release.tar"
+            try:
+                cli_build_source_release(work, made, kubo_cache)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)  # gigabytes, also after a build that failed
+            with tarfile.open(packed, "w") as archive:
+                archive.add(made, arcname=".")
+            packed.chmod(0o700)  # as a program: hand_on() of run.py takes those along
+            note.write_text(digest(packed) + "\n")
+            os.replace(packed, kept)
+    return {"folder": str(folder), "sha256": digest(kept), "version": CLI_SOURCE_RELEASE["version"]}
 
 
 def cli_install_previous_release(home_path, output, pin_path=None):
@@ -3573,7 +3761,10 @@ def cli_coordination(home_path, required=True):
                 need(len(dict(pairs)) == len(pairs), "Runtime coordination metadata repeats a field")
                 return dict(pairs)
             metadata = json.loads(raw, object_pairs_hook=unique_fields)
-            need(isinstance(metadata, dict) and set(metadata) == {"pid", "role", "addr"}
+            birth = metadata.get("process_birth")
+            need(isinstance(metadata, dict)
+                 and set(metadata) in ({"pid", "role", "addr"}, {"pid", "role", "addr", "process_birth"})
+                 and ("process_birth" not in metadata or (type(birth) is str and bool(birth)))
                  and type(metadata["pid"]) is int and 0 < metadata["pid"] <= 0xffffffff
                  and metadata["role"] == "principal-root-upgrade" and metadata["addr"] == "offline",
                  "Runtime coordination metadata differs")
@@ -3765,6 +3956,11 @@ def cli_refusal_boundary(case):
             CLI_INSTALLER_CASE: "installer"}.get(case, "sign")
 
 
+def cli_asked_the_source(text):
+    """The update plan names where it found the release; earlier releases use another word for it."""
+    return "Discovery: Carrier" in text or "Discovery: release source" in text
+
+
 def cli_refusal(case, command, stdout, stderr, unchanged):
     boundary = cli_refusal_boundary(case)
     binary_started = any(label in stdout for label in ("Downloading binary", "Downloading ElastOS for"))
@@ -3781,7 +3977,7 @@ def cli_refusal(case, command, stdout, stderr, unchanged):
                     and "does not know: " + CLI_FUTURE_COMPONENT in stderr
                     and "not valid" not in stdout + stderr)
     else:
-        evidence = ("Signer DID mismatch" in stderr or "Envelope signer differs from the pinned maintainer DID" in stderr)
+        evidence = ("Signer DID mismatch" in stderr or "Signer key mismatch" in stderr or "Envelope signer differs from the pinned maintainer DID" in stderr)
         release_reached = "Fetching release:" in stdout or "Verifying release signature" in stdout
         evidence = evidence and release_reached == (case == "wrong-signer-release") and not binary_started
     return {"status": "passed" if command["exit"] == 1 and evidence and unchanged else "failed",
@@ -4055,7 +4251,7 @@ def cli_rollback_release_snapshot(home_path, roots=None):
              *(data / name for name in (
                  "components.json", "sources.json", "model-catalog.json", "installation", CLI_PUBLISHER, "releases",
                  "bin", "capsules", "libexec", "tools", "scripts",
-                 ".elastos.update-journal.json", ".elastos.update-journal.tmp",
+                 ".elastos.update-journal.json", ".elastos.update-journal.tmp", ".elastos.update-spare",
                  ".elastos.update-stage", ".elastos.update-rollback", ".elastos.update-support",
                  "identity/device.key", "update-controller/runtime", "update-controller/receipt.json")))
     snapshot = {}
@@ -4661,6 +4857,17 @@ def cli_check_v3_migration(home):
          == sorted(("before", "rollback", "cutover", "next", "undo")), message + "apps")
 
 
+def cli_publish_and_tell(publish, stages):
+    """Publish, and then tell the page test in `stages` which release can be had. Before it the runner reads the whole
+    installation and starts the publisher anew, which took more than two minutes on a busy machine. That is no time of Home's."""
+    def published(phase):
+        publish(phase)
+        told = stages / "published.json"
+        write(told.with_suffix(".tmp"), {"publication": phase})
+        os.replace(told.with_suffix(".tmp"), told)
+    return published
+
+
 def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None, recover=None, *, cli_only=False):
     """Run the installed entrypoint; Runtime alone admits and owns its child. A real-runtime
     fixture then runs the supported update path through the pages (cli_home_system_journey)
@@ -4698,6 +4905,8 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
     binary = home_path / ".local/bin/elastos"
     label = "cli-crash-home" if cli_only else "initial-home-start"
     stages = processes.output / ("cli-system" if cli_only else "home-system") if hasattr(processes, "output") else None
+    if publish is not None and stages is not None:
+        publish = cli_publish_and_tell(publish, stages)
 
     def head(release):
         return manifest["files"][manifest["publications"][release]["head"]]["cid"]
@@ -4856,7 +5065,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
                  "Home did not return by itself from a release that never became ready; its updater says " + str(status["phase"]))
             time.sleep(.1)
         elapsed = (time.monotonic_ns() - started + 999999) // 1000000
-        need(status["phase"] == "restored" and status["message"] == CLI_NEVER_READY_STATUS,
+        need(status["phase"] == "restored" and status["message"] == cli_never_ready_status(manifest[release]["version"]),
              "after a release that never became ready the updater says " + status["phase"] + ": " + status["message"])
         ready = cli_observe_initial_home(processes, manifest, home_path, process, status, release, plan["request_id"],
                                          failed=CLI_NEVER_READY)
@@ -4989,7 +5198,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
             expect(CLI_SYSTEM_PHASE)
             cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
             proof["undo"] = undo(browser)
-            if CLI_NEVER_READY in manifest:
+            if CLI_NEVER_READY in manifest and "new" in cli_meets_never_ready():
                 proof["never_ready"] = never_ready(browser, "new", CLI_NEVER_READY, "undo")
             proof["post_update_rollback"] = post_update_rollback(browser)
             proof["contact_message"] = cli_json(stages / "contact-message.json")
@@ -5064,7 +5273,9 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
                HOME_VIRTUAL_AUTH_UPDATE_INSTALL_COMMAND=CLI_INSTALL_COMMAND,
                HOME_VIRTUAL_AUTH_UPDATE_CONTACT=str(processes.output / CLI_CONTACT))
     if CLI_NEVER_READY in manifest:
-        env["HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY"] = CLI_NEVER_READY_STATUS
+        # The first broken release meets the old updater, the second one this source's.
+        env["HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY"] = "\n".join(
+            cli_never_ready_status(manifest[name]["version"]) if name in cli_meets_never_ready() else "" for name in ("old", "new"))
     if os.environ.get("NODE_PATH"):  # where a machine without this checkout's own node_modules keeps Playwright
         env["NODE_PATH"] = os.environ["NODE_PATH"]
     browser = processes.spawn([node, str(Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs"))],
@@ -5678,13 +5889,13 @@ def cli_run(config, output, local_rehearsal=None):
             phase("new")
             result["paths"]["m2-discovery"] = {"status": "failed", "checks": {}}
             reply = command(consumer, ["update", "--check"], "m2-check")
-            need(cli_success(processes, "m2-check", reply) and "Discovery: Carrier" in processes.text("m2-check")
+            need(cli_success(processes, "m2-check", reply) and cli_asked_the_source(processes.text("m2-check"))
                  and cli_state(manifest, consumer) == before, "plain Carrier check failed or changed files")
             result["paths"]["m2-discovery"]["checks"]["check"] = {"status": "passed", **reply}
             apply = {"status": "failed"}
             result["paths"]["m2-discovery"]["checks"]["apply"] = apply
             reply = command(consumer, ["update"], "m2-apply", apply)
-            if not (cli_success(processes, "m2-apply", reply) and "Discovery: Carrier" in processes.text("m2-apply")):
+            if not (cli_success(processes, "m2-apply", reply) and cli_asked_the_source(processes.text("m2-apply"))):
                 raise ValueError("plain Carrier apply failed; command exit " + str(reply["exit"])
                                  + cli_ci_stderr_detail(processes, manifest, "m2-apply", "m2-apply"))
             need(result["coordination"]["m2-apply"]["pid"] == reply["pid"], "apply coordination PID differs from its owned command")
@@ -6022,7 +6233,7 @@ def cli_good_result(result, target, next_version):
         # The updater waited out the whole time a start may take, and System offers the release again.
         return {"from": next_version, "to": version, "authenticated_health": True, "preserved": True, "elapsed_ms": cli_rule(
                     "the time a start may take, then the start of the release before", lambda value: 110_000 <= value <= 300_000, int),
-                "system": stage(version, next_version, "Fixture " + CLI_NEVER_READY, CLI_NEVER_READY_STATUS,
+                "system": stage(version, next_version, "Fixture " + CLI_NEVER_READY, cli_never_ready_status(version),
                                 cli_rule("the window that stayed open, or a new one", lambda value: True, bool))}
 
     install = cli_rule("the install command", lambda value: value.endswith(CLI_INSTALL_COMMAND) and "not valid" not in value)
@@ -6054,6 +6265,11 @@ def cli_good_result(result, target, next_version):
              *(start + case + end for case in seeds for start, end in (("seed-", ""), ("seed-version-", ""), ("seed-", "-identity"))),
              *(("ubuntu-install", "ubuntu-version", "ubuntu-identity", "ubuntu-update", "ubuntu-updated-version") if linux else ())}
     lock = {"addr": "offline", "pid": CLI_PID, "role": "principal-root-upgrade", "status": "released"}
+    # Since 2.1 the lock also says when its program was born. In a Home that 2.0.2 set up, it says so from the first update on.
+    silent = {label for label in locks if label.startswith(("m1-", "contact-", "crash-", "initial-home-")) or label in
+              ("main-identity", "m2-check", "m2-apply", "m2-version", "m2-repeat", "m2-repeat-noop")} \
+        if cli_version_order(old) <= cli_version_order("2.0.2") else set()
+    born = {**lock, "process_birth": cli_pattern("when a program began", "[A-Za-z0-9.:-]+")}
     commands = {*locks, *refused, *ends, "initial-home-start", "fresh-home-start", "undo-home-start", "undo-rollback", "undo-version", "cold-restored",
                 "home-system", "cli-crash-home", "cli-system", "cli-restored", "v3-did", "v3-bundle-sign", "v3-trust-mode", "v3-bundle-stage",
                 "v3-bundle-run", "v3-lock-status", "holder-identity", "holder-kubo-init", "cutover-version", "previous-did", *CLI_CONTACT_COMMANDS,
@@ -6114,7 +6330,7 @@ def cli_good_result(result, target, next_version):
         "cleanup": cleanup(lambda labels: labels == commands | holders),
         "setup": {label: reply(label, status="passed", release=release) for label, release in setups.items()},
         # A refused fresh install leaves no Home, so no lock either.
-        "coordination": {**dict.fromkeys(locks, lock), **{"m1-" + case: {"status": "absent"} for case in CLI_REFUSALS}},
+        "coordination": {**{label: lock if label in silent else born for label in locks}, **{"m1-" + case: {"status": "absent"} for case in CLI_REFUSALS}},
         "crash_rollback": {**{name: rolled_back(name) for name in CLI_CRASH_CASES}, "snapshot_sha256_matches": True, "user_data_preserved": True,
                            "cutover": {"version": target, "user_data_preserved": True, "clean_teardown": True}},
         "paths": {"m2-discovery": {"status": "passed", "checks": m2}, "m1-install": {"status": "passed", "checks": {**m1, "initial-home": {
@@ -6162,8 +6378,9 @@ def cli_good_result(result, target, next_version):
             "post_update_rollback": {"event": "update.rollback.automatic", "from": next_version, "to": target, "authenticated_health": True,
                                      "preserved": True, "v3_paths": list(CLI_V3_DATA), "elapsed_ms": cli_rule(
                                          "within the time for a crash", lambda value: 0 <= value <= CLI_CRASH_RETURN_SECONDS * 1000, int)},
-            **({"never_ready_first": gave_up(old), "never_ready": {**gave_up(target), "event": "update.rollback.automatic",
-                                                                   "v3_paths": list(CLI_V3_DATA)}} if never_ready else {}),
+            **({"never_ready_first": gave_up(old)} if never_ready else {}),
+            **({"never_ready": {**gave_up(target), "event": "update.rollback.automatic", "v3_paths": list(CLI_V3_DATA)}}
+               if never_ready and "new" in cli_meets_never_ready() else {}),
             "contact_message": {"delivered": True, "answered": True, "document_received": True},
             "seen_by_person": {step: {"desk": True, "phone": True} for step in CLI_SEEN},
             "user_data_zero_loss": {**data, "localhost_file_sha256_matches": True},
@@ -6291,7 +6508,7 @@ def cli_judge_result(result, platform):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("operation", choices=("inspect", "run", "compare", "prepare-ci-disk", "pin-previous-release", "fetch-previous-release",
-                                              "install-previous-release", "later-source", "build-ci-hop", "generate-ci-hop", "check-result",
+                                              "install-previous-release", "build-source-release", "keep-source-release", "later-source", "build-ci-hop", "generate-ci-hop", "check-result",
                                               "pin-oldest-release", "check-oldest-start"))
     parser.add_argument("input", type=Path, nargs="?")
     parser.add_argument("output", type=Path, nargs="?")
@@ -6308,6 +6525,7 @@ def main():
     parser.add_argument("--never-ready", action="store_true", help="also build the release whose Home never becomes ready")
     parser.add_argument("--never-ready-runtime", type=Path, help="that release's program")
     parser.add_argument("--bundle-cid", type=Path, help="generate-ci-hop: the built bundle-cid program; without it Cargo builds one")
+    parser.add_argument("--kubo-cache", type=Path, help="build- and keep-source-release: the folder of scripts/ci-kubo-cache.py")
     parser.add_argument("--shipped", action="store_true", help="build-ci-hop with built programs: they are for a release's target")
     args = parser.parse_args()
     os.umask(0o077)
@@ -6338,6 +6556,11 @@ def main():
         if args.operation == "install-previous-release":
             need(args.output is not None and args.root is None, "previous release install requires a fresh Home and output")
             print(json.dumps(cli_install_previous_release(args.input, args.output)))
+            return 0
+        if args.operation in ("build-source-release", "keep-source-release"):
+            need(args.output is not None and args.kubo_cache is not None, "a release from source requires two folders and Kubo's cache")
+            build = cli_build_source_release if args.operation == "build-source-release" else cli_keep_source_release
+            print(json.dumps(build(args.input, args.output, args.kubo_cache)))
             return 0
         if args.operation == "check-result":
             recorded = cli_json(args.input)

@@ -38,11 +38,11 @@ export function foundAction(app) {
 }
 
 export async function readFoundApps({ fetch, token }) {
-  const response = await fetch(LIST, { headers: { "x-elastos-home-token": token } });
+  const response = await fetch(LIST, { headers: { "x-elastos-home-token": token }, signal: AbortSignal.timeout(6e4) });
   if (!response.ok) throw new Error("Published apps are not available right now.");
   const body = await response.json();
-  // Other Homes repeat their offers only now and then.
-  return { apps: foundApps(body), looking: body?.looking === true };
+  // Other Homes repeat their offers only now and then. A Home without a way to them waits for nothing.
+  return { apps: foundApps(body), looking: body?.looking === true && body.other_homes !== false };
 }
 
 const REFUSALS = {
@@ -90,8 +90,7 @@ export async function installFoundApp({ fetch, token, app }) {
   return { failed: true, message: installRefusal(body) };
 }
 
-// The owner took back the approval of this app's publisher and wants the app
-// again. Home asks with the same card as for a new publisher.
+// After the owner took an approval back. Home asks as for a new publisher.
 export async function askForPublisher({ fetch, token, app }) {
   const response = await fetch(`${LIST}/ask-publisher`, {
     method: "POST",
@@ -99,8 +98,9 @@ export async function askForPublisher({ fetch, token, app }) {
     body: JSON.stringify({ publisher_did: app.publisher_did, app_name: app.app_name }),
   });
   if (response.ok) return { done: true, message: "Home asks if you trust this publisher. The app opens again when you agree." };
+  const body = await response.json().catch(() => ({}));
   return { failed: true, message: response.status === 403
-    ? "Only the owner of this Home can approve a publisher."
+    ? ownerOnly(body, "Only the owner of this Home can approve a publisher.")
     : "Home could not ask about this publisher. Try again later." };
 }
 

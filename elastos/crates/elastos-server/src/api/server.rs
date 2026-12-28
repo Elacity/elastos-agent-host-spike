@@ -523,6 +523,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // The runtime names the app behind each pending request.
     let shell_routes = shell_capability_routes(api_state.clone(), capability_state.clone())
         .layer(Extension(runtime.clone()))
+        .merge(routes::custody_share_probe_router(data_dir.clone()))
         .layer(axum_middleware::from_fn_with_state(
             locking_home,
             refuse_approval_while_home_is_locked,

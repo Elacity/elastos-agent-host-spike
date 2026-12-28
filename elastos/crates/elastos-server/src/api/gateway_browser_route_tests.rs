@@ -5671,6 +5671,83 @@ async fn test_browser_eth_send_transaction_queues_wallet_inbox_approval() {
     );
 }
 
+/// "0 ETH" and "a payment" stood above a permission to take every token.
+#[tokio::test]
+async fn test_browser_calls_only_an_amount_without_an_instruction_a_payment() {
+    let address = "0x1111111111111111111111111111111111111111";
+    let spend_without_limit = format!("0x095ea7b3{:0>64}{}", "2".repeat(40), "f".repeat(64));
+    for (value, data, says) in [
+        ("0x1", "0x", "a payment"),
+        ("0x10", "", "a payment"),
+        ("0x0", "0x", "a transaction without an amount"),
+        (
+            "0x0",
+            spend_without_limit.as_str(),
+            "an instruction to a contract",
+        ),
+        ("0x1", "0xd0e30db0", "an instruction to a contract"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = passkey_authority(dir.path());
+        let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+        let account_id = format!("wallet:eip155:20:{address}");
+        let provider = MockWalletProvider {
+            accounts: TokioMutex::new(vec![json!({
+                "account_id": account_id,
+                "principal_id": authority.principal_id,
+                "proof_binding_id": format!("proof:wallet:managed:eip155:20:{address}"),
+                "chain_namespace": "eip155:20",
+                "address": address,
+                "proof_type": "managed_evm",
+                "linked_at": crate::auth::now_ts()
+            })]),
+            ..MockWalletProvider::default()
+        };
+        let app = gateway_router(
+            wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await,
+        );
+        let mut transaction = json!({
+            "from": address, "to": "0x2222222222222222222222222222222222222222", "value": value,
+        });
+        if !data.is_empty() {
+            transaction["data"] = json!(data);
+        }
+        let response = app
+            .oneshot(
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri("/api/apps/browser/wallet/request-transaction")
+                    .header("x-elastos-home-token", browser_token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "method": "eth_sendTransaction",
+                            "params": [transaction],
+                            "account_id": account_id,
+                            "chain_namespace": "eip155:20",
+                            "address": address,
+                            "page_url": "https://glidefinance.io/",
+                            "origin": "https://glidefinance.io"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{value} {data}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            payload["approval_request"]["reason"],
+            format!("Browser asks you to send {says} on Elastos Smart Chain."),
+            "{value} {data}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_browser_eth_send_transaction_allows_external_connector_approval() {
     let dir = tempfile::tempdir().unwrap();
@@ -9526,7 +9603,7 @@ async fn test_browser_account_access_creates_review_only_inbox_handoff_without_d
 }
 
 #[tokio::test]
-async fn test_browser_account_access_creates_review_for_connector_account() {
+async fn test_browser_account_access_never_asks_for_an_account_of_another_wallet() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
     let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
@@ -9570,26 +9647,18 @@ async fn test_browser_account_access_creates_review_for_connector_account() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        created["schema"],
-        "elastos.browser.account-access-request-result/v1"
-    );
-    assert_eq!(created["requires_approval"], true);
-    assert_eq!(created["approval_request"]["status"], "pending");
-    assert!(
-        created.get("address").is_none(),
-        "unapproved account-access response disclosed an address"
-    );
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains("requires a principal-owned EVM account"));
+    assert!(!body.contains(address), "the refusal disclosed an address");
 }
 
 #[tokio::test]
-async fn test_browser_account_access_uses_selected_connector_when_managed_account_is_also_present()
-{
+async fn test_browser_account_access_asks_for_the_managed_account_when_another_wallet_is_the_default(
+) {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
     let browser_token =
@@ -9677,8 +9746,8 @@ async fn test_browser_account_access_uses_selected_connector_when_managed_accoun
     let summary: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let review = &summary["wallet_approvals"]["approval_requests"][0]["review"];
     assert_eq!(review["kind"], "account_access");
-    assert_eq!(review["address"], connector_address);
-    assert_ne!(review["address"], managed_address);
+    assert_eq!(review["address"], managed_address);
+    assert_ne!(review["address"], connector_address);
 }
 
 #[tokio::test]

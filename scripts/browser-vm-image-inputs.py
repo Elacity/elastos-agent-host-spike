@@ -30,6 +30,8 @@ REQUIRED_FILES = INPUTS[:8] + INPUTS[12:] + tuple(
     tool + "/" + name for tool in INPUTS[9:12] for name in ("Cargo.toml", "Cargo.lock", "src/main.rs")
 )
 
+# On ARM64 Linux, with root and an internet connection.
+BUILD_COMMAND = "scripts/build/build-browser-vm-rootfs.sh --out-dir DIRECTORY"
 DEFAULT_OPTIONS = {"target_platform": "linux-arm64", "rootfs_size": "4096M",
                    "debian_suite": "bookworm", "debian_mirror": "https://snapshot.debian.org/archive/debian/20261008T203843Z/",
                    "cdp_timeout_ms": "20000"}

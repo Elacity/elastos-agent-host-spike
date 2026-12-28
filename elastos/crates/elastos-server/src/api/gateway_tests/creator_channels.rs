@@ -103,7 +103,7 @@ fn test_creator_channel_directory_requires_its_own_explicit_approval() {
         .source_decision(
             |_| None,
             || Some(OnchainDirectoryPolicy {
-                schema: "elastos.creator.channel-directory-policy/v1".to_string(),
+                schema: PUBLIC_DIRECTORY_POLICY_SCHEMA.to_string(),
                 source: "onchain_graphql".to_string(),
                 external_http_approved: true,
                 approved_by_principal_id: "did:example:someone".to_string(),
@@ -116,7 +116,7 @@ fn test_creator_channel_directory_requires_its_own_explicit_approval() {
         .source_decision(
             |_| None,
             || Some(OnchainDirectoryPolicy {
-                schema: "elastos.creator.channel-directory-policy/v1".to_string(),
+                schema: PUBLIC_DIRECTORY_POLICY_SCHEMA.to_string(),
                 source: "somewhere-else".to_string(),
                 external_http_approved: true,
                 approved_by_principal_id: "did:example:someone".to_string(),
@@ -155,6 +155,7 @@ fn test_creator_channels_without_an_account_says_why_and_asks_no_approval() {
         vec![
             json!({ "symbol": "USDC", "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "decimals": 6 }),
         ],
+        vec![json!({ "pool_did": "did:key:z6MkPoolExample", "label": "Pool AB12", "own": false })],
     );
     assert_eq!(
         answer["reason"],
@@ -164,9 +165,15 @@ fn test_creator_channels_without_an_account_says_why_and_asks_no_approval() {
     assert_eq!(answer["needsApproval"], false);
     assert_eq!(answer["channels"], json!([]));
     assert_eq!(answer["payTokens"][0]["symbol"], "USDC");
+    assert_eq!(answer["pools"][0]["pool_did"], "did:key:z6MkPoolExample");
+    assert_eq!(answer["pools"][0]["label"], "Pool AB12");
 
-    let answer =
-        creator_channels_blocked_answer(CREATOR_CHANNELS_MINT_SOURCE_UNAVAILABLE, Vec::new());
+    let answer = creator_channels_blocked_answer(
+        CREATOR_CHANNELS_MINT_SOURCE_UNAVAILABLE,
+        Vec::new(),
+        Vec::new(),
+    );
     assert_eq!(answer["reason"], "mint_source_unavailable");
     assert_eq!(answer["payTokens"], json!([]));
+    assert_eq!(answer["pools"], json!([]));
 }

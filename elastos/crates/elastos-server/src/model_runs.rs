@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use elastos_model_contract::{RuntimeAccessBinding, RUNTIME_ACCESS_BINDING_SCHEMA};
 use elastos_runtime::provider::{ProviderError, ProviderRegistry};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// Inside the 40 s that a stop waits for the end it asked for.
 const END: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
@@ -64,6 +65,13 @@ fn by(registry: &Arc<ProviderRegistry>) -> Cancel {
         let registry = registry.upgrade();
         Box::pin(async move { registry?.send_raw("model", &request).await.ok() })
     })
+}
+
+/// A new id for a request for a run. It names the time, as the provider demands.
+pub(crate) fn new_request_id() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now_ms = now.unwrap_or_default().as_millis();
+    format!("model-v1:{now_ms}:{:032x}", rand::random::<u128>())
 }
 
 fn is_cancelled(answer: &Value) -> bool {
@@ -121,6 +129,37 @@ impl ModelRuns {
         self.track(&request, by(&registry), answer, read)
             .await
             .unwrap_or_else(|why| Err(ProviderError::Provider(why.into())))
+    }
+
+    /// As `create`. While the model answers somebody else, this asks again
+    /// until `deadline` or a stop, and then returns the last refusal.
+    pub(crate) async fn create_when_free(
+        self: &Arc<Self>,
+        registry: &Arc<ProviderRegistry>,
+        request: &Value,
+        deadline: Instant,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Value, ProviderError> {
+        let mut request = request.clone();
+        let mut pause = Duration::from_secs(1);
+        loop {
+            let answer = self.create(registry.clone(), request.clone()).await?;
+            let again = Instant::now() + pause;
+            let busy = answer["data"]["terminal"]["error"]["code"] == "model_busy";
+            if !busy || again >= deadline {
+                return Ok(answer);
+            }
+            while Instant::now() < again {
+                if stopped() {
+                    return Ok(answer);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            pause = (pause * 2).min(Duration::from_secs(12));
+            // The provider keeps the refusal under the old id. The model never
+            // heard of that run, so the account's one hold is for the next one.
+            request["runtime_binding"]["request_id"] = json!(new_request_id());
+        }
     }
 
     /// Waits for the answer to a request for a run. The asker can be gone

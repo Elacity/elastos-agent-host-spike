@@ -26,11 +26,10 @@ NC='\033[0m'
 
 # Default publish scope: runtime core + first-party Home app surface.
 # Wallet/Browser surfaces require chain-provider and wallet-provider authority.
-# Developer-only capsules such as GBA, and the items hidden in 0.8.0
-# (the protected-content apps creator, custody,
-# elacity-player and elacity-reader, content-block-graph-provider
-# and the protected-content providers), are published by the release asset and
-# support-binary loops below and installed with `elastos setup --with <name>`.
+# The managed Home profile installs Creator, Player and Reader plus the media,
+# protect and decrypt providers. The release asset and support-binary loops
+# publish providers selected by components.json. Operators can add Custody
+# and custody-provider with elastos setup --with.
 # availability-provider and tunnel-provider are supported direct command assets
 # outside the default managed Home. Runtime-only protected providers are
 # support assets selected by the component profile rather than capsule publish.
@@ -66,6 +65,9 @@ DEFAULT_CAPSULES=(
     chat-room
     assistant
     model-provider
+    creator
+    elacity-player
+    elacity-reader
 )
 CAPSULES=("${DEFAULT_CAPSULES[@]}")
 REQUIRED_SUPPORTED_CAPSULES=(
@@ -100,6 +102,9 @@ REQUIRED_SUPPORTED_CAPSULES=(
     chat-room
     assistant
     model-provider
+    creator
+    elacity-player
+    elacity-reader
 )
 SUPPORT_BINARY_ASSETS=(
     shell

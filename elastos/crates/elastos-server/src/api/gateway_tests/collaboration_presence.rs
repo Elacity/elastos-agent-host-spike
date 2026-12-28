@@ -928,6 +928,54 @@ async fn only_the_persons_inbox_or_system_answer_mints_a_presence_grant() {
     assert!(!body.contains("token"), "{body}");
 }
 
+/// Who has left Community is asked nothing about it and cannot be shown: the
+/// open question goes, and only an answer that shows nobody is taken.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_home_that_left_community_takes_no_yes_to_be_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = configured_presence_state(dir.path());
+    let membership = {
+        let chat = state.collaboration_chat_product_port.as_ref().unwrap();
+        chat.community_membership().clone()
+    };
+    let _ = elastos_identity::load_or_create_did(dir.path()).unwrap();
+    let authority = passkey_authority_with_name(dir.path(), Some("Alice"));
+    install_signed_profile(dir.path(), &authority, "Alice");
+    let chat = app_token_for_authority(dir.path(), CHAT_ROOM_CAPSULE_ID, &authority);
+    let inbox = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
+    let app = gateway_router(state);
+    let post = |token: &str, uri: &str, body: serde_json::Value| {
+        let request = capsule_request("POST", uri, token, body.to_string());
+        app.clone().oneshot(request)
+    };
+    let ask = "/api/apps/chat-room/community-presence/request";
+    let asked = post(&chat, ask, json!({})).await.unwrap();
+    assert_eq!(asked.status(), StatusCode::OK);
+    let open = home_summary_notifications(&app, &authority.home_token).await;
+    let open = home_entries_of_kind(&open, "community_presence_request");
+    assert_eq!(open.len(), 1);
+    let always = open[0]["action_ref"]["action_id"].clone();
+
+    membership.set_joined(false).unwrap();
+    let left = home_summary_notifications(&app, &authority.home_token).await;
+    assert!(home_entries_of_kind(&left, "community_presence_request").is_empty());
+    let answer = json!({ "action_id": always });
+    let answer = post(&inbox, "/api/apps/inbox/actions", answer).await;
+    assert_ne!(answer.unwrap().status(), StatusCode::OK);
+    for mode in ["always", "while_open"] {
+        let (status, words) = set_system_presence(&app, &authority.system_token, mode).await;
+        assert_ne!(status, StatusCode::OK, "{mode}");
+        assert!(words.contains("Rejoin Community"), "{words}");
+    }
+    let (status, _) = set_system_presence(&app, &authority.system_token, "hidden").await;
+    assert_eq!(status, StatusCode::OK);
+
+    membership.set_joined(true).unwrap();
+    let (status, shown) = set_system_presence(&app, &authority.system_token, "always").await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn corrupt_profile_state_is_an_internal_presence_error_without_detail() {

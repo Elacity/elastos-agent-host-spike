@@ -1891,6 +1891,8 @@ async function run() {
       (await sidebarLabels(page)).slice(0, 3).join("|") === "Home|Public|Desktop",
       "Sidebar place drag must reorder roots visually",
     );
+    assert((await page.locator("#status-text").textContent()).trim() === "Sidebar order changed in this window.",
+      "Library must not say that it saved an order that is gone after a reload");
     assert(
       await page.evaluate(() => (window.__libraryPerf?.sidebarReorderAnimationCount || 0) >= 1),
       "Sidebar place drag must animate reorder instead of hard-redrawing",
@@ -2043,28 +2045,22 @@ async function run() {
     ], "protected publish media menu");
     await clickMenu(page, "Protect and List...");
     await page.locator(".dialog-card").filter({ hasText: "Protect and List" }).first().waitFor();
-    await page.locator('input[name="copies"]').fill("2");
-    await page.locator('input[name="price"]').fill("1000000000000000000");
     await page.locator("[data-protect-and-list-summary]").filter({
-      hasText: "Protect Clip.mp4 and request a listing for 2 copies at 1000000000000000000 base units each.",
+      hasText: "Open Creator for Clip.mp4. Save your Recovery Kit to back up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.",
     }).waitFor();
-    await page.locator(".dialog-card button").filter({ hasText: "Protect and List" }).first().click();
+    assert(
+      (await page.locator('input[name="copies"]').count()) === 0 &&
+      (await page.locator('input[name="price"]').count()) === 0,
+      "Protect and List dialog must hand off to Creator instead of collecting raw copies/price in Library",
+    );
+    const publishCountBeforeProtect = ops.filter((entry) => entry.op === "publish" && entry.payload.uri.endsWith("/Clip.mp4")).length;
+    await page.locator(".dialog-card button").filter({ hasText: "Open Creator" }).first().click();
     await page.waitForFunction(
-      () => document.querySelector("#status-text")?.textContent?.includes("Protection for Clip.mp4 is pending approval or confirmation."),
+      () => document.querySelector("#status-text")?.textContent?.includes("Could not open Creator for Clip.mp4. Open Creator from Home and protect this file there."),
     );
     assert(
-      !(await page.locator("body").textContent()).includes("Runtime custody creator mint is pending exact Wallet or Chain settlement"),
-      "Library must redact the internal Runtime pending message",
-    );
-    assert(
-      ops.some((entry) =>
-        entry.op === "publish" &&
-        entry.payload.uri.endsWith("/Clip.mp4") &&
-        entry.payload.if_revision === "rev:Clip.mp4" &&
-        entry.payload.protection?.mode === "runtime_custody" &&
-        entry.payload.protection?.copies === "0x2" &&
-        entry.payload.protection?.price === "0xde0b6b3a7640000"),
-      "Protect and List must call publish with the exact runtime custody payload",
+      ops.filter((entry) => entry.op === "publish" && entry.payload.uri.endsWith("/Clip.mp4")).length === publishCountBeforeProtect,
+      "Protect and List in Library must hand off to Creator instead of calling publish directly",
     );
     await openItemMenu(page, "Readme.md");
     await clickMenu(page, "Properties");
@@ -2272,8 +2268,11 @@ async function run() {
     await page.locator(".properties-window-actions [data-dialog-close]").click();
     // A failed last repair shows Share again in place of Copy link; it runs the existing repair.
     findObject(`${documentsUri}/Published.md`).availability = "repair_needed";
+    // The row is drawn anew once the refreshed list is there.
+    const sharedRow = await page.locator(".item").filter({ hasText: "Published.md" }).first().elementHandle();
     await openBackgroundMenu(page);
     await clickMenu(page, "Refresh");
+    await page.waitForFunction((row) => !row.isConnected, sharedRow);
     const brokenRows = await openItemMenu(page, "Published.md");
     includesAll(brokenRows, ["Share again", "Stop sharing"], "broken shared file menu");
     excludesAll(brokenRows, ["Copy link", "Sharing..."], "broken shared file menu");
@@ -2495,6 +2494,7 @@ async function run() {
     await page.locator(".place").filter({ hasText: "Spaces" }).first().click();
     await page.locator(".item").filter({ hasText: "Mutable" }).first().dblclick();
     await page.locator(".crumb-current").filter({ hasText: "Mutable" }).first().waitFor();
+    await page.getByText("Everybody on this Home sees what is in a Space. It is not encrypted.", { exact: true }).waitFor();
     const mutableBackgroundRows = await openBackgroundMenu(page);
     includesAll(mutableBackgroundRows, ["New", "Upload Here", "Properties"], "mutable WebSpace background menu");
     excludesAll(mutableBackgroundRows, ["Paste"], "mutable WebSpace background menu");
@@ -2552,20 +2552,24 @@ async function run() {
     });
     await page.locator(".item").filter({ hasText: "Upload.txt" }).first().waitFor();
     assert(ops.some((entry) => entry.op === "upload" && entry.payload.uri.endsWith("/Upload.txt") && entry.payload.transport === "raw-body"), "Upload must use the raw Library upload transport");
+    const uploaded = page.locator("#status-text").filter({ hasText: "Uploaded 1 file." }).first();
+    await uploaded.waitFor();
     const uploadsSoFar = () => ops.filter((entry) => ["upload", "trash", "rename"].includes(entry.op)).length;
     for (const [answer, wanted] of [
       ["Cancel", []],
-      ["Replace", [["upload", "Upload 2.txt"], ["trash", "Upload.txt"], ["rename", "Upload 2.txt"]]],
+      ["Replace", [["upload", "Upload own.txt"], ["trash", "Upload.txt"], ["rename", "Upload own.txt"]]],
       ["Keep both", [["upload", "Upload 2.txt"]]],
     ]) {
       const before = uploadsSoFar();
       await page.setInputFiles("#file-input", { name: "Upload.txt", mimeType: "text/plain", buffer: Buffer.from("Uploaded again") });
       await page.locator("#dialog").filter({ hasText: "\"Upload.txt\" is already there" }).first().waitFor();
+      // What Library said about the upload before does not count for this one.
+      await page.evaluate(() => { document.querySelector("#status-text").textContent = ""; });
       await page.locator("#dialog button").filter({ hasText: answer }).first().click();
-      await page.locator("#status-text").filter({ hasText: answer === "Cancel" ? "Nothing was uploaded." : "Uploaded 1 file." }).first().waitFor();
+      await (answer === "Cancel" ? page.locator("#status-text").filter({ hasText: "Nothing was uploaded." }).first() : uploaded).waitFor();
       const done = ops.filter((entry) => ["upload", "trash", "rename"].includes(entry.op)).slice(before);
       assert(
-        JSON.stringify(done.map((entry) => [entry.op, baseName(entry.payload.uri)])) === JSON.stringify(wanted),
+        JSON.stringify(done.map((entry) => [entry.op, baseName(entry.payload.uri).replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/, "own")])) === JSON.stringify(wanted),
         `An upload with a name that is there must do what "${answer}" says: ${JSON.stringify(done)}`,
       );
     }
@@ -2663,7 +2667,8 @@ async function run() {
 
     await page.locator(".item").filter({ hasText: "Upload.txt" }).first().click();
     await dropSelectionOnFolder(page, "Work", { copy: true });
-    await page.locator(".item").filter({ hasText: "Upload.txt" }).first().waitFor();
+    await page.locator("#status-text").filter({ hasText: "Copied 1 item" }).first().waitFor();
+    assert(await page.locator(".item").filter({ hasText: "Upload.txt" }).first().isVisible(), "A copied file stays where it was");
     assert(
       ops.some((entry) => entry.op === "copy" && entry.payload.uri.endsWith("/Upload.txt") && entry.payload.target_parent_uri.endsWith("/Work")),
       "Alt-drag/drop copy must call copy with the destination folder",
@@ -2789,6 +2794,8 @@ async function run() {
     await page.locator(".place").filter({ hasText: "Home" }).first().click();
     await page.locator(".crumb-current").filter({ hasText: "Home" }).first().waitFor();
     assert(!(await page.locator('.place[data-root-id="public"]').isVisible()), "Public must stay hidden until a file moves in");
+    // The path changes before the folder's own list is there.
+    await page.locator(`.item[data-uri="${publicUri}"]`).waitFor();
     includesAll(await openItemMenu(page, "Public"), ["Paste Into Folder"], "Public folder item menu after Cut");
     await clickMenu(page, "Paste Into Folder");
     await waitForOp((entry) => entry.op === "move" && entry.payload.target_parent_uri === publicUri, "Paste Into Folder must move the file into Public");
@@ -2906,7 +2913,11 @@ async function run() {
     await libraryFrame.getByText("Browser did not confirm this item. Check it before trying again.", { exact: true }).waitFor();
     assert(await page.evaluate(() => !window.__shellMessages.some(message => message.type === "home:deliver-to-target")),
       "Unowned picker must not dispatch a selection");
+    // The chooser of the new request is a new page. A press on the old one chooses nothing.
+    await libraryFrame.evaluate(() => { window.__olderChooser = true; });
     await page.evaluate(() => window.__openPickerOpener("browser"));
+    await libraryFrame.waitForFunction(() => !window.__olderChooser);
+    await libraryFrame.locator("#status-text").filter({ hasText: "Choose an item for Browser." }).first().waitFor();
     await libraryFrame.locator(".item").filter({ hasText: "Viewer.md" }).first().click();
     await libraryFrame.locator("#picker-action-button").filter({ hasText: "Select for Browser" }).first().click();
     await page.waitForFunction(() =>

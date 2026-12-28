@@ -64,7 +64,7 @@ const libraryObject = (name, kind) => ({
 });
 
 /** Library with one folder and two files. `calls` lists every request as "operation address". */
-export async function openLibraryPage({ browser, origin }, options = {}) {
+export async function openLibraryPage({ browser, origin }, { query = "", before, ...options } = {}) {
   const context = await browser.newContext({ viewport: { width: 1000, height: 700 }, ...options });
   const page = await context.newPage();
   const calls = [];
@@ -93,7 +93,8 @@ export async function openLibraryPage({ browser, origin }, options = {}) {
     }
     return json(route, { status: "ok", data });
   });
-  await page.goto(`${origin}/apps/library/?home_origin=${encodeURIComponent("https://home.example")}#home_token=fixture`);
+  await before?.(page);
+  await page.goto(`${origin}/apps/library/?home_origin=${encodeURIComponent("https://home.example")}${query}#home_token=fixture`);
   await page.locator(".item").nth(2).waitFor();
   return { calls, context, page, item: (name) => page.locator(".item").filter({ hasText: name }) };
 }

@@ -28,6 +28,8 @@ async function openLibrary(t, names) {
   const streams = new Set();
   const requests = [];
   const refusals = new Map();
+  // What an earlier release published from Documents.
+  const documents = [];
   // What another window or this one changed. Library reads the folder again.
   const announce = (uri) => {
     const data = JSON.stringify({ schema: "elastos.library.events/v1", events: [{ uri }] });
@@ -82,8 +84,9 @@ async function openLibrary(t, names) {
       requests.push({ op: "upload", uri });
       if (uri.endsWith("/taken.jpg")) return json({ status: "error", code: "library_error", message: "This name is taken" });
       objects = [...objects, item(uri.split("/").pop())];
-      return json({ status: "ok", data: {} });
+      return json({ status: "ok", data: { object: objects.at(-1) } });
     }
+    if (url.pathname === "/api/provider/documents/summary") return json({ status: "ok", data: { documents } });
     if (url.pathname.startsWith("/api/provider/object/")) {
       const op = url.pathname.split("/").pop();
       let body = "";
@@ -120,6 +123,7 @@ async function openLibrary(t, names) {
     row,
     requests,
     refusals,
+    documents,
     status: page.locator("#status-text"),
     async choose(name, label) {
       await row(name).click({ button: "right" });
@@ -128,10 +132,11 @@ async function openLibrary(t, names) {
     /** Another change in the folder, until Library has read the folder again and drawn it. */
     async changeElsewhere({ without } = {}) {
       const before = lists();
-      const drawn = await page.evaluate(() => window.__libraryPerf.contentRenderCount);
-      objects = [...objects.filter(({ name }) => name !== without), item(`from-another-window-${before}.pdf`)];
+      const added = `from-another-window-${before}.pdf`;
+      objects = [...objects.filter(({ name }) => name !== without), item(added)];
       announce(`${FOLDER}/another`);
-      await page.waitForFunction((count) => window.__libraryPerf.contentRenderCount > count, drawn);
+      // Library can still be reading the folder for its own last action.
+      await row(added).waitFor();
       assert.ok(lists() > before, "Library read the folder again");
     },
   };
@@ -247,6 +252,20 @@ test("Uploads go on when Home keeps one old file where it is", { timeout: 60_000
   await page.locator("#dialog button").filter({ hasText: "Replace" }).click();
   await status.filter({ hasText: "Uploaded 1 of 2 files. Home cannot open a.pdf, so nothing was moved to Trash." }).waitFor();
   await row("b.pdf").waitFor();
+});
+
+test("An upload offers no Replace for a file that Documents published meanwhile", { timeout: 60_000 }, async (t) => {
+  const { page, row, status, documents } = await openLibrary(t, ["a.pdf"]);
+  documents.push({ working_copy_uri: `${FOLDER}/a.pdf`, doc_did: "did:key:a", latest_published_cid: "bafya" });
+  await page.locator("#file-input").setInputFiles([{ name: "a.pdf", mimeType: "application/pdf", buffer: Buffer.from("scan") }]);
+  const buttons = page.locator("#dialog button");
+  await buttons.filter({ hasText: "Keep both" }).waitFor();
+  // The question stands at once, and Replace waits for what Documents says.
+  await page.locator("#dialog").filter({ hasText: "A shared file cannot be replaced" }).waitFor();
+  assert.equal(await buttons.filter({ hasText: "Replace" }).count(), 0);
+  await buttons.filter({ hasText: "Keep both" }).click();
+  await status.filter({ hasText: "Uploaded 1 file." }).waitFor();
+  await row("a 2.pdf").waitFor();
 });
 
 test("A photo over 8 MB opens, and a text that is too long names what helps", { timeout: 60_000 }, async (t) => {

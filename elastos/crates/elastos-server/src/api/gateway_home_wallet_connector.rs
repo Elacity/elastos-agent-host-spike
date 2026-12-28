@@ -64,6 +64,8 @@ pub(super) struct HomeWalletConnectorBitcoinVerifyRequest {
 pub(super) struct HomeWalletConnectorApprovalCompleteRequest {
     #[serde(default)]
     declined: bool,
+    #[serde(default)]
+    not_asked: bool,
     schema: String,
     connector_id: String,
     connector_token: String,
@@ -354,9 +356,34 @@ pub(super) fn clear_tx_consent(dir: &FsPath, auth: &RuntimeWalletAuthority, id: 
     consents().remove(&consent_key(dir, auth, id));
 }
 
+/// Whether the person confirmed exactly this payment in Home. Nothing is used up.
+fn is_consented(map: &Consents, key: &ConsentKey, binding: &str) -> bool {
+    matches!(map.get(key), Some((_, saved, None)) if saved == binding)
+}
+
+/// What a request asks for, and whether the person confirmed it as it is now.
+/// Home looks at this before it asks the other wallet for its address. The
+/// handover checks it all once more, and uses the confirmation up.
+async fn look_before_handoff(
+    state: &GatewayState,
+    authority: &HomeWalletConnectorAuthority,
+    connector_id: &str,
+    request_id: &str,
+) -> anyhow::Result<Value> {
+    let request = pending_wallet_approval_request(state, &authority.wallet, request_id).await?;
+    anyhow::ensure!(request.connector_id.as_deref() == Some(connector_id));
+    let mut confirmed = true;
+    if connector_id == WALLET_METAMASK_CAPSULE_ID && request.intent == "transaction_intent" {
+        let review = checked_tx_review(state, &authority.wallet, request_id).await?;
+        let key = consent_key(&state.data_dir, &authority.wallet, request_id);
+        confirmed = is_consented(&consents(), &key, &review.binding);
+    }
+    Ok(json!({"intent": request.intent, "confirmed": confirmed}))
+}
+
 pub(super) fn take_tx_consent(key: ConsentKey, binding: &str) -> bool {
     let mut map = consents();
-    if !matches!(map.get(&key), Some((_, saved, None)) if saved == binding) {
+    if !is_consented(&map, &key, binding) {
         return false;
     }
     map.remove(&key);
@@ -438,12 +465,9 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
     if CHECK {
-        return match pending_wallet_approval_request(&state, &authority.wallet, &request_id).await {
-            Ok(r) if r.connector_id.as_ref() == Some(&input.connector_id) => {
-                private_review(json!({"intent":r.intent}))
-            }
-            _ => StatusCode::CONFLICT.into_response(),
-        };
+        return look_before_handoff(&state, &authority, &input.connector_id, &request_id)
+            .await
+            .map_or_else(|_| StatusCode::CONFLICT.into_response(), private_review);
     }
     match approve_external_wallet_request(
         &state,
@@ -536,6 +560,7 @@ pub(super) async fn home_wallet_connector_approval_complete(
         &request_id,
         WalletApprovalCompleteRequest {
             declined: input.declined,
+            not_asked: input.not_asked,
             payload_hash: input.payload_hash,
             signature: input.signature,
             signature_type: input.signature_type,

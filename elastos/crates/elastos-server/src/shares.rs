@@ -2190,7 +2190,7 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("Signer DID mismatch"));
+            .contains("Signer key mismatch"));
     }
 
     #[test]

@@ -1,10 +1,12 @@
 // What Home's open page asks of Home while nobody touches it. The page runs with a clock of its own, so an hour is
 // counted in requests and takes no hour. More requests than here cost a laptop its battery.
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import test from "node:test";
 
 const HOUR = 60 * 60 * 1000;
-let now = Date.UTC(2026, 11, 24, 9);
+let now = 0;
+const clock = Date.now;
 Date.now = () => now;
 const timers = new Map();
 let nextTimer = 1;
@@ -62,15 +64,11 @@ const listeners = { window: new Map(), document: new Map() };
 const listen = where => (type, callback) => listeners[where].set(type, [...(listeners[where].get(type) || []), callback]);
 const fire = (where, event) => (listeners[where].get(event.type) || []).forEach(callback => callback(event));
 
-const mintPrompt = element("#home-cli-mint-prompt");
-for (const id of ["#home-cli-mint-prompt", "#home-publisher-trust-prompt", "#home-clipboard-prompt", "#home-unlock",
-  "#shell-host-recovery", "#home-publisher-trust-status"]) element(id).hidden = true;
-
 globalThis.HTMLElement = FakeElement;
-globalThis.document = { hidden: false, activeElement: null, body: element("body"), documentElement: element("html"),
+const newDocument = () => ({ hidden: false, activeElement: null, body: element("body"), documentElement: element("html"),
   getElementById: id => element(`#${id}`), addEventListener: listen("document"), createElement: tag => new FakeElement(tag),
   createElementNS: (_, tag) => new FakeElement(tag), createTextNode: text => Object.assign(new FakeElement("#text"), { textContent: String(text) }),
-  querySelector: element, querySelectorAll: () => [] };
+  querySelector: element, querySelectorAll: () => [] });
 Object.defineProperty(globalThis, "navigator", { configurable: true, value: { credentials: { get: async () => null } } });
 const streams = [];
 class FakeEventSource {
@@ -95,7 +93,8 @@ globalThis.window = { EventSource: FakeEventSource, location: place, navigator: 
 
 let requests = [];
 const asked = path => requests.filter(one => one === path).length;
-const answers = {
+let answers;
+const newAnswers = () => ({
   "/api/apps/home/summary": { app: { id: "home", route: "/apps/home/" }, authority: { signed_in: true, proof_binding_id: "proof:passkey:host" },
     identity: { profile: { display_name: "Verified Person" } }, runtime: { version: "idle-test" }, targets: [{ target: "system" }],
     active_shell: { schema: "elastos.home.active-shell/v1", active: "home-gui", candidates: [{ name: "home-gui", launchable: true, title: "Home GUI" }] } },
@@ -104,7 +103,7 @@ const answers = {
   "/api/apps/home/launch": { target: "home-gui", attach_kind: "iframe", route: "/apps/home-gui/#home_token=shell-token" },
   "/api/home/cli-mint/waiting": { schema: "elastos.home.cli-mint.waiting.result/v1", requests: [] },
   "/api/home/publisher-trust/waiting": { requests: [], trusted_publishers: [] },
-};
+});
 globalThis.fetch = async url => {
   requests.push(String(url).split("?")[0]);
   const body = answers[String(url).split("?")[0]] || { ok: true };
@@ -112,22 +111,51 @@ globalThis.fetch = async url => {
 };
 
 const MINT = "/api/home/cli-mint/waiting", TRUST = "/api/home/publisher-trust/waiting", SESSION = "/api/auth/passkeys";
-const { cancelHomeWalletSignin } = await import("../capsules/home/browser/shell-auth.js?v=home-sixth-1");
-await import("../capsules/home/browser/home-shell-host.js?v=home-sixth-1");
-await pass(3000);
-// A browser says that the desktop's page has come. The page's own requests wait for that.
-(element("#active-shell-frame").listeners.get("load") || []).forEach(callback => callback());
-await pass(3000);
-element("#active-shell-root").dataset.target = "home-gui";
 const heard = [];
-element("#active-shell-frame").contentWindow = { postMessage: message => heard.push(message) };
 const stream = () => streams.at(-1);
 const open = async () => { stream().listeners.get("open")(); await pass(3000); };
-test.after(() => cancelHomeWalletSignin?.());
-
-test("an hour of an open page that hears from Home", async () => {
+// Each case has a page of its own: modules that nobody ran before, a clock at nine, and no timer of another case.
+let visit = 0;
+const files = new URL("../capsules/home/browser/", import.meta.url).href;
+const hooks = registerHooks({ resolve(name, about, next) {
+  const found = next(name, about);
+  if (!found.url.startsWith(files)) return found;
+  const url = new URL(found.url);
+  url.searchParams.set("visit", visit);
+  return { ...found, url: url.href };
+} });
+let leave = () => {};
+/** Home's open page, signed in, that listens to Home. */
+async function openPage() {
+  leave();
+  visit += 1;
+  now = Date.UTC(2026, 11, 24, 9);
+  for (const old of [timers, elements, listeners.window, listeners.document]) old.clear();
+  streams.length = requests.length = heard.length = 0;
+  answers = newAnswers();
+  globalThis.document = newDocument();
+  for (const id of ["#home-cli-mint-prompt", "#home-publisher-trust-prompt", "#home-clipboard-prompt", "#home-unlock",
+    "#shell-host-recovery", "#home-publisher-trust-status"]) element(id).hidden = true;
+  const { cancelHomeWalletSignin } = await import("../capsules/home/browser/shell-auth.js?v=home-sixth-1");
+  leave = () => cancelHomeWalletSignin?.();
+  await import("../capsules/home/browser/home-shell-host.js?v=home-sixth-1");
+  await pass(3000);
+  // A browser says that the desktop's page has come. The page's own requests wait for that.
+  (element("#active-shell-frame").listeners.get("load") || []).forEach(callback => callback());
+  await pass(3000);
+  element("#active-shell-root").dataset.target = "home-gui";
+  element("#active-shell-frame").contentWindow = { postMessage: message => heard.push(message) };
   assert.equal(streams.length, 1, "the page listens to Home");
   await open();
+}
+test.beforeEach(openPage);
+test.after(() => {
+  leave();
+  hooks.deregister();
+  Date.now = clock;
+});
+
+test("an hour of an open page that hears from Home", async () => {
   requests = [];
   await pass(HOUR);
   assert(asked(MINT) <= 121 && asked(TRUST) <= 121, `asked for questions ${asked(MINT)} and ${asked(TRUST)} times`);
@@ -148,6 +176,7 @@ test("a question is asked for as soon as Home tells of it, and no app hears of i
 });
 
 test("a question on the screen is followed every two seconds", async () => {
+  const mintPrompt = element("#home-cli-mint-prompt");
   await pass(5000);
   requests = [];
   mintPrompt.hidden = false;
@@ -169,6 +198,7 @@ test("a page that does not hear from Home asks as often as before", async () => 
 
 test("a page that nobody sees asks for nothing and is told nothing", async () => {
   answers["/api/apps/home/events"] = { schema: "elastos.home.events/v1", cursor: "v1:home=1", events: [] };
+  stream().onerror(new Error("lost"));
   await pass(60_000);
   await open();
   assert.equal(stream().closed, false);

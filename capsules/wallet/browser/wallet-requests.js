@@ -5,6 +5,7 @@ import {
   isBitcoinProofRequest,
   isManagedRequest,
   readText,
+  requestOrigin,
   requestTiming,
   requestTitle,
   shortAddress,
@@ -23,6 +24,7 @@ export function createWalletRequests({
   refreshWalletState,
   requestsNode,
   requestsPanelNode,
+  returnToAsker = () => {},
   shellHeaders,
   showStatus,
   showMayHaveLeft = (_title, message) => showStatus(message, "error"),
@@ -48,8 +50,7 @@ export function createWalletRequests({
   globalThis.document?.addEventListener?.("focusin", clearAcknowledgementOutside);
   const decisions = new Map();
   let visibleRequests = [];
-  // The cards on the page, by request. A refresh keeps the card of a request
-  // that did not change; a changed request always gets a new card and buttons.
+  // The cards by request. A refresh keeps a card only while its request is the same.
   let shownCards = new Map();
 
   function renderRequests(requests, focusRequestId = "") {
@@ -117,7 +118,7 @@ export function createWalletRequests({
     const purpose = requestTitle(request);
     const detail = accountAccess ? "A site in Browser asks to see your account address." : readText(request.reason) || "Approval requested.";
     const chainNamespace=readText(request.chain_namespace)||(accountAccess?readText(request.review?.requested_chain_namespace):"");
-    const site = readText(request.capsule_id) === "browser" ? requestSite(request.requesting_origin) : null;
+    const site = requestSite(requestOrigin(request));
     const asks = textNode("span", "");
     elastosSheet.fill(asks, [
       ...(site ? [] : [{ name: requestingAppName(request) }, " · "]),
@@ -138,8 +139,7 @@ export function createWalletRequests({
       main.append(accountAccessReview);
     }
     if (signing && !answered) main.append(signing);
-    // Everything else in Home is quiet, so this can be loud: the danger is the
-    // headline, no is the large button, and Approve stands below the full text.
+    // The danger is the headline, no is the large button, and Approve stands below the full text.
     const danger = Boolean(signing) && !answered && couldTakeMoney(request);
     if (danger) {
       card.classList.toggle("wallet-request-danger", true);
@@ -237,18 +237,16 @@ export function createWalletRequests({
     };
     appendField("The site can see", "Your wallet address");
     appendField("Address", review.address);
-    const networkName = value => { const name=chainLabel(value); return name===value ? "Other network" : name; };
-    appendField("Network", networkName(review.requested_chain_namespace));
-    if (Array.isArray(review.chain_namespaces))appendField("Allowed networks", review.chain_namespaces.map(networkName));
+    const chainName = value => { const name=chainLabel(value); return name===value ? "Other chain" : name; };
+    appendField("Chain", chainName(review.requested_chain_namespace));
+    if (Array.isArray(review.chain_namespaces))appendField("Allowed chains", review.chain_namespaces.map(chainName));
     if (Number.isSafeInteger(review.grant_expires_at))appendField("Access until", new Date(review.grant_expires_at * 1000).toLocaleDateString(undefined, {year:"numeric",month:"short",day:"numeric"}));
     details.append(fields);
     return details;
   }
 
   function requestSite(origin) {
-    if (typeof origin !== "string" || origin.length > 512
-      || !/^https?:\/\/[!-~]+$/.test(origin) || /[\/?#@\\]/.test(origin.slice(origin.indexOf("//") + 2))) return null;
-    try { if (new URL(origin).origin !== origin) return null; } catch (_) { return null; }
+    if (!origin) return null;
     const row = document.createElement("div");
     row.className = "wallet-request-site";
     const value = textNode("span", new URL(origin).host, "wallet-request-origin");
@@ -274,6 +272,13 @@ export function createWalletRequests({
 
   function openPendingReview() {
     (requestsNode || requestsPanelNode)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  // The answer is given, and the app that waits for it lies behind Wallet. Wallet
+  // stays in front while somebody else waits, too.
+  function leaveWhenAnswered(request) {
+    const asker = readText(request?.capsule_id);
+    if (asker && asker !== "wallet" && !visibleRequests.length) returnToAsker(asker);
   }
 
   async function onRequestClick(event) {
@@ -337,7 +342,9 @@ export function createWalletRequests({
         await refreshWalletState();
       } catch (_) {
         showStatus(`${done} Wallet could not refresh other requests.`, "error");
+        return;
       }
+      leaveWhenAnswered(request);
     } catch (error) {
       if (asked && !homeAnswered(error)) {
         showMayHaveLeft("No answer from Home", accountAccess
@@ -384,6 +391,8 @@ export function createWalletRequests({
         return;
       }
       showStatus(acknowledgement ? "" : message, "success");
+      // What a dismissed request may still do in another wallet is read here.
+      if (isManagedRequest(request || {})) leaveWhenAnswered(request);
     } catch (error) {
       showStatus(String(error.message || error), "error");
     } finally {

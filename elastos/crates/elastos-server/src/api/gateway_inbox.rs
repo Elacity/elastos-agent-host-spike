@@ -491,18 +491,17 @@ pub(super) fn append_wallet_approval_notifications(
             source_app,
             kind: "wallet_approval_request".to_string(),
             title: wallet_approval_title(&request.intent),
-            body: format!(
-                "{} requests wallet approval for {}.{}",
-                capsule,
-                request.reason,
-                // Display only: the hashed approval request is unchanged.
-                if metadata_public_line && request.reason == RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON
-                {
-                    " This asset's metadata is public on IPFS."
-                } else {
-                    ""
-                }
-            ),
+            asks: Some(gateway_browser::wallet_request_asks(&request).to_string()),
+            // Display only: the hashed approval request is unchanged.
+            body: gateway_browser::site_request_sentence(&request).unwrap_or_else(|| {
+                let public = metadata_public_line
+                    && request.reason == RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON;
+                let more = ["", " This asset's metadata is public on IPFS."][usize::from(public)];
+                format!(
+                    "{capsule} requests wallet approval for {}.{more}",
+                    request.reason
+                )
+            }),
             action_ref: Some(HomeNotificationActionSummary {
                 app: WALLET_CAPSULE_ID.to_string(),
                 action_id: format!(
@@ -1273,6 +1272,7 @@ fn parse_inbox_action_request(
             step_up_token: None,
             request_binding: None,
             step_up_request: None,
+            seen: None,
         })
     } else {
         Err("unsupported inbox action content type".to_string())
@@ -1402,31 +1402,20 @@ async fn dispatch_inbox_action(
     let viewer = super::gateway_home_system::profile_to_open_home(data_dir, context)
         .map(|profile| profile.document().profile_did.clone());
     let admin = ensure_admin_context(data_dir, context).is_ok();
-    if let Some(notification_id) = action_id.strip_prefix("notification-read:") {
-        return Ok(
-            match crate::notifications::mark_read(
-                data_dir,
-                viewer.as_deref(),
-                admin,
-                notification_id,
-            )? {
-                true => "Marked inbox entry read.".to_string(),
-                false => "That inbox entry was already read or is no longer present.".to_string(),
-            },
-        );
+    let (viewer, seen) = (viewer.as_deref(), action.seen);
+    if let Some(id) = action_id.strip_prefix("notification-read:") {
+        let noted = crate::notifications::mark_read(data_dir, viewer, admin, id, seen)?;
+        return Ok(match noted {
+            true => "Marked inbox entry read.".to_string(),
+            false => "That inbox entry was already read or is no longer present.".to_string(),
+        });
     }
-    if let Some(notification_id) = action_id.strip_prefix("notification-dismiss:") {
-        return Ok(
-            match crate::notifications::dismiss(
-                data_dir,
-                viewer.as_deref(),
-                admin,
-                notification_id,
-            )? {
-                true => "Dismissed inbox entry.".to_string(),
-                false => "That inbox entry is already gone.".to_string(),
-            },
-        );
+    if let Some(id) = action_id.strip_prefix("notification-dismiss:") {
+        let gone = crate::notifications::dismiss(data_dir, viewer, admin, id, seen)?;
+        return Ok(match gone {
+            true => "Dismissed inbox entry.".to_string(),
+            false => "That inbox entry is already gone.".to_string(),
+        });
     }
     if let Some(answer) = super::gateway_collaboration_presence::answer_community_presence_request(
         state, context, action_id,
@@ -1459,7 +1448,7 @@ async fn dispatch_inbox_action(
                 "Approved Chat web guest request for {} on {}.",
                 outcome.display_name, outcome.device_label
             ),
-            None => "That web guest request is no longer pending.".to_string(),
+            None => super::QUESTION_OVER.to_string(),
         };
         let summary = crate::room_service::load_summary(data_dir)?;
         let _ = crate::notifications::sync_room_notifications(data_dir, &summary);
@@ -1473,7 +1462,7 @@ async fn dispatch_inbox_action(
                     "Denied Chat web guest request for {} on {}.",
                     outcome.display_name, outcome.device_label
                 ),
-                None => "That web guest request is no longer pending.".to_string(),
+                None => super::QUESTION_OVER.to_string(),
             };
         let summary = crate::room_service::load_summary(data_dir)?;
         let _ = crate::notifications::sync_room_notifications(data_dir, &summary);
@@ -1947,7 +1936,7 @@ async fn answer_preview_inbox(
     let pending = read_pending(coords).await?;
     if let Some(id) = approve.as_ref().or(deny.as_ref()) {
         let current = pending.iter().any(|ask| &ask.request_id == id);
-        anyhow::ensure!(current, "Request is no longer pending.");
+        anyhow::ensure!(current, super::QUESTION_OVER);
         let answer = decide_capability(coords, id, approve.is_some()).await?;
         println!("{answer}");
     } else if pending.is_empty() {
@@ -2113,15 +2102,15 @@ async fn answer_agent_ask(
     if !crate::agents::owner_is_admin_now(data_dir, caller)? {
         anyhow::bail!(crate::agents::OWNER_NOT_ADMIN);
     }
+    let again = read_pending(&coords).await?;
+    let Some(row) = again.iter().find(|item| item.request_id == request_id) else {
+        anyhow::bail!(super::QUESTION_OVER);
+    };
     if !approve {
-        sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
+        sign_agent_grant(data_dir, caller, row, request_id, "denied", "denied")
             .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
         return decide_capability(&coords, request_id, false).await;
     }
-    let again = read_pending(&coords).await?;
-    let Some(row) = again.iter().find(|item| item.request_id == request_id) else {
-        anyhow::bail!("not_granted: the grant was already given");
-    };
     // The signed approval exists before the mint. A crash before the send
     // leaves that row and no grant. `sent` is the marker that the request
     // left this process. After that marker, a crash, a timeout, or a failed

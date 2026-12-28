@@ -41,9 +41,20 @@ test('Desktop focuses the exact admitted connector window without opening anothe
         shellState.windows.set(id,{id,node,targetId:'wallet-metamask',kind:'browser'});
       }
       const missing=focusHomeGuiWindowForToken('wrong-token'),matched=focusHomeGuiWindowForToken('connector-token');
-      return {missing,matched,active:shellState.activeWindowId,count:shellState.windows.size};
+      const first={missing,matched,active:shellState.activeWindowId,count:shellState.windows.size};
+      // The window may stand on another Desktop. The person is taken there, also
+      // when another app hands it something.
+      const stages=await import('/apps/home-gui/shell-stages.js?v=home-20261101d');
+      const {deliverMessageToHomeGuiTargetFrame}=await import('/apps/home-gui/home-gui.js?v=home-20261110a');
+      stages.restoreExtraDesktops(['desk-two']);
+      const from=()=>stages.setActiveStage('desk-two',{animate:false});
+      from();focusHomeGuiWindowForToken('connector-token');const focused=stages.getActiveStageId();
+      from();deliverMessageToHomeGuiTargetFrame('wallet-metamask',{type:'fixture'},{focus:true});const handed=stages.getActiveStageId();
+      return {...first,focused,handed,home:stages.desktopStageId()};
     });
-    assert.deepEqual(result,{missing:false,matched:true,active:'connector',count:2});
+    const {focused,handed,home,...first}=result;
+    assert.deepEqual(first,{missing:false,matched:true,active:'connector',count:2});
+    assert.deepEqual([focused,handed],[home,home]);
   }finally{await browser.close();await fixture.close();}
 });
 

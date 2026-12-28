@@ -40,6 +40,7 @@ import {
   registerStageLayer,
   setOverlayOpen,
 } from "./shell-popovers.js?v=home-20261101d";
+import { closeStageLayer, openStageLayers } from "./shell-phone-stage.js?v=home-20261101d";
 import {
   exitActiveFullscreenStage,
   flickStage,
@@ -284,7 +285,11 @@ export function bindShellKeyboard() {
       !isExposeOpen() &&
       !isQuickLookOpen(),
     dismiss: () => {
-      exitActiveFullscreenStage();
+      // What lies over the app closes first, and Home's panel after the desktop's own.
+      const open = openStageLayers();
+      const over = open.findLast(({ id }) => id !== "home-panel") || open[0];
+      if (over) void closeStageLayer(over);
+      else exitActiveFullscreenStage();
     },
   });
   shortcutsClose?.addEventListener("click", hideShortcutsOverlay);

@@ -806,6 +806,13 @@ mod with_a_passphrase {
         give_it_a_passphrase(&data_dir);
         let refused = |why: &str| {
             for (_, row) in rows.iter().filter(|(e, _)| *e != WhileHomeIsOpen) {
+                // Whatever Home does, only a few commands open a Home by its folder.
+                let folder = row.first().is_some_and(|word| word == "--data-dir");
+                let why = if folder {
+                    "does not take --data-dir"
+                } else {
+                    why
+                };
                 says(row, false, why);
             }
             assert!(!data_dir.join("home-runtime-coords.json").exists());

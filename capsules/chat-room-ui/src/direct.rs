@@ -18,6 +18,9 @@ pub(super) struct DirectUiState {
     pub(super) messages_known: bool,
     pub(super) conversations: Vec<DirectConversationView>,
     pub(super) messages: Vec<DirectMessageView>,
+    /// How many messages of this window Home has taken. A look that began
+    /// before the last of them may lack it, so its answer changes nothing.
+    pub(super) taken: u64,
     /// How often the person asked for earlier messages of this conversation.
     pub(super) earlier_reads: usize,
     pub(super) pending_send: Option<PendingDirectSend>,
@@ -428,6 +431,44 @@ pub(super) fn apply_direct_messages(
     Ok(true)
 }
 
+/// Home has taken a message, so it stands in its conversation at once. The next
+/// look puts Home's own record in its place, or has brought that already.
+/// Answers whether the conversation is open.
+pub(super) fn add_taken_message(
+    state: &mut DirectUiState,
+    request_id: &str,
+    conversation_id: &str,
+    text: &str,
+    status: DirectSendStatus,
+    now: u64,
+) -> bool {
+    if state.selected_conversation_id.as_deref() != Some(conversation_id) {
+        return false;
+    }
+    state.taken += 1;
+    let newest = state.messages.last().map_or(0, |last| last.created_at);
+    if state
+        .messages
+        .iter()
+        .all(|there| there.request_id.as_deref() != Some(request_id))
+    {
+        state.messages.push(DirectMessageView {
+            message_id: request_id.to_string(),
+            request_id: Some(request_id.to_string()),
+            direction: DirectMessageDirection::Outgoing,
+            text: text.to_string(),
+            created_at: now.max(newest),
+            delivery_state: match status {
+                DirectSendStatus::Pending => DirectDeliveryState::Pending,
+                DirectSendStatus::ReceiptSettled => DirectDeliveryState::ReceiptSettled,
+            },
+            delivery_issue: None,
+        });
+        take_last_line(state);
+    }
+    true
+}
+
 #[cfg(test)]
 pub(super) fn selection_scoped_result<T>(
     requested_conversation_id: &str,
@@ -529,6 +570,42 @@ mod tests {
         // Another conversation starts with its newest messages again.
         state.clear_messages();
         assert_eq!(state.earlier_query(), "");
+    }
+
+    #[test]
+    fn a_message_that_home_has_taken_stands_in_its_conversation_once() {
+        let mut state = DirectUiState {
+            conversations: vec![conversation("direct:one", "Alice")],
+            selected_conversation_id: Some("direct:one".into()),
+            ..DirectUiState::default()
+        };
+        let take = |state: &mut DirectUiState, request: &str, place: &str| {
+            let pending = DirectSendStatus::Pending;
+            add_taken_message(state, request, place, "Hello  you", pending, 5)
+        };
+        assert!(take(&mut state, "request:1", "direct:one"));
+        // Home's record came with a look before Home's answer did.
+        assert!(take(&mut state, "request:1", "direct:one"));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.conversations[0].line(), "You: Hello you");
+        assert_eq!(state.taken, 2);
+        // The clock of this browser is behind: the new message is still the last.
+        state.messages[0].created_at = 9;
+        assert!(take(&mut state, "request:2", "direct:one"));
+        assert_eq!(state.messages[1].created_at, 9);
+        // Another conversation is open by now.
+        assert!(!take(&mut state, "request:3", "direct:two"));
+        assert_eq!((state.messages.len(), state.taken), (2, 3));
+
+        let mut home = state.messages.clone();
+        home[0].message_id = "message:1".into();
+        home[1].message_id = "message:2".into();
+        let response = DirectMessageList {
+            conversation_id: "direct:one".into(),
+            messages: home.clone(),
+        };
+        assert_eq!(apply_direct_messages(&mut state, response), Ok(true));
+        assert_eq!(state.messages, home);
     }
 
     #[test]

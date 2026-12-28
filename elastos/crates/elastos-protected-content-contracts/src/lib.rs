@@ -5,6 +5,13 @@
 //! content keys, or expose capsule workflows.
 
 mod canonical;
+
+/// The longest a protected-content viewing session may last after one
+/// consent. Every lifetime bound on the open path -- the rights request, the
+/// recipient key authorization, and the Home's session and login lengths --
+/// is derived from this one value.
+pub const VIEWING_SESSION_MAX_SECS: u64 = 30 * 60;
+
 mod creator_mint_wire;
 mod custody_envelope;
 mod custody_epoch;
@@ -17,6 +24,7 @@ mod node_set;
 mod policy;
 mod pool;
 mod pool_mint;
+mod pool_mint_handoff;
 mod pool_rollover;
 mod recipient_authorization;
 mod release_request;
@@ -51,12 +59,12 @@ pub use creator_mint_wire::{
     PROTECTED_CONTENT_MINT_RECEIPT_SCHEMA_V1,
 };
 pub use custody_envelope::{
-    CustodyEnvelopeManifestV1, CustodyEnvelopeV1, CustodyNodeIdentityV1, NodeCustodyPublicKeyV1,
-    PqHybridSealedShareV1, ShareCoordinateV1, CONTENT_KEY_COMMITMENT_DOMAIN_V1,
-    CUSTODY_X_WING_AES256GCM_SUITE_ID_V1, PQ_HYBRID_SEALED_SHARE_ENVELOPE_BYTES,
-    PQ_HYBRID_SEALED_SHARE_MAX_BYTES, PQ_HYBRID_SEALED_SHARE_MIN_BYTES,
-    PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES, RELEASED_SHARE_HPKE_INFO_V1, STORED_SHARE_HPKE_INFO_V1,
-    X_WING_DRAFT06_CIPHERTEXT_BYTES,
+    CreatorRecoveryWrapV1, CustodyEnvelopeManifestV1, CustodyEnvelopeV1, CustodyNodeIdentityV1,
+    NodeCustodyPublicKeyV1, PqHybridSealedShareV1, ShareCoordinateV1,
+    CONTENT_KEY_COMMITMENT_DOMAIN_V1, CUSTODY_X_WING_AES256GCM_SUITE_ID_V1,
+    PQ_HYBRID_SEALED_SHARE_ENVELOPE_BYTES, PQ_HYBRID_SEALED_SHARE_MAX_BYTES,
+    PQ_HYBRID_SEALED_SHARE_MIN_BYTES, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES, RELEASED_SHARE_HPKE_INFO_V1,
+    STORED_SHARE_HPKE_INFO_V1, X_WING_DRAFT06_CIPHERTEXT_BYTES,
 };
 pub use custody_epoch::{
     CustodyApprovedSuitesV1, CustodyEpochError, CustodyEpochIdentityV1, CustodyEpochIssuerKeyV1,
@@ -115,7 +123,10 @@ pub use pool::{
     MAX_SESSION_RECIPIENTS_V2, MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1, MAX_TRUST_ATTESTATION_BYTES_V1,
     MAX_VIEWER_DASH_RENDITION_V1,
 };
-pub use pool_mint::{PoolMintShareStatementV1, SignedPoolMintShareV1};
+pub use pool_mint::{
+    PoolMintShareStatementV1, PoolMintShareStatementV2, SignedPoolMintShareAnyV1,
+    SignedPoolMintShareV1, SignedPoolMintShareV2,
+};
 pub use pool_rollover::{
     ExpectedPoolRolloverReadinessV1, PoolRolloverConsentV1, PoolRolloverMemberEvidenceV1,
     PoolRolloverProposalV1, PoolRolloverReadinessV1, SignedPoolRolloverConsentV1,
@@ -162,3 +173,24 @@ pub use terminal_receipt::{
     KeyReleaseOutcomeV1, NodeContributionRefV1, SignedTerminalReceiptV1, TerminalReceiptIssuerKey,
     TerminalReceiptStatementV1, MAX_TERMINAL_RECEIPT_LIFETIME_SECS,
 };
+
+pub use pool_mint_handoff::{
+    PoolMintHandoffStatementV1, SignedPoolMintHandoffV1, MAX_POOL_MINT_HANDOFF_LIFETIME_SECS,
+};
+
+#[cfg(test)]
+mod viewing_session_tests {
+    use super::*;
+
+    /// One viewing-session length; every lifetime bound on the open path is
+    /// that value, not a second number.
+    #[test]
+    fn the_viewing_session_length_is_one_value() {
+        assert_eq!(VIEWING_SESSION_MAX_SECS, 30 * 60);
+        assert_eq!(MAX_RIGHTS_REQUEST_LIFETIME_SECS, VIEWING_SESSION_MAX_SECS);
+        assert_eq!(
+            MAX_RECIPIENT_KEY_AUTHORIZATION_LIFETIME_SECS,
+            VIEWING_SESSION_MAX_SECS
+        );
+    }
+}

@@ -65,14 +65,22 @@ test("n3_reject_dismiss_acknowledgement: Wallet cards", async t => {
     const r = await runtimeView(t, "wallet", { approvals: [request], summaryFailureAfterDecision:failedRefresh });
     await r.frame.getByRole("button", { name: dismissed ? "Dismiss" : "Reject", exact: true }).click();
     const card = r.frame.locator(`[data-wallet-request-id="${request.request_id}"]`);
-    await card.locator("[role=status]").waitFor({ timeout: 3000 });
+    // The first acknowledgement precedes the refresh, which can replace the card.
+    // Wait for both signals together, before the progress message can auto-hide.
+    const status = r.frame.locator("#wallet-status");
+    await Promise.all([
+      card.locator("[role=status]").waitFor({ timeout: 3000 }),
+      failedRefresh
+        ? status.filter({ hasText:"Wallet could not refresh other requests." }).waitFor()
+        : status.waitFor({ state:"hidden", timeout:3000 }),
+    ]);
     assert.match(await card.textContent(), dismissed ? /Request dismissed/ : /Request rejected/);
     assert.equal(await card.locator("button,.wallet-request-time").count(), 0);
     assert.equal(await card.getByText(request.reason, { exact: true }).count(), 1);
     // Wallet replaces its cards when the next read ends, and a card that has just gone has no place.
     let box;
     await t.waitFor(async () => assert(box = await card.boundingBox()));
-    assert(box.y >= 0 && box.y + box.height <= 682, "the whole answered card, including identity and outcome, remains in view");
+    assert(box.height > 0 && box.y >= 0 && box.y + box.height <= 682, "the whole answered card, including identity and outcome, remains in view");
     if (failedRefresh) await r.frame.locator("#wallet-status").filter({ hasText:"Wallet could not refresh other requests." }).waitFor();
     assert.equal(await r.frame.locator("#wallet-approvals-badge").isVisible(), false, "a known decision clears the badge even when the next read fails");
     const outcome = dismissed ? "dismissed" : "rejected";
@@ -312,4 +320,31 @@ test("n3_reject_dismiss_acknowledgement: Inbox consecutive decisions and stale l
   assert.equal(await r.frame.locator('#entry-detail [role="status"]').textContent(), "Request rejected.");
   assert.equal(await r.frame.getByText("Sign message second.", { exact:true }).count(), 1, "the last acknowledgement keeps the selected request's identity");
   assert.deepEqual(r.errors, []);
+});
+
+test("Inbox goes with the question that a wallet window opened it for, and stays when the person used it", async t => {
+  const permission = "walletconnect-internet:permission";
+  const sent = async (view, type) => (await view.page.evaluate(() => messages)).filter(message => message.type === type);
+  for (const answer of ["Allow", "Don't allow"]) {
+    const view = await runtimeView(t, "inbox", { entries: [permissionEntry("requested")], permission: "requested", notificationId: permission });
+    await view.frame.getByRole("button", { name: answer, exact: true }).click();
+    await view.page.waitForFunction(() => messages.some(message => message.type === "home:close-self"));
+    assert.deepEqual(await sent(view, "home:close-self"), [{ type: "home:close-self", homeToken: "fixture-token" }]);
+    assert.equal(view.state.permission, answer === "Allow" ? "granted" : "refused");
+  }
+  // Opened by the person, or used for something else since: it is theirs.
+  const other = { id: "note:one", kind: "direct_message", source_app: "chat-room", title: "New message from Nora", body: "Hello", severity: "info", read: false,
+    // Older than the question, also when a second goes by before the page asks. Inbox shows the newest first.
+    created_at: Math.floor(Date.now() / 1000) - 60 };
+  for (const [name, notificationId, first] of [["opened by the person", "", null], ["used for something else", permission, /New message from Nora/]]) {
+    const view = await runtimeView(t, "inbox", { entries: [permissionEntry("requested"), other], permission: "requested", notificationId });
+    if (first) {
+      await view.frame.locator(".entry-row").filter({ hasText: first }).click();
+      await view.frame.locator(".entry-row").filter({ hasText: "WalletConnect" }).click();
+    }
+    await view.frame.getByRole("button", { name: "Allow", exact: true }).click();
+    await view.page.waitForFunction(() => messages.some(message => message.type === "home:open-target"));
+    await view.frame.locator("#refresh:enabled").waitFor();
+    assert.deepEqual(await sent(view, "home:close-self"), [], name);
+  }
 });

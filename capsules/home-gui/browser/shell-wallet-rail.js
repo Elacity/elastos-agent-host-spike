@@ -552,6 +552,8 @@ export function showWalletRail(options = {}) {
   }
   syncRailApprovalsBadge(walletApprovalPendingCount(shellState.currentSummary));
   clearPreloadTimer();
+  // From here on Wallet is open, also when it was loaded ahead.
+  shellState.appShown?.();
   if (!frame.dataset.route) {
     void mountWalletFrame();
   } else if (frameReady) {
@@ -704,6 +706,7 @@ async function mountWalletFrame({ preload = false } = {}) {
     if (preload) route.searchParams.set("preload", "1");
     frame.src = route.href;
     frame.dataset.route = route.href;
+    if (preload && walletRailOpen()) shellState.appShown?.();
   } catch (error) {
     frame.hidden = true;
     frameReady = false;

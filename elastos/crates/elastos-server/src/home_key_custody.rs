@@ -109,6 +109,13 @@ pub(crate) type Key = SecretKey32;
 
 pub(crate) const OTHER_ARCHIVE_KEY: &str = "An older version left its own Home key. Move ElastOS/System/Auth/recovery-archive.key out of the Home folder, then unlock again.";
 
+#[cfg(unix)]
+pub(crate) const SAME_PASSPHRASE: &str =
+    "That is the passphrase this Home has now. Choose another one.";
+/// The disk failed twice: the change may or may not be on it.
+#[cfg(unix)]
+pub(crate) const CHANGE_UNSURE: &str = "Home could not finish changing the passphrase and locked itself. Unlock it with the new passphrase. If that does not open it, use the old one.";
+
 /// One rule for the page and the terminal: `passphrase_fits`. Spaces count.
 pub(crate) const PASSPHRASE_LENGTH: &str = "Use 12 to 128 characters";
 
@@ -354,6 +361,11 @@ impl WrappedHomeKeyEnvelopeV1 {
             "the key fingerprint does not match"
         );
         Key::from_slice(&raw, "the key fingerprint does not match")
+    }
+
+    /// Both files say so. Whoever opens one learns whether it is true.
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
+        self.key_fingerprint == other.key_fingerprint
     }
 
     #[cfg(unix)]
@@ -736,6 +748,52 @@ impl HomeKeyVault {
         }
         drop(directory);
         Self::finish_startup(&dir)
+    }
+
+    /// Whether `current` is the passphrase of this open Home, and what `next`
+    /// makes. Nothing changes here.
+    #[cfg(unix)]
+    pub(crate) fn next_passphrase(
+        dir: &Path,
+        current: Zeroizing<String>,
+        next: Zeroizing<String>,
+    ) -> Result<([u8; 16], Key)> {
+        let kek = Self::passphrase_kek(dir)?;
+        let salt = crate::auth::archive_custody::wrapped_salt(dir)?;
+        let same = whole_letters(&current) == whole_letters(&next);
+        let typed = current.passphrase_keks(&salt, false)?;
+        ensure!(
+            typed.iter().any(|key| key.ct_eq(&kek)),
+            HomePassphraseMismatch
+        );
+        ensure!(!same, SAME_PASSPHRASE);
+        let salt = rand::random();
+        let next = next.passphrase_keks(&salt, true)?.pop();
+        Ok((salt, next.ok_or(HomePassphraseMismatch)?))
+    }
+
+    /// Give an open Home the passphrase that [`Self::next_passphrase`] checked.
+    /// Both wrapped files hold the same keys as before, and Home stays open.
+    #[cfg(unix)]
+    pub(crate) fn change_passphrase(dir: &Path, (salt, next): ([u8; 16], Key)) -> Result<()> {
+        let dir = dir.canonicalize()?;
+        let _guard = transition(&dir)?;
+        let (kek, did, archive) = {
+            let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
+            let vault = vaults.get(&dir).ok_or(HomeLockedError)?;
+            (vault.kek.clone(), vault.did.clone(), vault.archive.clone())
+        };
+        let publish = || {
+            let mut vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
+            vaults.get_mut(&dir).ok_or(HomeLockedError)?.kek = next.clone();
+            Ok(())
+        };
+        let id = ("recovery-archive", did.as_str());
+        let file = WrappedHomeKeyEnvelopeV1::wrap(id, salt, &next, &archive)?;
+        crate::wallet_key_custody::with_next_key(&dir, &did, (&kek, &next), &file, || {
+            let keys = (did.as_str(), &kek, &archive);
+            crate::auth::archive_custody::rewrap(&dir, keys, (&file, &next), publish)
+        })
     }
 
     pub fn lock(dir: &Path) {

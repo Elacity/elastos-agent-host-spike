@@ -27,7 +27,7 @@ function openingCount() {
 }
 const hostImports = [...hostSource.matchAll(/import\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/g)];
 let fixtureNumber = 0;
-async function fixture(target = "chat-room", enabled = true, { readyState = "" } = {}) {
+async function fixture(target = "chat-room", enabled = true, { readyState = "", ...replaced } = {}) {
   const listeners = new Map(), timers = new Map(), commands = [], launchQueries = [];
   let next = 0, receive, launches = 0, refreshed = 0, currentToken = "old-frame", holdPrepare = false;
   const authority = { signed_in: true, principal_id: "alice", proof_binding_id: "proof:alice" };
@@ -70,6 +70,7 @@ async function fixture(target = "chat-room", enabled = true, { readyState = "" }
       refreshed++;
       return Promise.resolve();
     },
+    ...replaced,
   };
   globalThis.window = home;
   // Home has no optional component frame here; its module looks for one at load.
@@ -124,8 +125,8 @@ async function fixture(target = "chat-room", enabled = true, { readyState = "" }
       launchQueries.push(query);
       if (!authority.signed_in) throw Object.assign(new Error("Sign in"), { status: 401 });
       frames.set("fresh-frame", { targetId: requested, source: null, origin: "null", parentOrigin: homeOrigin, expiresAt: 120_000 });
-      return { target: requested, attach_kind: "iframe", expires_at: 120,
-        route: `/apps/${requested}/#home_token=fresh-frame` };
+      return { target: requested, attach_kind: "iframe", launch_status: "launched", expires_at: 120,
+        route: `/apps/${requested}/${requested.startsWith("wallet-") ? `?home_origin=${encodeURIComponent(homeOrigin)}` : ""}#home_token=fresh-frame` };
     },
   });
   const context = { ...api };
@@ -585,10 +586,118 @@ test("A launch returns its result to the caller", async () => {
 });
 
 test("Home can clear its component selection when the optional frame is absent", () => {
-  const context = vm.createContext({ homeV2Frame: null });
+  const context = vm.createContext({ homeV2Frame: null, postToActiveShell: () => true });
   vm.runInContext('let shownV2App = "docs";', context);
   vm.runInContext(openingCount(), context);
   vm.runInContext(sourceFunction("showV2App"), context);
   context.showV2App("");
   assert.equal(vm.runInContext("shownV2App", context), "");
+});
+
+// An open window of another app, as Home keeps it.
+const openApp = (f, token, targetId, more = {}) => {
+  const answers = [], source = { closed: false, postMessage(data) { answers.push(data); } };
+  f.frames.set(token, { targetId, source, origin: "null", expiresAt: 60_000, ...more });
+  return { source, answers };
+};
+
+test("Wallet leads back to the open app that asked, and to nothing else", async () => {
+  const f = await fixture("wallet");
+  const focused = () => f.commands.splice(0).filter(command => command.command === "focus-window").map(command => command.homeToken);
+  const ask = (target, more = {}, source) => { f.message({ type: "home:focus-app", homeToken: "old-frame", target, ...more }, source); return focused(); };
+  assert.deepEqual(ask("browser"), [], "no window of Browser is open");
+  const browser = openApp(f, "browser-frame", "browser");
+  openApp(f, "chat-frame", "chat-room");
+  assert.deepEqual(ask("browser"), ["browser-frame"]);
+  assert.deepEqual(ask("wallet"), []);
+  assert.deepEqual(ask("browser", { query: {} }), [], "exact keys");
+  assert.deepEqual(ask(["browser"]), []);
+  // Only Wallet asks for this.
+  assert.deepEqual(ask("chat-room", { homeToken: "browser-frame" }, browser.source), []);
+  browser.source.closed = true;
+  assert.deepEqual(ask("browser"), [], "a closed window does not come back");
+  openApp(f, "old-browser", "browser", { expiresAt: 58_000 });
+  assert.deepEqual(ask("browser"), []);
+  assert.equal(f.launches(), 0, "it never opens an app");
+});
+
+test("the MetaMask window leads to the window for a wallet on a phone, and no other app does", async () => {
+  const f = await fixture("wallet-metamask");
+  const phone = openApp(f, "phone-frame", "wallet-walletconnect");
+  const answers = [];
+  f.frame.postMessage = data => answers.push(data);
+  const ask = async (message, source) => {
+    f.message({ type: "home:open-target", homeToken: "old-frame", target: "wallet-walletconnect", ...message }, source);
+    await settle();
+    return [f.commands.splice(0).filter(command => command.command === "focus-window").map(command => command.homeToken), answers.splice(0)];
+  };
+  assert.deepEqual(await ask({ requestId: "phone-1" }), [["phone-frame"],
+    [{ type: "home:open-target-result", requestId: "phone-1", target: "wallet-walletconnect", ok: true }]]);
+  // "Use a wallet on your phone" was the press for it.
+  assert.deepEqual(phone.answers.splice(0), [{ type: "home:wallet-connector-event", connectorId: "wallet-walletconnect", event: "start", value: null }]);
+  assert.deepEqual((await ask({ requestId: "phone-2", query: { uri: "wc:abc" } }))[0], [], "exact keys");
+  assert.deepEqual((await ask({ target: "wallet-unisat" }))[0], []);
+  const unisat = openApp(f, "unisat-frame", "wallet-unisat");
+  assert.deepEqual((await ask({ homeToken: "unisat-frame" }, unisat.source))[0], [], "Bitcoin has no wallet on a phone here");
+  // A window that Home cannot open is said, not swallowed.
+  phone.source.closed = true;
+  const [, [refused]] = await ask({ requestId: "phone-3" });
+  assert.deepEqual([refused.requestId, refused.ok], ["phone-3", false]);
+});
+
+test("Connect in Wallet opens the window and starts it, and only Wallet's own words do", async () => {
+  for (const target of ["wallet-metamask", "wallet-unisat", "wallet-walletconnect"]) {
+    const f = await fixture("wallet");
+    const window = openApp(f, "connector-frame", target);
+    const ask = async (message, source) => {
+      f.message({ type: "home:open-target", homeToken: "old-frame", target, ...message }, source);
+      await settle();
+      return [f.commands.splice(0).filter(command => command.command === "focus-window").map(command => command.homeToken), window.answers.splice(0)];
+    };
+    const start = { type: "home:wallet-connector-event", connectorId: target, event: "start", value: null };
+    assert.deepEqual(await ask({ query: { start: "1" } }), [["connector-frame"], [start]]);
+    // A request's own button opens the same window, and nothing starts in it.
+    assert.deepEqual(await ask({}), [["connector-frame"], []]);
+    for (const query of [{}, { start: "0" }, { start: "1", known: "x" }, { connect: "1" }, null, ["start"]]) {
+      assert.deepEqual(await ask({ query }), [[], []], JSON.stringify(query));
+    }
+    const inbox = openApp(f, "inbox-frame", "inbox");
+    assert.deepEqual((await ask({ homeToken: "inbox-frame", query: { start: "1" } }, inbox.source))[1], []);
+  }
+});
+
+test("two quick presses on Connect open one window and start it once", async () => {
+  const f = await fixture("wallet"), answers = [];
+  f.home.crypto = globalThis.crypto; // It names the window that Home hands to the desktop.
+  const press = () => f.message({ type: "home:open-target", homeToken: "old-frame", target: "wallet-metamask", query: { start: "1" } });
+  press();
+  press();
+  await settle();
+  assert.equal(f.launches(), 1);
+  // The window is there now.
+  f.frames.get("fresh-frame").source = { closed: false, postMessage(data) { answers.push(data); } };
+  for (let turn = 0; !answers.length && turn < 400; turn += 1) await new Promise(resolve => setTimeout(resolve, 5));
+  await settle();
+  assert.deepEqual(answers.map(({ event }) => event), ["start"]);
+  assert.equal(f.launches(), 1);
+});
+
+test("an open Wallet is told what Home saved, by Home itself", async () => {
+  const told = [], types = { WALLET_CONNECTOR_EFFECT_TYPE: "home:wallet-connector-effect", WALLET_CONNECTOR_STOP_TYPE: "home:wallet-connector-stop" };
+  const handed = [];
+  let saved;
+  const f = await fixture("wallet-metamask", true, { ...types,
+    handleHomeWalletConnectorEffect: (event, context, data, done) => { handed.push([data.type, context.homeToken]); saved = done; return true; },
+    notifyOpenWallets: (context, broadcast) => { told.push(context.targetId); broadcast([{ kind: "wallet.accounts.changed", scope: "wallet", at: 59 }]); },
+  });
+  const wallet = openApp(f, "wallet-frame", "wallet");
+  // The wallet windows name their own token, for the question and for its end.
+  for (const type of Object.values(types)) f.message({ type, connectorToken: "old-frame" });
+  for (const type of Object.values(types)) f.message({ type, connectorToken: "other-frame" });
+  assert.deepEqual(handed, Object.values(types).map(type => [type, "old-frame"]));
+  // The window that asked is gone before the wallet has answered.
+  f.close();
+  saved();
+  assert.deepEqual(told, ["wallet-metamask"]);
+  assert.deepEqual(wallet.answers.map(answer => [answer.type, answer.events?.[0]?.kind]), [["elastos:runtime-events", "wallet.accounts.changed"]]);
 });

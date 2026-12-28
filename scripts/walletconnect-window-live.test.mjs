@@ -27,9 +27,20 @@ async function focusWithKeyboard(r,action){
  let focus;for(let i=0;i<12;i++){await r.page.keyboard.press('Tab');focus=await r.frame.evaluate(()=>({focused:document.hasFocus(),action:document.activeElement?.dataset.action}));if(focus.focused&&focus.action===action)break;}
  assert.deepEqual(focus,{focused:true,action},'native keyboard owns the connector before its redraw');
 }
-async function refreshAndWaitForRedraw(r){
- const read=r.page.waitForResponse(response=>response.url().endsWith('/internet'));await r.refresh();await read;await r.frame.locator('main').waitFor();
+// The window reads Home again. What it draws the same stays the same node, so a refresh that has to draw the window anew
+// changes something that stands there and keeps the request: its reason, or the address of the wallet.
+async function refreshAndWaitForRedraw(r,change,words){
+ const prior=await r.frame.locator('main').elementHandle();await change();await refreshWalletWindow(r.frame);
+ await until(async()=>(await r.frame.locator('main').innerText()).toLowerCase().includes(words().toLowerCase()),'the change stands in the window');
+ assert.equal(await prior.evaluate(node=>node.isConnected),false,'the window was drawn anew');await prior.dispose();
 }
+const newReason=(r,reason)=>refreshAndWaitForRedraw(r,()=>{r.fixture.state.approvals[0].reason=reason;},()=>reason);
+// Nothing that the window has asked Home for is still on its way.
+const readsEnded=r=>r.frame.waitForFunction(()=>{const life=window.__walletFixtureLifetime;return !life.fetches&&!life.bodies;});
+// The window tells Home when a link or an answer is done, and reads once more after it. Until that read has ended the
+// window can draw the step before it for a moment.
+const homeTold=r=>r.page.evaluate(()=>window.events.filter(event=>event.type==='home:refresh-summary').length);
+const windowRests=async(r,told)=>{await until(async()=>await homeTold(r)>told,'the window told Home that it is done');await readsEnded(r);};
 async function setup(t,engine,mutation){
  const {fixture,peer,browser,defer}=await windowResources(t,engine);
  const page=await browser.newPage({viewport:{width:480,height:560}}),{errors}=observeWindowErrors(page,fixture);
@@ -101,7 +112,7 @@ async function setup(t,engine,mutation){
  }
  async function qr(){if(!await frame.locator('[data-action=connect],[data-action=start-over]').count()&&await frame.locator('[data-action=back-to-connection]').count())await click('back-to-connection');if(!await frame.locator('[data-action=connect],[data-action=start-over]').count()&&await frame.locator('[data-action=disconnect]').count()){await click('disconnect');await state('disconnected');}await click(await frame.locator('[data-action=start-over]').count()?'start-over':'connect');await state('qr-shown');assert.equal(await frame.locator('dialog').count(),0,'no old dialog');assert.equal(await frame.locator('main img.connection-qr').count(),1);}
  async function pair(){await page.evaluate(()=>window.copied='');await click('copy-link');await until(()=>page.evaluate(()=>window.copied.startsWith('wc:')),'clipboard gets pairing URI');await peer.pair(await page.evaluate(()=>window.copied));}
- async function link(){peer.choose({proposal:'approve',request:'sign'});await qr();await pair();await state('linked');assert.ok(fixture.state.verified>0);assert.ok(await frame.evaluate(()=>window.__walletFixtureLifetime.payloadStarts>0),'the barrier observes real pinned SDK payload work');assert.ok(await frame.evaluate(()=>window.__walletFixtureLifetime.engineStarts>0),'the barrier observes the real SDK message handlers');}
+ async function link(){const told=await homeTold({page});peer.choose({proposal:'approve',request:'sign'});await qr();await pair();await state('linked');await windowRests({page,frame},told);assert.ok(fixture.state.verified>0);assert.ok(await frame.evaluate(()=>window.__walletFixtureLifetime.payloadStarts>0),'the barrier observes real pinned SDK payload work');assert.ok(await frame.evaluate(()=>window.__walletFixtureLifetime.engineStarts>0),'the barrier observes the real SDK message handlers');}
  async function approval(id='message',extra={}){
   fixture.state.approvals=[{request_id:id,connector_id:'wallet-walletconnect',capsule_id:'browser',requesting_origin:'https://example.test',reason:'Review the scripted message',status:'pending',intent:'credential',proof_type:'siwe',address:peer.address,chain_namespace:'eip155:8453',expires_at:Math.floor(Date.now()/1000)+600,...extra}];await refresh();
   if(extra.status==='approved'||extra.intent==='browser_typed_data_sign'||extra.expires_at<=Math.floor(Date.now()/1000)||extra.intent==='transaction_intent'&&extra.expires_at-Math.floor(Date.now()/1000)<300){
@@ -125,7 +136,7 @@ for(const engine of ['chromium','webkit']){
   assert.equal(await r.frame.getByRole('button',{name:'Cancel',exact:true}).count(),0,'sent proof uses Stop waiting');
   await until(()=>r.peer.trace.some(e=>e.kind==='request'),'phone receives proof');await r.peer.answer('sign');await r.state('linked');assert.equal(r.fixture.state.verified,1);assert.doesNotMatch(await r.frame.locator('main').innerText(),/Connection link copied/);assert.equal(r.fixture.state.accounts[0].chain_namespace,'eip155:8453');await r.capture('linked');
   await r.approval();await r.state('request-waiting');await r.capture('request-waiting');
-  await focusWithKeyboard(r,'send-request');await refreshAndWaitForRedraw(r);assert.deepEqual(await r.frame.evaluate(()=>({focused:document.hasFocus(),action:document.activeElement?.dataset.action})),{focused:true,action:'send-request'},'foreground redraw keeps native keyboard focus');
+  await focusWithKeyboard(r,'send-request');await newReason(r,'Review the message once more');assert.deepEqual(await r.frame.evaluate(()=>({focused:document.hasFocus(),action:document.activeElement?.dataset.action})),{focused:true,action:'send-request'},'foreground redraw keeps native keyboard focus');
   await r.click('send-request');await r.state('request-phone');await r.capture('request-phone');assert.equal(r.fixture.state.approvals[0].status,'approved');
   await until(()=>r.peer.trace.filter(e=>e.kind==='request').length>=2,'phone receives message');await r.peer.answer('sign');await r.state('request-done');assert.equal(r.fixture.state.completed,1);await r.capture('request-done');
   await r.reopen();await r.state('linked');await r.click('disconnect');await r.state('disconnected');await r.capture('disconnected');await r.link();
@@ -167,24 +178,27 @@ for(const [name,mutation,probe] of [
  ['stale view after answer',{file:'wallet-walletconnect.js',from:"outcome=result.effect === 'transaction' ? 'transaction-done' : 'request-done'",to:"outcome=result.effect === 'transaction' ? 'transaction-phone' : 'request-phone'"},'answered'],
  ['drawing outside shared view',{file:'wallet-walletconnect.js',from:'mounted=mountConnection(root,currentView,mounted);renderKey=key;',to:"mounted=mountConnection(root,currentView,mounted);renderKey=key;document.body.append(Object.assign(document.createElement('p'),{textContent:'outside'}));"},'tree'],
  ['lost keyboard focus after redraw',{file:'wallet-walletconnect.js',from:'mounted=mountConnection(root,currentView,mounted);renderKey=key;',to:'mounted=mountConnection(root,currentView,mounted);renderKey=key;document.body.tabIndex=-1;document.body.focus();'},'focus'],
-])test(`independent live guard rejects deliberate ${name}`,{timeout:60000},async t=>{
- const r=await setup(t,'chromium',mutation);
+])for(const broken of [true,false])test(broken?`independent live guard rejects deliberate ${name}`:`independent live guard for ${name} passes the window as it is`,{timeout:60000},async t=>{
+ // Each guard waits for the end that the fault or the window comes to, so a slow window is no caught fault.
+ const r=await setup(t,'chromium',broken?mutation:undefined);
+ const ends=async(good,bad)=>{const main=r.frame.locator(`main[data-state="${good}"],main[data-state="${bad}"]`);await main.waitFor({timeout:20000});return await main.getAttribute('data-state')===bad;};
  let caught=false;
- if(probe==='initial')caught=await r.frame.locator('main').getAttribute('data-state')!=='internet-ready';
+ if(probe==='initial')caught=await ends('internet-ready','link-error');
  if(probe==='tree'){try{await r.assertSharedTree();}catch(error){assert.equal(error.code,'ERR_ASSERTION');caught=true;}}
- if(probe==='connect'){
-  await r.click('connect');await pause(500);caught=await r.frame.locator('main').getAttribute('data-state')!=='qr-shown';
- }
+ if(probe==='connect'){await r.click('connect');caught=await ends('qr-shown','disconnected');}
  if(probe==='sent'){
+  // The window shows each step before it does it, so what stands there when the wallet has the request is its last word.
   r.peer.choose({request:'silent'});await r.qr();await r.pair();await until(()=>r.peer.trace.some(e=>e.kind==='request'),'the wallet received the ownership request before checking Cancel');
   caught=await r.frame.getByRole('button',{name:'Cancel',exact:true}).count()>0;
  }
- if(probe==='focus'){await r.link();await r.approval();await r.state('request-waiting');await focusWithKeyboard(r,'send-request');await refreshAndWaitForRedraw(r);caught=await r.frame.evaluate(()=>document.activeElement?.dataset.action!=='send-request');}
+ if(probe==='focus'){await r.link();await r.approval();await r.state('request-waiting');await focusWithKeyboard(r,'send-request');await newReason(r,'Review the message once more');caught=await r.frame.evaluate(()=>document.activeElement?.dataset.action!=='send-request');}
  if(probe==='answered'){
-  await r.link();await r.approval();await r.click('send-request');await until(()=>r.fixture.state.completed===1,'signature really completed');await pause(200);
-  caught=await r.frame.locator('main').getAttribute('data-state')!=='request-done';
+  await r.link();await r.approval();await r.click('send-request');
+  // The window reads the addresses again only when the answer is drawn.
+  const {calls}=r.fixture.state;await until(()=>{const done=calls.findIndex(row=>row.path.endsWith('/complete'));return done>=0&&calls.slice(done).some(row=>row.path.endsWith('/wallet/accounts'));},'the window went on after the signature');
+  assert.equal(r.fixture.state.completed,1,'signature really completed');caught=await ends('request-done','request-phone');
  }
- assert.equal(caught,true,`deliberate ${name} escaped its independent guard`);
+ assert.equal(caught,broken,broken?`deliberate ${name} escaped its independent guard`:'the guard calls the right window wrong');
 });
 
 for(const engine of ['chromium','webkit'])for(const phase of ['idle','ownership','signature','result'])for(const event of ['account','session-account','network','empty','update','removed'])test(`scripted phone ${event} during ${phase} in ${engine}`,windowTestOptions(engine,60000),async t=>{
@@ -225,7 +239,7 @@ for(const engine of ['chromium','webkit'])for(const phase of ['idle','ownership'
  if(phase==='ownership'||phase==='signature'){
   if(event!=='removed')await r.peer.answer('sign').catch(()=>{});
   if(event==='update')await until(()=>phase==='ownership'?r.fixture.state.verified>before.verified:r.fixture.state.completed>before.completed,'Home records the answer for the unchanged selection');
-  await pause(150);const after=event==='update'?{verified:before.verified+(phase==='ownership'?1:0),completed:before.completed+(phase==='signature'?1:0)}:before;assert.deepEqual({verified:r.fixture.state.verified,completed:r.fixture.state.completed},after,'only an answer for an unchanged selection can complete');
+  await until(()=>r.fixture.pendingDeliveryAcks()===0,'the window has the late answer');await refreshWalletWindow(r.frame);const after=event==='update'?{verified:before.verified+(phase==='ownership'?1:0),completed:before.completed+(phase==='signature'?1:0)}:before;assert.deepEqual({verified:r.fixture.state.verified,completed:r.fixture.state.completed},after,'only an answer for an unchanged selection can complete');
  }
  assert.deepEqual(r.errors,[]);
 });
@@ -283,26 +297,30 @@ for(const engine of ['chromium','webkit'])test(`wallet answer replaces the wait 
 for(const engine of ['chromium','webkit'])test(`keyboard activation and long-card redraw preserve focus and scroll in ${engine}`,windowTestOptions(engine,60000),async t=>{
  const r=await setup(t,engine);await r.frame.locator('[data-action=connect]').press('Enter');await r.state('qr-shown');
  await r.frame.locator('[data-action=copy-link]').press('Space');await until(()=>r.page.evaluate(()=>window.copied.startsWith('wc:')),'keyboard Copy link writes through Home');await r.peer.pair(await r.page.evaluate(()=>window.copied));await r.state('linked');
- await r.approval('long-keyboard',{reason:'Review this message from the requesting app. '.repeat(40),requesting_origin:'https://'+('a'.repeat(60)+'.').repeat(3)+'example.test'});await r.state('request-waiting');
+ // The later reasons differ in one word, so that the request stays as long as it is.
+ const long='Review this message from the requesting app. ';
+ await r.approval('long-keyboard',{reason:long.repeat(40),requesting_origin:'https://'+('a'.repeat(60)+'.').repeat(3)+'example.test'});await r.state('request-waiting');
  await focusWithKeyboard(r,'send-request');
  await r.frame.waitForFunction(()=>document.querySelector('main').scrollTop>0);
  const before=await r.frame.evaluate(()=>({top:document.querySelector('main').scrollTop,action:document.activeElement.dataset.action}));assert.ok(before.top>0,'the long request scrolls');
- await refreshAndWaitForRedraw(r);const after=await r.frame.evaluate(()=>({top:document.querySelector('main').scrollTop,action:document.activeElement.dataset.action}));assert.deepEqual(after,before,'same request redraw preserves focus and scroll');
+ await newReason(r,`Review that message from the requesting app. ${long.repeat(39)}`.trim());const after=await r.frame.evaluate(()=>({top:document.querySelector('main').scrollTop,action:document.activeElement.dataset.action}));assert.deepEqual(after,before,'same request redraw preserves focus and scroll');
  await r.frame.evaluate(()=>{document.querySelector('main').scrollTop=0;});
  const reading=await r.frame.evaluate(()=>({top:document.querySelector('main').scrollTop,action:document.activeElement.dataset.action}));assert.equal(reading.top,0);assert.equal(reading.action,'send-request');
- await refreshAndWaitForRedraw(r);assert.deepEqual(await r.frame.evaluate(()=>({top:document.querySelector('main').scrollTop,action:document.activeElement.dataset.action})),reading,'redraw preserves the reading position when its focused control is offscreen');
+ await newReason(r,`Review each message from the requesting app. ${long.repeat(39)}`.trim());assert.deepEqual(await r.frame.evaluate(()=>({top:document.querySelector('main').scrollTop,action:document.activeElement.dataset.action})),reading,'redraw preserves the reading position when its focused control is offscreen');
  await r.frame.evaluate(top=>{document.querySelector('main').scrollTop=top;},before.top);
  await r.capture('long-request-redraw');r.peer.choose({request:'silent'});await r.frame.locator('[data-action=send-request]').press('Enter');await r.state('request-phone');await until(()=>r.peer.trace.filter(e=>e.kind==='request').length>=2,'long message published');await r.capture('long-request-phone');await r.peer.answer('sign');await r.state('request-done');assert.equal(r.fixture.state.completed,1,'Enter sent the exact request and returned a verified signature');
- await refreshAndWaitForRedraw(r);assert.equal(await r.frame.evaluate(()=>document.activeElement.dataset.focus),'outcome','result redraw preserves the non-action outcome focus');assert.deepEqual(r.errors,[]);
+ await refreshAndWaitForRedraw(r,()=>r.peer.changeAccount(),()=>r.peer.address.slice(0,6));await r.state('request-done');assert.equal(await r.frame.evaluate(()=>document.activeElement.dataset.focus),'outcome','result redraw preserves the non-action outcome focus');assert.deepEqual(r.errors,[]);
 });
 
 for(const engine of ['chromium','webkit'])test(`background wallet redraw keeps Home keyboard focus in ${engine}`,windowTestOptions(engine,60000),async t=>{
  const r=await setup(t,engine);await r.link();await focusWithKeyboard(r,'copy-address');
+ // The window keeps the place of the keyboard when it draws.
+ await refreshWalletWindow(r.frame);
  await r.page.evaluate(()=>{const input=document.createElement('input');input.id='home-note';input.style.position='fixed';input.style.top='0';document.body.append(input);input.focus();});
  await r.page.keyboard.press('x');assert.deepEqual(await r.page.evaluate(()=>({focused:document.hasFocus(),value:document.querySelector('#home-note').value})),{focused:true,value:'x'},'Home owns the native keystroke before the wallet redraw');
  const prior=await r.frame.locator('main').elementHandle();assert.ok(r.fixture.setRelayAvailable(false)>0);await r.frame.getByText(/WalletConnect is reconnecting/).waitFor();await prior.waitForElementState('hidden',{timeout:20000});await prior.dispose();assert.equal(await r.page.evaluate(()=>document.activeElement.id),'home-note','a wallet update redraw keeps the Home input focused');
  r.fixture.setRelayAvailable(true);await r.frame.evaluate(()=>window.dispatchEvent(new Event('online')));await until(async()=>!await r.frame.getByText(/WalletConnect is reconnecting/).count(),'relay returned after the actual redraw');
- await r.frame.evaluate(()=>window.focus());await refreshAndWaitForRedraw(r);
+ await readsEnded(r);await r.frame.evaluate(()=>window.focus());await refreshWalletWindow(r.frame);
  // The window hears of the focus, reads, and draws. The answer to its read is not yet its drawing.
  await until(()=>r.frame.evaluate(()=>document.activeElement.dataset.action==='copy-address'),'returning restores the same account action');assert.deepEqual(r.errors,[]);
 });
@@ -439,12 +457,22 @@ for(const engine of ['chromium','webkit'])test(`Send remains bound to its visibl
  const r=await setup(t,engine);await r.link();await r.approval('current');const before=r.fixture.state.calls.filter(row=>row.path.endsWith('/approve')).length;
  // Every redraw writes the right ID back, so the press itself finds the stale one.
  await r.frame.evaluate(()=>document.addEventListener('click',event=>{const button=event.target.closest('[data-action=send-request]');button.dataset.walletRequestSign='stale-other-request';window.staleSendPressed=true;},{capture:true,once:true}));
- await r.click('send-request');assert.equal(await r.frame.evaluate(()=>window.staleSendPressed),true);await pause(200);
+ await r.click('send-request');assert.equal(await r.frame.evaluate(()=>window.staleSendPressed),true);await refreshWalletWindow(r.frame);
  assert.equal(r.fixture.state.calls.filter(row=>row.path.endsWith('/approve')).length,before,'a stale control cannot send the current different request');assert.equal(r.fixture.state.completed,0);await r.frame.locator('[data-action=send-request]').evaluate(button=>button.dataset.walletRequestSign='current');await r.click('send-request');await r.state('request-done');assert.equal(r.fixture.state.completed,1);assert.deepEqual(r.errors,[]);
 });
-for(const engine of ['chromium','webkit'])test(`a confirmed signature survives a failed following summary read in ${engine}`,windowTestOptions(engine,60000),async t=>{
- const r=await setup(t,engine);await r.link();await r.approval('answered-before-read-failure');r.peer.choose({request:'silent'});await r.click('send-request');await r.state('request-phone');await until(()=>r.peer.trace.filter(e=>e.kind==='request').length>=2,'message published');
- await r.page.route('**/wallet/accounts',route=>route.fulfill({status:503,body:'Unavailable'}));await r.peer.answer('sign');await r.state('request-done');await pause(200);await r.state('request-done');assert.equal(r.fixture.state.completed,1);await r.capture('known-result-with-summary-error');assert.deepEqual(r.errors,[]);
+for(const engine of ['chromium','webkit'])for(const clears of [false,true])test(`a confirmed signature survives a failed following summary read in ${engine}${clears?', and a window that clears it is seen':''}`,windowTestOptions(engine,60000),async t=>{
+ const r=await setup(t,engine,clears?{file:'wallet-walletconnect.js',from:'\n    await refreshWalletState().catch(()=>{});\n  }\n}\nfunction showInternetRequest',to:'\n    await refreshWalletState().catch(()=>{const kept=[outcome,activeRequest];outcome=activeRequest=undefined;draw();[outcome,activeRequest]=kept;});\n  }\n}\nfunction showInternetRequest'}:undefined);await r.link();await r.approval('answered-before-read-failure');r.peer.choose({request:'silent'});await r.click('send-request');await r.state('request-phone');await until(()=>r.peer.trace.filter(e=>e.kind==='request').length>=2,'message published');
+ // Every read after the answer fails, and only when the answer already stands there.
+ let reads=0,release;const held=new Promise(resolve=>{release=resolve;});t.after(()=>release());
+ await r.page.route('**/wallet/accounts',async route=>{reads++;await held;await route.fulfill({status:503,body:'Unavailable'});});const told=await homeTold(r);await r.peer.answer('sign');await r.state('request-done');await until(()=>reads>0,'the read after the answer');
+ // Each state that the window draws from now on counts, also one that the next draw takes away again.
+ await r.frame.evaluate(()=>{window.settledReads=[];document.addEventListener('elastos-walletconnect-connection-settled',event=>window.settledReads.push(event.detail.applied));
+  window.drawnStates=[];new MutationObserver(()=>window.drawnStates.push(document.querySelector('main')?.dataset.state)).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['data-state']});});
+ release();await windowRests(r,told);
+ const {settledReads,drawnStates}=await r.frame.evaluate(()=>({settledReads:window.settledReads,drawnStates:window.drawnStates}));
+ assert.ok(settledReads.length>0&&!settledReads.includes(true),'the reads after the answer brought nothing');const lost=drawnStates.filter(state=>state!=='request-done');
+ if(clears){assert.ok(lost.length>0,'the window with the fault takes the answer away');return;}
+ assert.deepEqual(lost,[]);await r.state('request-done');await refreshWalletWindow(r.frame,{applied:false});await r.state('request-done');assert.equal(r.fixture.state.completed,1);await r.capture('known-result-with-summary-error');assert.deepEqual(r.errors,[]);
 });
 for(const engine of ['chromium','webkit'])test(`idle background read failure recovers without replacing wallet facts in ${engine}`,windowTestOptions(engine,60000),async t=>{
  const r=await setup(t,engine);await r.link();await r.page.route('**/internet',route=>route.fulfill({status:503,body:'Unavailable'}));await r.page.route('**/wallet/accounts',route=>route.fulfill({status:503,body:'Unavailable'}));await r.refresh();await r.state('linked');
@@ -549,7 +577,6 @@ for(const engine of ['chromium','webkit'])test(`a pre-send failure can be review
 });
 
 // Held reads count as open, so zero means the late one has ended.
-const readsEnded=r=>r.frame.waitForFunction(()=>{const life=window.__walletFixtureLifetime;return !life.fetches&&!life.bodies;});
 // The window reads Home again after a failure. The person may act before that
 // read ends; holding it here makes the order certain instead of rare.
 for(const engine of ['chromium','webkit'])for(const next of ['returns to the connection','opens the request again','leaves a failed link'])test(`a failure already left stays left when the person ${next} before Home answers in ${engine}`,windowTestOptions(engine,60000),async t=>{
@@ -638,10 +665,10 @@ for(const engine of ['chromium','webkit'])test(`request picker capability follow
 
 for(const engine of ['chromium','webkit'])test(`outcome focus returns after a real background redraw in ${engine}`,windowTestOptions(engine,60000),async t=>{
  const mutation=process.env.WALLETCONNECT_FIX1_BREAK==='F2'?{file:'wallet-walletconnect.js',from:'action:document.activeElement?.dataset.action,focusKey:saved.key',to:'action:saved.action,focusKey:saved.key'}:undefined;
- const r=await setup(t,engine,mutation);await r.link();await r.frame.locator('[data-focus=outcome]').focus();await refreshAndWaitForRedraw(r);
+ const r=await setup(t,engine,mutation);await r.link();await r.frame.locator('[data-focus=outcome]').focus();await refreshWalletWindow(r.frame);
  await r.page.evaluate(()=>{const input=document.createElement('input');input.id='home-outcome-note';input.style.position='fixed';input.style.top='0';document.body.append(input);input.focus();});await r.page.keyboard.press('x');assert.equal(await r.page.locator('#home-outcome-note').inputValue(),'x');
  const prior=await r.frame.locator('main').elementHandle();assert.ok(r.fixture.setRelayAvailable(false)>0);await r.frame.getByText(/WalletConnect is reconnecting/).waitFor();await prior.waitForElementState('hidden');await prior.dispose();assert.equal(await r.page.evaluate(()=>document.activeElement.id),'home-outcome-note');
- await r.frame.evaluate(()=>window.focus());await refreshAndWaitForRedraw(r);assert.deepEqual(await r.frame.evaluate(()=>({focused:document.hasFocus(),focus:document.activeElement?.dataset.focus})),{focused:true,focus:'outcome'},'return restores the actual status focus, not an action with that name');await r.capture('outcome-focus-return');
+ await r.frame.evaluate(()=>window.focus());await refreshWalletWindow(r.frame);assert.deepEqual(await r.frame.evaluate(()=>({focused:document.hasFocus(),focus:document.activeElement?.dataset.focus})),{focused:true,focus:'outcome'},'return restores the actual status focus, not an action with that name');await r.capture('outcome-focus-return');
  r.fixture.setRelayAvailable(true);await r.frame.evaluate(()=>window.dispatchEvent(new Event('online')));await until(async()=>!await r.frame.getByText(/WalletConnect is reconnecting/).count(),'the relay returned');assert.equal(r.fixture.state.verified,1);
 });
 

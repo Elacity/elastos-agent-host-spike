@@ -16,6 +16,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 pub(super) const NAME: &str = "browser-vm-image";
+
+/// External components managed lazily outside normal release support staging
+/// and update snapshot rehashing (the ~4.35 GB Browser VM image set).
+pub(crate) fn excluded_from_update(name: &str) -> bool {
+    name == NAME
+}
 pub(super) const INSTALL_PATH: &str = "browser-vm/image-set";
 const RECEIPT: &str = "browser-vm-rootfs-manifest.json";
 const RECEIPT_HASH: &str = ".elastos-image-manifest-sha256";
@@ -2661,7 +2667,7 @@ JSON
             error.downcast_ref::<BrowserVmImageInvalid>().is_none(),
             "a fetch-phase failure must stay untyped for the engine gate: {error:#}"
         );
-        assert!(format!("{error:#}").contains("Trusted source Carrier fetch failed"));
+        assert!(format!("{error:#}").contains("The release source did not hand over"));
     }
 
     /// An image row with neither a signed vm_image entry nor a cid is refused

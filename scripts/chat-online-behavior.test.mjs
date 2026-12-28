@@ -21,7 +21,7 @@ const boundedStartFailure = "Home is not answering. Chat keeps trying.";
 async function fixture(t, direct = false, { startFault = null, silent = false, communityHistory = false } = {}) {
   checkArtifacts(); // Execute the committed WASM only when its source stamp matches.
   const state = { now: 0, tokenExpiry: 60, roomExpiry: 60, fault: null, startFault, silent, held: 0,
-    polls: [], faults: 0, accepted: 0, starts: 0, renewals: 0, errors: [], online: [] };
+    polls: [], faults: 0, accepted: 0, starts: 0, renewals: 0, errors: [], online: [], sent: [], looks: null };
   const transport = { configured: true, available: true, community_joined: true };
   const poll = () => ({ room_slug: "chat-room", display_name: "Owner", latest_seq: 41,
     // Their Homes give a sign of life all the time.
@@ -61,9 +61,19 @@ async function fixture(t, direct = false, { startFault = null, silent = false, c
           return;
         }
         state.accepted++;
-        json(200, url.pathname.endsWith("/messages") ? { conversation_id: "direct:fixture", messages: [
+        const answer = url.pathname.endsWith("/messages") ? { conversation_id: "direct:fixture", messages: [
           { message_id: "message:kept", direction: "incoming", text: "Kept history", created_at: 1, delivery_state: "received" },
-        ] } : poll()); return;
+          ...state.sent,
+        ] } : poll();
+        // A test may keep the answer back; it says what was true when Chat looked.
+        if (state.looks) { hold(); state.looks.push(() => json(200, answer)); return; }
+        json(200, answer); return;
+      }
+      if (url.pathname.endsWith("/messages/send")) {
+        const { request_id, text } = JSON.parse(body);
+        state.sent.push({ message_id: `message:${state.sent.length + 1}`, request_id, direction: "outgoing", text,
+          created_at: 2, delivery_state: "pending" });
+        json(202, { status: "pending" }); return;
       }
       if (url.pathname.endsWith("/session/start")) {
         state.starts++;
@@ -249,6 +259,29 @@ for (const direct of [false, true]) {
   });
 }
 
+test("Community that opened because the list of chats did not come stays open after a lost session", { timeout: 30000 }, async t => {
+  const { state, page, frame, tick } = await fixture(t, true);
+  state.tokenExpiry = state.roomExpiry = 1000;
+  await page.route("**/direct/conversations?*", route => route.fulfill({ status: 503, json: {} }));
+  const again = new URL(frame.url());
+  again.searchParams.set("again", "1");
+  again.hash = "home_token=second-frame";
+  await frame.goto(again.href);
+  await frame.waitForSelector('body[data-room-session-active="true"]', { state: "attached", timeout: 10000 });
+  const title = () => frame.locator("#conversation-title").textContent();
+  assert.equal(await title(), "Community");
+  await page.unroute("**/direct/conversations?*");
+  const { faults, renewals } = state;
+  state.fault = 401;
+  while (state.faults === faults) await tick();
+  state.fault = null;
+  await tick(35);
+  assert.ok(state.renewals > renewals, "Chat has its session again");
+  assert.equal(await frame.locator("body").getAttribute("data-room-session-active"), "true");
+  assert.equal(await title(), "Community", "no other chat opens by itself");
+  assert.deepEqual(state.errors, []);
+});
+
 for (const path of ["initial bootstrap", "room renewal", "Home recovery"]) {
   test(`Chat bounds session-start server errors during ${path}`, { timeout: 30000 }, async t => {
     const { state, frame, tick } = await fixture(t, false,
@@ -336,4 +369,96 @@ test("A long outage bounds retries, shows Reconnecting and resumes on online", {
   await tick(2);
   assert.ok(state.accepted > accepted);
   assert.equal(await frame.locator("#message-input").inputValue(), "Keep this draft");
+});
+
+test("A message that Home has taken stands in the conversation at once, and once", { timeout: 30000 }, async t => {
+  const { state, frame, tick } = await fixture(t, true);
+  state.tokenExpiry = state.roomExpiry = 1000;
+  state.looks = [];
+  while (state.looks.length === 0) await tick(); // Chat has just looked, before anything is written.
+  await frame.locator("#message-input").fill("On my way");
+  await frame.locator("#composer-form").evaluate(form => form.requestSubmit());
+  const shown = () => frame.locator("#message-list [data-direct-message-id]").evaluateAll(all =>
+    all.map(item => item.querySelector(".message-body").textContent));
+  const both = ["Kept history", "On my way"];
+  while (state.sent.length === 0) await tick();
+  await tick();
+  assert.deepEqual(await shown(), both, "before any look brings it");
+  assert.equal(await frame.locator("#message-input").inputValue(), "");
+  // The look from before the message comes last. It knows nothing of it.
+  const [before, ...later] = state.looks.splice(0);
+  before();
+  await tick();
+  assert.deepEqual(await shown(), both, "after an older look");
+  while (later.length + state.looks.length === 0) await tick();
+  for (const answer of [...later, ...state.looks]) answer();
+  state.looks = null;
+  while (await frame.locator('[data-direct-message-id="message:1"]').count() === 0) await tick();
+  assert.deepEqual(await shown(), both, "Home's own record takes its place");
+  assert.deepEqual(state.errors, []);
+});
+
+test("What is written and not sent is there again when Chat's window was closed", { timeout: 30000 }, async t => {
+  const { state, page, frame } = await fixture(t, true);
+  const host = read("capsules/home/browser/home-shell-host.js");
+  const start = host.indexOf("let chatDrafts = ");
+  const keeper = host.slice(start, host.indexOf("\n}\n", start) + 3);
+  assert.match(keeper, /function keepChatDrafts\(person, page, drafts\)/);
+  // This page stands for Home's own, with Home's own keeper.
+  await page.addScriptTag({ content: `const OPAQUE_FRAME_TARGET = "*"; ${keeper}
+    window.person = "anna"; window.told = [];
+    addEventListener("message", ({ source, data }) => {
+      if (data?.type !== "home:chat-drafts") return;
+      told.push(data.drafts);
+      keepChatDrafts(window.person, source, data.drafts);
+    });
+    window.another = () => {
+      const old = document.querySelector("iframe");
+      const next = document.createElement("iframe");
+      next.src = old.src.replace("#", "&window=" + told.length + "#");
+      old.remove();
+      document.body.append(next);
+    };` });
+  // The page's own clock stands still, so it is moved until what is waited for is there.
+  const until = async (where, wanted, argument) => {
+    while (!await where.evaluate(wanted, argument)) {
+      await page.clock.runFor(100);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  const choose = async (chat, name) => {
+    await chat.locator(`[data-conversation-choice="${name}"]`).dispatchEvent("click");
+    await until(chat, (name) => document.querySelector('[data-conversation-choice][aria-current="true"]')
+      ?.dataset.conversationChoice === name, name);
+  };
+  const input = (chat) => chat.locator("#message-input");
+  const told = (drafts) => until(page, (drafts) => JSON.stringify(window.told.at(-1)) === drafts, JSON.stringify(drafts));
+  const reopen = async () => {
+    await page.evaluate(() => window.another());
+    const next = await (await page.waitForSelector("iframe")).contentFrame();
+    await until(next, () => document.querySelector('[data-conversation-choice="direct:fixture"]') !== null);
+    return next;
+  };
+
+  await input(frame).fill("Dear friend");
+  await told([["direct:fixture", "Dear friend"]]);
+  await choose(frame, "shared");
+  assert.equal(await input(frame).inputValue(), "");
+  await input(frame).fill("Hello all");
+  await told([["direct:fixture", "Dear friend"], [null, "Hello all"]]);
+
+  // Twice: what the second window was given is kept for the third.
+  for (let window = 2; window < 4; window += 1) {
+    const next = await reopen();
+    await until(next, () => document.querySelector("#message-input").value === "Dear friend");
+    await choose(next, "shared");
+    assert.equal(await input(next).inputValue(), "Hello all", `window ${window}`);
+  }
+
+  // Another person who signs in on this page is given nothing.
+  await page.evaluate(() => { window.person = "ben"; });
+  const other = await reopen();
+  await told([]);
+  assert.equal(await input(other).inputValue(), "");
+  assert.deepEqual(state.errors, []);
 });

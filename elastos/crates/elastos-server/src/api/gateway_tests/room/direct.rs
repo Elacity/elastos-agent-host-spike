@@ -700,6 +700,65 @@ async fn direct_api_pending_retry_settles_the_same_durable_envelope() {
     );
 }
 
+/// Home starts again while Chat stays open. Chat says that Home keeps trying,
+/// and nobody opens an app: what Chat asks all the time is enough for it.
+#[tokio::test]
+async fn a_message_that_waits_goes_out_after_home_has_started_again() {
+    let fixture = direct_api_route_fixture().await;
+    wait_for_direct_peer_ready(&fixture.peer, &fixture.peer._remote_node).await;
+    fixture.peer._remote_node.endpoint.close().await;
+    let service = &fixture.peer.service;
+    let local_profile_did = fixture.peer.store.local_profile_did().to_string();
+    let waits = json!({
+        "request_id":"waits-over-a-restart",
+        "conversation_id":fixture.peer.conversation_id,
+        "text":"are you there?"
+    });
+    let (status, response) = direct_send(&fixture, waits).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+
+    service.forget_sync_contexts_for_test();
+    let remote_did = crate::crypto::encode_signing_key_did(&fixture.peer.remote_key);
+    let back = crate::carrier::start_isolated_carrier_node_with_registry(
+        &fixture.peer.remote_key,
+        &remote_did,
+        fixture.dir.path().join("direct-api-remote-back"),
+        Some(Arc::downgrade(&fixture.peer.remote_registry)),
+    )
+    .await
+    .unwrap();
+    wait_for_direct_peer_ready(&fixture.peer, &back).await;
+    let listed = fixture
+        .app
+        .clone()
+        .oneshot(direct_api_request(
+            Some(&fixture.chat_token),
+            "GET",
+            "/api/apps/chat-room/direct/conversations",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut now = crate::auth::now_ts();
+        loop {
+            service.sync_registered_contexts_once(now).await;
+            let direct = service.direct_message_service();
+            let sent = direct.records_for_test(&local_profile_did, now).unwrap();
+            assert_eq!(sent.len(), 1);
+            if sent[0].receipt_settled {
+                break;
+            }
+            // Later than any pause between two tries.
+            now += 60;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("nobody tried again");
+}
+
 #[tokio::test]
 async fn direct_api_authority_configuration_and_corruption_fail_closed() {
     let fixture = direct_api_route_fixture().await;

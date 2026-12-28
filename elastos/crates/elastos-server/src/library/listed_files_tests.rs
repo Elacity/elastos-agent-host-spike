@@ -5,7 +5,7 @@ use super::*;
 use crate::object_authority::ObjectAuthorityV1;
 #[cfg(all(unix, feature = "passphrase-unlock"))]
 use crate::object_store::take_protected_read_bytes;
-use crate::object_store::LibraryObjectStore;
+use crate::object_store::{LibraryObjectStore, NoteOfNew};
 
 thread_local! {
     /// How much later it is for this test, so that no test waits for a disk.
@@ -60,7 +60,7 @@ impl LibraryObjectStore for Counting {
         uri: &str,
         path: &Path,
         bytes: &[u8],
-        _: bool,
+        _: Option<NoteOfNew<'_>>,
     ) -> anyhow::Result<()> {
         if uri.contains("/Listed/") {
             WRITTEN.set(WRITTEN.get() + 1);

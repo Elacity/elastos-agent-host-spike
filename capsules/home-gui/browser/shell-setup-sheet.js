@@ -173,7 +173,13 @@ function showSetupSheet() {
   if (!sheet) return;
   for (const wish of wishes) {
     const targetId = wish.dataset.setupWish;
-    wish.hidden = !targetById(shellState.currentSummary, targetId);
+    // Nobody can be invited from a Home that has no way to other Homes.
+    wish.hidden = !targetById(shellState.currentSummary, targetId)
+      || (targetId === "people" && shellState.currentSummary?.other_homes === false);
+    // Without models of its own, this Home sends what is written to a model of somebody else.
+    if (targetId === "assistant" && shellState.currentSummary?.capsule_catalog?.model_catalog_state === "unconfigured") {
+      wish.querySelector("small").textContent = "With an online model and a key of your own";
+    }
     const icon = wish.querySelector(".setup-wish-icon");
     if (!wish.hidden && !icon.firstChild) mountGlyph(icon, targetId);
   }

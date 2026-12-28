@@ -65,8 +65,16 @@ let hasAppliedWorkspace = false;
 /** Capture before changing active identity, including unsent attachments. */
 export function captureActiveSessionState() {
   if (!store || store.getWorkspaceHydrated?.() === false) return;
-  const session = store.getSessions().find((item) => item.id === store.getActiveSessionId());
-  if (!session) return;
+  let session = store.getSessions().find((item) => item.id === store.getActiveSessionId());
+  if (!session) {
+    // What is written before there is a chat gets one, or the next chat takes its place.
+    const written = store.getSessionMode() === "studio" ? null : store.getComposerDraft?.();
+    if (!String(written?.text || "").trim() && !written?.parts?.length) return;
+    session = { id: `s-${globalThis.crypto.randomUUID()}`, title: "New chat", group: "Today", mode: store.getSessionMode(), messages: [] };
+    store.setSessions([session, ...store.getSessions()]);
+    store.setActiveSessionId(session.id);
+    store.renderSessions?.();
+  }
   const draft = store.getSessionMode() === "studio"
     ? { ...session.composerDraft, text: session.studio?.studioDraft ?? session.composerDraft?.text ?? "", parts: session.composerDraft?.parts ?? [] }
     : serializeComposerDraft(store.getComposerDraft?.());

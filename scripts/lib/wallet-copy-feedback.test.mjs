@@ -231,6 +231,7 @@ for (const engine of ["chromium", "webkit"]) {
           markDone = resolve;
         });
         const actions = createWalletAccountActions({
+          askForAddress: async () => {},
           copyText: async (value) => {
             copyValue = value;
             await pending;
@@ -243,6 +244,7 @@ for (const engine of ["chromium", "webkit"]) {
           target: button,
           stopPropagation() {},
         });
+        await new Promise((resolve) => setTimeout(resolve));
         if (copyValue !== state.accounts[0].address) {
           throw new Error(`copyText did not start with the hero address: ${copyValue}`);
         }

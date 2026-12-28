@@ -1942,24 +1942,15 @@ async fn dispatch_action(
     if action_id.starts_with("people-") {
         return dispatch_people_action(action_id, snapshot, coords).await;
     }
-    if let Some(notification_id) = action_id.strip_prefix("notification-read:") {
-        return match elastos_server::notifications::mark_read(
-            &default_data_dir(),
-            None,
-            true,
-            notification_id,
-        )? {
+    let home = default_data_dir();
+    if let Some(id) = action_id.strip_prefix("notification-read:") {
+        return match elastos_server::notifications::mark_read(&home, None, true, id, None)? {
             true => Ok("Marked inbox entry read.".to_string()),
             false => Ok("That inbox entry was already read or is no longer present.".to_string()),
         };
     }
-    if let Some(notification_id) = action_id.strip_prefix("notification-dismiss:") {
-        return match elastos_server::notifications::dismiss(
-            &default_data_dir(),
-            None,
-            true,
-            notification_id,
-        )? {
+    if let Some(id) = action_id.strip_prefix("notification-dismiss:") {
+        return match elastos_server::notifications::dismiss(&home, None, true, id, None)? {
             true => Ok("Dismissed inbox entry.".to_string()),
             false => Ok("That inbox entry is already gone.".to_string()),
         };
@@ -1971,7 +1962,7 @@ async fn dispatch_action(
                 "Approved Chat web guest access for {} on {}.",
                 outcome.display_name, outcome.device_label
             )),
-            None => Ok("That Chat web guest request is no longer pending.".to_string()),
+            None => Ok(elastos_server::api::gateway::QUESTION_OVER.to_string()),
         };
     }
     if let Some(request_id) = action_id.strip_prefix("room-deny-request:") {
@@ -1984,7 +1975,7 @@ async fn dispatch_action(
                 "Denied Chat web guest access for {} on {}.",
                 outcome.display_name, outcome.device_label
             )),
-            None => Ok("That Chat web guest request is no longer pending.".to_string()),
+            None => Ok(elastos_server::api::gateway::QUESTION_OVER.to_string()),
         };
     }
     if let Some(session_id) = action_id.strip_prefix("room-revoke-session:") {

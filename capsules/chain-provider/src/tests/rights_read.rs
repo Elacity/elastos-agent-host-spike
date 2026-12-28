@@ -2,7 +2,7 @@
 //! has a deadline, and the evidence it returns is stamped when the read ends.
 
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const BLOCK_HASH: &str = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
@@ -13,6 +13,14 @@ fn requests(counter: &std::sync::Arc<AtomicUsize>) -> usize {
 
 /// One source's full answer to a rights read.
 fn rights_script(operation: &SignedRuntimeReleaseOperationV1) -> Vec<ScriptedReply> {
+    rights_script_at(operation, true, RIGHTS_EVIDENCE_NOW - 5)
+}
+
+fn rights_script_at(
+    operation: &SignedRuntimeReleaseOperationV1,
+    has_access: bool,
+    finalized_block_timestamp: u64,
+) -> Vec<ScriptedReply> {
     let policy = operation.statement().policy_body();
     let expected_data = encode_has_access_by_content_id_call(
         "0x12345678",
@@ -24,8 +32,8 @@ fn rights_script(operation: &SignedRuntimeReleaseOperationV1) -> Vec<ScriptedRep
         ScriptedReply::rpc("eth_chainId", json!([]), json!("0x14")),
         ScriptedReply::rpc(
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
-            finalized_block_json("0x2a", BLOCK_HASH),
+            json!(["latest", false]),
+            finalized_block_json_at("0x2a", BLOCK_HASH, finalized_block_timestamp),
         ),
         ScriptedReply::rpc(
             "eth_call",
@@ -33,9 +41,15 @@ fn rights_script(operation: &SignedRuntimeReleaseOperationV1) -> Vec<ScriptedRep
                 { "to": "0x0000000000000000000000000000000000000001", "data": expected_data },
                 { "blockHash": BLOCK_HASH, "requireCanonical": true }
             ]),
-            evm_bool_word(true),
+            evm_bool_word(has_access),
         ),
     ]
+}
+
+fn twice(script: Vec<ScriptedReply>) -> Vec<ScriptedReply> {
+    let mut repeated = script.clone();
+    repeated.extend(script);
+    repeated
 }
 
 fn rights_provider(sources: Vec<String>) -> ChainProvider {
@@ -55,6 +69,175 @@ fn read_rights_evidence(
     provider.handle(Request::ProtectedContentRightsEvidence {
         signed_runtime_release_operation: contract_hex(operation),
     })
+}
+
+static CACHE_HIT_NOW: AtomicU64 = AtomicU64::new(RIGHTS_EVIDENCE_NOW);
+
+fn cache_hit_now() -> u64 {
+    CACHE_HIT_NOW.load(Ordering::SeqCst)
+}
+
+#[test]
+fn head_rights_evidence_is_never_served_from_cache() {
+    CACHE_HIT_NOW.store(RIGHTS_EVIDENCE_NOW, Ordering::SeqCst);
+    let operation = protected_content_signed_operation();
+    let (first, first_counter) = spawn_scripted_rpc_server(twice(rights_script(&operation)));
+    let (second, second_counter) = spawn_scripted_rpc_server(twice(rights_script(&operation)));
+    let mut provider = rights_provider(vec![first, second]);
+    provider.now_unix_seconds = cache_hit_now;
+
+    let first_evidence = evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation)));
+    CACHE_HIT_NOW.store(RIGHTS_EVIDENCE_NOW + 10, Ordering::SeqCst);
+    let second_evidence = evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation)));
+    assert!(first_evidence.has_access());
+    assert!(second_evidence.has_access());
+    assert_eq!(requests(&first_counter), 6);
+    assert_eq!(requests(&second_counter), 6);
+    assert!(provider.rights_cache.lock().unwrap().entries.is_empty());
+}
+
+#[test]
+fn rights_cache_has_a_hard_entry_cap_and_evicts_the_oldest_entry() {
+    let provider = ChainProvider::new();
+    for index in 0..=RIGHTS_CACHE_CAPACITY {
+        provider.cache_rights_observation(
+            RightsCacheKey {
+                network_id: "esc-local".to_string(),
+                chain_id: 20,
+                contract: "0x0000000000000000000000000000000000000001".to_string(),
+                data: format!("0x{index:x}"),
+                query_kind: "finalized_rights",
+            },
+            ProtectedContentRightsObservation {
+                chain_id: 20,
+                finalized_block_number: index as u64,
+                finalized_block_hash: Digest32::new([index as u8; 32]),
+                finalized_block_timestamp: RIGHTS_EVIDENCE_NOW - 5,
+                outcome: ProtectedContentRightsObservationKind::HasAccess(true),
+            },
+            RIGHTS_EVIDENCE_NOW,
+        );
+    }
+
+    let cache = provider.rights_cache.lock().unwrap();
+    assert_eq!(cache.entries.len(), RIGHTS_CACHE_CAPACITY);
+    assert_eq!(cache.entries.front().unwrap().0.data, "0x1");
+}
+
+#[test]
+fn rights_cache_entry_expires_after_its_short_ttl() {
+    let provider = ChainProvider::new();
+    let key = RightsCacheKey {
+        network_id: "esc-local".to_string(),
+        chain_id: 20,
+        contract: "0x0000000000000000000000000000000000000001".to_string(),
+        data: "0xttl".to_string(),
+        query_kind: "finalized_rights",
+    };
+    provider.cache_rights_observation(
+        key.clone(),
+        ProtectedContentRightsObservation {
+            chain_id: 20,
+            finalized_block_number: 1,
+            finalized_block_hash: Digest32::new([1u8; 32]),
+            finalized_block_timestamp: RIGHTS_EVIDENCE_NOW - 5,
+            outcome: ProtectedContentRightsObservationKind::HasAccess(true),
+        },
+        RIGHTS_EVIDENCE_NOW,
+    );
+    let op_expiry = RIGHTS_EVIDENCE_NOW + 1_000;
+    assert!(provider
+        .cached_rights_observation(&key, RIGHTS_EVIDENCE_NOW + 10, op_expiry)
+        .is_some());
+    assert!(provider
+        .cached_rights_observation(&key, RIGHTS_EVIDENCE_NOW + 16, op_expiry)
+        .is_none());
+}
+
+#[test]
+fn rights_cache_entry_is_invalidated_when_its_finalized_block_gets_too_old() {
+    let mut provider = ChainProvider::new();
+    provider.protected_content_max_finalized_block_age_secs = 6;
+    let key = RightsCacheKey {
+        network_id: "esc-local".to_string(),
+        chain_id: 20,
+        contract: "0x0000000000000000000000000000000000000001".to_string(),
+        data: "0xage".to_string(),
+        query_kind: "finalized_rights",
+    };
+    provider.cache_rights_observation(
+        key.clone(),
+        ProtectedContentRightsObservation {
+            chain_id: 20,
+            finalized_block_number: 1,
+            finalized_block_hash: Digest32::new([2u8; 32]),
+            finalized_block_timestamp: RIGHTS_EVIDENCE_NOW - 5,
+            outcome: ProtectedContentRightsObservationKind::HasAccess(true),
+        },
+        RIGHTS_EVIDENCE_NOW,
+    );
+    let op_expiry = RIGHTS_EVIDENCE_NOW + 1_000;
+    assert!(provider
+        .cached_rights_observation(&key, RIGHTS_EVIDENCE_NOW, op_expiry)
+        .is_some());
+    assert!(provider
+        .cached_rights_observation(&key, RIGHTS_EVIDENCE_NOW + 2, op_expiry)
+        .is_none());
+}
+
+#[test]
+fn negative_rights_observations_are_not_cached() {
+    let operation = protected_content_signed_operation();
+    let script = rights_script_at(&operation, false, RIGHTS_EVIDENCE_NOW - 5);
+    let (first, first_counter) = spawn_scripted_rpc_server(twice(script.clone()));
+    let (second, second_counter) = spawn_scripted_rpc_server(twice(script));
+    let mut provider = rights_provider(vec![first, second]);
+    provider.now_unix_seconds = rights_evidence_now;
+
+    assert!(!evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation))).has_access());
+    assert!(!evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation))).has_access());
+    assert_eq!(requests(&first_counter), 6);
+    assert_eq!(requests(&second_counter), 6);
+}
+
+#[test]
+fn non_corroborated_rights_observations_are_not_cached() {
+    let operation = protected_content_signed_operation();
+    let (first, first_counter) = spawn_scripted_rpc_server(twice(rights_script(&operation)));
+    let (second, second_counter) =
+        spawn_scripted_rpc_server(vec![ScriptedReply::Status(400), ScriptedReply::Status(400)]);
+    let mut provider = rights_provider(vec![first, second]);
+    provider.now_unix_seconds = rights_evidence_now;
+
+    for _ in 0..2 {
+        assert_eq!(
+            error_code(read_rights_evidence(&mut provider, &operation)),
+            "insufficient_rights_observations"
+        );
+    }
+    assert_eq!(requests(&first_counter), 6);
+    assert_eq!(requests(&second_counter), 2);
+}
+
+#[test]
+fn errored_rights_reads_are_not_cached() {
+    let operation = protected_content_signed_operation();
+    let mut first_script = vec![ScriptedReply::Status(400)];
+    first_script.extend(rights_script(&operation));
+    let mut second_script = vec![ScriptedReply::Status(400)];
+    second_script.extend(rights_script(&operation));
+    let (first, first_counter) = spawn_scripted_rpc_server(first_script);
+    let (second, second_counter) = spawn_scripted_rpc_server(second_script);
+    let mut provider = rights_provider(vec![first, second]);
+    provider.now_unix_seconds = rights_evidence_now;
+
+    assert_eq!(
+        error_code(read_rights_evidence(&mut provider, &operation)),
+        "insufficient_rights_observations"
+    );
+    assert!(evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation))).has_access());
+    assert_eq!(requests(&first_counter), 4);
+    assert_eq!(requests(&second_counter), 4);
 }
 
 fn evidence_of(data: &Value) -> RightsEvaluationEvidenceV1 {

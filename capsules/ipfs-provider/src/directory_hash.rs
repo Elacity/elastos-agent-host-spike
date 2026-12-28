@@ -643,7 +643,8 @@ pub(super) fn seal_backend_repository(repo: &Path) -> io::Result<()> {
 }
 
 pub(super) fn verify_backend(provider: &super::IpfsProvider) -> io::Result<()> {
-    if provider.state != super::KuboState::Ready || provider.api_port == 0 {
+    let api = provider.runtime.api_port();
+    if !provider.runtime.is_ready() || api == 0 {
         return Err(invalid("directory hash backend unavailable"));
     }
     let agent = ureq::AgentBuilder::new()
@@ -652,7 +653,7 @@ pub(super) fn verify_backend(provider: &super::IpfsProvider) -> io::Result<()> {
         .max_idle_connections(0)
         .build();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let version = profile_request(&agent, provider.api_port, "version", None, deadline)?;
+    let version = profile_request(&agent, api, "version", None, deadline)?;
     if version["Version"] != "0.40.1" {
         return Err(invalid("unsupported directory hash backend"));
     }
@@ -790,9 +791,10 @@ pub(super) fn check_capacity(
     provider: &super::IpfsProvider,
     required_bytes: u64,
 ) -> io::Result<CapacityObservation> {
+    let api = provider.runtime.api_port();
     if !(1..=super::MAX_CAPACITY_REQUIRED_BYTES).contains(&required_bytes)
-        || provider.state != super::KuboState::Ready
-        || provider.api_port == 0
+        || !provider.runtime.is_ready()
+        || api == 0
     {
         return Err(invalid("backend capacity unavailable"));
     }
@@ -802,7 +804,6 @@ pub(super) fn check_capacity(
         .max_idle_connections(0)
         .build();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let api = provider.api_port;
     if profile_request(&agent, api, "version", None, deadline)?["Version"] != "0.40.1" {
         return Err(invalid("unsupported capacity backend"));
     }
@@ -837,11 +838,8 @@ fn hash_directory_with_timeout(
     descriptor: &StagedDirectory,
     timeout: Duration,
 ) -> io::Result<String> {
-    if provider.state != super::KuboState::Ready
-        || provider.api_port == 0
-        || timeout.is_zero()
-        || timeout > MAX_TIMEOUT
-    {
+    let api = provider.runtime.api_port();
+    if !provider.runtime.is_ready() || api == 0 || timeout.is_zero() || timeout > MAX_TIMEOUT {
         return Err(invalid("directory hash backend unavailable"));
     }
     let deadline = Instant::now()
@@ -862,7 +860,6 @@ fn hash_directory_with_timeout(
         .try_proxy_from_env(false)
         .max_idle_connections(0)
         .build();
-    let api = provider.api_port;
     verify_profile(&agent, api, deadline)?;
     let request = agent
         .post(&super::kubo_rpc_url(api, "add", ADD_OPTIONS))
@@ -1512,11 +1509,8 @@ mod tests {
         let mut provider = IpfsProvider {
             host_role: crate::HostRole::User,
             initialized: true,
-            state: KuboState::Cold,
-            api_port: 0,
-            gateway_port: 0,
+            runtime: crate::kubo_runtime::KuboRuntime::cold(),
             kubo_binary: Some(fixture.binary.clone()),
-            kubo_child: None,
             data_dir: fixture.root.path().into(),
             repo_dir: fixture.repo.clone(),
             public: None,
@@ -1538,8 +1532,11 @@ mod tests {
         let ready =
             provider.handle(crate::parse_request(r#"{"op":"runtime_prepare_backend"}"#).unwrap());
         assert!(matches!(ready, crate::Response::Ok { data: None }));
-        assert_eq!(provider.state, KuboState::Ready);
-        assert!(provider.kubo_child.is_none(), "reuse fixture-owned Kubo");
+        assert_eq!(provider.runtime.wire_state(), KuboState::Ready);
+        assert!(
+            provider.runtime.child_pid().is_none(),
+            "reuse fixture-owned Kubo"
+        );
         let wire = serde_json::json!({"op":"runtime_hash_staged_directory","directory":{
             "root":descriptor.root,
             "files":descriptor.files.iter().map(|f| serde_json::json!({"path":f.path,"size":f.size})).collect::<Vec<_>>(),
@@ -1643,11 +1640,8 @@ mod tests {
         IpfsProvider {
             host_role: crate::HostRole::User,
             initialized: true,
-            state: KuboState::Ready,
-            api_port: port,
-            gateway_port: 0,
+            runtime: crate::kubo_runtime::KuboRuntime::ready(None, port, 0, None),
             kubo_binary: None,
-            kubo_child: None,
             data_dir: root.into(),
             repo_dir: root.join("unused-repo"),
             public: None,
@@ -1765,7 +1759,7 @@ mod tests {
         let result = check_capacity(&provider, 1);
         server.join().unwrap();
         assert!(!provider.repo_dir.exists());
-        assert!(provider.kubo_child.is_none());
+        assert!(provider.runtime.child_pid().is_none());
         result
     }
 
@@ -1894,7 +1888,7 @@ mod tests {
         }
         let mut provider = ready_provider(root.path(), 0);
         assert!(check_capacity(&provider, 1).is_err());
-        provider.state = KuboState::Cold;
+        provider.runtime = crate::kubo_runtime::KuboRuntime::cold();
         assert!(check_capacity(&provider, 1).is_err());
         assert!(!provider.repo_dir.exists());
     }
@@ -2074,7 +2068,7 @@ mod tests {
         descriptor.total_bytes = 34;
         assert!(Closure::open(&descriptor, &descriptor.root).is_err());
         let mut provider = ready_provider(dir.path(), 1);
-        provider.state = KuboState::Cold;
+        provider.runtime = crate::kubo_runtime::KuboRuntime::cold();
         assert!(hash_directory(&provider, &descriptor).is_err());
         assert!(
             !provider.repo_dir.exists(),

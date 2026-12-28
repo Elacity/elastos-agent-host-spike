@@ -15,6 +15,14 @@ use crate::auth::reads::{sign_ins, SignIn};
 pub(crate) const SIGNED_OUT: &str = "the person who opened it is no longer signed in";
 pub(crate) const TAKEN_BACK: &str = "the sign-in that opened it was removed";
 
+/// What the person of an app reads where its screen was: that it ended with an
+/// error, or that it was opened again, as from another window.
+pub(crate) fn why_it_ended(info: &crate::runtime::RunningCapsuleInfo) -> Option<String> {
+    let replaced = info.ended_at.is_some() && info.cause.as_deref() == Some("stopped: replaced");
+    let again = || "Home runs this app once. It was opened again, so it ended here.".into();
+    info.error_for_its_person().or_else(|| replaced.then(again))
+}
+
 pub(crate) struct Openers {
     auth: PathBuf,
     person: String,

@@ -163,6 +163,8 @@ export async function openInstalledHomeKeys(page, action = "Set passphrase", tim
     await fields.nth(index).fill(passphrase);
   }
   const reloaded = page.waitForEvent("domcontentloaded", { timeout });
+  // A press that fails first is the one to report. This wait may not end the run by itself then.
+  reloaded.catch(() => {});
   const kit = action === "Set passphrase" && await button.innerText() === "Save the kit and open Home";
   await button.click();
   // Home asks if the owner has the file that the browser saves.

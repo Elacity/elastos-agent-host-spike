@@ -491,7 +491,7 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("Signer DID mismatch"));
+        assert!(err.to_string().contains("Signer key mismatch"));
 
         let mut wrong_binding: SignedCollaborationNetworkProfile =
             serde_json::from_slice(&bytes).unwrap();

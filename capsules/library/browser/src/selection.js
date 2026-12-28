@@ -134,7 +134,6 @@ export function createLibrarySelection({
     selectedObjects,
     selectOnly,
     selectRangeTo,
-    syncSelectionDom,
     toggleSelected,
   };
 }

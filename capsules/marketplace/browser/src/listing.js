@@ -1,3 +1,5 @@
+import { pendingFinalityFromAnswer } from "./market-finality.js";
+
 // The protected-item listing contract, as Runtime publishes it.
 //
 // This module is the consumer half of one written agreement. Its producer is
@@ -296,6 +298,132 @@ export function listingUriFromInput(value) {
   return LISTING_URI.test(text) ? text : "";
 }
 
+/** Runtime listing-read codes the page explains in its own words (issues #654, #655). */
+export const RUNTIME_LISTING_STATE_CODES = new Set([
+  "pending_finality",
+  "finalized_unsealed",
+  "no_eligible_server",
+  "pool_read_unavailable",
+]);
+
+/**
+ * User-facing copy for a typed runtime refusal code, or "" when this page has
+ * nothing specific to say.
+ *
+ * @param {string} code
+ * @param {object} [answer] When code is `pending_finality`, the full Runtime
+ *   answer; waiting copy is returned only when `ready_at` is valid.
+ */
+export function runtimeListingStateCopy(code, answer) {
+  const value = String(code || "").trim();
+  if (value === "pending_finality") {
+    if (pendingFinalityFromAnswer(answer) !== null) {
+      return "Waiting for Base to confirm this listing on chain.";
+    }
+    return "";
+  }
+  if (value === "finalized_unsealed") {
+    return "Finalized on chain. Sealing listing metadata.";
+  }
+  if (value === "no_eligible_server") {
+    return "This item's hosting pool is not connected to this Home yet.";
+  }
+  if (value === "pool_read_unavailable") {
+    return "This listing could not be opened right now.";
+  }
+  return "";
+}
+
+const MARKET_LINK_FOLDER_URI =
+  /^(?:elastos|ipfs):\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
+
+/**
+ * A listing link pasted into Marketplace Open link: `elastos://`, `ipfs://`,
+ * or `https://base.ela.city/…` with a folder CID. Returns the token URI shape
+ * the listing read expects, or "".
+ */
+export function marketListingLinkFromInput(value) {
+  let text = String(value ?? "").trim();
+  if (!text) {
+    return "";
+  }
+  text = text.replace(/^ELASTOS:\/\//i, "elastos://").replace(/^IPFS:\/\//i, "ipfs://");
+  text = text.replace(/^(elastos|ipfs):\/\/([^/?#]+)\/$/, "$1://$2");
+  text = text.replace(/^(elastos|ipfs):\/\/([^/?#]+)\/metadata\.json$/i, "$1://$2");
+  if (text.startsWith("https://")) {
+    try {
+      const url = new URL(text);
+      if (url.hostname === "base.ela.city") {
+        for (const part of url.pathname.split("/").filter(Boolean)) {
+          if (CONTENT_CID.test(part)) {
+            return `elastos://${part}`;
+          }
+        }
+      }
+    } catch {
+      return "";
+    }
+    return "";
+  }
+  const folder = text.replace(/^(ipfs:\/\/[^/]+)\/[^/]+$/, "$1");
+  if (MARKET_LINK_FOLDER_URI.test(folder)) {
+    return folder.startsWith("ipfs://") ? `elastos://${folder.slice("ipfs://".length)}` : folder;
+  }
+  return listingUriFromInput(text);
+}
+
+const LISTING_LEDGER_HEX = /^0x[0-9a-fA-F]{40}$/;
+const LISTING_TOKEN_ID_DEC = /^(?:0|[1-9][0-9]*)$/;
+const LISTING_TOKEN_ID_HEX = /^0x[0-9a-fA-F]{1,64}$/;
+const UINT256_LIMIT = 1n << 256n;
+
+/**
+ * Parse a listing link pasted into Marketplace Open link into the start
+ * parameter `/api/apps/marketplace/listing` expects: either
+ * `{ token_uri }` for CID/URI links or `{ item: { ledger, token_id } }` for
+ * `https://base.ela.city/.../0x<ledger>/<tokenId>` URLs.
+ */
+export function marketListingStartFromInput(value) {
+  const tokenUri = marketListingLinkFromInput(value);
+  if (tokenUri) {
+    return { token_uri: tokenUri };
+  }
+  const text = String(value ?? "").trim();
+  if (!text.startsWith("https://")) {
+    return null;
+  }
+  try {
+    const url = new URL(text);
+    if (url.protocol !== "https:" || url.hostname !== "base.ela.city") {
+      return null;
+    }
+    const parts = url.pathname.split("/").filter(Boolean);
+    for (let i = 0; i + 1 < parts.length; i += 1) {
+      const ledger = parts[i];
+      const rawTokenId = parts[i + 1];
+      if (!LISTING_LEDGER_HEX.test(ledger)) {
+        continue;
+      }
+      if (!LISTING_TOKEN_ID_DEC.test(rawTokenId) && !LISTING_TOKEN_ID_HEX.test(rawTokenId)) {
+        continue;
+      }
+      const parsed = BigInt(rawTokenId);
+      if (parsed < 0n || parsed >= UINT256_LIMIT) {
+        continue;
+      }
+      return {
+        item: {
+          ledger: ledger.toLowerCase(),
+          token_id: `0x${parsed.toString(16)}`,
+        },
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 // The stages Runtime reports while a purchase settles, and what each one means
 // for the person in front of the screen. Spelled as Runtime spells them, from
 // `elastos.protected-content.buy-progress/v1`.
@@ -303,10 +431,35 @@ export const BUY_PROGRESS_SCHEMA_V1 = "elastos.protected-content.buy-progress/v1
 const BUY_STAGES = [
   "allowance_approval",
   "purchase_approval",
+  "external_wallet_result",
   "chain_settlement",
   "access_evidence",
   "declined",
 ];
+
+export function feeReplacementEffectFrom(progress) {
+  const effectId = progress?.fee_replacement?.effect_id;
+  return typeof effectId === "string" && /^transaction-effect:sha256:[0-9a-f]{64}$/.test(effectId)
+    ? { feeReplacementEffectId: effectId }
+    : {};
+}
+
+export const FEE_REPLACEMENT_GENERIC_COPY =
+  "Runtime could not verify this replacement. Check the hash and try again.";
+
+/** Safe copy for `/api/apps/protected-content/fee-replacement` without upstream text. */
+export function feeReplacementStatusCopy(body) {
+  if (body?.status === "verified") return "";
+  const typed = body?.status;
+  if (
+    (typed === "awaiting_confirmation" || typed === "rejected_candidate" || typed === "unavailable")
+    && typeof body?.message === "string"
+    && body.message
+  ) {
+    return body.message;
+  }
+  return FEE_REPLACEMENT_GENERIC_COPY;
+}
 
 /**
  * What the app should do next, read from a buy answer that did not succeed.
@@ -348,8 +501,12 @@ export function buyOutcomeFromAnswer(answer) {
     stage: progress.stage,
     awaitsPerson: progress.awaits_person,
     connectorId,
+    ...feeReplacementEffectFrom(progress),
   };
 }
+
+/** What every page of Marketplace says when the person said no in Wallet, whatever was for sale. */
+export const DECLINED_COPY = "You declined this in your wallet.";
 
 /** A uint256 as Runtime sends it, shown in full decimal. Never a float. */
 export function uint256Decimal(value) {

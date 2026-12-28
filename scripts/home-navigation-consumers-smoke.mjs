@@ -35,7 +35,7 @@ export async function exerciseNavigationConsumers(makeClient) {
     providerApi: async (_op, { uri }) => ({ object: { uri, kind: "directory" }, objects: [] }),
     cacheFolderListing: () => ({}), setObjects() {}, setStatus() {}, setFolderStatus() {}, renderAll() {}, runInitialObjectAction() {},
     showPublishedDocuments() {}, rootStateStale: false,
-    isDirectory: object => object?.kind === "directory",
+    isDirectory: object => object?.kind === "directory", itemsText: count => `${count} items`,
   });
   vm.runInContext(selectionFunction(read("capsules/library/browser/src/app.js"), "loadCurrentFolder"), library);
   await library.loadCurrentFolder();

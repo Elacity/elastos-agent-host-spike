@@ -470,6 +470,63 @@ fn nobody_can_be_added_before_there_is_a_profile() {
     assert_eq!(it.actions(), ["view.profile", "view.contacts"]);
 }
 
+/// A Home without a network has nobody to write to. It promises no invite.
+#[test]
+fn a_home_without_other_homes_offers_no_invite() {
+    let mut alone = picture("1", vec![]);
+    alone["public"] =
+        json!({ "configured": false, "message": "Public isn’t available on this Home." });
+    let it = Shown::new(alone.clone());
+    let text = it.text();
+    assert!(text.contains("no way to other people's Homes"), "{text}");
+    // The Profile and the contacts are there all the same.
+    assert!(text.contains("Contacts (0)"), "{text}");
+    assert_eq!(it.actions(), ["view.profile", "view.public"]);
+    alone["contacts"] = picture("1", numbered(1))["contacts"].clone();
+    let some = Shown::new(alone);
+    assert!(some.text().contains("Person 0"), "{}", some.text());
+    assert!(!some.actions().contains(&"view.add".to_string()));
+    for promise in [
+        "Invite",
+        "Let them scan this",
+        "invites you",
+        "Paste it here",
+        "did:key:",
+    ] {
+        assert!(!text.contains(promise), "{promise}: {text}");
+    }
+}
+
+/// A connected Home offers no invite either before there is a Profile, and
+/// then it is the Profile that is missing, not the way to other Homes. Whether
+/// there is such a way is not known yet, so nothing is promised.
+#[test]
+fn a_missing_profile_is_not_told_as_a_home_without_other_homes() {
+    for (state, wanted) in [
+        ("setup", "Create your Profile first."),
+        ("unavailable", "Profile could not be verified."),
+    ] {
+        let mut first = picture("1", vec![]);
+        first["id"] = json!("");
+        first["profile"] = json!({ "state": state, "suggested": "Owner" });
+        first["public"] =
+            json!({ "configured": false, "message": "Public isn’t available on this Home." });
+        let mut it = Shown::new(first);
+        for page in ["view.contacts", "view.public"] {
+            it.press(page);
+            let text = it.text();
+            assert!(text.contains(wanted), "{state} {page}: {text}");
+            for wrong in [
+                "no way to other people's Homes",
+                "isn’t available",
+                "you can add",
+            ] {
+                assert!(!text.contains(wrong), "{state} {page}: {text}");
+            }
+        }
+    }
+}
+
 /// The first thing a person without contacts sees is what brings the first one.
 #[test]
 fn the_invite_is_there_at_once_and_holds_the_id_in_a_message() {
@@ -645,7 +702,6 @@ fn a_home_without_public_offers_no_switch() {
     first["public"] =
         json!({ "configured": false, "message": "Public isn’t available on this Home." });
     let mut it = Shown::new(first);
-    it.press("view.contacts");
     it.press("view.public");
     assert!(it.text().contains("isn’t available"));
     assert_eq!(it.actions(), ["view.contacts"]);
@@ -683,6 +739,37 @@ fn every_number_of_contacts_fits_and_everybody_can_be_opened() {
                 assert!(it.text().contains(&format!("Person {}", count - 1)));
             }
         }
+    }
+}
+
+/// Ann, Anna, Anne and many more: the whole name of the first is a part of all.
+#[test]
+fn a_name_that_finds_many_opens_each_of_them() {
+    for count in [4, 6, 7, 11, 23] {
+        let mut it = Shown::new(picture("1", numbered(30)));
+        let mut found = picture("2", numbered(count));
+        (found["find"], found["contacts"]["all"]) = (json!("person"), json!(30));
+        found["requests"] = json!(1);
+        let typed = it.types("find", "person");
+        it.does_and_sees(typed, found);
+        let mut opened = std::collections::BTreeSet::new();
+        for _ in 0..count {
+            let actions = it.actions();
+            assert!(actions.len() <= 8, "{count}: {actions:?}");
+            opened.extend(
+                actions
+                    .iter()
+                    .filter(|it| it.starts_with("person."))
+                    .cloned(),
+            );
+            assert!(it.text().contains("Show everybody"));
+            if !actions.iter().any(|action| action == "more.people") {
+                assert!(count <= 6, "{count}: {actions:?}");
+                break;
+            }
+            it.press("more.people");
+        }
+        assert_eq!(opened.len(), count, "{opened:?}");
     }
 }
 

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 const engine = process.env.HOME_WALLET_CONNECTOR_ENGINE || "chromium";
+const pointerOrder = process.env.WALLET_RETURN_POINTER_ORDER === "1";
 const {skip} = windowTestOptions(engine);
 if (skip) console.log(`Home wallet connector launch smoke in ${engine} # SKIP ${skip}`);
 else if (process.env.MARKETPLACE_CONNECT_BEFORE === "1") {
@@ -33,7 +34,7 @@ else if (process.env.WALLET_CONNECT_RETURN === "1") {
   const failures = [];
   const delays = process.env.WALLET_RETURN_SLOW === 'all' ? ['prices','balances','existing-balances'] : [process.env.WALLET_RETURN_SLOW || 'normal'];
   const recoveries = process.env.WALLET_RETURN_RECOVERY === 'all' ? ['summary','approvals'] : [process.env.WALLET_RETURN_RECOVERY || ''];
-  for (const marketFailure of recoveries) for (const slowMarket of delays) for (const width of [1440, 390]) {
+  for (const marketFailure of recoveries) for (const slowMarket of delays) for (const width of pointerOrder ? [390] : [1440, 390]) {
     try {
       await runSmoke({connectReturn:true,width,slowMarket,marketFailure});
     }
@@ -260,6 +261,9 @@ function launchResponse(origin, target, query) {
     title: connectorTitles[target] || (target === "home-gui" ? "Desktop" : "Wallet"),
     attach_kind: "iframe",
     launch_status: "launched",
+    // Home names the end of every launch. Without it Home waits for the window and starts nothing in it, so the other
+    // walks here find each window at rest. A second press on the same row belongs to that wait.
+    ...(connectReturn ? { expires_at: Math.floor(Date.now() / 1000) + 3600 } : {}),
     route:
       `/apps/${target}/?${params.toString()}` +
       `#home_token=${encodeURIComponent(issuedToken)}`,
@@ -950,16 +954,13 @@ try {
       await wallet.evaluate(()=>top.postMessage({type:'home:refresh-summary',homeToken:new URLSearchParams(location.hash.slice(1)).get('home_token')},new URLSearchParams(location.search).get('home_origin')));
       await waitFor(()=>state.heldMarket.length>0,5000,'an earlier balance read waits');
     }
+    // One press in Wallet. The window begins by itself, and leaves by itself once Home has saved the address.
     await wallet.locator('[data-wallet-open-method="wallet-metamask"]').click();
-    await waitFor(()=>frameFor(page,'wallet-metamask'),15000,'MetaMask opens');
-    const connector = frameFor(page,'wallet-metamask');
-    await connector.locator('[data-action="connect"]').click();
-    await connector.locator('[data-state="linked"]').waitFor({timeout:15000}).catch(async error=>{
-      throw new Error(`${error.message}\n${await connector.locator('body').innerText()}\n${JSON.stringify({effects:state.connectorEffects,accounts:state.walletAccounts.length,errors:state.serverErrors,pageErrors})}`);
+    await waitFor(()=>state.launches['wallet-metamask']===1,15000,'MetaMask opens');
+    await waitFor(()=>state.walletAccounts.length===3&&!frameFor(page,'wallet-metamask'),15000,'MetaMask is connected and its window is gone').catch(async error=>{
+      throw new Error(`${error.message}\n${await frameFor(page,'wallet-metamask')?.locator('body').innerText()}\n${JSON.stringify({effects:state.connectorEffects,accounts:state.walletAccounts.length,errors:state.serverErrors,pageErrors})}`);
     });
     if (slowMarket !== 'normal') await waitFor(()=>state.heldMarket.length>0,5000,'market data waits after connect');
-    await connector.locator('[data-action="close-window"]').click();
-    await waitFor(()=>!frameFor(page,'wallet-metamask'),5000,'MetaMask closes');
     await windowNode.evaluate(()=>{window.walletReturnFocus=document.activeElement;});
     // The saved address adds a row above this card and can move it out of view.
     // Bring the card back before its position is read, so that the pointer alone is tested.
@@ -972,18 +973,67 @@ try {
     const observeWheel = process.env.WALLET_RETURN_WHEEL_RECEIPT === '1';
     await wallet.evaluate(observe=>{
       window.walletReturnPointer=null;
-      addEventListener('pointermove',event=>{window.walletReturnPointer={trusted:event.isTrusted,wallet:!!event.target.closest('.wallet-account, .wallet-method-head')};},{once:true});
+      window.walletReturnPointerHandler=event=>{
+        window.walletReturnPointer={trusted:event.isTrusted,
+          wallet:!!event.target.closest('#wallet-methods [data-wallet-open-method="wallet-metamask"]')};
+      };
+      addEventListener('pointermove',window.walletReturnPointerHandler,{passive:true});
       // Receipt runs are separate: the main regression leaves WebKit's async
       // wheel path unobserved, since a wheel listener can change its routing.
       window.walletReturnWheels=[];
       if(observe)addEventListener('wheel',event=>window.walletReturnWheels.push({trusted:event.isTrusted,deltaY:event.deltaY,prevented:event.defaultPrevented}),{passive:true});
     },observeWheel);
+    if (pointerOrder) {
+      const passkeyRows = wallet.locator('[data-wallet-method-id="passkey"] .wallet-method-account');
+      const point = await passkeyRows.evaluateAll(rows=>{
+        for (const [index,row] of rows.entries()) {
+          const rect=row.getBoundingClientRect(),style=getComputedStyle(row);
+          const top=Math.max(0,rect.top+parseFloat(style.borderTopWidth));
+          const bottom=Math.min(innerHeight,rect.bottom-parseFloat(style.borderBottomWidth));
+          if(bottom<=top)continue;
+          const y=(top+bottom)/2;
+          const xs=[rect.left+parseFloat(style.borderLeftWidth)+parseFloat(style.paddingLeft)/2,
+            rect.right-parseFloat(style.borderRightWidth)-parseFloat(style.paddingRight)/2];
+          for(const x of xs) {
+            if(x<=0 || x>=innerWidth || document.elementFromPoint(x,y)!==row)continue;
+            if(row.closest('.wallet-account, .wallet-method-head'))continue;
+            window.walletReturnEarlierPointer=null;
+            window.walletReturnEarlierPointerHandler=event=>{
+              window.walletReturnEarlierPointer={trusted:event.isTrusted,padding:event.target===row};
+            };
+            addEventListener('pointermove',window.walletReturnEarlierPointerHandler,{passive:true});
+            return {index,x:x-rect.left,y:y-rect.top};
+          }
+        }
+        return null;
+      });
+      assert(point,'A visible passkey account padding point precedes the target hover');
+      const bounds=await passkeyRows.nth(point.index).boundingBox();
+      assert(bounds,'The observed passkey account has page coordinates');
+      await page.mouse.move(bounds.x+point.x,bounds.y+point.y);
+      const earlier=await wallet.evaluate(()=>{
+        removeEventListener('pointermove',window.walletReturnEarlierPointerHandler);
+        delete window.walletReturnEarlierPointerHandler;
+        return {pointer:window.walletReturnEarlierPointer,scroll:document.scrollingElement.scrollTop};
+      });
+      const sameFocus=await windowNode.evaluate(()=>document.activeElement===window.walletReturnFocus);
+      assert(earlier.pointer?.trusted && earlier.pointer.padding && earlier.scroll===before.scroll && sameFocus,
+        'An earlier trusted move reaches passkey padding without scrolling or focusing',{earlier,sameFocus});
+      console.log('[wallet-connect-return] earlier pointer '+JSON.stringify({engine,width,slowMarket,earlier,sameFocus}));
+    }
     // A pointer move, not hover(): hover() may scroll by itself when it tries again.
     const cardBox = await card.boundingBox();
     await page.mouse.move(cardBox.x+cardBox.width/2,cardBox.y+cardBox.height/2);
     await wallet.waitForFunction(()=>window.walletReturnPointer);
-    assert(await wallet.evaluate(top=>document.scrollingElement.scrollTop===top,before.scroll),
+    const hovered=await wallet.evaluate(top=>{
+      removeEventListener('pointermove',window.walletReturnPointerHandler);
+      delete window.walletReturnPointerHandler;
+      return {sameScroll:document.scrollingElement.scrollTop===top,pointer:window.walletReturnPointer};
+    },before.scroll);
+    assert(hovered.sameScroll,
       'Targeting the visible Wallet card keeps the initial scroll position');
+    assert(hovered.pointer?.trusted && hovered.pointer.wallet,
+      'The final trusted pointer move targets the MetaMask button before the first wheel',hovered);
     await page.mouse.wheel(0,460);
     await wallet.waitForFunction(top=>document.scrollingElement.scrollTop>top,before.scroll,{timeout:3000}).catch(()=>{});
     const after = await wallet.evaluate(()=>({pointer:window.walletReturnPointer,wheels:window.walletReturnWheels,rows:document.querySelectorAll('.wallet-account').length,scroll:document.scrollingElement.scrollTop,metamask:[...document.querySelectorAll('.wallet-account')].some(node=>node.textContent.includes('MetaMask')),sameDocument:window.walletReturnDocument===document}));
@@ -1199,7 +1249,7 @@ try {
       state.approvalRequests = [{request_id:"metamask-second",capsule_id:"browser",address:"0x3333333333333333333333333333333333333333",connector_id:target,proof_type:"siwe",intent:"browser_personal_sign",status:"pending",reason:"Second MetaMask request",chain_namespace:"eip155:20",expires_at:Math.floor(Date.now()/1000)+600}];
       // Wallet's real request card opens the second request while the first connector stays open.
       await homeGui.evaluate(() => document.querySelector('.window[data-target="wallet"] iframe').contentWindow.postMessage({type:'elastos:wallet-refresh'},'*'));
-      const add = wallet.locator('#wallet-methods [data-wallet-open-method="wallet-metamask"]');
+      const add = wallet.locator('[data-wallet-request-id="metamask-second"] [data-wallet-open-method="wallet-metamask"]');
       await add.scrollIntoViewIfNeeded();
       const addBounds = await add.boundingBox();
       // The first press on inactive app content belongs to Home's focus layer.
@@ -1216,9 +1266,11 @@ try {
       await homeGui.locator('.window[data-target="wallet-metamask"] .window-head').click({position:{x:80,y:14}});
     }
     if (target === "wallet-walletconnect") {
+      // A request leads back to the window without a start, as from Inbox.
+      const openForRequest = () => wallet.evaluate(() => top.postMessage({type:'home:open-target',target:'wallet-walletconnect',homeToken:new URLSearchParams(location.hash.slice(1)).get('home_token')},new URLSearchParams(location.search).get('home_origin')));
       state.approvalRequests = [{request_id:"wc-return",connector_id:target,proof_type:"siwe",intent:"browser_personal_sign",status:"pending",reason:"New request on Home return",address:"0x"+"12".repeat(20),expires_at:Math.floor(Date.now()/1000)+600,chain_namespace:"eip155:20"}];
       await homeGui.locator('.window[data-target="wallet-walletconnect"] [data-action="minimize"]').click();
-      await wallet.evaluate(() => {document.querySelector('[data-wallet-open-method="wallet-walletconnect"]').click();});
+      await openForRequest();
       await waitFor(() => state.launches["wallet-walletconnect"] === 2, 5000, "WalletConnect return launch");
       await page.waitForTimeout(300);
       assert(await homeGui.locator('.window[data-target="wallet-walletconnect"]').count() === 1,
@@ -1229,7 +1281,7 @@ try {
       await connector.getByText('New request on Home return',{exact:true}).waitFor();
       // Returning to an already visible frame also refreshes, without a click inside it.
       state.approvalRequests[0].reason = 'Another request on Home return';
-      await wallet.evaluate(() => {document.querySelector('[data-wallet-open-method="wallet-walletconnect"]').click();});
+      await openForRequest();
       await connector.getByText('Another request on Home return',{exact:true}).waitFor();
       assert(await homeGui.locator('.window[data-target="wallet-walletconnect"]').count() === 1,'visible return keeps one WalletConnect frame');
       state.approvalRequests = [];

@@ -215,7 +215,8 @@ const steps = {
       const from = performance.now();
       document.querySelector('.place[data-root-id="videos"]').click();
       const look = () => {
-        if (document.querySelector(".crumb-current")?.textContent === "Videos" && document.querySelector("#content").dataset.empty === "true") done(performance.now() - from);
+        if (document.querySelector(".crumb-current")?.textContent === "Videos" && document.querySelector("#content").dataset.empty === "true"
+          && !document.querySelector(".empty")?.textContent.includes("Opening this folder")) done(performance.now() - from);
         else requestAnimationFrame(look);
       };
       look();

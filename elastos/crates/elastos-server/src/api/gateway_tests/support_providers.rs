@@ -769,7 +769,7 @@ impl Provider for MockChainProvider {
                         return Ok(json!({
                             "status": "error",
                             "code": "item_binding_not_final",
-                            "message": "the content access id is not bound at the finalized block",
+                            "message": "the content access id is not bound at the corroborated head block",
                         }));
                     }
                     use elastos_protected_content_contracts::{
@@ -1658,9 +1658,10 @@ impl TwoRuntimeContentProvider {
                 "cid": cid,
                 "uri": format!("elastos://{cid}"),
                 "availability": {
-                    "status": "carrier_announced",
+                    "status": "network_available",
                     "provider": "two-runtime-content-provider",
-                    "replicas": 1,
+                    "replicas": 3,
+                    "live_multi_peer_proof": true,
                 }
             }
         }))
@@ -1691,9 +1692,9 @@ impl TwoRuntimeContentProvider {
             policy: "protected-content-replication/v1".to_string(),
             // The creator's Home holds the one copy: its verified pin, announced
             // over Carrier with no other peer holding it.
-            status: "carrier_announced".to_string(),
-            replicas: 1,
-            peer_selection: json!({"live_multi_peer_proof": false}),
+            status: "network_available".to_string(),
+            replicas: 3,
+            peer_selection: json!({"live_multi_peer_proof": true}),
             quota: json!({}),
             repair_worker: json!({}),
             storage_market: json!({}),
@@ -1715,9 +1716,10 @@ impl TwoRuntimeContentProvider {
                 "cid": cid,
                 "uri": format!("elastos://{cid}"),
                 "availability": {
-                    "status": "carrier_announced",
+                    "status": "network_available",
                     "provider": "two-runtime-content-provider",
-                    "replicas": 1,
+                    "replicas": 3,
+                    "live_multi_peer_proof": true,
                 },
                 "receipt": crate::content::SignedAvailabilityReceipt {
                     payload,
@@ -2513,6 +2515,14 @@ impl Provider for MockWebSpaceProvider {
                         "size": cached.bytes.len()
                     }
                 }))
+            }
+            // As the real one: this list has one file under a name of its own.
+            Some("write")
+                if request["create_only"] == true
+                    && (path == "localhost://WebSpaces/Mutable/Folder/note.txt"
+                        || self.cached_object(path).is_some()) =>
+            {
+                Ok(json!({ "status": "error", "code": "name_taken" }))
             }
             Some("write")
                 if path.starts_with("localhost://WebSpaces/Mutable/")
@@ -4890,6 +4900,19 @@ struct MockWalletProvider {
     approvals_unavailable: TokioMutex<bool>,
     /// What a decline does, so a test can make it fail or lose a race.
     reject_behaviour: TokioMutex<MockRejectBehaviour>,
+    /// Home has no key yet: Wallet makes no account.
+    closed: std::sync::atomic::AtomicBool,
+    /// The second at which Wallet reads its requests; 0 is the real clock.
+    asked_at: std::sync::atomic::AtomicU64,
+}
+
+impl MockWalletProvider {
+    fn request_clock(&self) -> u64 {
+        match self.asked_at.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => crate::auth::now_ts(),
+            at => at,
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -4960,8 +4983,17 @@ impl Provider for MockWalletProvider {
                 })?)
                 .map_err(|err| ProviderError::Provider(err.to_string()))?;
             let wallet_request =
-                WalletProviderRequestV2::decode_at(&request_bytes, crate::auth::now_ts())
+                WalletProviderRequestV2::decode_at(&request_bytes, self.request_clock())
                     .map_err(|err| ProviderError::Provider(err.to_string()))?;
+            if self.closed.load(std::sync::atomic::Ordering::Relaxed)
+                && matches!(
+                    &wallet_request.operation,
+                    WalletProviderOperationV2::CreateManagedAccount { .. }
+                )
+            {
+                return Ok(json!({"status": "error", "code": "wallet_locked",
+                    "message": "Unlock the wallet first"}));
+            }
             let legacy_request = match &wallet_request.operation {
                 WalletProviderOperationV2::ListAccounts { include_revoked } => json!({
                     "op": "accounts",
@@ -5148,6 +5180,7 @@ impl Provider for MockWalletProvider {
                 WalletProviderOperationV2::RejectApproval { request_id, reason } => json!({
                     "op": "reject_approval",
                     "principal_id": wallet_request.authority.principal_id,
+                    "actor": wallet_request.authority.actor,
                     "request_id": request_id,
                     "reason": reason,
                 }),
@@ -5269,7 +5302,7 @@ impl Provider for RecordingWalletProvider {
                 })?)
                 .map_err(|err| ProviderError::Provider(err.to_string()))?;
             let wallet_request =
-                WalletProviderRequestV2::decode_at(&request_bytes, crate::auth::now_ts())
+                WalletProviderRequestV2::decode_at(&request_bytes, self.provider.request_clock())
                     .map_err(|err| ProviderError::Provider(err.to_string()))?;
             let approved = self
                 .approved_rights
@@ -5322,9 +5355,11 @@ impl RecordingWalletProvider {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn release_rights_signatures(&self) {
-        self.hold_rights_signatures
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+    /// Wallet reads the next requests at `at`; 0 gives it the real clock back.
+    fn ask_at(&self, at: u64) {
+        self.provider
+            .asked_at
+            .store(at, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn approve_rights_signature(&self, request_id: &str) {
@@ -5347,8 +5382,10 @@ impl RecordingWalletProvider {
                     .expect("Wallet Bus v2 request envelope"),
             )
             .unwrap();
+            // It was read when it was made; this only names what was asked.
+            let issued_at = request["request"]["issued_at"].as_u64().unwrap();
             let wallet_request =
-                WalletProviderRequestV2::decode_at(&request_bytes, crate::auth::now_ts()).unwrap();
+                WalletProviderRequestV2::decode_at(&request_bytes, issued_at).unwrap();
             actual.push(wallet_request.operation.kind());
         }
         actual
@@ -6696,7 +6733,20 @@ impl MockWalletProvider {
                 let approved_send = approval["status"] == "approved"
                     && approval["intent"] == "transaction_intent"
                     && approval["connector_id"] == "wallet-walletconnect";
-                let wallet_decline = approval["status"] == "approved" && request["reason"] == "Declined by wallet";
+                // Like the Wallet itself: another wallet got it and did not answer.
+                let unanswered = (approval["status"] == "approved"
+                    || matches!(approval["status"].as_str(), Some("expired" | "rejected"))
+                        && !approval["approved_at"].is_null())
+                    && approval["connector_id"].is_string()
+                    && approval["signed_result"].is_null()
+                    && approval["wallet_outcome"].is_null();
+                let reason = request["reason"].as_str().unwrap_or_default();
+                let wallet_decline = unanswered
+                    && (matches!(reason, elastos_wallet_contract::CONNECTOR_DECLINED_REASON
+                        | elastos_wallet_contract::CONNECTOR_NOT_ASKED_REASON)
+                        && request["actor"] == approval["connector_id"]
+                        || reason == elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON
+                            && request["actor"] == "wallet");
                 // Like the Wallet itself: a signed payment stays signed.
                 if approval["status"] == "completed"
                     && request["reason"] == elastos_wallet_contract::TRANSACTION_NUMBER_USED_REASON
@@ -6821,6 +6871,7 @@ impl MockWalletProvider {
                     }));
                 };
                 approval["status"] = serde_json::Value::String("approved".to_string());
+                approval["approved_at"] = json!(crate::auth::now_ts());
                 let payload_hash = approval
                     .get("payload_hash")
                     .and_then(|value| value.as_str())

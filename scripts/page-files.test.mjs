@@ -8,12 +8,15 @@ import { capsules, pageFiles, pages } from "./page-files.mjs";
 
 // Files and KiB, as many as there are now and a little room for a few lines. A
 // page that needs more has to show why: Home checks the whole app for each file.
+// The 2.1 line made four pages larger: Creator (waits of a sale, pools, a second
+// delivery), Marketplace (purchases that are not final yet), System and Home
+// (Recovery Kits by parts, web access).
 const LIMITS = {
   assistant: [34, 700], browser: [24, 350], "chat-room": [13, 160],
-  creator: [6, 185], custody: [12, 270], "elacity-player": [3, 60], "elacity-reader": [7, 110],
-  "gba-emulator": [7, 90], home: [41, 785], "home-gui": [46, 950],
-  inbox: [5, 150], library: [29, 350], marketplace: [24, 480],
-  system: [24, 470], wallet: [25, 320], "wallet-metamask": [11, 240],
+  creator: [6, 225], custody: [12, 270], "elacity-player": [3, 60], "elacity-reader": [7, 110],
+  "gba-emulator": [7, 90], home: [42, 805], "home-gui": [46, 950],
+  inbox: [5, 150], library: [29, 350], marketplace: [24, 510],
+  system: [27, 505], wallet: [25, 320], "wallet-metamask": [11, 240],
   "wallet-unisat": [11, 240], "wallet-walletconnect": [14, 310],
 };
 const html = (app) => readFileSync(join(capsules, app, "browser", "index.html"), "utf8");

@@ -712,7 +712,7 @@ export function enterFullscreenStage(windowId) {
   return true;
 }
 
-export function exitFullscreenStage(windowId, { desktopSpaceId } = {}) {
+export function exitFullscreenStage(windowId, { desktopSpaceId, shown = true } = {}) {
   const entry = stageEntry(windowId);
   if (!entry?.node) {
     return false;
@@ -738,6 +738,7 @@ export function exitFullscreenStage(windowId, { desktopSpaceId } = {}) {
   } else {
     syncStagePresentation();
   }
+  if (!shown) return true;
   playFullscreenZoomFlip(node, firstRect, {
     onComplete: () => {
       focusWindowFn?.(windowId);
@@ -862,10 +863,8 @@ export function removeDesktopSpace(desktopSpaceId) {
   if (index < 0) {
     return false;
   }
+  // Also of a window that fills the screen: it goes back there afterwards.
   for (const entry of shellState.windows.values()) {
-    if (entry.fullscreenStage) {
-      continue;
-    }
     if ((entry.desktopSpaceId || DESKTOP_STAGE) === desktopSpaceId) {
       entry.desktopSpaceId = DESKTOP_STAGE;
       entry.node.dataset.desktopSpace = DESKTOP_STAGE;

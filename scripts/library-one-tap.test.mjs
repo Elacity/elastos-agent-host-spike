@@ -7,6 +7,7 @@ const files = () => [
   libraryItem("Birthday list.txt", "text/plain", { daysAgo: 1 }),
   libraryItem("Summer house", "inode/directory"),
   libraryItem("Beach.txt", "text/plain", { uri: `${DOCUMENTS}/Summer house/Beach.txt` }),
+  libraryItem("Boat.txt", "text/plain", { uri: `${DOCUMENTS}/Summer house/Boat.txt` }),
 ];
 const item = (library, name) => library.locator(".item").filter({ hasText: name });
 const documentsOpened = (home) => home.launches.filter(([target]) => target === "documents").map(([, query]) => query.uri);
@@ -24,14 +25,21 @@ test("one tap opens a file and a folder, and a second tap by habit opens nothing
 
   const again = await home.visit({ phone: true });
   const list = await again.openLibrary();
-  // By the second tap another file can already lie under the finger.
+  // By the second tap another file can already lie under the finger. The browser gives each tap the moment of the finger,
+  // whatever the page did meanwhile, so the second one is a third of a second later here on a slow computer too.
   await item(list, "Summer house").evaluate((row) => {
-    const [first, second] = [1, 2].map((detail) => new MouseEvent("click", { bubbles: true, cancelable: true, detail }));
-    row.dispatchEvent(first);
-    [...document.querySelectorAll(".item")].find((other) => other.textContent.includes("Birthday")).dispatchEvent(second);
+    const tap = (on, detail, at) => on.dispatchEvent(Object.defineProperty(
+      new MouseEvent("click", { bubbles: true, cancelable: true, detail }), "timeStamp", { value: at }));
+    const first = performance.now();
+    window.tapFile = (name, at) => tap([...document.querySelectorAll(".item")].find((other) => other.textContent.includes(name)), 1, first + at);
+    tap(row, 1, first);
   });
   await item(list, "Beach.txt").waitFor();
-  assert.deepEqual(documentsOpened(home), [`${DOCUMENTS}/Birthday list.txt`], "nothing opened by the second tap");
+  await list.evaluate(() => window.tapFile("Beach.txt", 333));
+  // What a tap opens is asked of Home at once, so the next tap that counts comes after anything the second one opened.
+  await list.evaluate(() => window.tapFile("Boat.txt", 1_000));
+  await again.windowOf("documents").waitFor();
+  assert.deepEqual(documentsOpened(home), [`${DOCUMENTS}/Birthday list.txt`, `${DOCUMENTS}/Summer house/Boat.txt`], "the second tap opened a file");
   assert.deepEqual(home.errors, []);
 });
 

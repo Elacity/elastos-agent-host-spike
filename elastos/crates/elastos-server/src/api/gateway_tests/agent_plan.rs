@@ -2039,8 +2039,8 @@ async fn approval_refuses_a_plan_past_its_decision_limit() {
     .await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert!(
-        body.contains("expired"),
-        "approval of a plan past 300 seconds did not say expired: {body}"
+        body == "This question is over.",
+        "approval of a plan past 300 seconds did not say that it is over: {body}"
     );
     assert_eq!(
         read_record(dir.path(), request_id)["status"],

@@ -1,6 +1,7 @@
-// Home's own box before the passkey that allows addresses. The browser's
-// passkey sheet cannot name them, and an app's page is not asked to: Home
-// shows exactly the list that the passkey will sign.
+// Home's own box beside the passkey that allows addresses. The browser's passkey
+// sheet cannot name them, and an app's page is not asked to: Home shows exactly
+// the list that the passkey signs. The person pressed the question in the app, so
+// the box asks nothing a second time: the passkey is the yes, Cancel is the no.
 export const WEB_ACCESS_OPERATION = "web-access.allow";
 const APPS = { wallet: "Wallet", marketplace: "Marketplace" };
 
@@ -12,9 +13,10 @@ export function requestedHosts(target, request) {
   return hosts.every((host) => typeof host === "string" && /^[a-z0-9.:[\]-]{1,253}$/i.test(host)) ? hosts : null;
 }
 
-/// True once the person agreed. Escape, Cancel or a box already open is a no.
-export function confirmWebAccess(dialog, target, hosts) {
-  if (dialog.open) return Promise.resolve(false);
+/// What `ask(signal)` answers while the box stands there. Escape, Cancel, or a
+/// box already open is a no, and a passkey that arrives after it counts nothing.
+export async function askWebAccess(dialog, target, hosts, ask) {
+  if (dialog.open) throw notAllowed();
   const part = (name) => dialog.querySelector(`#home-web-access-${name}`);
   part("copy").textContent = hosts.length === 1
     ? `${APPS[target]} asks to use this address:`
@@ -24,11 +26,18 @@ export function confirmWebAccess(dialog, target, hosts) {
     row.textContent = host;
     return row;
   }));
-  return new Promise((resolve) => {
-    dialog.returnValue = "";
-    part("allow").onclick = () => dialog.close("allow");
-    part("cancel").onclick = () => dialog.close("");
-    dialog.onclose = () => resolve(dialog.returnValue === "allow");
-    dialog.showModal();
-  });
+  const question = new AbortController();
+  part("cancel").onclick = () => dialog.close();
+  dialog.onclose = () => question.abort();
+  dialog.showModal();
+  try {
+    const answer = await ask(question.signal);
+    if (question.signal.aborted) throw notAllowed();
+    return answer;
+  } finally {
+    dialog.onclose = null;
+    if (!question.signal.aborted) dialog.close();
+  }
 }
+
+const notAllowed = () => new Error("Web access was not allowed.");

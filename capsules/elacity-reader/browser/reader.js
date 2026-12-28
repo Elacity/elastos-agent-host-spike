@@ -17,6 +17,8 @@ const VIEWER_CONTENT_KIND_OBJECT = "object";
 
 /** Plaintext bytes every part but the last one carries. */
 export const OBJECT_CHUNK_BYTES = 1024 * 1024;
+// Creator and Library accept protected object uploads through 100 MiB.
+export const MAX_PLAINTEXT_BYTES = 100 * 1024 * 1024;
 const MAX_CHUNK_BASE64_BYTES = Math.ceil(OBJECT_CHUNK_BYTES / 3) * 4;
 
 /** Longest a declared content type may be before it is refused. */
@@ -53,8 +55,10 @@ const PART_RESPONSE_KEYS = [
 const FORBIDDEN_FIELDS = new Set(["cek", "content_key", "iv", "share"]);
 const MAX_SCAN_NODES = 10000;
 
-const FILE_UNAVAILABLE = "This file is unavailable.";
+const FILE_UNAVAILABLE = "Could not open this item right now. Try again shortly.";
 const PART_UNAVAILABLE = "Part of this file is unavailable.";
+const HOST_RETRY_COPY = "Reconnecting to another custody Home...";
+const BUYER_INTERNAL_MESSAGE = /\b(runtime|custody|pool|decrypt server|eligible storage|add the pool)\b/i;
 const SESSION_UNAVAILABLE = "This file could not be closed.";
 const WRONG_KIND = "This file plays in Elacity Player.";
 const TOO_LARGE = "This file is too large for this reader to open.";
@@ -87,6 +91,29 @@ export const OPEN_PROGRESS_SCHEMA = "elastos.protected-content.open-progress/v1"
  * other read refusal is answered as before.
  */
 export const POOL_SESSION_RENEWAL_REQUIRED = "pool_session_renewal_required";
+/** Runtime's typed answer for a pool read that got no part (J3-F10, D6). */
+export const POOL_READ_UNAVAILABLE = "pool_read_unavailable";
+
+/**
+ * What everyday Buyers see from a provider message: no custody or Runtime
+ * jargon, and a distinct line for transient host retries.
+ */
+export function buyerFacingReaderMessage(message, fallback, { code, hostRetryActive } = {}) {
+  const text = String(message || "").trim();
+  if (code === POOL_READ_UNAVAILABLE && hostRetryActive) {
+    return HOST_RETRY_COPY;
+  }
+  if (!text || BUYER_INTERNAL_MESSAGE.test(text)) {
+    return fallback;
+  }
+  return text;
+}
+
+// J3-F10 (D6): a read the pool dropped before the rights expire is asked
+// again on its own, this many times at this interval, before the stall holds
+// until the rights expiry. Try again stays offered the whole time.
+export const EARLY_READ_RETRIES = 3;
+export const EARLY_READ_RETRY_MS = 5_000;
 
 /**
  * Runs `run` once for every caller that asks while it is in flight: they all
@@ -185,6 +212,14 @@ export function readOpenProgress(payload) {
   };
 }
 
+/** Terminal open copy for stages this reader does not resume. */
+export function terminalOpenDetail(progress) {
+  if (progress?.stage === "pool_home_update_required") {
+    return "This pool's Home needs an update.";
+  }
+  return null;
+}
+
 /**
  * What to tell the person while an open waits.
  *
@@ -196,7 +231,7 @@ export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
   if (progress?.stage === "finalizing") {
     const minutes = Math.ceil((progress.readyAt - now) / 60);
     const when = progress.readyAt && minutes > 0 ? `in about ${minutes} min` : "any moment now";
-    return `This file is confirmed and being finalized on chain. It opens on its own ${when}.`;
+    return `Your file is confirmed. It opens on its own when it is ready, ${when}.`;
   }
   if (progress?.stage !== "rights_approval") {
     return "This file is not ready yet. Trying again...";
@@ -251,6 +286,16 @@ export function readLaunchContext(locationLike) {
   };
 }
 
+function requestOpenLibrary({ windowObject, locationObject, homeToken }) {
+  const homeOrigin = readSearchParam(locationObject, "home_origin");
+  if (windowObject.top !== windowObject && homeToken && /^https?:\/\//.test(homeOrigin)
+    && homeOrigin === locationObject.origin) {
+    windowObject.top.postMessage({ type: "home:open-target", target: "library", homeToken }, homeOrigin);
+    return;
+  }
+  windowObject.location.assign("/home/");
+}
+
 function parseJsonObject(text) {
   const value = JSON.parse(text);
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -275,6 +320,15 @@ function providerError(message, progress, code) {
   return error;
 }
 
+function providerRefusalMessage(payload, fallback, progress) {
+  const terminal = terminalOpenDetail(progress);
+  if (terminal) return terminal;
+  if (typeof payload?.message === "string" && payload.message.trim()) {
+    return payload.message.trim();
+  }
+  return fallback;
+}
+
 async function readProviderEnvelope(response, fallback) {
   const text = typeof response?.text === "function" ? await response.text() : "";
   let payload = null;
@@ -288,13 +342,15 @@ async function readProviderEnvelope(response, fallback) {
   if (payload) assertNoKeyMaterial(payload);
   const progress = readOpenProgress(payload);
   if (!response?.ok) {
-    const message =
-      typeof payload?.message === "string" && payload.message.trim() ? payload.message : fallback;
-    throw providerError(message, progress, payload?.code);
+    throw providerError(
+      providerRefusalMessage(payload, fallback, progress),
+      progress,
+      payload?.code,
+    );
   }
   if (payload?.status === "error") {
     throw providerError(
-      typeof payload?.message === "string" && payload.message.trim() ? payload.message : fallback,
+      providerRefusalMessage(payload, fallback, progress),
       progress,
       payload?.code,
     );
@@ -387,8 +443,9 @@ export function parseViewerOpenData(data, expectedMintId) {
   ) {
     throw new Error(FILE_UNAVAILABLE);
   }
-  // No size limit of its own: what this device cannot hold is found out when
-  // the file is put together (see `attemptOpen`).
+  if (plaintextBytes > MAX_PLAINTEXT_BYTES) {
+    throw finalRefusal(TOO_LARGE);
+  }
   if (chunkCount !== Math.ceil(plaintextBytes / chunkBytes)) {
     throw new Error(FILE_UNAVAILABLE);
   }
@@ -483,6 +540,9 @@ export function createReaderController({
   clearTimeoutImpl = (handle) => clearTimeout(handle),
 } = {}) {
   const stage = documentObject.getElementById("reader-stage");
+  const directLaunch = documentObject.getElementById("reader-direct-launch");
+  const directLaunchCopy = documentObject.getElementById("reader-direct-launch-copy");
+  const openLibraryButton = documentObject.getElementById("reader-open-library");
   const status = documentObject.getElementById("reader-status");
   const kindLabel = documentObject.getElementById("reader-kind");
   const controls = documentObject.getElementById("reader-controls");
@@ -541,7 +601,28 @@ export function createReaderController({
     }
   }
 
+  function hideDirectLaunch() {
+    if (directLaunch) directLaunch.hidden = true;
+    if (stage) stage.hidden = false;
+  }
+
+  function showDirectLaunch(message = NOTHING_CHOSEN) {
+    releaseView();
+    retryButton = null;
+    if (directLaunchCopy) directLaunchCopy.textContent = message;
+    if (directLaunch) directLaunch.hidden = false;
+    if (stage) stage.hidden = true;
+    try {
+      openLibraryButton?.focus?.();
+    } catch {}
+  }
+
+  openLibraryButton?.addEventListener("click", () => {
+    requestOpenLibrary({ windowObject, locationObject, homeToken });
+  });
+
   function showEmpty(message, action = null) {
+    hideDirectLaunch();
     releaseView();
     retryButton = null;
     while (stage.firstChild) stage.removeChild(stage.firstChild);
@@ -635,8 +716,11 @@ export function createReaderController({
     }
   }
 
-  function messageOf(error, fallback) {
-    return error instanceof Error && error.message ? error.message : fallback;
+  function messageOf(error, fallback, { hostRetryActive } = {}) {
+    const terminal = terminalOpenDetail(error?.openProgress ?? null);
+    if (terminal) return terminal;
+    const raw = error instanceof Error && error.message ? error.message : fallback;
+    return buyerFacingReaderMessage(raw, fallback, { code: error?.code, hostRetryActive });
   }
 
   async function postProvider(op, body, options = {}) {
@@ -695,8 +779,10 @@ export function createReaderController({
   }
 
   /** An explicit retry after a terminal failure, asked for by the person. */
+  let restartInFlight = false;
   async function restart() {
-    if (disposed) return;
+    if (disposed || restartInFlight) return;
+    restartInFlight = true;
     failed = false;
     closed = false;
     closePromise = null;
@@ -705,7 +791,11 @@ export function createReaderController({
     attempts = 0;
     resumeStage = "";
     retryButton = null;
-    await attemptOpen();
+    try {
+      await attemptOpen();
+    } finally {
+      restartInFlight = false;
+    }
   }
 
   /**
@@ -836,8 +926,10 @@ export function createReaderController({
         }
         resumeStage = progress.stage;
         attempts = tries;
-        setStatus(waitingMessage(progress, nowSeconds()));
-        showEmpty(waitingMessage(progress, nowSeconds()));
+        const waiting = waitingMessage(progress, nowSeconds());
+        setStatus(waiting);
+        // Mid-read renewal: keep an active rendered document on the stage.
+        if (!view) showEmpty(waiting);
         await waitBeforeReopen(policy.intervalMs);
       }
     }
@@ -855,7 +947,7 @@ export function createReaderController({
    * it at most `LATE_READ_RETRIES` times, and only the Runtime's typed
    * `pool_session_renewal_required` reopens.
    */
-  function stallRead(error, wakeInMs) {
+  function stallRead(error, wakeInMs, { hostRetryActive = false } = {}) {
     return new Promise((resolve) => {
       reopenWake = resolve;
       cancelResume();
@@ -865,15 +957,21 @@ export function createReaderController({
           wakeReopen();
         }, wakeInMs);
       }
-      const message = messageOf(error, PART_UNAVAILABLE);
-      showEmpty(message, { label: RETRY_LABEL, run: wakeReopen });
-      setStatus(message, "error");
+      const message = messageOf(error, PART_UNAVAILABLE, { hostRetryActive });
+      if (view) {
+        setStatus(message, "error");
+      } else {
+        showEmpty(message, { label: RETRY_LABEL, run: wakeReopen });
+        setStatus(message, "error");
+      }
     });
   }
 
   /** Reads part `chunkIndex`, through one reopen if the session ended. */
   async function readChunk(chunkIndex) {
     let renewed = false;
+    let stalled = false;
+    let earlyWakes = 0;
     let lateWakes = 0;
     for (;;) {
       const current = session;
@@ -883,12 +981,18 @@ export function createReaderController({
           viewer_session_handle: current.viewerSessionHandle,
           chunk_index: chunkIndex,
         });
-        return parseViewerPartData(data, {
+        const part = parseViewerPartData(data, {
           mintId: current.mintId,
           viewerSessionHandle: current.viewerSessionHandle,
           chunkIndex,
           chunkBytes: chunkByteLength(current, chunkIndex),
         });
+        if (stalled) {
+          const progress = `Reading part ${chunkIndex + 1} of ${session.chunkCount}...`;
+          setStatus(progress);
+          if (!view) showEmpty(progress);
+        }
+        return part;
       } catch (error) {
         if (error?.final === true) throw error;
         if (disposed || closed || failed) throw stopped();
@@ -901,16 +1005,29 @@ export function createReaderController({
         }
         const untilExpiry = current.expiresAt - nowSeconds();
         let wakeInMs = null;
+        let hostRetryActive = false;
         if (untilExpiry > 0) {
+          // J3-F10 (D6): a read the pool dropped (Runtime's typed transient
+          // code) is asked again within seconds, a few times; then, and for
+          // every other early failure, the stall holds until the rights
+          // expire (C3).
           wakeInMs = untilExpiry * 1000;
+          if (error?.code === POOL_READ_UNAVAILABLE && earlyWakes < EARLY_READ_RETRIES) {
+            hostRetryActive = true;
+            earlyWakes += 1;
+            wakeInMs = Math.min(wakeInMs, EARLY_READ_RETRY_MS);
+          }
         } else if (lateWakes < LATE_READ_RETRIES) {
           lateWakes += 1;
           wakeInMs = LATE_READ_RETRY_MS;
         }
-        await stallRead(error, wakeInMs);
+        stalled = true;
+        await stallRead(error, wakeInMs, { hostRetryActive });
         cancelResume();
         if (disposed || closed || failed) throw stopped();
-        showEmpty(`Reading part ${chunkIndex + 1} of ${session.chunkCount}...`);
+        const progress = `Reading part ${chunkIndex + 1} of ${session.chunkCount}...`;
+        setStatus(progress);
+        if (!view) showEmpty(progress);
       }
     }
   }
@@ -948,8 +1065,8 @@ export function createReaderController({
     // plainly: it names where files come from instead of reporting that one is
     // unavailable, which would describe a file that was never named.
     if (!mintId) {
-      showEmpty(NOTHING_CHOSEN);
-      setStatus(NOTHING_CHOSEN);
+      showDirectLaunch(NOTHING_CHOSEN);
+      setStatus("");
       return;
     }
     if (!MINT_ID_HEX_RE.test(mintId)) {
@@ -981,6 +1098,8 @@ export function createReaderController({
       session = parseViewerOpenData(reply, mintId);
       const kind = kindFor(session.contentType);
       kindLabel.textContent = describeKind(kind);
+      setStatus("Downloading your file...");
+      showEmpty("Downloading your file...");
       const bytes = await assembleBytes(await readAllBlob());
       setStatus("Preparing the view...");
       view = await render(session.contentType)({

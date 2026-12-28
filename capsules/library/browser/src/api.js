@@ -1,3 +1,5 @@
+import { creatorHandoffQueryWithinHomeBounds } from "./actions.js?v=home-sixth-1";
+
 export function createLibraryRuntime({ getHomeToken }) {
   const CHUNKED_UPLOAD_THRESHOLD_BYTES = 512 * 1024;
   const CHUNKED_UPLOAD_BYTES = 512 * 1024;
@@ -5,6 +7,10 @@ export function createLibraryRuntime({ getHomeToken }) {
   const homeParentOrigin = new URLSearchParams(window.location.search).get("home_origin") || "";
   const pickerId = new URLSearchParams(window.location.search).get("pickerRequestId") || "";
   let pickerDelivery = null;
+  // An answer that nobody can read is none, and neither is an empty one.
+  const UNREAD = "Library could not read what Home answered.";
+
+  const isAnswer = (answer) => !!answer && typeof answer === "object" && Object.keys(answer).length > 0;
 
   async function providerApi(op, payload, scheme = "object") {
     const response = await fetch(`/api/provider/${scheme}/${encodeURIComponent(op)}`, {
@@ -15,10 +21,11 @@ export function createLibraryRuntime({ getHomeToken }) {
       },
       body: JSON.stringify(payload || {}),
     });
-    const envelope = await response.json().catch(() => ({}));
+    const envelope = await response.json().catch(() => null);
     if (!response.ok) {
-      throw codedError(envelope.message || envelope.error || `Library request failed: ${response.status}`, envelope, response.status);
+      throw codedError(envelope?.message || envelope?.error || `Library request failed: ${response.status}`, envelope || {}, response.status);
     }
+    if (!isAnswer(envelope)) throw codedError(UNREAD);
     if (envelope.status === "error") {
       throw codedError(envelope.message || "Runtime object provider failed.", envelope, response.status);
     }
@@ -62,12 +69,7 @@ export function createLibraryRuntime({ getHomeToken }) {
       };
       xhr.onerror = () => reject(new Error("Library upload failed before Runtime accepted the object."));
       xhr.onload = () => {
-        let envelope = {};
-        try {
-          envelope = JSON.parse(xhr.responseText || "{}");
-        } catch {
-          envelope = { message: xhr.responseText || "" };
-        }
+        const envelope = parseEnvelope(xhr.responseText);
         if (xhr.status < 200 || xhr.status >= 300) {
           reject(uploadFailure(xhr, envelope));
           return;
@@ -91,8 +93,10 @@ export function createLibraryRuntime({ getHomeToken }) {
       transport: CHUNKED_UPLOAD_TRANSPORT,
     });
     const uploadId = start.upload_id;
-    try {
-      let offset = 0;
+    let offset = 0;
+    return sendTheRest().catch(failed);
+
+    async function sendTheRest() {
       while (offset < file.size) {
         const end = Math.min(offset + CHUNKED_UPLOAD_BYTES, file.size);
         const chunk = file.slice(offset, end, contentType);
@@ -113,8 +117,17 @@ export function createLibraryRuntime({ getHomeToken }) {
         }
       }
       return await uploadJsonRequest(`/api/provider/object/upload/${encodeURIComponent(uploadId)}/finish`, null);
-    } catch (error) {
-      await cancelUploadSession(uploadId);
+    }
+
+    // Home keeps what has arrived when there is no room for the rest of it, or
+    // for the whole file. So only that is asked again once there is.
+    async function failed(error) {
+      if (error?.code === "not_enough_space") {
+        error.again = () => sendTheRest().catch(failed);
+        error.giveUp = () => cancelUploadSession(uploadId);
+      } else {
+        await cancelUploadSession(uploadId);
+      }
       throw error;
     }
   }
@@ -177,10 +190,10 @@ export function createLibraryRuntime({ getHomeToken }) {
 
   function parseEnvelope(text) {
     try {
-      return JSON.parse(text || "{}");
-    } catch {
-      return { message: text || "" };
-    }
+      const answer = JSON.parse(text);
+      if (isAnswer(answer)) return answer;
+    } catch {}
+    return { status: "error", unread: true, message: text || "" };
   }
 
   function responseLike(response, text) {
@@ -197,8 +210,12 @@ export function createLibraryRuntime({ getHomeToken }) {
   }
 
   function uploadFailure(xhr, envelope) {
-    const error = new Error(uploadFailureMessage(xhr, envelope));
-    error.refused = refusedBy(xhr.status);
+    const unread = envelope.unread && xhr.status < 300;
+    const error = new Error(unread ? UNREAD : uploadFailureMessage(xhr, envelope));
+    // A full disk is not about this one file: the next one meets it too.
+    const full = envelope.code === "not_enough_space";
+    error.refused = !full && !unread && refusedBy(xhr.status);
+    if (full) error.code = envelope.code;
     return error;
   }
 
@@ -265,7 +282,43 @@ export function createLibraryRuntime({ getHomeToken }) {
   }
 
   function openTarget(target, query) {
-    return shellMessage({ type: "home:open-target", target, query: query || {} });
+    let payloadQuery = query && typeof query === "object" && !Array.isArray(query) ? query : {};
+    if (target === "creator") {
+      const bounded = creatorHandoffQueryWithinHomeBounds(payloadQuery);
+      if (!bounded) {
+        return false;
+      }
+      payloadQuery = bounded;
+    }
+    if (!homeParentOrigin || !window.top || window.top === window) {
+      return false;
+    }
+    const requestId = crypto.randomUUID();
+    const token = getHomeToken();
+    return new Promise((resolve) => {
+      const finish = (ok) => {
+        window.clearTimeout(timer);
+        window.removeEventListener("message", receive);
+        window.removeEventListener("pagehide", cancel);
+        resolve(!!ok);
+      };
+      const receive = (event) => {
+        if (event.source !== window.top || event.origin !== homeParentOrigin) {
+          return;
+        }
+        if (event.data?.type !== "home:open-target-result" || event.data.requestId !== requestId) {
+          return;
+        }
+        finish(getHomeToken() === token && event.data.ok === true);
+      };
+      const cancel = () => finish(false);
+      const timer = window.setTimeout(cancel, 35_000);
+      window.addEventListener("message", receive);
+      window.addEventListener("pagehide", cancel);
+      if (!shellMessage({ type: "home:open-target", target, query: payloadQuery, requestId })) {
+        cancel();
+      }
+    });
   }
 
   function deliverToTarget(target, payload) {

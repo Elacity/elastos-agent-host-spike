@@ -934,6 +934,7 @@ export function renderLauncher(summary) {
     return;
   }
   const query = launcherSearch.value;
+  const hadFocus = launcherGrid.contains(document.activeElement);
   launcherGrid.replaceChildren();
   /* One continuous grid (macOS Apps panel) — section order still puts
      running, then recent, then the rest first, but without header breaks. */
@@ -946,6 +947,7 @@ export function renderLauncher(summary) {
   }
   launcherGrid.appendChild(grid);
   filterLauncherItems(query);
+  if (hadFocus) focusSelectedLauncherCard();
 }
 
 function launcherSections(summary) {
@@ -2071,7 +2073,15 @@ export function showLauncher() {
   ensureLauncherSelection(activeBrowserTargetId());
   if (shouldFocusLauncherSearch()) {
     launcherSearch.focus();
+  } else {
+    focusSelectedLauncherCard();
   }
+}
+
+// Who opens the apps with the keyboard goes on in them. On the button behind
+// them Enter would only close them again.
+function focusSelectedLauncherCard() {
+  launcherGrid.querySelector(".launcher-card.selected")?.focus({ preventScroll: true });
 }
 
 export function hideLauncher() {
@@ -2569,6 +2579,8 @@ export function startDesktopRename(targetId) {
   });
   titleNode.replaceChildren(input);
   input.addEventListener("keydown", (event) => {
+    // The icon around this field opens its app with Enter and with a space.
+    event.stopPropagation();
     if (choosesWord(event)) {
       return;
     }
@@ -2696,6 +2708,26 @@ const INBOX_REQUEST_TOAST_TITLES = new Map([
    says who asks. Home's notice itself still shows no outside word. */
 const ANSWERED_IN_NOTICE = new Set(["contact_request"]);
 const INBOX_REQUEST_TOAST_BODY = "A request waits for your answer in Inbox.";
+/* What Home itself says that a wallet request is for (`asks`). The site's own
+   name is not in the desktop's summary: only Inbox and Wallet may show it. */
+const WALLET_ASKS = new Map([
+  ["address", "To see your wallet address."],
+  ["message", "To sign a message."],
+  ["data", "To sign data."],
+  ["payment", "To send a payment."],
+  ["allowance", "To allow a payment."],
+  ["instruction", "To send an instruction to a contract."],
+  ["transaction", "To confirm a transaction. Your wallet shows if it pays or allows a payment."],
+]);
+
+function inboxRequestToastWords(entry) {
+  const wants = entry.kind === "wallet_approval_request" ? WALLET_ASKS.get(entry.asks) : "";
+  const asker = new Map([["browser", "A site in Browser"], ["marketplace", "Marketplace"], ["creator", "Creator"]]).get(entry.source_app);
+  return wants && asker
+    ? [`${asker} asks`, `${wants} It waits for your answer in Inbox.`]
+    : [INBOX_REQUEST_TOAST_TITLES.get(entry.kind), INBOX_REQUEST_TOAST_BODY];
+}
+
 /* An app this person opened asks for something of the Home: only the owner can
    answer, so this entry has no action. */
 const WAITS_FOR_OWNER_TOAST_TITLE = "Waiting for the owner";
@@ -2766,9 +2798,9 @@ function showHomeNotificationToast(entry) {
     return;
   }
   lastHomeNotificationToastId = inboxRequestKey(entry);
-  openHomeNotificationToast(
-    waitsForOwner(entry) ? WAITS_FOR_OWNER_TOAST_TITLE : INBOX_REQUEST_TOAST_TITLES.get(entry.kind),
-    waitsForOwner(entry) ? WAITS_FOR_OWNER_TOAST_BODY : INBOX_REQUEST_TOAST_BODY, "Review", entry);
+  const [title, body] = waitsForOwner(entry) ? [WAITS_FOR_OWNER_TOAST_TITLE, WAITS_FOR_OWNER_TOAST_BODY]
+    : inboxRequestToastWords(entry);
+  openHomeNotificationToast(title, body, "Review", entry);
 }
 
 function openHomeNotificationToast(title, body, action, entry = null) {
@@ -3207,7 +3239,17 @@ export function bindShellSurfaceDom(options = {}) {
   launcher?.addEventListener("keydown", (event) => {
     if (!launcher.hidden) {
       trapTabWithin(launcher.querySelector(".launcher-popover"), event);
+      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+      if (step && launcherGrid.contains(event.target)) {
+        event.preventDefault();
+        moveLauncherSelection(step);
+        focusSelectedLauncherCard();
+      }
     }
+  });
+  launcherGrid?.addEventListener("focusin", (event) => {
+    const card = event.target.closest(".launcher-card");
+    if (card) setSelectedLauncherTarget(card.dataset.target);
   });
   desktopContextMenu?.addEventListener("keydown", handleContextMenuKeydown);
   bindAssistantFace({

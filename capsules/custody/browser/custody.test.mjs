@@ -153,10 +153,10 @@ test("checkLine words passed rules and storage advice from the threshold", () =>
   assert.equal(pass("location"), "3 different places");
   assert.equal(pass("this_home"), "At most one slot is this Home");
   assert.equal(pass("roles"), "Every node provides custody and chain");
-  assert.equal(pass("copies", ["McKaya", "Ter"]), "Your Home serves the protected copy. Nodes keep key shares only.");
+  assert.equal(pass("copies", ["McKaya", "Ter"]), "Custody Homes keep encrypted copies and key shares for your protected items.");
   assert.equal(
     checkLine({ id: "copies", result: "advice", names: ["McKaya"], detail: null }, THRESHOLD),
-    "Your Home serves the protected copy. Nodes keep key shares only.",
+    "Custody Homes keep encrypted copies and key shares for your protected items.",
   );
 });
 
@@ -186,6 +186,7 @@ test("termLabel names the three presets", () => {
   assert.equal(termLabel(182), "6 months");
   assert.equal(termLabel(365), "1 year");
   assert.equal(termLabel(730), "2 years");
+  assert.equal(termLabel(65535), "No expiry (evergreen)");
   assert.equal(termLabel(90), "90 days");
 });
 
@@ -390,9 +391,11 @@ test("an empty slot asks for the node's address, and a fetch reads as fetching",
   const state = hostileState({ slots: [{ kind: "empty", text: "", error: "", note: "" }] });
   state.summary.threshold = { required: 1, total: 1 };
   const empty = createView(state).poolsMarkup();
-  assert.match(empty, /Paste the node&#039;s address, or its node card\./);
+  assert.match(empty, /Ask a contact in People or use Find a node\./);
+  assert.match(empty, />Find a node</);
+  assert.match(empty, />Advanced: paste node address or card</);
   assert.match(empty, /placeholder="Node address"/);
-  assert.match(empty, />Choose file</);
+  assert.match(empty, />Upload card file</);
 
   state.slots = [{ kind: "reading", text: "vqaaa", address: "vqaaa", token: 1 }];
   assert.match(createView(state).poolsMarkup(), /Fetching the node card from the node…/);
@@ -537,7 +540,7 @@ function servingSummary(overrides = {}) {
 
 // Plan B T2.3: `summary.serving` is a list, one entry per served pool.
 function hostingState(serving, address = null) {
-  const state = hostileState({ section: "hosting" });
+  const state = hostileState({ section: "nodes" });
   state.summary.serving = serving === null ? [] : [serving];
   state.summary.local_node = { ...state.summary.local_node, address };
   return state;
@@ -611,11 +614,11 @@ test("a served pool whose Stop did not finish shows as stopping, with Stop servi
     failed: false,
   };
   const html = createView(state).hostingMarkup();
-  assert.match(html, /data-tone="pending">Stopping\. Stop serving again to finish\.</);
-  assert.match(html, new RegExp(`data-action="stop-serving" data-pool="${pool}"`));
+  assert.match(html, /data-tone="pending">Stopping\. Leave hosted pool again to finish\.</);
+  assert.match(html, new RegExp(`data-action="stop-serving-confirm" data-pool="${pool}"`));
   assert.doesNotMatch(html, /Restart this Home to serve this pool/);
   assert.doesNotMatch(html, /data-action="confirm-publisher"/);
-  assert.deepEqual(servingStatus({ running: false, needsRestart: false, stopping: true }), { tone: "pending", word: "Stopping. Stop serving again to finish." });
+  assert.deepEqual(servingStatus({ running: false, needsRestart: false, stopping: true }), { tone: "pending", word: "Stopping. Leave hosted pool again to finish." });
 });
 
 test("the Serving card asks for a restart while the running node still needs one", () => {
@@ -735,7 +738,7 @@ test("confirm_publisher_is_offered_only_when_missing", () => {
     );
     assert.equal(html.includes(escapeText(PUBLISHER_NOTE)), offered, String(confirmed));
   }
-  assert.equal(PUBLISHER_NOTE, "Sealed items for this pool are published under your profile.");
+  assert.equal(PUBLISHER_NOTE, "Confirm your admin profile so this Home can publish sealed items for this pool.");
   assert.equal(SERVED_POOL_CONFIRM_PUBLISHER_OPERATION, "custody.served_pool.confirm_publisher");
 });
 
@@ -774,7 +777,7 @@ test("hosting_lists_one_card_per_pool", () => {
   };
   assert.equal(state.servedPools.items.length, 2);
   const html = createView(state).hostingMarkup();
-  assert.equal(html.match(/data-action="stop-serving"/g).length, 2);
+  assert.equal(html.match(/data-action="stop-serving-confirm"/g).length, 2);
   assert.ok(html.includes(`data-pool="${first}"`));
   assert.ok(html.includes(`data-pool="${second}"`));
   assert.match(html, />This Home holds a key share for Iz\.<\/h2>/);
@@ -793,6 +796,28 @@ test("hosting_lists_one_card_per_pool", () => {
   assert.deepEqual(servedPoolStatusChip("serving"), { tone: "ok", word: "Serving" });
   assert.equal(servedPoolStatusChip("other"), null);
   assert.equal(sharesHeldLine(1), "Holds 1 share.");
+});
+
+test("Hosting reports this holder’s delivery receipts and expired operations", () => {
+  const pool = "a".repeat(64);
+  const operation = "f".repeat(64);
+  const state = hostingState(null, NODE_ADDRESS);
+  state.summary.serving = [servingSummary({ pool_fingerprint: pool })];
+  const render = (counts) => {
+    state.servedPools = { items: readServedPools([{ pool_fingerprint: pool, status: "serving", ...counts }]) };
+    return createView(state).hostingMarkup();
+  };
+  const html = render({ pending_mint_handoffs: 2, delivered_mint_handoffs: 1,
+    recovery_mint_handoffs: [{ operation, listing_cid: "listing" }] });
+  assert.match(html, /retrying 2 custody deliveries/);
+  assert.match(html, /recorded 1 completed custody delivery/);
+  assert.match(html, /Deliveries that need operator recovery \(1\)/);
+  assert.ok(html.includes(`data-value="${operation}"`));
+  assert.match(html, /data-value="listing"/);
+  assert.match(render({ pending_mint_handoffs: null }), /delivery status is unavailable/);
+  for (const counts of [{}, { pending_mint_handoffs: 0, delivered_mint_handoffs: 0 }]) {
+    assert.doesNotMatch(render(counts), /completed custody|Reduced redundancy|third Home/);
+  }
 });
 
 test("Pools on a Home that serves other pools still forms its own pool", () => {
@@ -901,7 +926,7 @@ test("Hosting offers custody with a switch, Run by, Location and roles", () => {
   assert.match(switchOf(html), /role="switch"/);
   assert.match(switchOf(html), /aria-checked="false"/);
   assert.doesNotMatch(switchOf(html), /disabled/);
-  assert.match(html, />Offer custody to my contacts</);
+  assert.match(html, />Allow pool hosting</);
   assert.ok(html.includes(PRIVACY_LINE));
   assert.match(html, /<input class="cp-input" id="offer-run-by" [^>]*value="Bob"[^>]*>/);
   assert.match(html, /<input class="cp-input" id="offer-location" [^>]*value="Porto"[^>]*>/);
@@ -914,27 +939,23 @@ test("Hosting offers custody with a switch, Run by, Location and roles", () => {
 
   // On: the switch shows it, and the labels are what contacts see.
   const on = createView(offerState(offerView({ enabled: true }))).hostingMarkup();
+  assert.match(on, />Turn off pool hosting</);
   assert.match(switchOf(on), /aria-checked="true"/);
   assert.doesNotMatch(switchOf(on), /disabled/);
   assert.match(on, /id="offer-run-by" [^>]*disabled/);
   assert.ok(on.includes(PRIVACY_LINE));
 });
 
-test("a Home that holds a custody state can only turn the offer off", () => {
+test("a Home that holds a custody state can still manage its hosting offer", () => {
   const off = createView(offerState(offerView({ holds_custody_state: true }))).hostingMarkup();
-  assert.match(switchOf(off), /disabled/);
-  assert.ok(off.includes(HOLDS_LINE));
+  assert.doesNotMatch(switchOf(off), /disabled/);
+  assert.doesNotMatch(off, new RegExp(HOLDS_LINE));
   const on = createView(offerState(offerView({ holds_custody_state: true, enabled: true }))).hostingMarkup();
   assert.match(switchOf(on), /aria-checked="true"/);
   assert.doesNotMatch(switchOf(on), /disabled/);
-  assert.ok(!on.includes(HOLDS_LINE));
-  // A Home that cannot offer has no use for custody messages.
-  const silent = createView(offerState(offerView({ holds_custody_state: true, messages_enabled: false }))).hostingMarkup();
-  assert.ok(!silent.includes(MESSAGES_OFF_LINE));
-  assert.doesNotMatch(silent, /data-action="offer-messages"/);
-  // One already on can still be reached by contacts, so the warning stays.
-  const reachable = createView(offerState(offerView({ holds_custody_state: true, enabled: true, messages_enabled: false }))).hostingMarkup();
-  assert.ok(reachable.includes(MESSAGES_OFF_LINE));
+  const messagesOff = createView(offerState(offerView({ holds_custody_state: true, messages_enabled: false }))).hostingMarkup();
+  assert.ok(messagesOff.includes(MESSAGES_OFF_LINE));
+  assert.match(messagesOff, /data-action="offer-messages"/);
 });
 
 test("the offer card warns while custody messages are off, on or off", () => {
@@ -982,7 +1003,7 @@ test("the offer card shows on a Home that serves other pools too", () => {
   serving.summary.serving = [servingSummary()];
   const html = createView(serving).hostingMarkup();
   assert.match(html, /holds a key share/);
-  assert.match(html, /Offer custody to my contacts/);
+  assert.match(html, /Allow pool hosting/);
   assert.ok(html.indexOf("cp-switch") < html.indexOf("holds a key share"));
   // Without a summary the card waits.
   assert.equal(createView({ ...offerState(offerView()), summary: null }).hostingMarkup(), "");
@@ -1159,7 +1180,7 @@ test("errorView words the offer refusals", () => {
 
 /* ---------- Pools: finding nodes among contacts ---------- */
 
-const NEEDS_UPDATE_LINE = "Needs an update: this contact's Home cannot receive custody requests yet.";
+const NEEDS_UPDATE_LINE = "This contact's Home cannot receive custody requests yet. They need Custody messages or a newer ElastOS.";
 const CARD_ANN = "elastos-node-card:v1:annannann";
 
 function nodeRequest(overrides = {}) {
@@ -1275,10 +1296,11 @@ test("a contact that approved reads as approved with its node, never as not offe
   assert.match(html, />Approved · in node 1</);
   assert.doesNotMatch(html, /Not offering custody/);
   assert.doesNotMatch(html, /data-action="find-ask"/);
-  // An approval no slot holds still reads as approved.
+  // An approval no slot holds offers Use approval and Dismiss.
   state.slots[0] = emptySlot();
   const loose = finderOf(createView(state).poolsMarkup());
-  assert.match(loose, />Approved</);
+  assert.match(loose, />Use approval</);
+  assert.match(loose, />Dismiss</);
   assert.doesNotMatch(loose, /in node|Not offering custody/);
   // A contact that stopped offering after a decline still reads as not offering.
   state.finder.contacts = readFoundContacts({ contacts: [
@@ -1305,8 +1327,9 @@ test("a request in flight disables Ask, and a contact with a request shows its s
   assert.match(asking, /data-profile="did:key:gus"[^>]* disabled/);
   const html = finderOf(createView(finderState(contacts)).poolsMarkup());
   assert.match(html, />Waiting for Eve</);
-  assert.match(html, />Approved by Fay</);
-  assert.doesNotMatch(html, /data-profile="did:key:(eve|fay)"/);
+  assert.match(html, />Use approval</);
+  assert.match(html, />Dismiss</);
+  assert.doesNotMatch(html, /data-profile="did:key:eve"/);
   // A decided request can be asked again.
   assert.match(html, /data-profile="did:key:gus"/);
 });
@@ -1666,7 +1689,7 @@ test("activeBanner picks one banner in the ruled order", () => {
     down: "Buyers cannot open content in this pool until 2 nodes are online.",
     restart: "This Home's node is set up but not started. Restart this Home to start it.",
     unregistered: "Ter is not registered on this Home yet. Releases cannot reach it.",
-    ending: "Pool term ends in 12 days. Renewing comes in a later version.",
+    ending: "Pool term ends in 12 days.",
     atRisk: "Releases work, with no spare. 1 of 3 nodes is not online.",
     healthy: "Any 2 of 3 shares open your content.",
   };
@@ -1749,7 +1772,7 @@ test("activeBanner shows ok only for a fresh healthy answer", () => {
   assert.equal(activeBanner({ ...base, failed: true, unregistered: "Ter" }).line,
     "Ter is not registered on this Home yet. Releases cannot reach it.");
   assert.equal(activeBanner({ ...base, health: atRisk, failed: true, termDaysLeft: 9 }).line,
-    "Pool term ends in 9 days. Renewing comes in a later version.");
+    "Pool term ends in 9 days.");
   assert.equal(activeBanner({ ...base, failed: true, problem: { line: "P", reason: "" } }).line, "P");
 });
 
@@ -2064,8 +2087,8 @@ test("every Copy button carries the full value and a purpose Home accepts", () =
 const HOSTILE = `<img src=x onerror=alert(1)>"><svg onload=1></div>O'Brien`;
 const ESCAPED_IMG = "&lt;img src=x onerror=alert(1)&gt;";
 const ALLOWED_TAGS = new Set([
-  "aside", "b", "button", "code", "dd", "div", "dl", "dt", "h2", "h3", "h4", "input", "label",
-  "li", "ol", "p", "section", "span", "strong", "textarea", "ul",
+  "aside", "b", "button", "code", "dd", "details", "div", "dl", "dt", "h2", "h3", "h4", "input", "label",
+  "li", "ol", "p", "section", "span", "strong", "summary", "textarea", "ul",
 ]);
 
 function assertInert(html, label) {
@@ -2489,9 +2512,9 @@ test("renders_known_pools_and_add_form", () => {
   const html = createView(state).poolsMarkup();
   const card = html.slice(html.indexOf('aria-labelledby="known-pools-title"'));
   assert.ok(card.length > 0, "the Pools screen ends with the pools this Home uses");
-  assert.match(card, />Pools this Home uses</);
+  assert.match(card, />Pools this Home uses for content</);
   assert.ok(card.includes(KNOWN_POOLS_LINE));
-  assert.equal(KNOWN_POOLS_LINE, "Add a pool to mint into it, and to buy and play items that its nodes keep.");
+  assert.equal(KNOWN_POOLS_LINE, "Add a hosting pool to mint into it, and to buy and play items that its custody Homes keep.");
   // Two readable pools; the row without a pool is left out.
   assert.equal((card.match(/class="cp-row" role="listitem"/g) || []).length, 2);
   assert.match(card, />2 servers</);
@@ -2513,7 +2536,7 @@ test("renders_known_pools_and_add_form", () => {
 
   // A Home without its own pool shows the card too.
   const preparing = hostileState({ step: "prepare" });
-  assert.match(createView(preparing).poolsMarkup(), />Pools this Home uses</);
+  assert.match(createView(preparing).poolsMarkup(), />Pools this Home uses for content</);
   assert.equal(KNOWN_POOL_ADD_OPERATION, "custody.known_pool.add");
 });
 
@@ -2556,9 +2579,56 @@ test("add_pool_refusal_codes_show_own_words", () => {
 
 // #388 A1: an everyday Home takes no Hosting role; Custody says why.
 test("host_trust_required maps to its custody copy", () => {
-  assert.equal(HOST_TRUST_REQUIRED_LINE, "This Home is not set up as a WCI-operated host.");
+  assert.match(HOST_TRUST_REQUIRED_LINE, /custody host init/);
+  assert.match(errorView({ code: "storage_max_unset", fix: "run elastos custody host init" }).reason, /Fix: run elastos custody host init/);
+  assert.match(errorView({ code: "too_many_pools" }).line, /as many pools/);
   assert.deepEqual(errorView({ code: "host_trust_required", detail: "operator setting" }), {
-    line: "This Home is not set up as a WCI-operated host.",
-    reason: "",
+    line: HOST_TRUST_REQUIRED_LINE,
+    reason: "Reason: operator setting",
   });
+});
+
+test("summaryBadge returns Loading while summary is null", () => {
+  assert.deepEqual(createView({ summary: null, slots: [], step: "prepare" }).summaryBadge(), {
+    text: "Loading",
+    tone: "pending",
+    servingCount: 0,
+  });
+});
+
+test("summaryBadge does not claim Ready when pool_problem, term or health demand attention", () => {
+  const base = {
+    pool_installed: true,
+    serving: [],
+    threshold: THRESHOLD,
+    pool: { term: { start: 1, end: Math.floor(Date.now() / 1000) + 86_400 * 400 } },
+  };
+  assert.deepEqual(createView({ summary: { ...base, pool_problem: { code: "verify_failed", detail: "x" } }, slots: [], step: "active" }).summaryBadge(), {
+    text: "Attention",
+    tone: "pending",
+    servingCount: 0,
+  });
+  const expired = {
+    ...base,
+    pool: { term: { start: 1, end: Math.floor(Date.now() / 1000) - 1 } },
+  };
+  assert.deepEqual(createView({ summary: expired, slots: [], step: "active" }).summaryBadge(), {
+    text: "Expired",
+    tone: "danger",
+    servingCount: 0,
+  });
+  assert.deepEqual(createView({ summary: base, health: { status: "down", online: 0, required: 2, total: 3, checked_at: 1 }, slots: [], step: "active" }).summaryBadge(), {
+    text: "Down",
+    tone: "danger",
+    servingCount: 0,
+  });
+  assert.deepEqual(createView({ summary: base, health: { status: "at_risk", online: 2, required: 2, total: 3, checked_at: 1 }, slots: [], step: "active" }).summaryBadge(), {
+    text: "At risk",
+    tone: "pending",
+    servingCount: 0,
+  });
+});
+
+test("servedPoolStatusChip knows consent_ended", () => {
+  assert.deepEqual(servedPoolStatusChip("consent_ended"), { tone: "danger", word: "Term ended" });
 });

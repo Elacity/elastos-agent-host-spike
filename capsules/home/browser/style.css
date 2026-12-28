@@ -143,10 +143,6 @@ body[data-home-shell="alternate"] {
   text-shadow: 0 1px 10px rgba(0, 0, 0, 0.55);
 }
 
-.home-arrival-phone {
-  display: none;
-}
-
 .home-arrival-bar {
   position: relative;
   width: 220px;
@@ -178,14 +174,6 @@ body[data-home-shell="alternate"] {
   #home-arrival h1 {
     font-size: 27px;
   }
-
-  .home-arrival-desk {
-    display: none;
-  }
-
-  .home-arrival-phone {
-    display: inline;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -204,8 +192,50 @@ body[data-home-shell="alternate"] {
   from { opacity: 0.35; }
 }
 
-.home-shell-boot-mask[hidden] {
+.home-shell-boot-mask[hidden],
+#home-opening[hidden],
+#home-arrival:not([hidden]) ~ #home-opening > :first-child,
+.home-unlock:not([hidden]) ~ #home-opening > :first-child {
   display: none;
+}
+
+/* What the person waits for, and after a while a way on. Home waits longer than
+   these words: an answer that comes later opens it all the same. */
+#home-opening {
+  position: fixed;
+  inset: auto 16px max(16px, env(safe-area-inset-bottom, 0));
+  z-index: 201000;
+  display: grid;
+  justify-items: center;
+  margin: 0;
+  color: #fff;
+  font-size: 15px;
+  line-height: 1.4;
+  text-align: center;
+  pointer-events: none;
+}
+
+#home-opening > * {
+  grid-area: 1 / 1;
+  padding: 10px 18px;
+  border-radius: 16px;
+  background: rgba(10, 18, 34, 0.78);
+  visibility: hidden;
+  animation: home-opening-says 18s 2s;
+}
+
+#home-opening > :last-child {
+  animation: home-opening-says 1s 20s forwards;
+  pointer-events: auto;
+}
+
+#home-opening a {
+  color: inherit;
+  font-weight: 600;
+}
+
+@keyframes home-opening-says {
+  from, to { visibility: visible; }
 }
 
 .home-unlock {
@@ -816,7 +846,7 @@ body[data-home-shell="alternate"] {
 }
 
 /* The passphrase sheet. A new Home shows nothing but its landscape behind it. */
-#home-keys {
+:is(#home-keys, #home-passphrase) {
   margin: auto;
   width: min(400px, calc(100% - 32px));
   max-height: calc(100dvh - 24px);
@@ -824,7 +854,7 @@ body[data-home-shell="alternate"] {
   color: var(--text);
 }
 
-#home-keys::backdrop {
+:is(#home-keys, #home-passphrase)::backdrop {
   background: rgba(0, 0, 0, 0.28);
 }
 
@@ -832,11 +862,11 @@ body[data-home-shell="alternate"] {
   background: url("/apps/home-gui/wallpaper.webp") center / cover no-repeat, linear-gradient(#5f8fd6, #d9a99b 55%, #3f6a3a 72%, #1f3a1e);
 }
 
-#home-keys [hidden] {
+:is(#home-keys, #home-passphrase) [hidden] {
   display: none;
 }
 
-#home-keys p {
+:is(#home-keys, #home-passphrase) p {
   margin: 10px 0 0;
   color: #a9b0bb;
   font-size: 14px;
@@ -844,7 +874,7 @@ body[data-home-shell="alternate"] {
   text-wrap: pretty;
 }
 
-#home-keys p:empty {
+:is(#home-keys, #home-passphrase) p:empty {
   display: none;
 }
 
@@ -1073,7 +1103,7 @@ body[data-home-shell="alternate"] {
   line-height: 1.5;
 }
 
-#home-keys form > button {
+:is(#home-keys, #home-passphrase) form > button {
   width: 100%;
   min-height: 50px;
   margin-top: 18px;
@@ -1081,23 +1111,23 @@ body[data-home-shell="alternate"] {
   font-weight: 700;
 }
 
-#home-keys form > button + button {
+:is(#home-keys, #home-passphrase) form > button + button {
   margin-top: 10px;
 }
 
-#home-keys form > button:not([type]) {
+:is(#home-keys, #home-passphrase) form > button:not([type]) {
   background: var(--el-accent);
   color: var(--el-accent-ink);
 }
 
-#home-keys form > button:not([type]):disabled {
+:is(#home-keys, #home-passphrase) form > button:not([type]):disabled {
   background: rgba(255, 255, 255, 0.1);
   color: rgba(245, 247, 250, 0.6);
   opacity: 1;
 }
 
 @media (max-width: 720px) {
-  #home-keys {
+  :is(#home-keys, #home-passphrase) {
     padding: 26px 22px 24px;
   }
 }

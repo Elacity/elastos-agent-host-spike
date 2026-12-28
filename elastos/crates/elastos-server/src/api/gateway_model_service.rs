@@ -999,34 +999,35 @@ async fn look_in_time<T: Send + 'static>(
 ) -> Option<Result<T, tokio::task::JoinError>> {
     let read = tokio::task::spawn_blocking(read);
     #[cfg(test)]
-    if LOOKS_WITHOUT_LIMIT.get() > 0 {
+    if looks::WITHOUT_LIMIT.get() > 0 {
         return Some(read.await);
     }
     tokio::time::timeout(AUTHORITY_DEADLINE, read).await.ok()
 }
 
 #[cfg(test)]
-thread_local! {
-    static LOOKS_WITHOUT_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// For a test that is not about [`AUTHORITY_DEADLINE`]: until this is dropped,
-/// a busy machine makes a look on this thread slower and its answer no other.
+pub(crate) use looks::LooksWithoutLimit;
 #[cfg(test)]
-pub(crate) struct LooksWithoutLimit(());
-
-#[cfg(test)]
-impl LooksWithoutLimit {
-    pub(crate) fn begin() -> Self {
-        LOOKS_WITHOUT_LIMIT.set(LOOKS_WITHOUT_LIMIT.get() + 1);
-        Self(())
+mod looks {
+    thread_local! {
+        pub(super) static WITHOUT_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-}
 
-#[cfg(test)]
-impl Drop for LooksWithoutLimit {
-    fn drop(&mut self) {
-        LOOKS_WITHOUT_LIMIT.set(LOOKS_WITHOUT_LIMIT.get() - 1);
+    /// For a test that is not about `AUTHORITY_DEADLINE`: until this is dropped,
+    /// a busy machine makes a look on this thread slower and its answer no other.
+    pub(crate) struct LooksWithoutLimit(());
+
+    impl LooksWithoutLimit {
+        pub(crate) fn begin() -> Self {
+            WITHOUT_LIMIT.set(WITHOUT_LIMIT.get() + 1);
+            Self(())
+        }
+    }
+
+    impl Drop for LooksWithoutLimit {
+        fn drop(&mut self) {
+            WITHOUT_LIMIT.set(WITHOUT_LIMIT.get() - 1);
+        }
     }
 }
 
@@ -1059,11 +1060,8 @@ async fn read_authority(
             crate::auth::now_ts(),
         )
     });
-    match read.await {
-        Some(Ok(result)) => result,
-        Some(Err(err)) => Err(anyhow::anyhow!("model authority task failed: {err}")),
-        None => Err(anyhow::Error::new(ModelAuthorityDeadline)),
-    }
+    let read = read.await.ok_or(ModelAuthorityDeadline)?;
+    read.map_err(|err| anyhow::anyhow!("model authority task failed: {err}"))?
 }
 
 pub(crate) fn invocation_refusal_message(reason: &str) -> &'static str {

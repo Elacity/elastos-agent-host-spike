@@ -39,7 +39,13 @@ window.homeFirstAnswers = new Map([
     node.classList.remove("home-arrival-leaving");
     node.hidden = false;
   };
+  const words = (shown) => {
+    const node = document.getElementById("home-opening");
+    if (node) node.hidden = !shown;
+  };
   globalThis.homeArrival = Object.freeze({
+    // From here until end() the page says that Home opens (#home-opening).
+    wait() { words(true); },
     begin(details) {
       show(details);
       try { sessionStorage.setItem(NOTE, JSON.stringify({ ...details, at: Date.now() })); } catch (_error) {}
@@ -52,6 +58,7 @@ window.homeFirstAnswers = new Map([
       if (!document.hidden) await new Promise((next) => { requestAnimationFrame(() => requestAnimationFrame(next)); });
     },
     end() {
+      words(false);
       const node = picture();
       if (!node || node.hidden) return;
       node.classList.add("home-arrival-leaving");

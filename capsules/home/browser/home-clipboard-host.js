@@ -22,26 +22,9 @@ import {
   homeClipboardValidToken,
   homeClipboardValidWriteText,
 } from "./home-clipboard-protocol.js?v=home-20261111a";
-import { isTopQuestion } from "./home-top-question.js";
+import { isTopQuestion, keepTab } from "./home-top-question.js";
 
-export {
-  HOME_CLIPBOARD_CANCEL_SCHEMA,
-  HOME_CLIPBOARD_CANCEL_TYPE,
-  HOME_CLIPBOARD_MIME_TYPE,
-  HOME_CLIPBOARD_READY_SCHEMA,
-  HOME_CLIPBOARD_READY_TYPE,
-  HOME_CLIPBOARD_REQUEST_SCHEMA,
-  HOME_CLIPBOARD_REQUEST_TYPE,
-  HOME_CLIPBOARD_RESULT_SCHEMA,
-  HOME_CLIPBOARD_RESULT_TYPE,
-  HOME_CLIPBOARD_RETIRE_SCHEMA,
-  HOME_CLIPBOARD_RETIRE_TYPE,
-  MAX_HOME_CLIPBOARD_GENERATION_BYTES,
-  MAX_HOME_CLIPBOARD_PURPOSE_CODE_UNITS,
-  MAX_HOME_CLIPBOARD_REQUEST_ID_BYTES,
-  MAX_HOME_CLIPBOARD_TEXT_UTF8_BYTES,
-  homeClipboardTargetSupported,
-};
+export * from "./home-clipboard-protocol.js?v=home-20261111a";
 
 export const HOME_CLIPBOARD_TIMEOUT_MS = 15_000;
 export const HOME_CLIPBOARD_REPLAY_TTL_MS = 5 * 60_000;
@@ -215,15 +198,20 @@ export function createHomeClipboardPrompt({
   const windowRef = globalThis.window;
   if (windowRef && typeof windowRef.addEventListener === "function") {
     windowRef.addEventListener("keydown", (event) => {
-      if (!active || event?.key !== "Escape" || !isTopQuestion(root)) {
-        return;
-      }
+      if (!active || !isTopQuestion(root)) return;
+      keepTab(event, root);
+      if (event?.key !== "Escape") return;
       event.preventDefault?.();
       event.stopImmediatePropagation?.();
       settle(false);
     });
   }
 
+  const walletAddress = [
+    "Copy wallet address?",
+    "This copies the wallet address to this device's clipboard.",
+    "Copy",
+  ];
   const promptCopy = {
     "browser:browser.text:read": [
       "Paste into Browser?",
@@ -245,21 +233,9 @@ export function createHomeClipboardPrompt({
       "This is secret material. Continue only if you can store the Wallet Recovery Key privately and offline.",
       "Copy secret",
     ],
-    "wallet-metamask:wallet.address:write": [
-      "Copy wallet address?",
-      "This copies the wallet address to this device's clipboard.",
-      "Copy",
-    ],
-    "wallet-unisat:wallet.address:write": [
-      "Copy wallet address?",
-      "This copies the wallet address to this device's clipboard.",
-      "Copy",
-    ],
-    "wallet-walletconnect:wallet.address:write": [
-      "Copy wallet address?",
-      "This copies the wallet address to this device's clipboard.",
-      "Copy",
-    ],
+    "wallet-metamask:wallet.address:write": walletAddress,
+    "wallet-unisat:wallet.address:write": walletAddress,
+    "wallet-walletconnect:wallet.address:write": walletAddress,
     "wallet-walletconnect:wallet.connection-link:write": [
       "Copy wallet connection link?",
       "Copy the link, then paste it into a wallet app on this computer.",
@@ -364,30 +340,57 @@ export function createHomeClipboardPrompt({
   };
 }
 
-// A text that Home itself shows for one of its own apps, on the person's press.
+// What Home itself copied goes when that person has left (home-copied.js). Until
+// then a print of it stays, also for a reload and another tab.
+export const COPIED_KEY = "elastos.home.copied/v1";
+
+async function printOf(text) {
+  const bytes = new TextEncoder().encode(text.replace(/\r\n?/g, "\n"));
+  return String(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+}
+
+async function put(clipboard, text, noted = true) {
+  await clipboard.writeText(text);
+  try {
+    if (noted && text) return window.localStorage.setItem(COPIED_KEY, await printOf(text));
+    // What was there is gone, and home-copied.js hears it.
+    window.localStorage.removeItem(COPIED_KEY);
+    window.dispatchEvent(new Event("storage"));
+  } catch (_) {}
+}
+
+// False: the text may still be there. Home looks only where the browser allows it
+// without a question, and empties nothing else.
+export async function takeBackCopied(print, { clipboard, permissions } = globalThis.navigator) {
+  try {
+    if ((await permissions.query({ name: "clipboard-read" })).state !== "granted") return false;
+    if (await printOf(await clipboard.readText()) === print) await clipboard.writeText("");
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// A text that Home itself shows, on the person's press. Not `noted`: nobody is signed in.
 export async function copyShownText(text, {
   windowRef = globalThis.window,
   clipboard = globalThis.navigator?.clipboard,
+  noted,
 } = {}) {
   if (!windowRef || windowRef.top !== windowRef || typeof text !== "string" || !text ||
       new TextEncoder().encode(text).length > MAX_HOME_CLIPBOARD_TEXT_UTF8_BYTES ||
       typeof clipboard?.writeText !== "function") {
     throw new Error("Home cannot copy this text");
   }
-  await clipboard.writeText(text);
+  await put(clipboard, text, noted);
 }
 
 // The Home sign-in dialog owns this user-initiated copy before an app exists.
-export async function copyHomeWalletConnectionLink(text, {
-  windowRef = globalThis.window,
-  clipboard = globalThis.navigator?.clipboard,
-} = {}) {
-  if (!windowRef || windowRef.top !== windowRef ||
-      !homeClipboardValidWriteText("wallet-walletconnect", "wallet.connection-link", text) ||
-      typeof clipboard?.writeText !== "function") {
+export async function copyHomeWalletConnectionLink(text, options) {
+  if (!homeClipboardValidWriteText("wallet-walletconnect", "wallet.connection-link", text)) {
     throw new Error("Home cannot copy this connection link");
   }
-  await clipboard.writeText(text);
+  await copyShownText(text, options);
 }
 
 export function createHomeClipboardHost({
@@ -515,7 +518,7 @@ export function createHomeClipboardHost({
       return false;
     }
     try {
-      await clipboard.writeText(text);
+      await put(clipboard, text);
     } catch (_error) {
       return false;
     }
@@ -565,7 +568,7 @@ export function createHomeClipboardHost({
         clearRecord(record, { ok: false, error: "unavailable" });
         return;
       }
-      await clipboard.writeText(clipboardText);
+      await put(clipboard, clipboardText);
       clearRecord(record, { ok: true });
     } catch (error) {
       clearRecord(record, { ok: false, error: errorCode(error) });

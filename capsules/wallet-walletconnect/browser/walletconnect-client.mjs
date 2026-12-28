@@ -1,7 +1,7 @@
 export const walletConnectPeerName = value => typeof value === 'string' ? Array.from(value.replace(/[\u0000-\u001f\u007f\ud800-\udfff]/gu,'')).slice(0,80).join('') : undefined;
 const networks = new Map([[1,'Ethereum'],[20,'Elastos Smart Chain'],[8453,'Base'],[11155111,'Sepolia test network']]);
-const noSupportedNetwork = 'Your wallet did not approve a network this Home supports. Select Connect wallet and choose Ethereum, Elastos Smart Chain, Base or Sepolia in your wallet.';
-const unavailableNetwork = id => `WalletConnect in this Home does not offer network ${id}.`;
+const noSupportedNetwork = 'Your wallet did not approve a chain that this Home supports. Select Connect wallet and choose Ethereum, Elastos Smart Chain, Base or Sepolia in your wallet.';
+const unavailableNetwork = id => `WalletConnect in this Home does not offer chain ${id}.`;
 // Shared with capsule and SDK journey tests so copy has one source.
 export const walletConnectMessages = {
   proposalDeclined: 'Your wallet declined the connection request. Select Connect wallet to try again.',
@@ -18,7 +18,7 @@ export const walletConnectMessages = {
   transactionRecovery: 'Check your wallet and Activity in Wallet before you send again.',
   unsupportedNetwork: id => `${unavailableNetwork(id)} Open Wallet to check your requests and activity.`,
   pendingUnsupportedNetwork: id => `${unavailableNetwork(id)} Reject this request in Wallet.`,
-  unapprovedNetwork: name => `This wallet connection has no approved account on ${name}. Select Connect wallet for a new QR code and choose the requested account and network.`,
+  unapprovedNetwork: name => `This wallet connection has no approved account on ${name}. Select Connect wallet for a new QR code and choose the requested account and chain.`,
   cancelled: 'Wallet connection cancelled.',
   updateFinishing: 'WalletConnect continues when the update finishes.',
 };
@@ -316,7 +316,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
       return {signature,signature_type:'personal_sign',public_key:''};
     }
     if (action.kind === 'link') {
-      if (action.expectedAddress && (!same(action.expectedAddress,signer) || action.expectedChain !== namespace)) throw Object.assign(new Error('Select this wallet address and network, then try again.'), {code:'changed'});
+      if (action.expectedAddress && (!same(action.expectedAddress,signer) || action.expectedChain !== namespace)) throw Object.assign(new Error('Select this wallet address and chain, then try again.'), {code:'changed'});
       if (action.addAccount) {
         const saved=await waitFor(api('wallet/accounts'),signal);
         signal.throwIfAborted();
@@ -345,7 +345,7 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
     operationContext = review?.intent;
     if (!review || review.status !== 'pending') throw Object.assign(new Error(walletConnectMessages.consumed), {tone:'muted'});
     requireNetwork(review.chain_namespace);
-    if (!same(review.address,signer) || review.chain_namespace !== namespace) throw new Error('Select the requested account and network in your wallet, then review again.');
+    if (!same(review.address,signer) || review.chain_namespace !== namespace) throw new Error('Select the requested account and chain in your wallet, then review again.');
     const ttl = review.expires_at - Math.ceil(Date.now()/1000);
     if (!Number.isSafeInteger(review.expires_at) || ttl <= 0 || review.intent === 'transaction_intent' && ttl < 300) throw new Error('Wallet request expires soon. Request a fresh review.');
     const supported = ['auth_challenge','browser_personal_sign','browser_typed_data_sign','capability_grant','credential','publish_envelope','protected_content_rights_signature','transaction_intent','revocation'];
@@ -371,11 +371,21 @@ export function createWalletConnectClient({ api, origin, copyLink, pairingView, 
         throw error;
       }
     };
-    const expiry = await check();
+    const transaction = handoff.transaction;
+    let expiry;
+    try {
+      expiry = await check();
+      if (handoff.intent === 'transaction_intent') {
+        if (transaction) requireNetwork(`eip155:${Number.parseInt(transaction.chainId,16)}`);
+        if (!transaction || !same(transaction.from,signer) || `eip155:${Number.parseInt(transaction.chainId,16)}` !== namespace) throw new Error('Runtime returned an invalid transaction.');
+      }
+    } catch (error) {
+      // The phone was not asked, so surely nothing was signed. Told so, Home can ask for the same again at once.
+      // When Home does not hear it, the payment stays not known.
+      await api(`${path}/complete`,{method:'POST',body:JSON.stringify({payload_hash:handoff.payload_hash,signer,declined:true,not_asked:true})}).catch(()=>{});
+      throw error;
+    }
     if (handoff.intent === 'transaction_intent') {
-      const transaction = handoff.transaction;
-      if (transaction) requireNetwork(`eip155:${Number.parseInt(transaction.chainId,16)}`);
-      if (!transaction || !same(transaction.from,signer) || `eip155:${Number.parseInt(transaction.chainId,16)}` !== namespace) throw new Error('Runtime returned an invalid transaction.');
       operationDispatched = true;
       onPhase('transaction',{expiresAt:Math.floor(Date.now()/1000)+expiry,name:String(provider.session?.peer?.metadata?.name || 'your wallet').replace(/[\u0000-\u001f\u007f]/g,'').slice(0,80)});
       const hash = await walletRequest({method:'eth_sendTransaction',params:[transaction]},expiry,'transaction');

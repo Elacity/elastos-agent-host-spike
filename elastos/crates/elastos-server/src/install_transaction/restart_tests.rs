@@ -2443,6 +2443,278 @@ fn a_stop_at_any_step_of_a_sealed_engine_brings_the_folder_of_before_back() {
     }
 }
 
+/// What the installed Home of a person met: after the new release was in place, the
+/// disk went below the free space that Home keeps, and an app of the old release was
+/// written once more by a program that had it open.
+fn low_disk(fixture: &RestartFixture) -> tests::LowDiskGuard {
+    let kept = u128::from(elastos_common::FREE_SPACE_RESERVE_BYTES);
+    tests::hold_available_bytes(&fixture.data.join(support::SCRATCH).join("restore-0"), kept)
+}
+
+fn late_word(parked: &Path) {
+    let file = parked.join("lib/ggml");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut open = OpenOptions::new().append(true).open(&file).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+    open.write_all(b", a word written late").unwrap();
+}
+
+/// The way back needs no free space: the tree that the update saved goes back to its
+/// place itself. Power can go at every step of it, for a plain and a sealed folder.
+#[test]
+fn a_stop_at_any_step_of_the_way_back_without_room_brings_the_folder_of_before_back() {
+    use elastos_common::durable_file::stop_after;
+    for sealed in [true, false] {
+        for steps in 0.. {
+            assert!(steps < 60, "the way back has no place to stop it");
+            let case = format!("sealed={sealed}, step {steps}");
+            let fixture = RestartFixture::new();
+            let live = fixture.data.join(ENGINE);
+            let next = fixture.root.path().join("next");
+            for (folder, bytes) in [(&live, b"old"), (&next, b"new")] {
+                sealed_engine(folder, bytes);
+                if !sealed {
+                    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+            }
+            let before = engine_tree(&fixture);
+            let writer = fixture.writer();
+            prepare_release(&writer);
+            writer
+                .prepare_support(&[(PathBuf::from(ENGINE), next)])
+                .unwrap();
+            writer.prepare_restart(restart_plan()).unwrap();
+            writer.commit_checked(|| Ok(())).unwrap();
+            assert_eq!(fs::read(live.join("lib/ggml")).unwrap(), b"new");
+            late_word(&fixture.data.join(support::SCRATCH).join("restore-0"));
+            let _low = low_disk(&fixture);
+            let done = stop_after(steps, || writer.restore_for_restart());
+            drop(writer);
+
+            let writer = fixture.writer();
+            if done.is_none() {
+                writer
+                    .restore_for_restart()
+                    .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            }
+            assert_eq!(engine_tree(&fixture), before, "{case}");
+            fixture.assert_release(&writer, true);
+            let previous = started(&writer, true);
+            writer
+                .record_ready(&previous.generation, PREVIOUS_PID)
+                .unwrap();
+            writer.finish_restart().unwrap();
+            assert_no_transaction_scratch(&writer);
+            crate::setup::remove_tree(fixture.root.path()).unwrap();
+            if let Some(done) = done {
+                done.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                assert!(steps > 0, "{case}");
+                break;
+            }
+        }
+    }
+}
+
+/// With room for a second copy the saved tree stays where it is until the end.
+#[test]
+fn the_way_back_keeps_the_saved_tree_while_there_is_room() {
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    let (live, next) = (fixture.data.join(ENGINE), fixture.root.path().join("next"));
+    sealed_engine(&live, b"old");
+    sealed_engine(&next, b"new");
+    prepare_release(&writer);
+    writer
+        .prepare_support(&[(PathBuf::from(ENGINE), next)])
+        .unwrap();
+    writer.prepare_restart(restart_plan()).unwrap();
+    writer.commit_checked(|| Ok(())).unwrap();
+    let scratch = fixture.data.join(support::SCRATCH);
+    late_word(&scratch.join("restore-0"));
+    writer.restore_for_restart().unwrap();
+    assert_eq!(fs::read(live.join("lib/ggml")).unwrap(), b"old");
+    assert_eq!(
+        fs::read(scratch.join("rollback-0/lib/ggml")).unwrap(),
+        b"old"
+    );
+    crate::setup::remove_tree(fixture.root.path()).unwrap();
+}
+
+/// When the tree of before is changed or gone in every place, nothing is put back.
+#[test]
+fn the_way_back_refuses_a_changed_saved_tree_and_keeps_every_file() {
+    for gone in [false, true] {
+        let fixture = RestartFixture::new();
+        let writer = fixture.writer();
+        let (live, next) = (fixture.data.join(ENGINE), fixture.root.path().join("next"));
+        sealed_engine(&live, b"old");
+        sealed_engine(&next, b"new");
+        prepare_release(&writer);
+        writer
+            .prepare_support(&[(PathBuf::from(ENGINE), next)])
+            .unwrap();
+        writer.prepare_restart(restart_plan()).unwrap();
+        writer.commit_checked(|| Ok(())).unwrap();
+        for saved in ["restore-0", "rollback-0"] {
+            let saved = fixture.data.join(support::SCRATCH).join(saved);
+            if gone {
+                crate::setup::remove_tree(&saved).unwrap();
+            } else {
+                late_word(&saved);
+            }
+        }
+        let before = fixture.snapshot();
+        assert!(writer.restore_for_restart().is_err(), "gone={gone}");
+        assert_eq!(fixture.snapshot(), before, "gone={gone}");
+        crate::setup::remove_tree(fixture.root.path()).unwrap();
+    }
+}
+
+/// The disk is full to the last byte when the new Home fails. The updater goes back
+/// with the room that it set aside, starts the previous Home and cleans up.
+#[test]
+fn the_way_back_works_on_a_disk_that_is_full() {
+    let spares = |writer: &InstallTransaction| {
+        writer
+            .spares()
+            .iter()
+            .map(|spare| spare.exists())
+            .collect::<Vec<_>>()
+    };
+    for stage in ["prepared", "pending", "claimed", "undecided", "ready"] {
+        let fixture = RestartFixture::new();
+        let writer = if stage == "prepared" {
+            let writer = fixture.writer();
+            prepare_release(&writer);
+            writer
+        } else {
+            fixture.activated()
+        };
+        assert_eq!(spares(&writer), [true; 2], "{stage}: nothing is set aside");
+        // Full until the room that is set aside is given back.
+        let kept = writer.spares();
+        let full = std::cell::RefCell::new(None);
+        let left = |action: &dyn Fn()| {
+            let kept = kept.clone();
+            let when = FullDisk::when(move |_| kept.iter().any(|spare| spare.exists()));
+            full.replace(Some(when));
+            action();
+        };
+        match stage {
+            // The update is refused before anything changed.
+            "prepared" => {
+                left(&|| writer.abort().unwrap());
+                fixture.assert_release(&writer, true);
+                assert_no_transaction_scratch(&writer);
+                assert_eq!(spares(&writer), [false; 2]);
+                continue;
+            }
+            "pending" => left(&|| ()),
+            "claimed" => {
+                started(&writer, false);
+                left(&|| ());
+            }
+            "undecided" | "ready" => {
+                let claim = started(&writer, false);
+                writer
+                    .record_undecided(&claim.generation, CANDIDATE_PID)
+                    .unwrap();
+                if stage == "ready" {
+                    writer
+                        .record_ready(&claim.generation, CANDIDATE_PID)
+                        .unwrap();
+                }
+                left(&|| writer.withdraw_ready().unwrap());
+            }
+            _ => unreachable!(),
+        }
+        writer.restore_for_restart().unwrap();
+        fixture.assert_release(&writer, true);
+        let previous = started(&writer, true);
+        writer
+            .record_ready(&previous.generation, PREVIOUS_PID)
+            .unwrap();
+        writer.finish_restart().unwrap();
+        assert_no_transaction_scratch(&writer);
+        assert_eq!(spares(&writer), [false; 2], "{stage}");
+    }
+}
+
+/// The way back begins with the host lock, whose file names the holder.
+#[test]
+fn the_lock_of_the_way_back_takes_the_room_that_was_set_aside() {
+    let fixture = RestartFixture::new();
+    let writer = fixture.activated();
+    let kept = writer.spares();
+    let _full = FullDisk::when(move |path| {
+        path.ends_with("host-process.lock") && kept.iter().any(|spare| spare.exists())
+    });
+    writer.recovery_lock().unwrap();
+    assert!(writer.spares().iter().all(|spare| !spare.exists()));
+}
+
+/// An update that ends well gives the room back too, and so does one that a program
+/// without this room finished: the next update takes its file for its own.
+#[test]
+fn the_room_for_the_way_back_goes_with_the_update() {
+    let spare_size = spare::SPARE_BYTES as u64;
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    for spare in writer.spares() {
+        write_new(&spare, b"left by another program", 0o600).unwrap();
+    }
+    prepare_release(&writer);
+    for spare in writer.spares() {
+        assert_eq!(fs::metadata(&spare).unwrap().len(), spare_size);
+        assert_eq!(fs::metadata(&spare).unwrap().mode() & 0o777, 0o600);
+        // No part of it is there twice: a file system could keep that only once.
+        let bytes = fs::read(&spare).unwrap();
+        let parts: BTreeSet<_> = bytes.chunks(4096).collect();
+        assert_eq!(parts.len(), bytes.len().div_ceil(4096));
+    }
+    writer.commit().unwrap();
+    fixture.assert_release(&writer, false);
+    for spare in writer.spares() {
+        assert!(!spare.exists(), "{}", spare.display());
+    }
+}
+
+/// Python writes its cache beside an app also while Home goes back.
+#[test]
+fn a_changed_python_cache_does_not_ask_for_the_free_space_that_home_keeps() {
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    let live = fixture.data.join("libexec/python");
+    let cache = live.join("__pycache__/module.cpython-312.pyc");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    write_new(&live.join("module.py"), b"old source", 0o644).unwrap();
+    write_new(&cache, b"old cache", 0o644).unwrap();
+    let next = fixture.root.path().join("next");
+    fs::create_dir(&next).unwrap();
+    write_new(&next.join("module.py"), b"new source", 0o644).unwrap();
+    prepare_release(&writer);
+    writer
+        .prepare_support(&[(PathBuf::from("libexec/python"), next)])
+        .unwrap();
+    writer.prepare_restart(restart_plan()).unwrap();
+    writer.commit_checked(|| Ok(())).unwrap();
+    writer.restore_for_restart().unwrap();
+    fs::write(&cache, b"written again").unwrap();
+    let kept = u128::from(elastos_common::FREE_SPACE_RESERVE_BYTES);
+    let _low = tests::hold_available_bytes(cache.parent().unwrap(), kept);
+    writer.restore_for_restart().unwrap();
+    assert_eq!(fs::read(&cache).unwrap(), b"old cache");
+    let previous = started(&writer, true);
+    fs::write(&cache, b"written by the previous Home").unwrap();
+    writer.repair_restart_support(true).unwrap();
+    assert_eq!(fs::read(&cache).unwrap(), b"old cache");
+    writer
+        .record_ready(&previous.generation, PREVIOUS_PID)
+        .unwrap();
+    writer.finish_restart().unwrap();
+    assert_no_transaction_scratch(&writer);
+}
+
 #[test]
 fn staged_support_removal_of_an_uninstalled_component_keeps_its_parents_absent() {
     let fixture = RestartFixture::new();

@@ -262,6 +262,7 @@ const summary = {
     { target: "chat-room", title: "Chat", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "assistant", title: "Assistant", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "home-agent", title: "Home Agent", attach_kind: "iframe", role: "app", target_kind: "app" },
+    { target: "creator", title: "Creator", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "marketplace", title: "Marketplace", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "system", title: "System", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "wallet", title: "Wallet", attach_kind: "iframe", role: "app", target_kind: "app" },
@@ -580,7 +581,7 @@ globalThis.fetch = async (url, init = {}) => {
         title: "System",
       });
     }
-    if (["assistant", "home-agent", "marketplace", "inbox", "wallet-walletconnect"].includes(body?.target)) {
+    if (["assistant", "home-agent", "creator", "elacity-player", "elacity-reader", "marketplace", "inbox", "wallet-walletconnect"].includes(body?.target)) {
       return jsonResponse({ attach_kind: "iframe", target: body.target,
         route: `/apps/${body.target}/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=${body.target}-token` });
     }
@@ -718,7 +719,10 @@ globalThis.fetch = async (url, init = {}) => {
   if (String(url).endsWith("/confirm")) { consent = body.review_id==="challenge" && body.payload_hash===payloadHash && structuredClone(txReview); return jsonResponse({}); }
   if (String(url).endsWith("/check")) {
     if (body.connector_token !== liveToken && url.includes("transaction")) throw Error("stale session");
-    return jsonResponse({intent:url.includes("transaction")?"transaction_intent":"signature"});
+    if (!url.includes("transaction")) return jsonResponse({intent:"signature",confirmed:true});
+    // Home looks at all that the handover would refuse, and the look uses nothing up.
+    if (consent) refuseHandoff(["rejected"]);
+    return jsonResponse({intent:"transaction_intent",confirmed:Boolean(consent)});
   }
   if (
     String(url).startsWith("/api/apps/home/wallet-connector/approvals/")
@@ -735,9 +739,7 @@ globalThis.fetch = async (url, init = {}) => {
     let handoff;
     if (requestId === "approval:transaction") {
       if (!consent) throw Error("Confirm in Home first");
-      if (handoffError) throw Error(handoffError);
-      if (consent.payload_hash !== txReview.payload_hash) throw Error("changed hash");
-      if (consent.transaction.value !== txReview.transaction.value) throw Error("changed payload");
+      refuseHandoff();
       consent = false;
       handoff = {
         ...common,
@@ -1613,7 +1615,8 @@ for (const actor of ["assistant", "home-agent"]) {
     await new Promise(resolve => setTimeout(resolve, 0));
   }
   assert(shellMessages.some(m => m.payload?.result?.target === "marketplace"), "marketplace launch registered", shellMessages);
-  const marketSource = { parent: shellFrameWindow, postMessage() {} };
+  const marketReplies = [];
+  const marketSource = { parent: shellFrameWindow, postMessage(message) { marketReplies.push(message); } };
   sendChildMessage("null", marketSource, { type: "home:app-ready", homeToken: "marketplace-token" });
   const handoff = { type: "home:open-target", homeToken: "marketplace-token", target: "assistant", query: { model_cid: modelCid } };
   const count = () => shellMessages.filter(m => m.payload?.command === "open-target").length;
@@ -1630,6 +1633,89 @@ for (const actor of ["assistant", "home-agent"]) {
   assert(count() === before + 1, "Marketplace opens Assistant with exact CID", shellMessages);
   const opened = shellMessages.filter(m => m.payload?.command === "open-target").at(-1).payload;
   assert(opened.target === "assistant" && JSON.stringify(opened.query) === JSON.stringify({ model_cid: modelCid }), "exact Assistant handoff", opened);
+
+  // Neither viewer is in Home's summary. Only the exact Marketplace open grants one launch.
+  const mint = "ab".repeat(32);
+  const launch = async (requestId, target, query) => {
+    sendChildMessage("null", shellFrameWindow, {
+      type: "home:launch-target", requestId, target, query, homeToken: "gui-token",
+    });
+    return (await waitForShellResponse(shellMessages, requestId)).payload;
+  };
+  for (const target of ["elacity-player", "elacity-reader"]) {
+    const query = { mint_id: mint };
+    const open = { type: "home:open-target", homeToken: "marketplace-token", target, query };
+    const prior = count();
+    sendChildMessage("null", marketSource, open);
+    await settleLinks();
+    const command = shellMessages.filter(m => m.payload?.command === "open-target").at(-1).payload;
+    assert(count() === prior + 1 && command.target === target && command.query.mint_id === mint,
+      "Marketplace viewer open did not reach the desktop", command);
+    assert((await launch("other-" + target, target, { mint_id: "cd".repeat(32) })).error === "Home denied the shell launch",
+      "Marketplace viewer grant opened a different mint");
+    const reply = await launch("launch-" + target, target, command.query);
+    assert(reply.result?.target === target && requests.some(r => r.url === "/api/apps/home/launch"
+      && r.body?.target === target && r.body.query?.mint_id === mint), "Marketplace viewer launch failed", reply);
+    assert((await launch("replay-" + target, target, query)).error === "Home denied the shell launch",
+      "Marketplace viewer grant was reusable");
+    for (const invalid of [
+      { ...open, query: { mint_id: "bad" } },
+      { ...open, query: { mint_id: mint.toUpperCase() } },
+      { ...open, query: { mint_id: [mint] } },
+      { ...open, query: { ...query, extra: "x" } },
+      { ...open, extra: "x" },
+      { ...open, requestId: "invalid id" },
+      { ...open, requestId: "x".repeat(65) },
+    ]) sendChildMessage("null", marketSource, invalid);
+    await settleLinks();
+    assert(count() === prior + 1, "Marketplace forwarded a malformed viewer open", target);
+    const requestId = ("open-" + target).padEnd(64, "0");
+    sendChildMessage("null", marketSource, { ...open, requestId });
+    await settleLinks();
+    assert(count() === prior + 2 && marketReplies.some(message =>
+      message.type === "home:open-target-result" && message.requestId === requestId
+      && message.target === target && message.ok === true),
+    "Marketplace viewer open with a bounded request ID was not acknowledged", marketReplies);
+    assert((await launch("ack-" + target, target, query)).result?.target === target,
+      "Acknowledged Marketplace viewer open did not grant a launch");
+  }
+  const query = { mint_id: mint };
+  sendChildMessage("null", marketSource, { ...handoff, target: "archive-manager", query });
+  await settleLinks();
+  assert((await launch("market-archive", "archive-manager", query)).error === "Home denied the shell launch",
+    "Marketplace gained a hidden non-viewer launch");
+}
+
+// Open a published listing or return to Library through the actual shell listener.
+for (const app of ["creator", "elacity-player", "elacity-reader"]) {
+  if (app === "creator") {
+    sendChildMessage("null", shellFrameWindow, {
+      type: "home:launch-target", requestId: "launch-creator", target: app, query: {}, homeToken: "gui-token",
+    });
+    await waitForShellResponse(shellMessages, "launch-creator");
+  }
+  const source = { parent: shellFrameWindow, postMessage() {} };
+  const homeToken = `${app}-token`;
+  sendChildMessage("null", source, { type: "home:app-ready", homeToken });
+  const target = app === "creator" ? "marketplace" : "library";
+  const query = app === "creator" ? { listing_uri: "elastos://listing/example" } : {};
+  const opens = () => shellMessages.map(({ payload }) => payload)
+    .filter((payload) => payload?.command === "open-target" && payload.target === target);
+  const prior = opens().length;
+  if (app === "creator") {
+    for (const invalid of [{ listing_uri: " " }, { listing_uri: "x".repeat(2049) }, { ...query, title: "Extra" }]) {
+      sendChildMessage("null", source, { type: "home:open-target", target, homeToken, query: invalid });
+    }
+    await settleLinks();
+    assert(opens().length === prior, "Creator listing opens require one nonempty, bounded URI");
+  }
+  sendChildMessage("null", source, {
+    type: "home:open-target", target, homeToken, ...(app === "creator" ? { query } : {}),
+  });
+  await settleLinks();
+  const opened = opens();
+  assert(opened.length === prior + 1 && JSON.stringify(opened.at(-1).query) === JSON.stringify(query),
+    `${app} opens ${target} with the intended selection`, opened);
 }
 
 const connectorLaunchesBeforeDeniedRequests = requests.filter(
@@ -1888,13 +1974,18 @@ assert(
 );
 
 let consent = false, handoffError = null, liveToken = "metamask-token";
+function refuseHandoff(known = [handoffError]) {
+  if (handoffError && known.includes(handoffError)) throw Error(handoffError);
+  if (consent.payload_hash !== txReview.payload_hash) throw Error("changed hash");
+  if (consent.transaction.value !== txReview.transaction.value) throw Error("changed payload");
+}
 const txReview={request_id:"approval:transaction",payload_hash:payloadHash,requesting_app:"bro\u202Ewser",expires_at:4e9,
   transaction:{chain_id:20,from:metamaskAddress,to:"0x"+"3".repeat(40),value:"0x1",data:"0x",gas_limit:"0x5208",gas_price:"0x3b9aca00",nonce:"0x1"}};
-const refuseTx=async (id,error="Confirm in Home first",frame=metamaskFrame,token="metamask-token")=>{
+const refuseTx=async (id,error="Confirm in Home first",frame=metamaskFrame,token="metamask-token",looks=[])=>{
   const before=injectedProviderCalls.length;
   sendWalletEffect(frame,"wallet-metamask",token,id,{kind:"approve",approvalRequestId:txReview.request_id});
   const {payload}=await waitForReply(frame.replies,id);
-  assert(payload.error===error && before===injectedProviderCalls.length,`Expected ${id} to stop before provider access`,payload);
+  assert(payload.error===error && JSON.stringify(injectedProviderCalls.slice(before).map(call=>call.method))===JSON.stringify(looks),`Expected ${id} to stop before provider access`,{payload,calls:injectedProviderCalls.slice(before)});
 };
 await refuseTx("no-confirmation");
 const prompt=elementForSelector("#home-transaction"), approve=elementForSelector("#transaction-confirm");
@@ -1928,7 +2019,8 @@ for (const [id, error] of [
   ["changed-intent", "Unreviewed transaction"],
 ]) {
   handoffError = error;
-  await refuseTx(id, error);
+  // Only the reply of the handover can show the last two. Home has read the address of each wallet by then, and asks nothing.
+  await refuseTx(id, error, metamaskFrame, "metamask-token", id === "after-reject" ? [] : ["eth_accounts", "eth_accounts"]);
   handoffError = null;
 }
 for (const [requestId, approvalRequestId, expectedMethod, expectedEffect] of [
@@ -3097,6 +3189,16 @@ window.open = recordLinkOpen;
 askLink(chatFrameWindow, signOutChatToken, "https://example.com/sign-out");
 await settleLinks();
 assert(!linkSheet().hidden, "Chat link did not show before sign-out", linkSheet());
+// Chat is open, so Home asks first. Its question is answered with Sign Out.
+const leaveQuestion = elementForSelector("#home-lock"), leaveParts = { h1: new FakeElement("title"), "[value]": new FakeElement("yes") };
+leaveQuestion.querySelector = (part) => leaveParts[part];
+leaveQuestion.showModal = () => {
+  assert(leaveParts.h1.textContent === "Sign Out?" && leaveParts["[value]"].textContent === "Sign Out", "Home asked something else", leaveParts);
+  assert(requests.filter((request) => request.url === "/api/auth/sessions/sign-out").length === signOutRequestsBefore,
+    "Home signed out before it asked", requests);
+  leaveQuestion.returnValue = "lock";
+  for (const heard of leaveQuestion.listeners.get("close")) heard();
+};
 sendChildMessage("null", shellFrameWindow, {
   type: "home:sign-out",
   requestId: "trusted-gui-sign-out",

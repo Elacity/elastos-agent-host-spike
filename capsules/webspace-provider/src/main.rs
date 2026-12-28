@@ -8,6 +8,11 @@ use elastos_common::durable_file;
 use elastos_common::localhost::{parse_localhost_path, parse_localhost_uri};
 use serde::{Deserialize, Serialize};
 
+mod object_ids;
+mod saving;
+use object_ids::*;
+use saving::*;
+
 const PROVIDER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const SUPPORTED_OPS: &[&str] = &[
@@ -246,6 +251,12 @@ enum Request {
         content: Vec<u8>,
         #[serde(default)]
         append: bool,
+        /// Only under a name that is free.
+        #[serde(default)]
+        create_only: bool,
+        /// Only over the object that the caller looked at.
+        #[serde(default)]
+        if_object: Option<String>,
     },
     Delete {
         path: String,
@@ -253,6 +264,9 @@ enum Request {
         _token: String,
         #[serde(default)]
         recursive: bool,
+        /// Only the object that the caller looked at.
+        #[serde(default)]
+        if_object: Option<String>,
     },
     Mkdir {
         path: String,
@@ -556,6 +570,8 @@ struct ProviderState {
     heads: Vec<WebSpaceHead>,
     objects: Vec<WebSpaceObject>,
     adapters: Vec<WebSpaceAdapter>,
+    /// The tables on the disk may be other ones than those above.
+    unread: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -659,39 +675,6 @@ fn append_target_uri(target_uri: &str, parts: &[&str]) -> String {
     }
 }
 
-fn stable_hex(input: &str) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in input.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
-}
-
-fn object_id_for(handle: &WebSpaceHandle) -> String {
-    format!(
-        "object:webspace:{}",
-        stable_hex(handle.target_uri.as_deref().unwrap_or(&handle.handle_uri))
-    )
-}
-
-fn head_id_for(handle_uri: &str) -> String {
-    format!("head:webspace:{}", stable_hex(handle_uri))
-}
-
-fn revision_for(handle: &WebSpaceHandle, updated_at: u64) -> String {
-    format!(
-        "rev:webspace:{}",
-        stable_hex(&format!(
-            "{}:{}:{}:{}",
-            handle.handle_uri,
-            handle.target_uri.as_deref().unwrap_or(""),
-            handle.resolver,
-            updated_at
-        ))
-    )
-}
-
 fn render_external_descriptor_size(handle_uri: &str, target_uri: Option<&str>, kind: &str) -> u64 {
     serde_json::to_vec(&serde_json::json!({
         "handle_uri": handle_uri,
@@ -747,11 +730,8 @@ impl ProviderState {
         if let Some(folder) = self.object_table_path().as_deref().and_then(Path::parent) {
             let _ = durable_file::remove_leftovers(folder);
         }
-        self.mounts = self.load_mounts()?;
-        self.index_entries = self.load_indexes()?;
-        self.heads = self.load_heads()?;
-        self.objects = self.load_objects()?;
-        self.adapters = self.load_adapters()?;
+        self.unread = true;
+        self.read_again()?;
         Ok(init_payload(self))
     }
 
@@ -801,224 +781,93 @@ impl ProviderState {
     }
 
     fn load_mounts(&self) -> Result<Vec<WebSpaceMount>, String> {
-        let Some(path) = self.mount_table_path() else {
-            return Ok(Vec::new());
-        };
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let bytes = fs::read(&path).map_err(|err| {
-            format!(
-                "failed to read WebSpace mount table {}: {err}",
-                path.display()
-            )
-        })?;
-        let table: MountTable = serde_json::from_slice(&bytes)
-            .map_err(|err| format!("invalid WebSpace mount table {}: {err}", path.display()))?;
+        let table: Option<MountTable> = read_table(self.mount_table_path())?;
         table
-            .mounts
+            .map(|table| table.mounts)
+            .unwrap_or_default()
             .into_iter()
             .map(normalize_mount_record)
             .collect()
     }
 
-    fn save_mounts(&self) -> Result<(), String> {
-        let Some(path) = self.mount_table_path() else {
-            return Err(
-                "webspace-provider was not initialized with a persistent base_path".to_string(),
-            );
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create WebSpace mount table directory {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
+    fn save_mounts(&mut self) -> Result<(), String> {
         let table = MountTable {
             schema: MOUNT_TABLE_SCHEMA.to_string(),
             mounts: self.mounts.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&table)
-            .map_err(|err| format!("failed to serialize WebSpace mount table: {err}"))?;
-        write_json_atomic(&path, &bytes)
+        self.save_table(self.mount_table_path(), &table)
     }
 
     fn load_indexes(&self) -> Result<Vec<WebSpaceIndexEntry>, String> {
-        let Some(path) = self.index_table_path() else {
-            return Ok(Vec::new());
-        };
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let bytes = fs::read(&path).map_err(|err| {
-            format!(
-                "failed to read WebSpace index table {}: {err}",
-                path.display()
-            )
-        })?;
-        let table: IndexTable = serde_json::from_slice(&bytes)
-            .map_err(|err| format!("invalid WebSpace index table {}: {err}", path.display()))?;
+        let table: Option<IndexTable> = read_table(self.index_table_path())?;
         table
-            .entries
+            .map(|table| table.entries)
+            .unwrap_or_default()
             .into_iter()
             .map(normalize_index_record)
             .collect()
     }
 
-    fn save_indexes(&self) -> Result<(), String> {
-        let Some(path) = self.index_table_path() else {
-            return Err(
-                "webspace-provider was not initialized with a persistent base_path".to_string(),
-            );
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create WebSpace index table directory {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
+    fn save_indexes(&mut self) -> Result<(), String> {
         let table = IndexTable {
             schema: INDEX_TABLE_SCHEMA.to_string(),
             entries: self.index_entries.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&table)
-            .map_err(|err| format!("failed to serialize WebSpace index table: {err}"))?;
-        write_json_atomic(&path, &bytes)
+        self.save_table(self.index_table_path(), &table)
     }
 
     fn load_heads(&self) -> Result<Vec<WebSpaceHead>, String> {
-        let Some(path) = self.head_table_path() else {
-            return Ok(Vec::new());
-        };
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let bytes = fs::read(&path).map_err(|err| {
-            format!(
-                "failed to read WebSpace head table {}: {err}",
-                path.display()
-            )
-        })?;
-        let table: HeadTable = serde_json::from_slice(&bytes)
-            .map_err(|err| format!("invalid WebSpace head table {}: {err}", path.display()))?;
-        Ok(table.heads.into_iter().map(normalize_head_record).collect())
+        let table: Option<HeadTable> = read_table(self.head_table_path())?;
+        Ok(table
+            .map(|table| table.heads)
+            .unwrap_or_default()
+            .into_iter()
+            .map(normalize_head_record)
+            .collect())
     }
 
-    fn save_heads(&self) -> Result<(), String> {
-        let Some(path) = self.head_table_path() else {
-            return Err(
-                "webspace-provider was not initialized with a persistent base_path".to_string(),
-            );
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create WebSpace head table directory {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
+    fn save_heads(&mut self) -> Result<(), String> {
         let table = HeadTable {
             schema: HEAD_TABLE_SCHEMA.to_string(),
             heads: self.heads.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&table)
-            .map_err(|err| format!("failed to serialize WebSpace head table: {err}"))?;
-        write_json_atomic(&path, &bytes)
+        self.save_table(self.head_table_path(), &table)
     }
 
     fn load_objects(&self) -> Result<Vec<WebSpaceObject>, String> {
-        let Some(path) = self.object_table_path() else {
-            return Ok(Vec::new());
-        };
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let bytes = fs::read(&path).map_err(|err| {
-            format!(
-                "failed to read WebSpace object table {}: {err}",
-                path.display()
-            )
-        })?;
-        let table: ObjectTable = serde_json::from_slice(&bytes)
-            .map_err(|err| format!("invalid WebSpace object table {}: {err}", path.display()))?;
+        let table: Option<ObjectTable> = read_table(self.object_table_path())?;
         table
-            .objects
+            .map(|table| table.objects)
+            .unwrap_or_default()
             .into_iter()
             .map(normalize_object_record)
             .collect()
     }
 
-    fn save_objects(&self) -> Result<(), String> {
-        let Some(path) = self.object_table_path() else {
-            return Err(
-                "webspace-provider was not initialized with a persistent base_path".to_string(),
-            );
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create WebSpace object table directory {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
+    fn save_objects(&mut self) -> Result<(), String> {
         let table = ObjectTable {
             schema: OBJECT_TABLE_SCHEMA.to_string(),
             objects: self.objects.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&table)
-            .map_err(|err| format!("failed to serialize WebSpace object table: {err}"))?;
-        write_json_atomic(&path, &bytes)
+        self.save_table(self.object_table_path(), &table)
     }
 
     fn load_adapters(&self) -> Result<Vec<WebSpaceAdapter>, String> {
-        let Some(path) = self.adapter_table_path() else {
-            return Ok(Vec::new());
-        };
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let bytes = fs::read(&path).map_err(|err| {
-            format!(
-                "failed to read WebSpace adapter table {}: {err}",
-                path.display()
-            )
-        })?;
-        let table: AdapterTable = serde_json::from_slice(&bytes)
-            .map_err(|err| format!("invalid WebSpace adapter table {}: {err}", path.display()))?;
+        let table: Option<AdapterTable> = read_table(self.adapter_table_path())?;
         table
-            .adapters
+            .map(|table| table.adapters)
+            .unwrap_or_default()
             .into_iter()
             .map(normalize_adapter_record)
             .collect()
     }
 
-    fn save_adapters(&self) -> Result<(), String> {
-        let Some(path) = self.adapter_table_path() else {
-            return Err(
-                "webspace-provider was not initialized with a persistent base_path".to_string(),
-            );
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create WebSpace adapter table directory {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
+    fn save_adapters(&mut self) -> Result<(), String> {
         let table = AdapterTable {
             schema: ADAPTER_TABLE_SCHEMA.to_string(),
             adapters: self.adapters.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&table)
-            .map_err(|err| format!("failed to serialize WebSpace adapter table: {err}"))?;
-        write_json_atomic(&path, &bytes)
+        self.save_table(self.adapter_table_path(), &table)
     }
 
     fn upsert_head_for_handle(
@@ -1478,9 +1327,10 @@ impl ProviderState {
             revision: String::new(),
             dirty: true,
         };
-        let object = self.upsert_object(object)?;
+        let object = normalize_object_record(object)?;
         let handle = materialized_object_handle(&record, &object);
         let head = self.upsert_head_for_handle(&handle, "materialized_local", true)?;
+        self.upsert_object(object)?;
         Ok(serde_json::json!({
             "schema": "elastos.webspace.write-receipt/v1",
             "action": if append { "appended" } else { "written" },
@@ -1538,9 +1388,10 @@ impl ProviderState {
             revision: String::new(),
             dirty: true,
         };
-        let object = self.upsert_object(object)?;
+        let object = normalize_object_record(object)?;
         let handle = materialized_object_handle(&record, &object);
         let head = self.upsert_head_for_handle(&handle, "materialized_directory", true)?;
+        self.upsert_object(object)?;
         Ok(serde_json::json!({
             "schema": "elastos.webspace.mkdir-receipt/v1",
             "action": "created",
@@ -1561,8 +1412,9 @@ impl ProviderState {
             .exact_object(&record.moniker, &refs)
             .map(|object| materialized_object_handle(&record, &object))
             .unwrap_or_else(|| materialized_virtual_folder_handle(&record, &refs));
-        let removed = self.remove_objects(&record.moniker, &parts, recursive)?;
+        let removed = self.take_objects(&record.moniker, &parts, recursive)?;
         let head = self.upsert_head_for_handle(&handle, "materialized_deleted", true)?;
+        self.save_objects()?;
         Ok(serde_json::json!({
             "schema": "elastos.webspace.delete-receipt/v1",
             "action": "deleted",
@@ -1994,7 +1846,7 @@ impl ProviderState {
         Ok(object)
     }
 
-    fn remove_objects(
+    fn take_objects(
         &mut self,
         moniker: &str,
         parts: &[String],
@@ -2028,7 +1880,6 @@ impl ProviderState {
                 "WebSpace object is resolver-owned or does not exist locally: {path}"
             ));
         }
-        self.save_objects()?;
         Ok(removed)
     }
 
@@ -2443,23 +2294,9 @@ fn normalize_object_record(mut record: WebSpaceObject) -> Result<WebSpaceObject,
         record.updated_at = record.created_at;
     }
     if record.revision.trim().is_empty() {
-        record.revision = object_revision(&record);
+        record.revision = new_object_revision();
     }
     Ok(record)
-}
-
-fn object_revision(object: &WebSpaceObject) -> String {
-    format!(
-        "rev:webspace-object:{}",
-        stable_hex(&format!(
-            "{}:{}:{}:{}:{}",
-            object.moniker,
-            object.path,
-            object.kind,
-            object.updated_at,
-            object.content.len()
-        ))
-    )
 }
 
 fn normalized_non_empty(value: &str, fallback: &str) -> String {
@@ -2469,11 +2306,6 @@ fn normalized_non_empty(value: &str, fallback: &str) -> String {
     } else {
         trimmed.to_string()
     }
-}
-
-fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    durable_file::replace(path, bytes, None)
-        .map_err(|err| format!("failed to save WebSpace table {}: {err}", path.display()))
 }
 
 fn meta_path(handle: &WebSpaceHandle) -> String {
@@ -3785,6 +3617,12 @@ fn main() {
                 Ok(payload) => ok(payload),
                 Err(err) => error("init_failed", err),
             },
+            Ok(ref request)
+                if !matches!(request, Request::Ping | Request::Shutdown)
+                    && state.read_again().is_err() =>
+            {
+                error("read_failed", "The disk of this Home could not be read.")
+            }
             Ok(Request::Resolve { path, moniker }) => {
                 match resolve_handle_request(&state, path, moniker) {
                     Ok(handle) => ok(serde_json::to_value(handle).unwrap_or(serde_json::json!({}))),
@@ -4021,23 +3859,29 @@ fn main() {
                 path,
                 content,
                 append,
+                create_only,
+                if_object,
                 ..
-            }) => match state.write_handle(path, content, append) {
-                Ok(receipt) => ok(receipt),
-                Err(err) => error("write_failed", err),
+            }) => match state.refusal_for_a_late_look(&path, create_only, if_object.as_deref()) {
+                Some(refusal) => refusal,
+                None => state.change("write_failed", |state| {
+                    state.write_handle(path, content, append)
+                }),
             },
             Ok(Request::Delete {
-                path, recursive, ..
-            }) => match state.delete_handle(path, recursive) {
-                Ok(receipt) => ok(receipt),
-                Err(err) => error("delete_failed", err),
+                path,
+                recursive,
+                if_object,
+                ..
+            }) => match state.refusal_for_a_late_look(&path, false, if_object.as_deref()) {
+                Some(refusal) => refusal,
+                None => {
+                    state.change("delete_failed", |state| state.delete_handle(path, recursive))
+                }
             },
             Ok(Request::Mkdir {
                 path, parents, ..
-            }) => match state.mkdir_handle(path, parents) {
-                Ok(receipt) => ok(receipt),
-                Err(err) => error("mkdir_failed", err),
-            },
+            }) => state.change("mkdir_failed", |state| state.mkdir_handle(path, parents)),
             Ok(Request::Ping) => ok(serde_json::json!({ "pong": true })),
             Ok(Request::Shutdown) => {
                 let response = ok(serde_json::json!({

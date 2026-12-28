@@ -2454,6 +2454,139 @@ mod tests {
         refuse_unreconciled_groups(temp.path()).unwrap();
     }
 
+    fn write_fixture_record(directory: &Path, record: &Record) -> PathBuf {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join(format!("{}.json", record.pid));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        serde_json::to_writer(file, record).unwrap();
+        path
+    }
+
+    #[test]
+    fn reconciliation_retires_a_finished_process_record_and_empty_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let generation = temp
+            .path()
+            .join("gateway-owned-runtimes")
+            .join("earlier-run");
+        let child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut child = StartingChild::new(child, None, &temp.path().join("unused.json")).unwrap();
+        let pid = child.child.id();
+        let process_start = process_start(pid).unwrap();
+        child.child.kill().unwrap();
+        child.child.wait().unwrap();
+        child.ready();
+
+        let record = write_fixture_record(
+            &generation,
+            &Record {
+                pid,
+                process_start,
+                coords_path: temp.path().join("finished-coords.json"),
+            },
+        );
+
+        refuse_unreconciled_groups(temp.path()).unwrap();
+        assert!(!record.exists());
+        assert!(!generation.exists());
+    }
+
+    #[test]
+    fn reconciliation_preserves_a_matching_live_process_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let generation = temp
+            .path()
+            .join("gateway-owned-runtimes")
+            .join("earlier-run");
+        let child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut child = StartingChild::new(child, None, &temp.path().join("unused.json")).unwrap();
+        let pid = child.child.id();
+        let record = write_fixture_record(
+            &generation,
+            &Record {
+                pid,
+                process_start: process_start(pid).unwrap(),
+                coords_path: temp.path().join("live-coords.json"),
+            },
+        );
+
+        assert!(refuse_unreconciled_groups(temp.path()).is_err());
+        assert!(record.exists());
+        child.child.kill().unwrap();
+        child.child.wait().unwrap();
+        child.ready();
+    }
+
+    #[test]
+    fn reconciliation_retires_a_reused_pid_record_without_touching_the_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let generation = temp
+            .path()
+            .join("gateway-owned-runtimes")
+            .join("earlier-run");
+        let pid = std::process::id();
+        let current = process_start(pid).unwrap();
+        // Only a start of the same kind says that this is another process.
+        let reused_start = match current.strip_prefix("linux:") {
+            Some(linux) => match linux.rsplit_once(':') {
+                Some((boot, _)) => format!("linux:{boot}:0"),
+                None => "linux:0".into(),
+            },
+            None => "macos:0:0".into(),
+        };
+        assert_ne!(current, reused_start);
+        let coords_path = temp.path().join("reused-coords.json");
+        write_runtime_coords(
+            &coords_path,
+            &RuntimeCoords {
+                api_url: "http://127.0.0.1:1".into(),
+                attach_secret: "unrelated".into(),
+                pid,
+                runtime_kind: RUNTIME_KIND_MANAGED_HOME.into(),
+                binary_sha256: String::new(),
+                policy_sha256: String::new(),
+                dependency_sha256: String::new(),
+                generation: "unrelated-live-process".into(),
+                home_url: String::new(),
+                process_start: String::new(),
+            },
+        )
+        .unwrap();
+        let record = write_fixture_record(
+            &generation,
+            &Record {
+                pid,
+                process_start: reused_start,
+                coords_path: coords_path.clone(),
+            },
+        );
+
+        refuse_unreconciled_groups(temp.path()).unwrap();
+        assert!(!record.exists());
+        assert!(!generation.exists());
+        assert!(pid_is_alive(pid));
+        assert!(
+            coords_path.exists(),
+            "unrelated live coordinates were removed"
+        );
+    }
+
     #[tokio::test]
     async fn legacy_absent_records_retire_and_live_legacy_records_remain_blocked() {
         use std::os::unix::fs::OpenOptionsExt;

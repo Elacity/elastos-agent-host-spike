@@ -6,12 +6,18 @@ use super::*;
 
 /// Lent while the backend's state lock is held: state, then buffers, then cursors.
 pub(super) struct TopicStore<'a> {
-    pub(super) joined_topics: &'a HashSet<String>,
+    pub(super) topics: &'a BTreeMap<String, TopicEntry>,
     pub(super) buffers: &'a Mutex<HashMap<String, TopicBuffer>>,
     pub(super) cursors: &'a Mutex<HashMap<(String, String), GossipConsumerCursor>>,
     pub(super) peers: &'a Mutex<Vec<String>>,
     pub(super) topic_peers: &'a Mutex<HashMap<String, HashSet<String>>>,
-    pub(super) receiver_tasks: &'a HashMap<String, tokio::task::JoinHandle<()>>,
+}
+
+impl TopicStore<'_> {
+    /// The topic of published apps is Home's own. Nobody joined it by name.
+    fn joined(&self, topic: &str) -> Option<&TopicEntry> {
+        self.topics.get(topic).filter(|_| topic != TOPIC)
+    }
 }
 
 pub(super) async fn read_topic(
@@ -29,7 +35,7 @@ pub(super) async fn read_topic(
                 Ok(limit) => limit,
                 Err(error) => return Ok(error),
             };
-            if !state.joined_topics.contains(&topic_name) {
+            if state.joined(&topic_name).is_none() {
                 return Ok(gossip_cursor_error(
                     "not_joined",
                     "gossip topic is not joined",
@@ -53,7 +59,9 @@ pub(super) async fn read_topic(
 
             let mut cursors = state.cursors.lock().await;
             let cursor_key = (topic_name, consumer_id);
-            evict_gossip_cursors_for_new_consumer(&mut cursors, &cursor_key);
+            if let Err(error) = evict_gossip_cursors_for_new_consumer(&mut cursors, &cursor_key) {
+                return Ok(error);
+            }
             let cursor = cursors
                 .entry(cursor_key)
                 .or_insert_with(|| GossipConsumerCursor::at(buffer.base_index));
@@ -66,7 +74,7 @@ pub(super) async fn read_topic(
             }
 
             let start = (cursor.position - buffer.base_index) as usize;
-            let outstanding = cursor.outstanding_peek;
+            let outstanding = cursor.outstanding_peek();
             let batch_limit = match outstanding {
                 Some(peek) if peek.limit != limit => {
                     return Ok(gossip_cursor_error(
@@ -114,13 +122,16 @@ pub(super) async fn read_topic(
                 ));
             }
             let next_cursor = cursor.position + scanned as u64;
-            cursor.outstanding_peek = Some(OutstandingGossipPeek {
-                range: GossipCursorRange {
-                    cursor: cursor.position,
-                    next_cursor,
+            cursor.state = CursorState::PendingAck {
+                peek: OutstandingGossipPeek {
+                    range: GossipCursorRange {
+                        cursor: cursor.position,
+                        next_cursor,
+                    },
+                    limit,
                 },
-                limit,
-            });
+                last_acknowledged: cursor.last_acknowledged(),
+            };
             let visible = messages
                 .iter()
                 .map(|(message, home)| gossip_recv_message(message, gossip_shown_sender(home)))
@@ -143,7 +154,7 @@ pub(super) async fn read_topic(
                 Ok(range) => range,
                 Err(error) => return Ok(error),
             };
-            if !state.joined_topics.contains(&topic_name) {
+            if state.joined(&topic_name).is_none() {
                 return Ok(gossip_cursor_error(
                     "not_joined",
                     "gossip topic is not joined",
@@ -186,8 +197,8 @@ pub(super) async fn read_topic(
                 ));
             };
             let acknowledges_current_peek =
-                cursor.outstanding_peek.map(|peek| peek.range) == Some(acknowledged);
-            if !acknowledges_current_peek && cursor.last_acknowledged == Some(acknowledged) {
+                cursor.outstanding_peek().map(|peek| peek.range) == Some(acknowledged);
+            if !acknowledges_current_peek && cursor.last_acknowledged() == Some(acknowledged) {
                 return Ok(serde_json::json!({
                     "status":"ok",
                     "data":{
@@ -210,7 +221,7 @@ pub(super) async fn read_topic(
                     "acknowledgement cursor does not match the current consumer cursor",
                 ));
             }
-            if cursor.outstanding_peek.map(|peek| peek.range) != Some(acknowledged) {
+            if cursor.outstanding_peek().map(|peek| peek.range) != Some(acknowledged) {
                 return Ok(gossip_cursor_error(
                     "unobserved_ack_range",
                     "acknowledgement must match the exact outstanding gossip peek range",
@@ -219,8 +230,7 @@ pub(super) async fn read_topic(
 
             let advanced = acknowledged.next_cursor > acknowledged.cursor;
             cursor.position = acknowledged.next_cursor;
-            cursor.outstanding_peek = None;
-            cursor.last_acknowledged = Some(acknowledged);
+            cursor.state = CursorState::Acknowledged(acknowledged);
 
             Ok(serde_json::json!({
                 "status":"ok",
@@ -261,17 +271,10 @@ pub(super) async fn read_topic(
             };
 
             let mut cursors = state.cursors.lock().await;
-            // Evict cursors under memory pressure. HashMap iteration order
-            // is arbitrary, so this is not LRU — it just prevents unbounded
-            // growth. Active consumers will recreate their cursor on the
-            // next gossip_recv call.
-            if cursors.len() >= MAX_CURSORS {
-                let to_remove: Vec<_> = cursors.keys().take(MAX_CURSORS / 10).cloned().collect();
-                for k in to_remove {
-                    cursors.remove(&k);
-                }
-            }
             let cursor_key = (topic_name.to_string(), consumer_id);
+            if let Err(error) = evict_gossip_cursors_for_new_consumer(&mut cursors, &cursor_key) {
+                return Ok(error);
+            }
             let cursor = cursors
                 .entry(cursor_key)
                 .or_insert_with(|| GossipConsumerCursor::at(buf.base_index));
@@ -301,8 +304,7 @@ pub(super) async fn read_topic(
 
             let next_cursor = buf.base_index + start as u64 + count as u64;
             cursor.position = next_cursor;
-            cursor.outstanding_peek = None;
-            cursor.last_acknowledged = None;
+            cursor.state = CursorState::Idle;
 
             Ok(serde_json::json!({
                 "status":"ok",
@@ -322,9 +324,14 @@ pub(super) async fn read_topic(
 
         "list_topics" => {
             let topics: Vec<&String> = state
-                .joined_topics
+                .topics
                 .iter()
-                .filter(|topic| !topic.starts_with("__elastos_internal/"))
+                .filter(|(topic, entry)| {
+                    topic.as_str() != TOPIC
+                        && !topic.starts_with("__elastos_internal/")
+                        && entry.is_active()
+                })
+                .map(|(topic, _)| topic)
                 .collect();
             Ok(serde_json::json!({"status":"ok","data":{"topics": topics}}))
         }
@@ -352,12 +359,12 @@ pub(super) async fn read_topic(
         // Runtime-only, like `gossip_peek`: capsule resources never name it.
         "gossip_topic_health" => {
             let topic_name = request["topic"].as_str().unwrap_or_default();
-            if !state.joined_topics.contains(topic_name) {
+            let Some(entry) = state.joined(topic_name) else {
                 return Ok(gossip_cursor_error(
                     "not_joined",
                     "gossip topic is not joined",
                 ));
-            }
+            };
             let peer_count = state
                 .topic_peers
                 .lock()
@@ -374,7 +381,7 @@ pub(super) async fn read_topic(
                 "topic": topic_name,
                 "peer_count": peer_count,
                 "received_frames": received_frames,
-                "receiver_alive": state.receiver_tasks.get(topic_name).is_some_and(|task| !task.is_finished()),
+                "receiver_alive": entry.receiver_alive(),
             }}))
         }
 

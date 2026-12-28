@@ -691,7 +691,7 @@ mod r3_tests {
         let route_error =
             require_home_launch_token_context(dir.path(), &headers, "assistant").unwrap_err();
         assert!(
-            route_error.to_string().contains("Signer DID mismatch"),
+            route_error.to_string().contains("Signer key mismatch"),
             "{route_error}"
         );
         let (uri, path) = object_location(dir.path(), context.root(), RELATIVE_PATH).unwrap();

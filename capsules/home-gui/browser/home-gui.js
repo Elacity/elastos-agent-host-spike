@@ -73,13 +73,14 @@ import {
   retireAssistantSpace,
 } from "./shell-assistant-face.js?v=home-20261101d";
 import {
+  activateWindow,
   attachAuthorizedTarget,
   closeWindow,
   cleanupBeforeUnload,
   configureWindowHooks,
   handleShellResize,
   openTarget,
-  focusWindow,
+  closeCatalogGatedWindows,
   renewBrowserWindowAuthority,
   restoreShellSession,
   probeHomeNavigation,
@@ -415,7 +416,7 @@ export function deliverMessageToHomeGuiTargetFrame(target, payload, options = nu
   }
   frame.contentWindow.postMessage(payload, OPAQUE_FRAME_TARGET);
   if (options?.focus === true) {
-    focusWindow(entry.id);
+    activateWindow(entry.id);
   }
   return true;
 }
@@ -659,8 +660,7 @@ export function askInHomeGuiWindow(homeToken, asked) {
 export function focusHomeGuiWindowForToken(homeToken) {
   const entry=homeGuiWindowEntryForToken(homeToken);
   if(!entry)return false;
-  focusWindow(entry.id);
-  return true;
+  return activateWindow(entry.id);
 }
 
 export function fitHomeGuiWalletWindow(homeToken, width, height) {
@@ -776,6 +776,7 @@ export function homeGuiLauncherIsOpen() {
 export function syncHomeGuiProjection(previous, summary, options = {}) {
   shellState.currentSummary = summary;
   shellState.requestSummaryRefresh = homeGuiHostActions.requestSummaryRefresh;
+  closeCatalogGatedWindows(summary);
   applyHomeGuiUiPreferences(homeGuiUiPreferencesFromSummary(summary));
   if (options.initialize === true || options.principalChanged === true) {
     initializeShellLayout(summary);
@@ -1170,6 +1171,7 @@ export function bindHomeGuiInteractions(options = {}) {
     ? options.requestSummaryRefresh
     : null;
   shellState.requestSummaryRefresh = homeGuiHostActions.requestSummaryRefresh;
+  shellState.appShown = options.appShown;
 
   // Size class, pointer class and soft-keyboard inset before any surface
   // binds, so CSS keyed on body[data-form-factor] is right on first paint.
@@ -1231,13 +1233,9 @@ export function bindHomeGuiInteractions(options = {}) {
   bindAboutOverlay();
 
   toolbarSignOutButton?.addEventListener("click", () => {
-    document.body.dataset.homeStatus = "booting";
-    // Home takes this desktop away. Loaded again by itself it has no launch and does not start, and the desktop of the
-    // next sign-in would not start either: its address differs only behind the "#".
-    signOut().catch((error) => {
-      console.error("home-gui sign out failed", error);
-      document.body.dataset.homeStatus = "ready";
-    });
+    // Home asks about open windows, then takes this desktop away. Loaded again by itself it has no launch and does not
+    // start, and the desktop of the next sign-in would not start either: its address differs only behind the "#".
+    signOut().catch((error) => console.error("home-gui sign out failed", error));
   });
 
   document.querySelector("#toolbar-spotlight")?.addEventListener("click", () => {
@@ -1368,14 +1366,18 @@ export function bindHomeGuiInteractions(options = {}) {
   });
 
   document.addEventListener("keydown", (event) => {
+    // A used Escape does not close Home's panel below as well.
     if (event.key === "Escape" && shellState.contextMenuOpen) {
+      event.preventDefault();
       hideDesktopContextMenu({ restoreFocus: true });
     }
     if (event.key === "Escape" && !launcher.hidden) {
+      event.preventDefault();
       hideLauncher();
       return;
     }
     if (event.key === "Escape" && assistantFaceActive()) {
+      event.preventDefault();
       hideAssistantFace();
       return;
     }

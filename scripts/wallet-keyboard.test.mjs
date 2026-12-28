@@ -20,7 +20,7 @@ test("Create makes one address, however often it is pressed", async (t) => {
   assert.equal(await create.isDisabled(), true, "Create waits for Home's answer");
   await frame.getByLabel("Name").press("Enter");
   answer({ body: {} });
-  await frame.getByText("Save a new Recovery Kit").waitFor();
+  await frame.getByRole("heading", { name: "Save a new Recovery Kit" }).waitFor();
   assert.equal(calls.filter(({ path }) => path === "/api/apps/wallet/wallet/managed").length, 1);
 });
 

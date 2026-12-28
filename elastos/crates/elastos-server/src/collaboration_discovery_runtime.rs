@@ -126,14 +126,17 @@ const MAX_PROFILE_REQUEST_SENDS_PER_SYNC: usize = 1;
 /// a Home that is off does not hold up the others or this pass's messages.
 const MAX_ACCEPTANCE_DELIVERIES_PER_SYNC: usize = 1;
 
+type ClientStates = BTreeMap<String, DiscoveryClientState>;
+type SyncContexts = BTreeMap<DiscoverySyncContextKey, DiscoverySyncContext>;
+
 #[derive(Clone)]
 pub struct CollaborationDiscoveryService {
     community_membership: Option<Arc<crate::collaboration_release_network::CommunityMembership>>,
     authority: Arc<CollaborationDiscoveryAuthority>,
     registry: Arc<ProviderRegistry>,
     bootstrap_peers: Arc<Vec<CollaborationBootstrapPeer>>,
-    state: Arc<Mutex<BTreeMap<String, DiscoveryClientState>>>,
-    sync_contexts: Arc<Mutex<BTreeMap<DiscoverySyncContextKey, DiscoverySyncContext>>>,
+    state: Arc<Mutex<ClientStates>>,
+    sync_contexts: Arc<Mutex<SyncContexts>>,
     /// Roots whose Profile head was replaced by this process's owner import.
     /// Registration for these roots must follow the Profile on disk.
     recovered_profile_roots: Arc<Mutex<BTreeSet<RecoveredProfileRoot>>>,
@@ -914,10 +917,7 @@ impl CollaborationDiscoveryService {
         let profile_did = profile.document().profile_did.clone();
         let mut dropped_profile_dids = Vec::new();
         {
-            let mut contexts = self
-                .sync_contexts
-                .lock()
-                .map_err(|_| anyhow::anyhow!("discovery sync context lock is poisoned"))?;
+            let mut contexts = self.lock_sync_contexts()?;
             mark_recovered_profile_root(
                 &self.recovered_profile_roots,
                 data_dir,
@@ -980,10 +980,7 @@ impl CollaborationDiscoveryService {
                 proof_binding_id,
             )?;
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+        let mut state = self.lock_client_states()?;
         state.remove(&profile_did);
         for did in &dropped_profile_dids {
             state.remove(did);
@@ -1019,15 +1016,8 @@ impl CollaborationDiscoveryService {
             grant_id,
             now,
         )?;
-        let key = DiscoverySyncContextKey {
-            principal_id: store.principal_id().to_string(),
-            localhost_root: store.localhost_root().to_string(),
-            profile_did: store.local_profile_did().to_string(),
-        };
-        let mut contexts = self
-            .sync_contexts
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery sync context lock is poisoned"))?;
+        let key = sync_context_key(store.as_ref());
+        let mut contexts = self.lock_sync_contexts()?;
         // An owner import may have restored an older Profile while this
         // registration waited. That root now follows the Profile on disk.
         ensure_recovered_profile_not_ahead_of_disk(
@@ -1130,6 +1120,30 @@ impl CollaborationDiscoveryService {
         Ok(())
     }
 
+    /// Whether the worker sends and looks for this person.
+    pub(crate) fn has_sync_context(&self, store: &CollaborationContactStore) -> bool {
+        let contexts = self.lock_sync_contexts();
+        contexts.is_ok_and(|contexts| contexts.contains_key(&sync_context_key(store)))
+    }
+
+    fn lock_client_states(&self) -> anyhow::Result<std::sync::MutexGuard<'_, ClientStates>> {
+        self.state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))
+    }
+
+    fn lock_sync_contexts(&self) -> anyhow::Result<std::sync::MutexGuard<'_, SyncContexts>> {
+        self.sync_contexts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("discovery sync context lock is poisoned"))
+    }
+
+    /// As after a restart of Home: the worker knows nobody.
+    #[cfg(test)]
+    pub(crate) fn forget_sync_contexts_for_test(&self) {
+        self.sync_contexts.lock().unwrap().clear();
+    }
+
     /// A local UI wake never performs delivery itself. The collaboration
     /// worker will handle the next bounded sync pass.
     pub(crate) fn wake_registered_sync(
@@ -1176,15 +1190,8 @@ impl CollaborationDiscoveryService {
         person_requested_discovery: bool,
     ) -> anyhow::Result<bool> {
         self.require_profile_store_match(store, profile)?;
-        let key = DiscoverySyncContextKey {
-            principal_id: store.principal_id().to_string(),
-            localhost_root: store.localhost_root().to_string(),
-            profile_did: store.local_profile_did().to_string(),
-        };
-        let mut contexts = self
-            .sync_contexts
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery sync context lock is poisoned"))?;
+        let key = sync_context_key(store);
+        let mut contexts = self.lock_sync_contexts()?;
         let Some(context) = contexts.get_mut(&key) else {
             return Ok(false);
         };
@@ -1299,20 +1306,12 @@ impl CollaborationDiscoveryService {
                 now,
             )
             .is_ok();
-            if !authorized {
+            let generation_profile = signed_profile_bytes(&context.profile);
+            let (true, Ok(generation_profile)) = (authorized, generation_profile) else {
                 if let Ok(mut contexts) = self.sync_contexts.lock() {
                     contexts.remove(&key);
                 }
                 continue;
-            }
-            let generation_profile = match signed_profile_bytes(&context.profile) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    if let Ok(mut contexts) = self.sync_contexts.lock() {
-                        contexts.remove(&key);
-                    }
-                    continue;
-                }
             };
             let discovery_result = if context.discovery_next_wake_at <= now {
                 match self
@@ -1472,10 +1471,7 @@ impl CollaborationDiscoveryService {
         let enabled = snapshot.discovery_enabled()? && self.community_joined();
         let stored_current =
             self.cached_published_advertisement(snapshot.published_local_advertisement(now)?, now)?;
-        let states = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+        let states = self.lock_client_states()?;
         let mut state = states.get(profile_did).cloned().unwrap_or_default();
         normalize_client_state_for_status(&mut state, enabled, stored_current.as_ref(), now);
         let mut status =
@@ -1504,10 +1500,7 @@ impl CollaborationDiscoveryService {
             let current = self.authority.prepare_advertisement(profile, now)?;
             store.store_local_advertisement(&current, now)?;
         }
-        let mut states = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+        let mut states = self.lock_client_states()?;
         let state = client_state_mut(&mut states, profile_did)?;
         for envelope_bytes in visible {
             let verified = verify_collaboration_discovery_advertisement(
@@ -1564,10 +1557,7 @@ impl CollaborationDiscoveryService {
         let profile_did = self.require_profile_store_match(store, profile)?;
         if enabled {
             store.set_discovery_enabled(true, now)?;
-            let mut states = self
-                .state
-                .lock()
-                .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+            let mut states = self.lock_client_states()?;
             let state = client_state_mut(&mut states, profile_did)?;
             state.current_advertisement = None;
             state.remote_visibility_may_remain_until = None;
@@ -1576,10 +1566,7 @@ impl CollaborationDiscoveryService {
         } else {
             store.set_discovery_enabled(false, now)?;
             let current = {
-                let mut states = self
-                    .state
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+                let mut states = self.lock_client_states()?;
                 let state = client_state_mut(&mut states, profile_did)?;
                 let current = state.current_advertisement.take();
                 state.visible_advertisements.clear();
@@ -1589,10 +1576,7 @@ impl CollaborationDiscoveryService {
             let remote_visibility_may_remain_until = current
                 .as_ref()
                 .map(|current| current.verified.message().envelope().payload.expires_at);
-            let mut states = self
-                .state
-                .lock()
-                .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+            let mut states = self.lock_client_states()?;
             let state = client_state_mut(&mut states, profile_did)?;
             state.remote_visibility_may_remain_until = remote_visibility_may_remain_until;
             state.transport_available = false;
@@ -1714,19 +1698,13 @@ impl CollaborationDiscoveryService {
                                 anyhow::bail!("invalid discovery query response");
                             }
                         };
-                    let mut states = self
-                        .state
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+                    let mut states = self.lock_client_states()?;
                     let state = client_state_mut(&mut states, profile_did)?;
                     state.current_advertisement = Some(cached);
                     apply_decoded_advertisements(state, advertisements, true)?;
                 }
                 Err(_) => {
-                    let mut states = self
-                        .state
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+                    let mut states = self.lock_client_states()?;
                     let state = client_state_mut(&mut states, profile_did)?;
                     state.current_advertisement = Some(cached);
                     state.transport_available = false;
@@ -1758,10 +1736,7 @@ impl CollaborationDiscoveryService {
                         current.verified.message().envelope_sha256(),
                         now,
                     )?;
-                    let mut states = self
-                        .state
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+                    let mut states = self.lock_client_states()?;
                     let state = client_state_mut(&mut states, profile_did)?;
                     state.remote_visibility_may_remain_until = None;
                     state.transport_available = true;
@@ -2322,10 +2297,7 @@ impl CollaborationDiscoveryService {
         }
         let profile_did = profile.document().profile_did.as_str();
         let advertisement = {
-            let states = self
-                .state
-                .lock()
-                .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+            let states = self.lock_client_states()?;
             states
                 .get(profile_did)
                 .and_then(|state| {
@@ -2740,10 +2712,7 @@ impl CollaborationDiscoveryService {
     }
 
     fn set_transport_available(&self, profile_did: &str, available: bool) -> anyhow::Result<()> {
-        let mut states = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+        let mut states = self.lock_client_states()?;
         let state = client_state_mut(&mut states, profile_did)?;
         state.transport_available = available;
         state.connecting = false;
@@ -2755,10 +2724,7 @@ impl CollaborationDiscoveryService {
         profile_did: &str,
         current_advertisement: CachedAdvertisement,
     ) -> anyhow::Result<()> {
-        let mut states = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+        let mut states = self.lock_client_states()?;
         let state = client_state_mut(&mut states, profile_did)?;
         state.current_advertisement = Some(current_advertisement);
         state.transport_available = false;
@@ -2771,10 +2737,7 @@ impl CollaborationDiscoveryService {
         profile_did: &str,
         current_advertisement: &CachedAdvertisement,
     ) -> anyhow::Result<()> {
-        let mut states = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+        let mut states = self.lock_client_states()?;
         let state = client_state_mut(&mut states, profile_did)?;
         state.remote_visibility_may_remain_until = Some(
             current_advertisement
@@ -2869,10 +2832,7 @@ impl CollaborationDiscoveryService {
     ) -> anyhow::Result<CollaborationDiscoveryStatus> {
         let enabled = store.discovery_enabled()? && self.community_joined();
         let stored_current = self.stored_published_local_advertisement(store, now)?;
-        let mut states = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("discovery client state lock is poisoned"))?;
+        let mut states = self.lock_client_states()?;
         let state = client_state_mut(&mut states, store.local_profile_did())?;
         normalize_client_state_for_status(state, enabled, stored_current.as_ref(), now);
         let mut status =
@@ -2952,6 +2912,14 @@ impl CollaborationDiscoveryService {
             }
         }
         anyhow::bail!("discovery relay invocation failed: {}", errors.join(" | "))
+    }
+}
+
+fn sync_context_key(store: &CollaborationContactStore) -> DiscoverySyncContextKey {
+    DiscoverySyncContextKey {
+        principal_id: store.principal_id().to_string(),
+        localhost_root: store.localhost_root().to_string(),
+        profile_did: store.local_profile_did().to_string(),
     }
 }
 
@@ -4937,7 +4905,7 @@ fn current_timestamp() -> u64 {
 }
 
 fn due_sync_contexts(
-    contexts: &BTreeMap<DiscoverySyncContextKey, DiscoverySyncContext>,
+    contexts: &SyncContexts,
     now: u64,
 ) -> Vec<(DiscoverySyncContextKey, DiscoverySyncContext)> {
     select_due_sync_keys(

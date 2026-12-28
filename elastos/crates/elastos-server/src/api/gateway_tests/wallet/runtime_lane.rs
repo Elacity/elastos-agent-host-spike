@@ -112,6 +112,7 @@ async fn n7_browser_site_projection_all_surfaces_existing_routes() {
                 defaults: TokioMutex::default(),
                 approvals_unavailable: TokioMutex::default(),
                 reject_behaviour: TokioMutex::default(),
+                ..Default::default()
             };
             let (state, _) = wallet_test_state_with_recording_provider(dir.path(), provider).await;
             let app = gateway_router(state);
@@ -207,6 +208,7 @@ async fn n3_direct_external_approve_refused_existing_routes() {
                 defaults: TokioMutex::default(),
                 approvals_unavailable: TokioMutex::default(),
                 reject_behaviour: TokioMutex::default(),
+                ..Default::default()
             };
             let (state, recorder) =
                 wallet_test_state_with_recording_provider(dir.path(), provider).await;
@@ -844,6 +846,7 @@ async fn n4_pending_requests_current_session_only_existing_routes() {
         defaults: TokioMutex::default(),
         approvals_unavailable: TokioMutex::default(),
         reject_behaviour: TokioMutex::default(),
+        ..Default::default()
     };
     let (state, recorder) = wallet_test_state_with_recording_provider(dir.path(), provider).await;
     let app = gateway_router(state);

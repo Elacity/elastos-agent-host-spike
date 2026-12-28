@@ -1289,6 +1289,10 @@ body.agent-harness-sidebar-collapsed #agent-harness-search-open-main {
   gap: 12px;
 }
 
+[data-notes-part]:not([hidden]) {
+  display: contents;
+}
+
 .agent-prompt-label {
   color: color-mix(in srgb, var(--text) 72%, transparent);
   font-size: 12px;
@@ -1413,8 +1417,7 @@ body.agent-harness-sidebar-collapsed #agent-harness-search-open-main {
 }
 
 .agent-attach-menu-label,
-.agent-attach-menu-foot,
-.agent-attach-menu-empty {
+.agent-attach-menu-foot {
   margin: 0;
   color: color-mix(in srgb, var(--text) 48%, transparent);
   font-size: 11.5px;
@@ -2241,6 +2244,18 @@ html[data-agent-reasoning="off"] .agent-thinking {
 
 .agent-copy-status[data-tone="error"] {
   color: color-mix(in srgb, #e8a05d 75%, var(--text));
+}
+
+/* A finger does not hover. */
+@media (hover: none) {
+  .agent-msg-actions,
+  .agent-harness-session-menu {
+    opacity: 1;
+  }
+}
+
+:root[data-el-form-factor="phone"] :is(.agent-msg-actions, .agent-harness-session-menu) {
+  opacity: 1;
 }
 
 .agent-msg-actions[hidden] {
@@ -3896,7 +3911,13 @@ html[data-agent-reasoning="off"] .agent-thinking {
   padding-block: 11px;
 }
 
-:root[data-el-form-factor="phone"] :is(.agent-harness-icon-btn, .agent-harness-drawer-toggle, .agent-projects-add) {
+:root[data-el-form-factor="phone"] :is(.agent-msg-action, .agent-msg-retry) {
+  min-width: var(--el-touch-target);
+  min-height: var(--el-touch-target);
+}
+
+:root[data-el-form-factor="phone"] :is(.agent-harness-icon-btn, .agent-harness-drawer-toggle, .agent-projects-add,
+  .agent-harness-session-menu, .agent-projects-remove) {
   width: var(--el-touch-target);
   height: var(--el-touch-target);
 }

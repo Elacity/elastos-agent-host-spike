@@ -479,7 +479,21 @@ impl WalletProvider {
         // an approved external send from an owner surface after signing in again.
         let owner_dismissal =
             approved_connector_transaction && matches!(actor, "wallet" | "system" | "inbox");
-        if request.session_id != session_id && !owner_dismissal {
+        // The outside wallet got this request, and nobody here knows its answer.
+        let unanswered = matches!(
+            request.status,
+            ApprovalStatus::Approved | ApprovalStatus::Expired | ApprovalStatus::Rejected
+        ) && request.approved_at.is_some()
+            && request.connector_id.is_some()
+            && request.signed_result.is_none()
+            && request.signature_receipt.is_none()
+            && request.wallet_outcome.is_none();
+        // Only the owner can say so then, also after signing in again.
+        let owner_says_not_sent = unanswered
+            && request.intent == "transaction_intent"
+            && actor == "wallet"
+            && reason == elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON;
+        if request.session_id != session_id && !owner_dismissal && !owner_says_not_sent {
             return Response::error(
                 "invalid_request",
                 "wallet approval request belongs to a different Runtime session",
@@ -491,10 +505,16 @@ impl WalletProvider {
                 "wallet approval request belongs to a different connector",
             );
         }
-        let wallet_decline = request.status == ApprovalStatus::Approved
+        // A wallet can show its question longer than the request lasts, and
+        // longer than its owner waits here. Its no counts then too.
+        let wallet_decline = unanswered
             && actor.starts_with("wallet-")
             && request.connector_id.as_deref() == Some(actor)
-            && reason == "Declined by wallet";
+            && matches!(
+                reason,
+                elastos_wallet_contract::CONNECTOR_DECLINED_REASON
+                    | elastos_wallet_contract::CONNECTOR_NOT_ASKED_REASON
+            );
         // A signed payment stays signed: only its reason says that it is over.
         let number_used = signed_without_outcome(request)
             && request.connector_id.is_none()
@@ -502,6 +522,7 @@ impl WalletProvider {
             && reason == elastos_wallet_contract::TRANSACTION_NUMBER_USED_REASON;
         if request.status != ApprovalStatus::Pending
             && !owner_dismissal
+            && !owner_says_not_sent
             && !wallet_decline
             && !number_used
         {
@@ -513,11 +534,11 @@ impl WalletProvider {
         if !number_used {
             request.status = ApprovalStatus::Rejected;
         }
-        if wallet_decline {
+        if wallet_decline || owner_says_not_sent {
             request.wallet_outcome = Some(WalletOutcome::Declined);
         }
         request.resolved_at = Some(now);
-        request.rejection_reason = Some(if owner_dismissal {
+        request.rejection_reason = Some(if owner_dismissal && !owner_says_not_sent {
             elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON.to_string()
         } else {
             reason.trim().to_string()
@@ -687,20 +708,25 @@ impl WalletProvider {
         {
             let request = &mut self.store.approval_requests[request_index];
             expire_approval_if_elapsed(request, now);
-            if request.status == ApprovalStatus::Expired {
-                return Response::error("invalid_request", "wallet approval request expired");
-            }
-            let late_transaction_receipt = request.status == ApprovalStatus::Rejected
-                && request.wallet_outcome.is_none()
-                && request.rejection_reason.as_deref()
-                    == Some(elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON)
+            // The outside wallet sent a payment that it got in time: later than
+            // the request lasts, or after its owner gave it up here. The hash is
+            // the only thing that says so, and it is never refused for that.
+            let given_up = elastos_wallet_contract::payment_given_up_here(
+                request.rejection_reason.as_deref(),
+                request.wallet_outcome.is_some(),
+            );
+            let late_transaction_receipt = (request.status == ApprovalStatus::Expired
+                || request.status == ApprovalStatus::Rejected && given_up)
                 && request.approved_at.is_some()
                 && request.intent == "transaction_intent"
-                && request.connector_id.as_deref() == Some("wallet-walletconnect")
+                && request.connector_id.is_some()
                 && request.signed_result.is_none()
                 && request.expires_at.saturating_add(
                     elastos_wallet_contract::WALLETCONNECT_TRANSACTION_COMPLETION_GRACE_SECS,
                 ) > now;
+            if request.status == ApprovalStatus::Expired && !late_transaction_receipt {
+                return Response::error("invalid_request", "wallet approval request expired");
+            }
             if request.status != ApprovalStatus::Approved && !late_transaction_receipt {
                 return Response::error(
                     "invalid_request",
@@ -1023,7 +1049,7 @@ impl WalletProvider {
         if !chain_namespaces_compatible(&account.chain_namespace, &request.chain_namespace) {
             return Response::error(
                 "signing_error",
-                "This account cannot sign on the requested network.",
+                "This account cannot sign on the requested chain.",
             );
         }
         if request.proof_binding_id != account.proof_binding_id
@@ -1254,179 +1280,6 @@ fn validate_browser_account_access_payload(
     }
     Ok(())
 }
-
-fn validate_chain_outcome_target(
-    request: &WalletApprovalRequest,
-    authority: &WalletAuthorityV2,
-    outcome: &ValidatedChainOutcomeV1,
-) -> Result<(), String> {
-    if request.principal_id != authority.principal_id
-        || request.authority_binding != wallet_authority_binding(authority)
-    {
-        return Err("validated Chain outcome authority does not match the approval".to_string());
-    }
-    if request.request_id != outcome.approval_request_id
-        || request.account_id != outcome.account_id
-        || request.chain_namespace != outcome.chain_namespace
-    {
-        return Err("validated Chain outcome approval binding mismatch".to_string());
-    }
-    if request.status != ApprovalStatus::Completed || request.intent != "transaction_intent" {
-        return Err(
-            "validated Chain outcome requires a completed transaction approval".to_string(),
-        );
-    }
-    let signed_result = request
-        .signed_result
-        .as_ref()
-        .and_then(Value::as_object)
-        .ok_or_else(|| "completed approval is missing its signed transaction result".to_string())?;
-    if signed_result
-        .get("transaction_hash")
-        .and_then(Value::as_str)
-        != Some(outcome.transaction_hash.as_str())
-    {
-        return Err("validated Chain outcome transaction hash mismatch".to_string());
-    }
-    if request
-        .payload
-        .get("network")
-        .and_then(|network| network.get("id"))
-        .and_then(Value::as_str)
-        != Some(outcome.network.as_str())
-    {
-        return Err("validated Chain outcome network mismatch".to_string());
-    }
-    match &outcome.binding {
-        ValidatedChainOutcomeBindingV1::ManagedSigned {
-            signed_transaction_sha256,
-        } => {
-            if !is_managed_proof_type(&request.proof_type)
-                || request.connector_id.is_some()
-                || signed_result.get("schema").and_then(Value::as_str)
-                    != Some("elastos.wallet.signed-transaction-result/v1")
-            {
-                return Err(
-                    "validated managed Chain outcome requires a managed signed result".to_string(),
-                );
-            }
-            let signed_transaction = signed_result
-                .get("signed_transaction")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    "completed approval is missing its signed transaction".to_string()
-                })?;
-            if canonical_signed_transaction_sha256(signed_transaction)?
-                != *signed_transaction_sha256
-            {
-                return Err(
-                    "validated Chain outcome signed transaction digest mismatch".to_string()
-                );
-            }
-        }
-        ValidatedChainOutcomeBindingV1::ExternalConnector {
-            connector_id,
-            originating_address,
-        } => {
-            if request.connector_id.as_deref() != Some(connector_id.as_str())
-                || !request.address.eq_ignore_ascii_case(originating_address)
-                || signed_result.get("schema").and_then(Value::as_str)
-                    != Some("elastos.wallet.external-transaction-result/v1")
-                || signed_result.get("signed_transaction").is_some()
-            {
-                return Err(
-                    "validated external Chain outcome connector binding mismatch".to_string(),
-                );
-            }
-        }
-    }
-    if signed_result.get("request_id").and_then(Value::as_str) != Some(request.request_id.as_str())
-        || signed_result.get("method").and_then(Value::as_str) != Some("eth_sendTransaction")
-        || signed_result.get("chain_namespace").and_then(Value::as_str)
-            != Some(request.chain_namespace.as_str())
-        || !signed_result
-            .get("signer")
-            .and_then(Value::as_str)
-            .is_some_and(|signer| signer.eq_ignore_ascii_case(&request.address))
-        || signed_result.get("payload_hash").and_then(Value::as_str)
-            != Some(request.payload_hash.as_str())
-    {
-        return Err("validated Chain outcome signed result binding mismatch".to_string());
-    }
-    validate_chain_observation_binding(outcome)
-}
-
-fn canonical_signed_transaction_sha256(signed_transaction: &str) -> Result<String, String> {
-    let encoded = signed_transaction
-        .strip_prefix("0x")
-        .ok_or_else(|| "signed transaction must be 0x-prefixed".to_string())?;
-    let bytes =
-        hex::decode(encoded).map_err(|_| "signed transaction must be hexadecimal".to_string())?;
-    if bytes.is_empty() {
-        return Err("signed transaction must not be empty".to_string());
-    }
-    Ok(format!(
-        "sha256:{}",
-        hex::encode(sha2::Sha256::digest(bytes))
-    ))
-}
-
-fn validate_chain_observation_binding(outcome: &ValidatedChainOutcomeV1) -> Result<(), String> {
-    let observation = outcome
-        .chain_observation
-        .as_object()
-        .ok_or_else(|| "validated Chain observation must be an object".to_string())?;
-    if observation.get("network").and_then(Value::as_str) != Some(outcome.network.as_str()) {
-        return Err("validated Chain observation network mismatch".to_string());
-    }
-    let outer_hash = observation
-        .get("transaction_hash")
-        .or_else(|| observation.get("hash"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "validated Chain observation is missing its transaction hash".to_string())?;
-    if outer_hash != outcome.transaction_hash {
-        return Err("validated Chain observation transaction hash mismatch".to_string());
-    }
-    if let Some(nested_hash) = observation
-        .get("receipt")
-        .and_then(|receipt| receipt.get("transactionHash"))
-        .and_then(Value::as_str)
-    {
-        if nested_hash != outcome.transaction_hash {
-            return Err("validated Chain receipt payload hash mismatch".to_string());
-        }
-    }
-    if let Some(nested_hash) = observation
-        .get("transaction")
-        .and_then(|transaction| transaction.get("hash"))
-        .and_then(Value::as_str)
-    {
-        if nested_hash != outcome.transaction_hash {
-            return Err("validated Chain transaction payload hash mismatch".to_string());
-        }
-    }
-    if let ValidatedChainOutcomeBindingV1::ExternalConnector {
-        originating_address,
-        ..
-    } = &outcome.binding
-    {
-        let observed_from = observation
-            .get("transaction")
-            .and_then(Value::as_object)
-            .and_then(|transaction| transaction.get("from"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                "validated external Chain observation is missing originating account".to_string()
-            })?;
-        if !observed_from.eq_ignore_ascii_case(originating_address) {
-            return Err(
-                "validated external Chain observation originating account mismatch".to_string(),
-            );
-        }
-    }
-    Ok(())
-}
-
 /// One unit test per refusal the approval state machine raises with a literal
 /// message, each asserting the whole `Response::Error` value. They pin answers
 /// the provider already gives: they add no rule, change no production line and

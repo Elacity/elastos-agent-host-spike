@@ -407,46 +407,36 @@ pub async fn request_status(
         ));
     }
 
-    // Check for expiry
-    if request.is_expired() {
-        return Ok(Json(RequestStatusOutput {
-            status: "expired".to_string(),
-            token: None,
-            max_uses: None,
-            expires_at_ms: None,
-            reason: Some("Request timed out".to_string()),
-        }));
-    }
-
-    match &request.status {
-        elastos_runtime::capability::RequestStatus::Pending => Ok(Json(RequestStatusOutput {
+    // Only a request that nobody answered expires. An answer stays the answer.
+    let status = match &request.status {
+        RequestStatus::Pending if request.is_expired() => &RequestStatus::Expired,
+        status => status,
+    };
+    match status {
+        RequestStatus::Pending => Ok(Json(RequestStatusOutput {
             status: "pending".to_string(),
             token: None,
             max_uses: None,
             expires_at_ms: None,
             reason: None,
         })),
-        elastos_runtime::capability::RequestStatus::Granted { token, .. } => {
-            Ok(Json(RequestStatusOutput {
-                status: "granted".to_string(),
-                token: Some(crate::app_grant_id::id_for_app(token).unwrap_or_default()),
-                max_uses: token.constraints().max_uses(),
-                expires_at_ms: token
-                    .expiry()
-                    .map(|expiry| expiry.unix_secs.saturating_mul(1_000)),
-                reason: None,
-            }))
-        }
-        elastos_runtime::capability::RequestStatus::Denied { reason, .. } => {
-            Ok(Json(RequestStatusOutput {
-                status: "denied".to_string(),
-                token: None,
-                max_uses: None,
-                expires_at_ms: None,
-                reason: Some(reason.clone()),
-            }))
-        }
-        elastos_runtime::capability::RequestStatus::Expired => Ok(Json(RequestStatusOutput {
+        RequestStatus::Granted { token, .. } => Ok(Json(RequestStatusOutput {
+            status: "granted".to_string(),
+            token: Some(crate::app_grant_id::id_for_app(token).unwrap_or_default()),
+            max_uses: token.constraints().max_uses(),
+            expires_at_ms: token
+                .expiry()
+                .map(|expiry| expiry.unix_secs.saturating_mul(1_000)),
+            reason: None,
+        })),
+        RequestStatus::Denied { reason, .. } => Ok(Json(RequestStatusOutput {
+            status: "denied".to_string(),
+            token: None,
+            max_uses: None,
+            expires_at_ms: None,
+            reason: Some(reason.clone()),
+        })),
+        RequestStatus::Expired => Ok(Json(RequestStatusOutput {
             status: "expired".to_string(),
             token: None,
             max_uses: None,
@@ -1628,6 +1618,52 @@ mod tests {
             "type": "capability_grant",
             "include_private": true
         }));
+    }
+
+    /// Only a request that nobody answered runs out. Its asker hears the owner's
+    /// yes or no also when it asks after the time for an answer.
+    #[tokio::test]
+    async fn test_granted_request_status_past_pending_ttl_reports_granted() {
+        let mut state = test_state();
+        state.pending_store = Arc::new(PendingRequestStore::with_timeout(
+            state.capability_manager.audit_log().clone(),
+            1,
+        ));
+        let caller = Session::new_capsule("capsule-ttl".to_string());
+        let shell = || Extension(Session::new_shell("shell".to_string()));
+        let mut asked = Vec::new();
+        for action in [Action::Read, Action::Write, Action::Message] {
+            let resource = ResourceId::new("elastos://content/publish");
+            let store = &state.pending_store;
+            let request = store.create_request(caller.id.clone(), resource, action);
+            asked.push(request.await.id.to_string());
+        }
+        let yes = GrantRequestInput {
+            request_id: asked[0].clone(),
+            duration: "session".to_string(),
+            rationale: None,
+        };
+        let _ = grant_request(State(state.clone()), shell(), Json(yes))
+            .await
+            .unwrap();
+        let no = DenyRequestInput {
+            request_id: asked[1].clone(),
+            reason: Some("No".to_string()),
+        };
+        let _ = deny_request(State(state.clone()), shell(), Json(no))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+
+        let mut answers = Vec::new();
+        for id in asked {
+            let caller = Extension(caller.clone());
+            let answer = request_status(State(state.clone()), caller, Path(id)).await;
+            let answer = answer.unwrap().0;
+            answers.push((answer.status, answer.token.is_some()));
+        }
+        let expected = [("granted", true), ("denied", false), ("expired", false)];
+        assert_eq!(answers, expected.map(|(said, id)| (said.to_owned(), id)));
     }
 
     fn test_state() -> CapabilityState {

@@ -737,7 +737,7 @@ async function runInboxHomeChromeSmoke() {
   context.setStatus("provider install store is full");
   assert.equal(nodes.get("status-text").textContent, "This Home has reached its install approval limit.");
   context.setStatus("provider install request is not pending");
-  assert.equal(nodes.get("status-text").textContent, "This install request has changed. Refresh Inbox and review the current request.");
+  assert.equal(nodes.get("status-text").textContent, "This question is over.");
   context.setStatus("unauthorized provider");
   assert.equal(nodes.get("status-text").textContent, "Inbox action could not be completed.");
 
@@ -1801,7 +1801,7 @@ async function runInboxCustodyRequestSmoke() {
   // A refusal shows Inbox's words for its code, never the Runtime's detail.
   for (const [code, copy] of [
     ["changed", "This request changed after it was shown. Review it again, then approve."],
-    ["expired", "This request has expired. Its owner can send it again."],
+    ["expired", "This question is over. Its owner can send it again."],
     ["already_serving", "This Home already serves another owner. Decline this request."],
     ["not_offering", "This Home is not offering custody. Turn on Offer custody in Custody first."],
     ["not_admin", "Only this Home's admin can decide custody requests."],
@@ -1809,7 +1809,7 @@ async function runInboxCustodyRequestSmoke() {
     ["something_new", "Inbox action could not be completed."],
     ["messages_not_enabled", "Enable custody messages in Custody before approving."],
     ["not_contact", "This owner is no longer one of your contacts."],
-    ["not_pending", "This request was already decided."],
+    ["not_pending", "This question is over."],
     ["provision_failed", "This Home could not be set up as a custody node. Try again."],
     ["unavailable", "This Home could not read its custody setup. Try again later."],
     ["protected_content_off", "Turn on protected content for this Home before approving."],

@@ -204,7 +204,7 @@
         <span class="agent-harness-icon-search" aria-hidden="true"></span>
       </button>
     </div>
-    <p id="assistant-workspace-notice" role="status" hidden></p>
+    <div role="status"><button type="button" id="assistant-workspace-notice" hidden></button></div>
     <section id="assistant-studio" aria-label="Studio" hidden>
       <h2>Studio</h2>
       <label>Model <select id="studio-offer" aria-label="Studio model"></select></label>
@@ -304,6 +304,7 @@
                 </button>
                 <span class="agent-prompt-count" data-system-prompt-count></span>
               </div>
+              <div data-notes-part hidden>
               <label class="agent-prompt-label" for="agent-home-notes">Notes on this Home</label>
               <textarea
                 id="agent-home-notes"
@@ -317,6 +318,7 @@
               <p class="agent-harness-page-foot">
                 Used only with models on this Home. Online models and models of your contacts do not get them.
               </p>
+              </div>
               <label class="agent-prompt-label agent-prompt-check" for="agent-show-reasoning">
                 <input
                   id="agent-show-reasoning"
@@ -401,7 +403,7 @@
               Choose files on this device…
             </button>
             <p class="agent-attach-menu-foot">
-              Text extracts size-capped · Desktop needs library.read · images vision-unsupported
+              Assistant reads text files. Long ones are shortened. It cannot see pictures yet.
             </p>
           </div>
           <div class="agent-composer-toolbar shelf-morph-enter" data-morph-enter="1">
@@ -421,7 +423,7 @@
                 class="agent-tool-btn"
                 type="button"
                 aria-label="Attach"
-                title="Attach Desktop object or local file (UI ≠ authority)"
+                title="Attach a file"
               >
                 <span aria-hidden="true">+</span>
               </button>

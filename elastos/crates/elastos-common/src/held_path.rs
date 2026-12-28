@@ -57,6 +57,20 @@ impl FileMark {
         };
         std::time::UNIX_EPOCH + std::time::Duration::new(seconds, nanos) < moment
     }
+
+    /// Which file this is and when it was written last. A new name changes
+    /// neither; every save does. Some disks count that time in whole seconds, so
+    /// the size counts too.
+    pub fn written(&self) -> (u64, u64, (i64, i64)) {
+        (self.number, self.size, self.modified)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn made(metadata: &Metadata) -> Option<i128> {
+    let made = metadata.created().ok()?;
+    let made = made.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i128::try_from(made.as_nanos()).ok()
 }
 
 fn refused(message: &str) -> io::Error {
@@ -206,6 +220,24 @@ mod platform {
             Ok(Some(mark_of(&lstat_at(&self.folder, &self.name)?)))
         }
 
+        /// When this was made, in nanoseconds since 1970. `None` where the disk does
+        /// not know. The standard library does not ask in a Home that is built
+        /// with musl, so Linux is asked here.
+        pub fn made(&self) -> io::Result<Option<i128>> {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                use rustix::fs::{statx, AtFlags, StatxFlags};
+                let nofollow = AtFlags::SYMLINK_NOFOLLOW;
+                let found = statx(&self.folder, &self.name, nofollow, StatxFlags::BTIME)?;
+                let known = found.stx_mask & StatxFlags::BTIME.bits() != 0;
+                let made = found.stx_btime;
+                let nanos = i128::from(made.tv_sec) * 1_000_000_000 + i128::from(made.tv_nsec);
+                Ok(known.then_some(nanos))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            Ok(super::made(&self.metadata()?))
+        }
+
         fn leaf(&self, flags: libc::c_int) -> io::Result<File> {
             open_at(self.folder.as_raw_fd(), &self.name, flags | LEAF)
                 .map(File::from)
@@ -339,22 +371,47 @@ mod platform {
         /// A new file with these bytes, for its owner only, saved to the disk.
         /// It is there whole or not at all, also after a power cut.
         pub fn create_file(&self, bytes: &[u8]) -> io::Result<()> {
+            self.create_noted_file(bytes, |_| Ok(()))
+        }
+
+        /// The same. `ready` runs when the bytes are saved and before they have
+        /// this name, and gets the mark of the new file: the name does not change
+        /// what [`FileMark::written`] says. When it fails, there is no new file.
+        pub fn create_noted_file(
+            &self,
+            bytes: &[u8],
+            ready: impl FnOnce(FileMark) -> io::Result<()>,
+        ) -> io::Result<()> {
             // The rename decides. This only spares a write that cannot succeed.
             if self.kind()?.is_some() {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
-            self.publish(bytes, 0o600, None, || (), rename_new_at)
+            self.publish(
+                bytes,
+                0o600,
+                None,
+                |beside| ready(mark_of(&lstat_at(&self.folder, beside)?)),
+                |folder, from, to| self.alone(|| rename_new_at(folder, from, to)),
+            )
         }
 
         /// The same bytes in place of what is there, in one step. `ready` runs
         /// when they are saved beside it.
         pub fn replace_file(&self, bytes: &[u8], ready: impl FnOnce()) -> io::Result<()> {
-            self.publish(bytes, 0o600, None, ready, rename_over_at)
+            let ready = |_: &CStr| {
+                ready();
+                Ok(())
+            };
+            self.publish(bytes, 0o600, None, ready, |folder, from, to| {
+                self.alone(|| rename_over_at(folder, from, to))
+            })
         }
 
         /// Like [`Self::replace_file`] for a file that keeps its rights, or a
         /// new one with the usual rights. A file that may not be written is
         /// still refused, and so is a link; a rename alone would go past that.
+        /// The helper that saves this way may lock nothing in its box on Linux,
+        /// so Home asks it for a person's file only while Library moves none.
         pub fn replace_whole(&self, bytes: &[u8]) -> io::Result<()> {
             let kept = match self.leaf(libc::O_WRONLY) {
                 Ok(present) => Some(present.metadata()?.permissions().mode() & 0o777),
@@ -363,7 +420,7 @@ mod platform {
             };
             // Closed to others from the first moment; the old rights come after that.
             let mode = if kept.is_some() { 0o600 } else { 0o666 };
-            self.publish(bytes, mode, kept, || (), rename_over_at)
+            self.publish(bytes, mode, kept, |_| Ok(()), rename_over_at)
         }
 
         /// The way of [`crate::durable_file`], inside the held folder: a second
@@ -373,7 +430,7 @@ mod platform {
             bytes: &[u8],
             mode: libc::c_uint,
             kept: Option<u32>,
-            ready: impl FnOnce(),
+            ready: impl FnOnce(&CStr) -> io::Result<()>,
             rename: impl FnOnce(BorrowedFd<'_>, &Path, &Path) -> io::Result<()>,
         ) -> io::Result<()> {
             let name = OsStr::from_bytes(self.name.as_bytes());
@@ -392,7 +449,7 @@ mod platform {
                 step()?;
                 file.sync_all()?;
                 step()?;
-                ready();
+                ready(&beside)?;
                 rename(self.folder.as_fd(), Path::new(&second), Path::new(name))
             })();
             if let Err(error) = done {
@@ -405,9 +462,24 @@ mod platform {
             self.save_folder()
         }
 
-        fn save_folder(&self) -> io::Result<()> {
+        fn open_folder(&self) -> io::Result<File> {
             let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-            File::from(open_at(self.folder.as_raw_fd(), c".", flags)?).sync_all()
+            open_at(self.folder.as_raw_fd(), c".", flags).map(File::from)
+        }
+
+        fn save_folder(&self) -> io::Result<()> {
+            self.open_folder()?.sync_all()
+        }
+
+        /// Home gives a name in this folder to a person's file, or takes it away
+        /// as marked, only in here: one after the other, in all its processes.
+        fn alone<T>(&self, act: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+            let folder = self.open_folder()?;
+            folder.lock()?;
+            let done = act();
+            // A program that is just being started may still have a copy of it.
+            let _ = folder.unlock();
+            done
         }
 
         /// A folder that is there already is kept; anything else is an error.
@@ -429,6 +501,20 @@ mod platform {
                 return remove_tree(&self.folder, &self.name, FileIdentity::of_stat(&found));
             }
             unlink_at(&self.folder, &self.name, 0)
+        }
+
+        /// Removes this file if it is still the one with `mark`, and says
+        /// whether it was. No save comes between the look and the removal, and a
+        /// file that was saved here before is not touched.
+        pub fn remove_as_marked(&self, mark: Option<FileMark>) -> io::Result<bool> {
+            self.alone(|| {
+                let found = mark_of(&lstat_at(&self.folder, &self.name)?);
+                let same = mark.is_some_and(|mark| mark.written() == found.written());
+                if same {
+                    unlink_at(&self.folder, &self.name, 0)?;
+                }
+                Ok(same)
+            })
         }
 
         pub fn remove_empty_folder(&self) -> io::Result<()> {
@@ -477,6 +563,10 @@ mod platform {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error),
             }
+        }
+
+        pub fn made(&self) -> io::Result<Option<i128>> {
+            Ok(super::made(&self.metadata()?))
         }
 
         fn not_a_link(&self) -> io::Result<&Path> {
@@ -545,7 +635,15 @@ mod platform {
             Err(io::ErrorKind::Unsupported.into())
         }
 
-        pub fn create_file(&self, _bytes: &[u8]) -> io::Result<()> {
+        pub fn create_file(&self, bytes: &[u8]) -> io::Result<()> {
+            self.create_noted_file(bytes, |_| Ok(()))
+        }
+
+        pub fn create_noted_file(
+            &self,
+            _bytes: &[u8],
+            _ready: impl FnOnce(FileMark) -> io::Result<()>,
+        ) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
         }
 
@@ -574,6 +672,10 @@ mod platform {
                 Some(NameKind::Folder) => std::fs::remove_dir_all(&self.path),
                 _ => std::fs::remove_file(&self.path),
             }
+        }
+
+        pub fn remove_as_marked(&self, _mark: Option<FileMark>) -> io::Result<bool> {
+            self.remove().map(|()| true)
         }
 
         pub fn remove_empty_folder(&self) -> io::Result<()> {
@@ -607,6 +709,27 @@ mod tests {
         fs::create_dir_all(home.path().join("theirs")).unwrap();
         fs::write(home.path().join("theirs/note"), b"theirs").unwrap();
         home
+    }
+
+    /// What is told before a new file has its name still fits when it has it, and
+    /// when that cannot be written down, there is no file.
+    #[test]
+    fn a_new_file_is_known_before_it_has_its_name() {
+        let home = home();
+        let held = HeldName::hold(home.path(), Path::new("mine/new")).unwrap();
+        let full = |_| Err(io::ErrorKind::StorageFull.into());
+        let refused = held.create_noted_file(b"text", full).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::StorageFull);
+        let names = fs::read_dir(home.path().join("mine")).unwrap().count();
+        assert_eq!(names, 1, "only the folder `inner`");
+        let mut told = None;
+        let ready = |mark: FileMark| {
+            assert_eq!(held.kind()?, None);
+            told = Some(mark.written());
+            Ok(())
+        };
+        held.create_noted_file(b"text", ready).unwrap();
+        assert_eq!(told, held.mark().unwrap().map(|mark| mark.written()));
     }
 
     /// A stop between the two steps of `move_link` leaves the link at both places.
@@ -703,6 +826,117 @@ mod tests {
             b"theirs"
         );
         assert!(fs::symlink_metadata(home.path().join("mine/old/note")).is_err());
+    }
+
+    /// Library tells a folder from a later one with its name by this, also in a
+    /// Home that is built with musl. What comes into the folder does not change it.
+    #[test]
+    fn a_later_folder_with_the_same_name_was_made_later() {
+        let home = home();
+        let held = HeldName::hold(home.path(), Path::new("mine/tour")).unwrap();
+        held.make_folder().unwrap();
+        let first = held.made().unwrap().expect("this disk knows it");
+        // Some disks count the time of a change in steps of a few milliseconds.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(home.path().join("mine/tour/note"), b"new").unwrap();
+        assert_eq!(held.made().unwrap(), Some(first));
+        held.remove().unwrap();
+        held.make_folder().unwrap();
+        assert_ne!(held.made().unwrap(), Some(first));
+    }
+
+    /// A save between the look and the removal stays, under its own name.
+    #[test]
+    fn a_file_that_was_saved_again_is_not_removed_with_the_old_mark() {
+        let home = home();
+        let held = HeldName::hold(home.path(), Path::new("mine/inner/note")).unwrap();
+        held.create_file(b"old").unwrap();
+        let old = held.mark().unwrap();
+        held.replace_file(b"new", || ()).unwrap();
+        let new = held.mark().unwrap();
+        // Some disks count the time of a change in steps of a few milliseconds.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!held.remove_as_marked(old).unwrap());
+        assert_eq!(held.mark().unwrap(), new, "it was moved aside");
+        let folder = home.path().join("mine/inner");
+        assert_eq!(fs::read(folder.join("note")).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        assert!(held.remove_as_marked(held.mark().unwrap()).unwrap());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        let gone = held.remove_as_marked(old).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// A disk that counts in whole seconds shows the same time for two writes into
+    /// one file. The size still tells them apart.
+    #[test]
+    fn a_file_that_grew_within_one_step_of_the_clock_is_not_removed() {
+        let home = home();
+        let held = HeldName::hold(home.path(), Path::new("mine/inner/note")).unwrap();
+        held.create_file(b"old").unwrap();
+        let old = held.mark().unwrap();
+        let mut file = held.open_to_write(true).unwrap();
+        let time = file.metadata().unwrap().modified().unwrap();
+        io::Write::write_all(&mut file, b" and new").unwrap();
+        file.set_modified(time).unwrap();
+        assert_eq!(
+            held.mark().unwrap().unwrap().modified,
+            old.unwrap().modified
+        );
+        assert!(!held.remove_as_marked(old).unwrap());
+        let note = fs::read(home.path().join("mine/inner/note")).unwrap();
+        assert_eq!(note, b"old and new");
+    }
+
+    /// Somebody else in Home is between the look at a file and the next step. A
+    /// removal and a save both wait for that.
+    #[test]
+    fn a_removal_and_a_save_wait_for_whoever_is_at_work_in_the_folder() {
+        for removes in [true, false] {
+            let home = home();
+            let path = home.path().join("mine/inner/note");
+            let held = HeldName::hold(home.path(), Path::new("mine/inner/note")).unwrap();
+            held.create_file(b"old").unwrap();
+            let old = held.mark().unwrap();
+            let at_work = File::open(path.parent().unwrap()).unwrap();
+            at_work.lock().unwrap();
+            let (tell, told) = std::sync::mpsc::channel();
+            let waits = std::thread::spawn(move || {
+                let removed = match removes {
+                    true => held.remove_as_marked(old).unwrap(),
+                    false => held.replace_file(b"new", || ()).is_err(),
+                };
+                let _ = tell.send(());
+                removed
+            });
+            let waited = told.recv_timeout(std::time::Duration::from_millis(300));
+            assert!(waited.is_err(), "removes {removes}: it did not wait");
+            fs::write(&path, b"theirs").unwrap();
+            drop(at_work);
+            assert!(!waits.join().unwrap());
+            let last: &[u8] = if removes { b"theirs" } else { b"new" };
+            assert_eq!(fs::read(&path).unwrap(), last);
+        }
+    }
+
+    /// The helper that saves the files of apps is refused a lock in its box on
+    /// Linux. So it never asks for one.
+    #[test]
+    fn a_file_of_an_app_is_saved_without_a_lock() {
+        let home = home();
+        let at_work = File::open(home.path().join("mine/inner")).unwrap();
+        at_work.lock().unwrap();
+        let held = HeldName::hold(home.path(), Path::new("mine/inner/note")).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            held.replace_whole(b"old").unwrap();
+            held.replace_whole(b"new").unwrap();
+            let _ = tell.send(());
+        });
+        let saved = told.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(saved.is_ok(), "it waits for a lock");
+        let note = fs::read(home.path().join("mine/inner/note")).unwrap();
+        assert_eq!(note, b"new");
     }
 
     /// Every way to save a name in a held folder, stopped after each of its steps.

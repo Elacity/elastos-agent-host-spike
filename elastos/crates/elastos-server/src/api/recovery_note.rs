@@ -13,7 +13,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use elastos_wallet_contract::WipingJson;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const SCHEMA: &str = "elastos.recovery.kit-note/v1";
@@ -22,21 +24,31 @@ const SCHEMA: &str = "elastos.recovery.kit-note/v1";
 #[serde(default)]
 pub(super) struct KitNote {
     schema: String,
+    /// One name for each import that has begun and has not ended, whatever its kit
+    /// holds. One that was stopped, or did not bring everything, stays until another
+    /// one is whole.
+    under_way: BTreeSet<String>,
     /// Wallet accounts of an imported kit that are not here yet.
     waiting: BTreeSet<String>,
     /// Wallet accounts that came from the last imported kit.
     held: BTreeSet<String>,
     /// Parts that the last saved kit does not have.
     left_out: Vec<String>,
+    /// The Profile of the last imported kit did not come back.
+    profile_missing: bool,
 }
 
 impl KitNote {
-    pub(super) fn waits_for_wallet(&self) -> bool {
-        !self.waiting.is_empty()
+    pub(super) fn unfinished(&self) -> bool {
+        !self.under_way.is_empty() || !self.waiting.is_empty()
     }
 
     pub(super) fn lacks_a_part(&self) -> bool {
         !self.left_out.is_empty()
+    }
+
+    pub(super) fn lost_its_profile(&self) -> bool {
+        self.profile_missing
     }
 
     #[cfg(unix)]
@@ -72,6 +84,15 @@ pub(super) fn read(data_dir: &Path, principal_id: &str) -> KitNote {
     })
 }
 
+/// Why this person gets no new Profile now, or `None`. Only an account without a
+/// Profile is asked. Its kit may still bring one, and to everybody who knows that
+/// one a new Profile is another person.
+pub(super) fn refuses_a_new_profile(data_dir: &Path, principal_id: &str) -> Option<&'static str> {
+    (read(data_dir, principal_id).unfinished()).then_some(
+        "Your recovery is not finished, so Home makes no new Profile. Import the same Recovery Kit again",
+    )
+}
+
 fn change(
     data_dir: &Path,
     principal_id: &str,
@@ -101,36 +122,97 @@ fn digests<'a>(
         .collect()
 }
 
-/// Before the account comes back. The answer says whether this call began the
-/// waiting, for [`import_refused`].
+/// The imports that run in this Home now, by the names that the notes have for them.
+static RUNNING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn running() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+    RUNNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One import, from its begin to its end. Two can run at once, and each ends for itself.
+#[must_use]
+pub(super) struct Import {
+    name: String,
+    /// The Wallet accounts that wait because of this import only.
+    waits_for: BTreeSet<String>,
+}
+
+impl Drop for Import {
+    fn drop(&mut self) {
+        running().remove(&self.name);
+    }
+}
+
+/// Before the account comes back, also for a kit without a Wallet account.
 pub(super) fn import_begins(
     data_dir: &Path,
     principal_id: &str,
     accounts: &BTreeSet<String>,
-) -> anyhow::Result<bool> {
-    let mut began = false;
+) -> anyhow::Result<Import> {
+    let mut import = Import {
+        name: hex::encode(rand::random::<[u8; 16]>()),
+        waits_for: digests(principal_id, accounts.iter().map(String::as_str)),
+    };
+    running().insert(import.name.clone());
     change(data_dir, principal_id, |note| {
-        began = !note.waits_for_wallet();
-        note.waiting
-            .extend(digests(principal_id, accounts.iter().map(String::as_str)));
+        import
+            .waits_for
+            .retain(|account| !note.waiting.contains(account));
+        note.waiting.extend(import.waits_for.iter().cloned());
+        note.under_way.insert(import.name.clone());
     })?;
-    Ok(began)
+    Ok(import)
 }
 
 /// The import changed nothing, so nothing waits because of it.
-pub(super) fn import_refused(data_dir: &Path, principal_id: &str) {
-    tell(change(data_dir, principal_id, |note| note.waiting.clear()));
+pub(super) fn import_refused(data_dir: &Path, principal_id: &str, import: &Import) {
+    tell(change(data_dir, principal_id, |note| {
+        note.under_way.remove(&import.name);
+        note.waiting
+            .retain(|account| !import.waits_for.contains(account));
+    }));
 }
 
-/// Every Wallet account of the kit is here. `left_out` names what the kit itself
-/// was saved without.
+/// Whether the Profile of the kit came back, also when Wallet did not yet. A kit
+/// without a Profile leaves a missing one missing.
+pub(super) fn profile_came(data_dir: &Path, principal_id: &str, people: &str) {
+    tell(change(data_dir, principal_id, |note| match people {
+        "restored" => note.profile_missing = false,
+        "incomplete" => note.profile_missing = true,
+        _ => {}
+    }));
+}
+
+/// What the kit itself says that it was saved without.
+pub(super) fn parts_left_out<'a>(kit: &Value, known: [&'a str; 2]) -> Vec<&'a str> {
+    let named = kit.pointer("/included/left_out").and_then(Value::as_array);
+    let mut parts: Vec<&str> = known
+        .into_iter()
+        .filter(|part| named.is_some_and(|named| named.iter().any(|name| name == part)))
+        .collect();
+    if parts.is_empty() && named.is_some_and(|named| !named.is_empty()) {
+        parts.push("a part of a later version");
+    }
+    parts
+}
+
+/// The import has ended: every Wallet account of the kit is here. `import` is none for a kit
+/// that was here already. Another import that still runs keeps its own place in the note.
+/// `left_out` names what the kit itself was saved without.
 pub(super) fn wallet_came_back(
     data_dir: &Path,
     principal_id: &str,
     accounts: &BTreeSet<String>,
     left_out: &[&str],
+    import: Option<&Import>,
 ) {
+    let own = import.map(|import| &import.name);
     tell(change(data_dir, principal_id, |note| {
+        let running = running();
+        note.under_way
+            .retain(|name| Some(name) != own && running.contains(name));
         note.held = digests(principal_id, accounts.iter().map(String::as_str));
         let held = &note.held;
         note.waiting.retain(|account| !held.contains(account));
@@ -156,5 +238,250 @@ pub(super) fn kit_saved(
 fn tell(noted: anyhow::Result<()>) {
     if let Err(error) = noted {
         tracing::warn!("Home could not write its note about a Recovery Kit: {error:#}");
+    }
+}
+
+/// The parts of a Recovery Kit that this version writes and restores.
+const KNOWN_KIT_PARTS: &str = "schema bundle_id principal_id localhost_root data_kit wallet_recovery_keys included created_at instructions people_identity creator_recovery_wraps";
+
+/// What it knows inside them. `included` and `instructions` only describe the kit.
+const KNOWN_INSIDE: [(&str, &str); 4] = [
+    ("data_kit", "schema kit_id protector_id principal_id localhost_root data_key_id recovery_phrase salt nonce wrapped_data_key encrypted_root_descriptor crypto created_at instructions"),
+    ("people_identity", "schema profile_authority_bundle contact_store_state profile_contact_store_state"),
+    ("creator_recovery_wraps", "mint_id canonical_creator_recovery_wrap"),
+    ("wallet_recovery_keys", "schema account_id label chain_namespace address secret_type private_key_hex note"),
+];
+
+const LEFT_IN_KIT: &str = "Not everything in this Recovery Kit came back. It has a part that this version of Home does not know. Keep this kit, and import it again when a later version can use that part.";
+
+/// This version cannot check the keys of the kit, so it takes nothing from it.
+#[derive(Debug)]
+pub(super) struct KitOfALaterVersion;
+
+impl std::fmt::Display for KitOfALaterVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A later version of Home made this Recovery Kit, and this version cannot check its keys safely. Update Home first.")
+    }
+}
+
+impl std::error::Error for KitOfALaterVersion {}
+
+/// Every format of a kit and its parts has version 1 here.
+pub(super) fn is_later(part: &Value) -> bool {
+    let version = (part["schema"].as_str()).and_then(|schema| schema.rsplit_once("/v"));
+    version.is_some_and(|(_, number)| number.parse::<u32>().is_ok_and(|number| number > 1))
+}
+
+/// The kit, its key or the ciphers of that key are of a kind that is not known here.
+pub(super) fn has_later_keys(kit: &Value) -> bool {
+    use elastos_runtime::auth::{
+        validate_principal_root_crypto_profile, PrincipalRootCryptoProfileV1,
+    };
+    let key = &kit["data_kit"];
+    let later_cipher = match PrincipalRootCryptoProfileV1::deserialize(&key["crypto"]) {
+        Ok(crypto) => validate_principal_root_crypto_profile(&crypto).is_err(),
+        Err(error) => error.to_string().starts_with("unknown field"),
+    };
+    later_cipher || is_later(kit) || is_later(key)
+}
+
+/// Wallet here opens only this kind of key, for these chains. A key without one of
+/// these fields is damaged, and Wallet says so.
+fn wallet_knows(key: &Value) -> bool {
+    let chain = key["chain_namespace"].as_str().unwrap_or("eip155");
+    ["elastos.wallet.recovery-key/v1", ""].contains(&key["schema"].as_str().unwrap_or_default())
+        && ["secp256k1_private_key_hex", ""]
+            .contains(&key["secret_type"].as_str().unwrap_or_default())
+        && (chain.split(':').next() == Some("eip155")
+            || chain == "bip122:000000000019d6689c085ae165831e93")
+}
+
+/// Whether the person of the kit has a Profile on this Home that it can read.
+fn has_own_profile(home: &Path, kit: &Value) -> bool {
+    let name = |field: &str| kit[field].as_str().unwrap_or_default();
+    let (person, root) = (name("principal_id"), name("localhost_root"));
+    let profile =
+        crate::collaboration_profile_authority::load_profile_authority(home, person, root);
+    matches!(profile, Ok(Some(_)))
+}
+
+/// Takes out of a Recovery Kit what this version does not know, so that every check
+/// after it sees only what it can check, and says for the owner what stays in the kit.
+/// `own_home` is given where the person's own Profile on that Home is enough: a later
+/// one then stays in the kit as well.
+pub(super) fn leave_unknown_in_kit(kit: &mut Value, own_home: Option<&Path>) -> Option<String> {
+    let mut left = BTreeSet::new();
+    let people = &kit["people_identity"];
+    let later = is_later(people) || is_later(&people["profile_authority_bundle"]);
+    if later && own_home.is_some_and(|home| has_own_profile(home, kit)) {
+        if let Some(kit) = kit.as_object_mut() {
+            drop(kit.remove("people_identity").map(WipingJson::from));
+        }
+        left.insert("people_identity".to_owned());
+    }
+    let mut keep = |part: &mut Value, known: &str| {
+        let Some(fields) = part.as_object_mut() else {
+            return;
+        };
+        let unknown = |name: &&String| !known.split(' ').any(|known| known == *name);
+        let unknown: Vec<_> = fields.keys().filter(unknown).cloned().collect();
+        for name in unknown {
+            let value = WipingJson::from(fields.remove(&name).unwrap_or_default());
+            if ![Value::Null, json!([]), json!({})].contains(&*value) {
+                left.insert(name);
+            }
+        }
+    };
+    keep(kit, KNOWN_KIT_PARTS);
+    for (part, known) in KNOWN_INSIDE {
+        match kit.get_mut(part) {
+            Some(Value::Array(entries)) => entries.iter_mut().for_each(|entry| keep(entry, known)),
+            Some(part) => keep(part, known),
+            None => {}
+        }
+    }
+    if let Some(Value::Array(keys)) = kit.get_mut("wallet_recovery_keys") {
+        let (known, other): (Vec<_>, _) = std::mem::take(keys).into_iter().partition(wallet_knows);
+        *keys = known;
+        if *WipingJson::from(Value::Array(other)) != json!([]) {
+            left.insert("wallet_recovery_keys".to_owned());
+        }
+    }
+    if let Some(Value::Object(people)) = kit.get_mut("people_identity") {
+        for name in ["contact_store_state", "profile_contact_store_state"] {
+            if people.get(name).is_some_and(is_later) {
+                drop(people.remove(name).map(WipingJson::from));
+                left.insert(name.to_owned());
+            }
+        }
+    }
+    // The names come out of a file, so only plain words are shown.
+    let plain = |name: &&String| {
+        let ours = |word| !["did", "carrier", "network", "internet"].contains(&word);
+        let letters = |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_');
+        (1..=40).contains(&name.len()) && name.bytes().all(letters) && name.split('_').all(ours)
+    };
+    let names: Vec<_> = (left.iter().filter(plain).take(3))
+        .map(|name| format!("\"{}\"", name.replace('_', " ")))
+        .collect();
+    let named = match names.is_empty() {
+        true => String::new(),
+        false => format!(" In the file it is called {}.", names.join(" and ")),
+    };
+    (!left.is_empty()).then(|| format!("{LEFT_IN_KIT}{named}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One import after another, and one that was refused before it changed anything.
+    #[test]
+    fn an_import_is_unfinished_from_its_begin_to_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dir, person) = (dir.path(), "person:a");
+        crate::auth::store_test_human_principal(dir, person);
+        let waits = || refuses_a_new_profile(dir, person).is_some();
+        let (none, one) = (BTreeSet::new(), BTreeSet::from(["wallet:a".to_string()]));
+        let begins = |accounts| import_begins(dir, person, accounts).unwrap();
+        let ends = |accounts, import: &Import| {
+            wallet_came_back(dir, person, accounts, &[], Some(import));
+        };
+        assert!(!waits());
+        for accounts in [&none, &one] {
+            let import = begins(accounts);
+            assert!(waits(), "{accounts:?}");
+            import_refused(dir, person, &import);
+            assert!(!waits(), "{accounts:?}");
+            // One was stopped, and the next one brings everything.
+            drop(begins(accounts));
+            assert!(waits(), "{accounts:?}");
+            ends(accounts, &begins(accounts));
+            assert!(!waits(), "{accounts:?}");
+        }
+        // The end of another kit is not the end of one that has keys to come.
+        drop(begins(&one));
+        ends(&none, &begins(&none));
+        assert!(waits());
+    }
+
+    /// Two imports at once. Neither end, whole or refused, ends the other one.
+    #[test]
+    fn of_two_imports_each_ends_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dir, person) = (dir.path(), "person:a");
+        crate::auth::store_test_human_principal(dir, person);
+        let waits = || refuses_a_new_profile(dir, person).is_some();
+        let (none, one) = (BTreeSet::new(), BTreeSet::from(["wallet:a".to_string()]));
+        let begins = |accounts| import_begins(dir, person, accounts).unwrap();
+        for how in ["here already", "whole", "refused"] {
+            let first = begins(&none);
+            let second = (how != "here already").then(|| begins(&none));
+            match &second {
+                Some(second) if how == "refused" => import_refused(dir, person, second),
+                second => wallet_came_back(dir, person, &none, &[], second.as_ref()),
+            }
+            assert!(waits(), "{how}: the first one still runs");
+            wallet_came_back(dir, person, &none, &[], Some(&first));
+            assert!(!waits(), "{how}");
+        }
+        // Both hold the same key. Without the second one it still waits for the first.
+        let first = begins(&one);
+        import_refused(dir, person, &begins(&one));
+        assert!(read(dir, person).waiting.len() == 1 && waits());
+        import_refused(dir, person, &first);
+        assert!(!waits());
+    }
+
+    #[test]
+    fn a_kit_says_when_something_stays_in_it() {
+        let ours = json!({ "schema": "s", "people_identity": {}, "wallet_recovery_keys": [1] });
+        assert_eq!(left_in_kit(&ours), None);
+        // 2.1 writes Creator's keys into every kit, empty for who published nothing.
+        let mut kit = ours.clone();
+        for wraps in [json!([]), json!([{ "mint_id": "aa" }])] {
+            kit["creator_recovery_wraps"] = wraps;
+            assert_eq!(left_in_kit(&kit), None);
+        }
+        for nothing in [json!({}), json!([]), Value::Null] {
+            kit["of_tomorrow"] = nothing;
+            assert_eq!(left_in_kit(&kit), None);
+        }
+        let named = format!("{LEFT_IN_KIT} In the file it is called \"of tomorrow\".");
+        for part in [
+            json!({ "a": 1 }),
+            json!([1]),
+            json!("a"),
+            json!(0),
+            json!(false),
+        ] {
+            kit["of_tomorrow"] = part;
+            assert_eq!(left_in_kit(&kit).as_ref(), Some(&named));
+        }
+        // A name out of the file is shown only when it is plain words, and never many.
+        for (names, end) in [
+            (
+                vec!["<b>", "did_of_tomorrow", "Press Buy now"],
+                "that part.",
+            ),
+            (
+                vec!["a", "b", "c", "d"],
+                "called \"a\" and \"b\" and \"c\".",
+            ),
+        ] {
+            let mut kit = ours.clone();
+            for name in names {
+                kit[name] = json!(1);
+            }
+            let left = left_in_kit(&kit).unwrap();
+            assert!(
+                left.starts_with(LEFT_IN_KIT) && left.ends_with(end),
+                "{left}"
+            );
+        }
+    }
+
+    fn left_in_kit(kit: &Value) -> Option<String> {
+        leave_unknown_in_kit(&mut kit.clone(), None)
     }
 }

@@ -69,7 +69,7 @@ test("Library delete confirmation isolates an outside filename", () => {
   );
   assert.equal(SPOOF.includes(RLO), true, "the stored name keeps its marks");
   const decision = {
-    classList: { remove() {}, add() {} },
+    classList: { remove() {}, add() {}, contains: () => true },
     innerHTML: "",
     ownerDocument: { activeElement: null },
     contains: () => false,
@@ -617,7 +617,7 @@ test("Marketplace Buy, Install and Remove sheets isolate the outside name", () =
     foundAction: () => "Install", formatMoney: () => ({ value: "1", unit: "units", title: "1 base units of token" }),
   });
   for (const name of ["escapeHtml", "escapeAttr", "outsideNameHtml", "mediaSubtitle", "renderDetail",
-    "showBuyConfirmation", "showFoundDetail", "showAppDetail"]) {
+    "showBuyConfirmation", "foundApp", "showFoundDetail", "showAppDetail"]) {
     vm.runInContext(functionSource(source, name), context);
   }
   for (const [question, open] of [["Buy", () => context.showBuyConfirmation("mint")],
@@ -702,7 +702,7 @@ test("closing the MetaMask review means no", () => {
 
 test("Library Share and Download isolate an outside filename", () => {
   const decision = {
-    classList: { remove() {}, add() {} },
+    classList: { remove() {}, add() {}, contains: () => true },
     innerHTML: "",
     ownerDocument: { activeElement: null },
     contains: () => false,
@@ -818,7 +818,7 @@ test("Protect and List isolates an outside filename in its title and its sentenc
     assert.match(decision.innerHTML, /data-protect-and-list-object><bdi dir="auto" style="unicode-bidi:isolate">invoice_\uFFFDfdp\.exe<\/bdi>/);
     assert.equal(decision.innerHTML.includes(RLO), false);
     assert.equal(isolatedName(summary)?.textContent, SHOWN);
-    assert.equal(inboxText(summary), `Protect ${SHOWN} and request a listing for 2 copies at 5 base units each.`);
+    assert.equal(inboxText(summary), `Open Creator for ${SHOWN}. Save your Recovery Kit to back up your identity, keys, and creator recovery records. Keep copies of your files backed up separately.`);
   } finally {
     globalThis.document = savedDocument;
   }
@@ -854,7 +854,7 @@ test("Inbox leaves no direction mark in words nobody marked as outside", async (
 
 test("ordinary Library list and preview names stay unchanged", () => {
   const render = read("capsules/library/browser/src/render.js");
-  const preview = read("capsules/library/browser/src/preview.js");
+  const preview = read("capsules/library/browser/src/preview.js") + read("capsules/library/browser/src/preview-window.js");
   assert.equal(render.includes("outsideNameHtml"), false);
   assert.equal(preview.includes("outsideNameHtml"), false);
   assert.match(render, /escapeHtml\(object\.name\)/);

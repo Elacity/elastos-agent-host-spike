@@ -526,6 +526,9 @@ pub(crate) enum Request {
     /// The owner asks for this bundle, even one declined before. An approval
     /// from a terminal names the list it was given for.
     Owner(Option<u64>),
+    /// The owner installs an app that was not on the list when it had this
+    /// number. One that was installed and removed meanwhile stays removed.
+    New(u64),
     /// The owner updates the installation with this number. Loading the update
     /// takes a while, and an app that was removed meanwhile stays removed.
     Update(u64),
@@ -551,6 +554,16 @@ pub(crate) async fn update_installed_app(
     number: u64,
 ) -> Result<InstalledAppRecord> {
     install(runtime, data_dir, cid, Request::Update(number)).await
+}
+
+/// An install that began when the app was not on the list with this number.
+pub(crate) async fn install_new_app(
+    runtime: &Runtime,
+    data_dir: &Path,
+    cid: &str,
+    number: u64,
+) -> Result<InstalledAppRecord> {
+    install(runtime, data_dir, cid, Request::New(number)).await
 }
 
 /// An install the owner approved while the list had this number.
@@ -746,6 +759,14 @@ fn commit(
     } else {
         ensure!(!approve, "This app has no pending update");
         ensure!(!matches!(request, Request::Update(_)), REMOVED_MEANWHILE);
+        if let Request::New(number) = request {
+            let key = removal_key(dir, &app.publisher_did, &app.app_name);
+            let removed = removals().get(&key).copied();
+            ensure!(
+                removed.is_none_or(|at| at <= number),
+                REMOVED_WHILE_INSTALLING
+            );
+        }
         // The owner removed the app while this refresh was downloading.
         if request == Request::Refresh {
             return Ok(app);
@@ -829,6 +850,8 @@ const BUSY: &str = "Home is busy with other files. Try again.";
 pub(crate) const APPS_CHANGED: &str = "The installed apps changed since this was asked";
 pub(crate) const REMOVED_MEANWHILE: &str =
     "You removed this app while its update was loading. It stays removed.";
+const REMOVED_WHILE_INSTALLING: &str =
+    "You removed this app while another window was loading it. It stays removed.";
 pub(crate) const SAME_NAME: &str =
     "An installed app has the same name, with other capital letters. Remove that one first.";
 
@@ -865,7 +888,13 @@ pub(crate) fn told_to_owner(error: &anyhow::Error) -> Option<String> {
     Some(match text.as_str() {
         DOWNGRADE => "You have a newer version of this app. It stays.".into(),
         SAME_VERSION => "You have this version with other files. It stays. The publisher has to give the new files a higher version number.".into(),
-        SAME_NAME | NAME_TAKEN | HOME_NAME | NEEDS_HELPER | BUSY | REMOVED_MEANWHILE => text,
+        SAME_NAME
+        | NAME_TAKEN
+        | HOME_NAME
+        | NEEDS_HELPER
+        | BUSY
+        | REMOVED_MEANWHILE
+        | REMOVED_WHILE_INSTALLING => text,
         NOT_INSTALLED => "This app is not installed.".into(),
         APPS_CHANGED => "This app was installed again since you asked. Look at it and ask again.".into(),
         _ => return None,
@@ -894,6 +923,8 @@ pub(crate) fn begin_removal(dir: &Path, removal: &Removal) -> Result<()> {
         });
         ledger.open_removals.push(removal.clone());
         ledger.number += 1;
+        let key = removal_key(dir, &removal.publisher_did, &removal.app_name);
+        removals().insert(key, ledger.number);
         Ok(())
     });
     // The new list can be in place although writing it reported an error. What
@@ -908,6 +939,25 @@ pub(crate) fn begin_removal(dir: &Path, removal: &Removal) -> Result<()> {
         },
         begun => begun,
     }
+}
+
+/// The number that the list got when this Home took an app off it. An install
+/// ends with the Home that runs it, so this needs no file.
+type Removals = BTreeMap<(std::path::PathBuf, String, String), u64>;
+static REMOVALS: std::sync::Mutex<Removals> = std::sync::Mutex::new(BTreeMap::new());
+
+fn removals() -> std::sync::MutexGuard<'static, Removals> {
+    REMOVALS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn removal_key(dir: &Path, publisher: &str, app: &str) -> (std::path::PathBuf, String, String) {
+    (
+        shared_home_bundle_and_trust_dir(dir),
+        publisher.into(),
+        app.into(),
+    )
 }
 
 #[cfg(test)]
@@ -962,7 +1012,11 @@ fn commit(
     request: Request,
 ) -> Result<InstalledAppRecord> {
     match request {
-        Request::Owner(_) | Request::Update(_) | Request::Refresh | Request::Approve => {}
+        Request::Owner(_)
+        | Request::New(_)
+        | Request::Update(_)
+        | Request::Refresh
+        | Request::Approve => {}
     }
     anyhow::bail!("Installed app storage unsupported")
 }

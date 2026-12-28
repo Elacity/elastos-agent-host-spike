@@ -724,6 +724,33 @@ async fn test_chat_contact_request_binds_to_the_listing_of_a_person_visible_in_d
     assert_eq!(home.outgoing_requests().len(), 1);
 }
 
+/// Whoever makes a Profile in People shows their invite at once. Home looks for
+/// the answers to it, and takes up a new name, without another app being opened.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_profile_made_or_renamed_in_people_is_known_to_the_worker_at_once() {
+    let home = ContactRequestHome::new().await;
+    let known = || {
+        let known = home.service.registered_context_snapshot_for_test();
+        let known = known["sync"].as_array().unwrap().clone();
+        known
+            .iter()
+            .map(|one| one["profile_revision"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let first = known();
+    assert_eq!(first.len(), 1, "nobody looks for requests to this Profile");
+    let (status, body) = home
+        .post(
+            "/api/apps/people/profile",
+            Some(&home.authority.people_token),
+            serde_json::json!({ "display_name": "Another Name" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(known(), [first[0] + 1]);
+}
+
 /// A listing lasts ten minutes and is replaced before that. A request to a
 /// person chosen from Public goes to their DID and outlives it, from People
 /// and from their Chat card alike.

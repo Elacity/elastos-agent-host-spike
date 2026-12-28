@@ -948,13 +948,17 @@ fn declared_versus_mapped_open() {
     // The Runtime owns messaging send and next_event, so no manifest does.
     // Home answers services list and change itself, for its own Sharing app,
     // and the eight of people, for its own People app.
-    assert_eq!(mapped_only.len(), 62);
+    // `object/buy_offer` of 2.1 is in no manifest either.
+    assert_eq!(mapped_only.len(), 63);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
     match scheme {
         "localhost" | "webspace" => op != "ping",
-        "object" => !matches!(op, "status" | "events" | "buy" | "list_runtime_custody"),
+        "object" => !matches!(
+            op,
+            "status" | "events" | "buy" | "buy_offer" | "list_runtime_custody"
+        ),
         "content" => op != "status",
         // `ensure_started` starts the IPFS node; it reads or stores no file.
         "ipfs" => !matches!(op, "status" | "health" | "ensure_started"),
@@ -987,7 +991,8 @@ fn file_operations_first() {
     // Messaging send and next_event name a person, not a file.
     // Services list and change are about what a person shares, not a file, and
     // the eight of people are about whom they know.
-    assert_eq!(all.len() - file.len(), 108);
+    // `object/buy_offer` pays for one item of a seller; it is no file either.
+    assert_eq!(all.len() - file.len(), 109);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -1334,7 +1339,7 @@ fn mapped_but_not_dispatchable_today() {
     .collect();
     // object_resource dispatches all three archive operations. Only the
     // local Assistant bridge dispatches assistant/get and assistant/put.
-    assert_eq!(pairs(&table).len(), 173);
+    assert_eq!(pairs(&table).len(), 174);
     assert_eq!(total, 28);
     assert_eq!(gap, expected);
 }

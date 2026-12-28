@@ -4,17 +4,33 @@
 use elastos_capsule_os::ui::{Block, Confirmation, Control, Item, Span, Table};
 use elastos_capsule_os::{Choice, Document};
 
-use crate::summary::{key, Contact, Public, Summary, Visible};
+use crate::summary::{key, Contact, Contacts, Public, Summary, Visible};
 
 /// Contacts that have a button of their own. With more, a table lists them and
 /// the person types a name.
 const CONTACT_BUTTONS: usize = 5;
-/// The same for the contacts that a typed name found: the field and the way
-/// back to all of them need two places.
-const FOUND_BUTTONS: usize = 3;
+/// The same for the contacts that a typed name found. The field and the way back
+/// to all of them need two places. More than these turn pages, so that everybody
+/// can be opened, also Ann beside Anna and Anne.
+const FOUND_BUTTONS: usize = 6;
 pub const TABLE_ROWS: usize = 24;
 pub const PUBLIC_BUTTONS: usize = 4;
 const PUBLIC_LINES: usize = 20;
+
+/// Why nobody can be added now. Home offers Public and invites only with a
+/// Profile, so a missing one comes first. Until there is one, Home does not say
+/// whether it reaches other Homes, so nothing is promised.
+fn nobody_to_add(summary: &Summary) -> &'static str {
+    let state = summary.profile.as_ref().map_or("", |it| it.state.as_str());
+    match (summary.id.as_str(), state) {
+        ("", "setup") => "Create your Profile first.",
+        ("", _) => PROFILE_UNREADABLE,
+        _ => "This Home has no way to other people's Homes, so nobody can be added here.",
+    }
+}
+
+const PROFILE_UNREADABLE: &str =
+    "Profile could not be verified. Use Recovery in System before continuing.";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum View {
@@ -126,7 +142,7 @@ impl State {
             },
             View::Add => self.add(&mut page, summary)?,
             View::Profile => self.profile(&mut page, summary)?,
-            View::Public => self.public(&mut page, &summary.public)?,
+            View::Public => self.public(&mut page, summary)?,
         }
         Ok(page)
     }
@@ -173,8 +189,12 @@ impl State {
                 found => format!("{found} with “{}” in their name:", clean(&summary.find)),
             })?;
         }
-        if contacts.found <= room {
-            for contact in &contacts.rows {
+        if searching || contacts.found <= room {
+            let turns = contacts.rows.len() > room;
+            let shown = if turns { room - 1 } else { room };
+            let pages = contacts.rows.len().div_ceil(shown).max(1);
+            let first = self.page % pages * shown;
+            for contact in contacts.rows.iter().skip(first).take(shown) {
                 let status = if contact.name.trim().is_empty() {
                     String::new()
                 } else {
@@ -183,6 +203,10 @@ impl State {
                 let label = label(&contact.title(), &status);
                 page.button(&format!("person.{}", key(&contact.id)), &label)?;
             }
+            if turns {
+                page.button("more.people", "More people")?;
+            }
+            self.not_listed(page, contacts)?;
         } else {
             self.table(page, summary)?;
         }
@@ -190,10 +214,15 @@ impl State {
             page.text_field("find", "Open somebody: type their name")?;
         }
         if searching {
-            page.button("find.all", "Show everybody")?;
+            // The other parts of People are there again with everybody.
+            return page.button("find.all", "Show everybody");
         }
         page.push(Block::Rule)?;
-        page.button("view.add", "Invite someone")?;
+        if summary.public.configured {
+            page.button("view.add", "Invite someone")?;
+        } else {
+            page.paragraph(nobody_to_add(summary))?;
+        }
         page.button("view.profile", "Your Profile")?;
         page.button("view.public", "Public")
     }
@@ -210,16 +239,20 @@ impl State {
             vec!["Name".into(), "Status".into()],
             rows,
         )))?;
-        if contacts.rows.len() < contacts.found {
-            page.paragraph(&format!(
-                "{} more are not in this list. Type a name to find them.",
-                contacts.found - contacts.rows.len()
-            ))?;
-        }
-        if pages > 1 && summary.find.is_empty() {
+        self.not_listed(page, contacts)?;
+        if pages > 1 {
             page.button("more.people", "More people")?;
         }
         Ok(())
+    }
+
+    fn not_listed(&self, page: &mut Document, contacts: &Contacts) -> Drawn {
+        match contacts.found.saturating_sub(contacts.rows.len()) {
+            0 => Ok(()),
+            more => page.paragraph(&format!(
+                "{more} more are not in this list. Type a name to find them."
+            )),
+        }
     }
 
     fn contact(&self, page: &mut Document, contact: &Contact) -> Drawn {
@@ -253,14 +286,16 @@ impl State {
         page.heading(
             1,
             match self.wanted {
-                Some(_) => "Add somebody",
-                None => "Invite someone you know",
+                None if summary.public.configured => "Invite someone you know",
+                _ => "Add somebody",
             },
         )?;
         self.tell(page)?;
         if summary.id.is_empty() {
-            page.paragraph("Create your Profile first. Then you can add people.")?;
+            page.paragraph(nobody_to_add(summary))?;
             page.button("view.profile", "Your Profile")?;
+        } else if !summary.public.configured {
+            page.paragraph(nobody_to_add(summary))?;
         } else if let Some(wanted) = &self.wanted {
             page.paragraph("Send a contact request to this person?")?;
             page.push(Block::Code {
@@ -325,13 +360,14 @@ impl State {
             _ => {
                 page.heading(1, "Profile unavailable")?;
                 self.tell(page)?;
-                page.paragraph(
-                    "Profile could not be verified. Use Recovery in System before continuing.",
-                )?;
+                page.paragraph(PROFILE_UNREADABLE)?;
             }
         }
         if !summary.id.is_empty() {
-            page.paragraph("Your ID. Give it to somebody who wants to add you.")?;
+            page.paragraph(match summary.public.configured {
+                true => "Your ID. Give it to somebody who wants to add you.",
+                false => "Your ID.",
+            })?;
             page.push(Block::Code {
                 text: clean(&summary.id),
             })?;
@@ -339,10 +375,14 @@ impl State {
         page.button("view.contacts", "Back to your contacts")
     }
 
-    fn public(&self, page: &mut Document, public: &Public) -> Drawn {
+    fn public(&self, page: &mut Document, summary: &Summary) -> Drawn {
+        let public = &summary.public;
         page.heading(1, "Public")?;
         self.tell(page)?;
-        page.paragraph(&clean(&public.message))?;
+        match summary.id.is_empty() {
+            true => page.paragraph(nobody_to_add(summary))?,
+            false => page.paragraph(&clean(&public.message))?,
+        }
         if public.enabled && matches!(public.status.as_str(), "visible" | "connecting") {
             page.paragraph("People can find you while you are signed in to Home.")?;
         }

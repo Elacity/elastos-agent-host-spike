@@ -227,8 +227,9 @@ try {
     }, color), "base64");
   }
   const red = await png("#e02030"), blue = await png("#2050e0");
+  const choose = (frame, bytes) => frame.locator("#background-input").setInputFiles({ name: "background.png", mimeType: "image/png", buffer: bytes });
   async function upload(frame, bytes) {
-    await frame.locator("#background-input").setInputFiles({ name: "background.png", mimeType: "image/png", buffer: bytes });
+    await choose(frame, bytes);
     await frame.locator('[data-field="background-status"]').filter({ hasText: "Updated." }).waitFor();
   }
   async function pixel(frame, selector, color) {
@@ -334,8 +335,9 @@ try {
     assert.equal(await system.evaluate(() => window.imageUrls.size), 0);
     await waitFor(async () => await admin.gui().evaluate(() => window.imageUrls.size === 0));
     // The actual System error gives a recovery action; reopening retries.
+    // It follows on "Updated." at once.
     refuseNextRead = true;
-    await upload(system, blue);
+    await choose(system, blue);
     await system.locator('[data-field="background-status"]').filter({ hasText: "Close System and open it to retry." }).waitFor();
     assert.equal(await system.evaluate(() => window.imageUrls.size), 0);
     await admin.gui().locator('.window[data-target="system"] [data-action="close"]').first().click();

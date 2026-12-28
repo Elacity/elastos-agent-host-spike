@@ -37,7 +37,10 @@ test("Chat and the release note say that a Community message stays", () => {
     /What you write in Community cannot be taken back\.\*\* Everybody in Community can read it, and you cannot hide a person yet\./);
 });
 
-test("Welcome and the release note say that Home does not start with its computer", () => {
+test("Welcome, System and the release note say that Home does not start with its computer", () => {
+  // Welcome is gone after the first press. System keeps the line, and says that it goes with Home.
+  assert.match(read("capsules/system/browser/index.html"),
+    /data-settings="about".*Start Home<\/div> <p class="pc2-card-sublabel">Home does not start with its computer\. After a restart, open a terminal there and run: <code>elastos home --browser<\/code><\/p> <p class="pc2-card-sublabel">This page is not there while Home is stopped, so write the line down\.<\/p>/);
   assert.match(read("capsules/home-gui/browser/home-gui-template.html"),
     /Home does not start with its computer\. After a restart, open a terminal there and run: <code>elastos home --browser<\/code>/);
   assert.match(read("docs/RELEASE_3.0.md"),

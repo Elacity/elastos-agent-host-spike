@@ -41,3 +41,30 @@ test("a window on another Desktop comes to the person who chooses it", { timeout
   assert.equal(await textIn("people"), "half written message");
   await noErrors();
 });
+
+// Its Desktop can be closed while a window fills the screen.
+test("a window whose Desktop was closed meanwhile comes back from fullscreen", { timeout: 60000 }, async (t) => {
+  const home = await startHome(t);
+  const { page, desktop, open, press, overview, textIn, windowOf, noErrors } = await home.visit();
+  const second = '.mission-space-thumb[data-space-id^="desk-"]';
+  await overview();
+  await desktop.locator(".mission-space-add").click();
+  await desktop.locator(second).click();
+  await desktop.locator('body:not(.expose-active):not([data-active-stage="desktop"])').waitFor();
+  await (await open("people")).locator("textarea").fill("half written message");
+  await press("people", "maximize");
+  await desktop.locator('body[data-stage-kind="fullscreen"]').waitFor();
+
+  await overview();
+  await desktop.locator(second).hover();
+  await desktop.locator(`${second} .mission-space-close`).click();
+  await desktop.locator(second).waitFor({ state: "detached" });
+  await desktop.locator('.mission-space-thumb:not([data-space-id="desktop"])').click();
+  await desktop.locator('body[data-stage-kind="fullscreen"]:not(.expose-active)').waitFor();
+  await desktop.locator("#toolbar-home").focus();
+  await page.keyboard.press("Escape");
+  await desktop.locator('body[data-active-stage="desktop"]').waitFor();
+  await windowOf("people").waitFor();
+  assert.equal(await textIn("people"), "half written message");
+  await noErrors();
+});

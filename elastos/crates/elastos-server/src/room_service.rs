@@ -10458,4 +10458,202 @@ mod tests {
             "only the owner removes an admin, also after an interrupted save: {err}"
         );
     }
+
+    #[test]
+    fn crashed_legacy_role_reinvite_with_backdated_timestamp_blocks_admin_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 250, "Owner", Some("own"));
+        let other_admin = room_test_profile(tmp.path(), 251, "OtherAdmin", Some("oadmin"));
+        let target = room_test_profile(tmp.path(), 252, "Target", Some("tgt"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Role Crash Room");
+
+        let oa_inv = invite_room_member_for_test(
+            tmp.path(),
+            &owner,
+            &other_admin.profile_did,
+            RoomRole::Admin,
+        );
+        let _ = accept_room_invite_for_test(tmp.path(), &other_admin, &oa_inv.invite_id);
+
+        let tgt_inv1 =
+            invite_room_member_for_test(tmp.path(), &owner, &target.profile_did, RoomRole::Member);
+        let _ = accept_room_invite_for_test(tmp.path(), &target, &tgt_inv1.invite_id);
+
+        // Simulate legacy removed member record (active=false, role=Member, removed_at=Some(100),
+        // with NO removal epoch in key_epochs) followed by an Owner-approved Admin re-invite whose
+        // InviteAccepted epoch was written with a backdated signer timestamp before crash.
+        let paths = storage_paths(tmp.path()).unwrap();
+        let mut members: Vec<RoomMemberRecord> = read_json_or_default(&paths.members_path).unwrap();
+        for m in &mut members {
+            if m.member_did == target.profile_did {
+                m.active = false;
+                m.role = RoomRole::Member;
+                m.removed_at = Some(100);
+                m.removed_by = Some(owner.profile_did.clone());
+            }
+        }
+        write_json_atomic_with_sync(&paths.members_path, &members).unwrap();
+
+        let mut epochs: Vec<RoomKeyEpochRecord> =
+            read_json_or_default(&paths.key_epochs_path).unwrap();
+        // Legacy removal has no typed transition, including the prior acceptance.
+        epochs.retain(|epoch| {
+            !matches!(
+                &epoch.transition,
+                Some(lifecycle::RoomMembershipTransition::InviteAccepted { member_did, .. })
+                    if member_did == &target.profile_did
+            )
+        });
+        write_json_atomic_with_sync(&paths.key_epochs_path, &epochs).unwrap();
+        let reinv =
+            invite_room_member_for_test(tmp.path(), &owner, &target.profile_did, RoomRole::Admin);
+        let next_ep = epochs.last().map(|e| e.epoch + 1).unwrap_or(1);
+        epochs.push(RoomKeyEpochRecord {
+            epoch: next_ep,
+            created_at: 200,
+            created_by: target.profile_did.clone(),
+            reason: lifecycle::invite_acceptance_epoch_reason(
+                &target.profile_did,
+                &reinv.invite_id,
+            ),
+            transition: Some(lifecycle::RoomMembershipTransition::InviteAccepted {
+                member_did: target.profile_did.clone(),
+                invite_id: reinv.invite_id.clone(),
+                role: Some(RoomRole::Admin),
+                accepted_at: 1, // Backdated signer timestamp < removed_at (100)
+            }),
+        });
+        write_json_atomic_with_sync(&paths.key_epochs_path, &epochs).unwrap();
+
+        let loaded = load_state(&paths).unwrap();
+        let loaded_target = loaded
+            .members
+            .iter()
+            .find(|m| m.member_did == target.profile_did)
+            .unwrap();
+        assert_eq!(
+            loaded_target.role,
+            RoomRole::Admin,
+            "invariant repair must apply accepted Admin role even when no removal epoch exists"
+        );
+
+        let err = remove_room_member(
+            tmp.path(),
+            RoomMemberRemoveInput {
+                actor_did: other_admin.profile_did.clone(),
+                member_did: target.profile_did.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("already accepted")
+                || err.to_string().contains("cannot remove"),
+            "other admin must never remove crashed Owner-approved Admin re-invite: {err}"
+        );
+    }
+
+    #[test]
+    fn replaying_superseded_admin_invite_never_restores_admin_role_after_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guest_dir = tempfile::tempdir().unwrap();
+        let owner = room_test_profile(tmp.path(), 220, "Owner", Some("owner"));
+        let bob = room_test_profile(guest_dir.path(), 221, "Bob", Some("bob"));
+        seed_room_owner_for_test(tmp.path(), &owner.profile, "Exec Room");
+
+        // Bob is invited as Admin first, accepts, and is later removed.
+        let admin_invite_env = export_room_invite_envelope(
+            tmp.path(),
+            RoomInviteInput {
+                invited_profile_did: bob.profile_did.clone(),
+                role: RoomRole::Admin,
+            },
+            &owner.profile,
+        )
+        .unwrap();
+        let imported = import_room_invite_envelope(
+            guest_dir.path(),
+            &serde_json::to_vec(&admin_invite_env).unwrap(),
+            &bob.profile,
+        )
+        .unwrap();
+        let _ = accept_room_invite_for_test(guest_dir.path(), &bob, &imported.invite_id);
+        let admin_accept_env =
+            export_room_acceptance_envelope(guest_dir.path(), &imported.invite_id, &bob.profile)
+                .unwrap();
+        let _ = import_room_acceptance_envelope(
+            tmp.path(),
+            &serde_json::to_vec(&admin_accept_env).unwrap(),
+        )
+        .unwrap();
+        let _ = remove_room_member(
+            tmp.path(),
+            RoomMemberRemoveInput {
+                actor_did: owner.profile_did.clone(),
+                member_did: bob.profile_did.clone(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        // Owner later re-invites Bob as a plain Member, and crashes AFTER writing the new
+        // invite-tagged key epoch before invites.json/members.json finish saving.
+        let member_invite = invite_room_member(
+            tmp.path(),
+            RoomInviteInput {
+                invited_profile_did: bob.profile_did.clone(),
+                role: RoomRole::Member,
+            },
+            &owner.profile,
+        )
+        .unwrap();
+        let paths = storage_paths(tmp.path()).unwrap();
+        let mut epochs: Vec<RoomKeyEpochRecord> =
+            read_json_or_default(&paths.key_epochs_path).unwrap();
+        let next_epoch = epochs.iter().map(|e| e.epoch).max().unwrap_or(1) + 1;
+        epochs.push(RoomKeyEpochRecord {
+            epoch: next_epoch,
+            created_by: bob.profile_did.clone(),
+            created_at: now_ts() + 10,
+            reason: lifecycle::invite_acceptance_epoch_reason(
+                &bob.profile_did,
+                &member_invite.invite_id,
+            ),
+            transition: None,
+        });
+        write_json_atomic_with_sync(&paths.key_epochs_path, &epochs).unwrap();
+
+        let err = import_room_acceptance_envelope(
+            tmp.path(),
+            &serde_json::to_vec(&admin_accept_env).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("removed from room") || err.to_string().contains("superseded"),
+            "old Admin invite replay must fail closed during partial Member re-invite: {err}"
+        );
+        let state = load_state(&paths).unwrap();
+        assert!(active_member_record(&state, &bob.profile_did).is_none());
+
+        // Even if Bob later accepts Member invite2 (epoch > admin_epoch) AND his earlier Admin
+        // invite1 had a future signer-controlled timestamp, replaying invite1 is still rejected!
+        with_locked_state(tmp.path(), |_, st| {
+            st.invites[0].acted_at = Some(u64::MAX - 10);
+            Ok(())
+        })
+        .unwrap();
+        let _ = accept_room_invite_for_test(tmp.path(), &bob, &member_invite.invite_id);
+        let mut reloaded_state = load_state(&paths).unwrap();
+        let err_future = lifecycle::heal_accepted_invite_replay(
+            &mut reloaded_state,
+            0,
+            &bob.profile_did,
+            u64::MAX - 10,
+            &bob.profile,
+        )
+        .unwrap_err();
+        assert!(
+            err_future.to_string().contains("superseded"),
+            "future timestamp on old Admin invite must not bypass superseded check: {err_future}"
+        );
+    }
 }

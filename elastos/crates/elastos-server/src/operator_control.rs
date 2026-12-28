@@ -13,6 +13,17 @@ use serde::{Deserialize, Serialize};
 use tokio::io::BufReader;
 use tokio::sync::Mutex;
 
+mod client;
+#[cfg(test)]
+use client::OperatorCarrierDrain;
+pub(crate) use client::{probe_remote_custody_node_card, request_remote_custody_node_card};
+#[cfg(test)]
+pub(crate) use client::{
+    probe_remote_custody_node_card_with_relay, request_remote_custody_node_card_within,
+};
+use client::{OperatorCarrierSession, OperatorClient};
+
+#[cfg(test)]
 use crate::carrier::decode_ticket_endpoints;
 use crate::crypto::{
     domain_separated_sign, verify_release_envelope, verify_release_envelope_against_dids,
@@ -215,72 +226,6 @@ pub struct OperatorUpdateCheck {
     pub publisher_did: String,
     #[serde(default)]
     pub changes: Vec<String>,
-}
-
-/// The operation signals this owner on completion or cancellation. Its separate
-/// task retains the close future until the short-lived endpoint has drained.
-struct OperatorCarrierDrain {
-    signal: Option<tokio::sync::oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<Result<()>>>,
-}
-
-impl OperatorCarrierDrain {
-    fn new(close: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
-        Self::with_result(async move {
-            close.await;
-            Ok(())
-        })
-    }
-
-    fn with_result(close: impl std::future::Future<Output = Result<()>> + Send + 'static) -> Self {
-        let (signal, shutdown) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            let _ = shutdown.await;
-            close.await
-        });
-        Self {
-            signal: Some(signal),
-            task: Some(task),
-        }
-    }
-
-    async fn finish(mut self) -> Result<()> {
-        self.signal.take();
-        self.task
-            .take()
-            .expect("Carrier drain task remains owned")
-            .await
-            .context("drain temporary operator Carrier client")?
-    }
-}
-
-struct OperatorCarrierSession {
-    client: Arc<crate::carrier::CarrierClient>,
-    drain: OperatorCarrierDrain,
-}
-
-impl OperatorCarrierSession {
-    fn new(client: crate::carrier::CarrierClient) -> Self {
-        let client = Arc::new(client);
-        let closing = client.clone();
-        let drain = OperatorCarrierDrain::new(async move { closing.close().await });
-        Self { client, drain }
-    }
-
-    fn for_update_check(client: crate::carrier::CarrierClient) -> Self {
-        let client = Arc::new(client);
-        let closing = client.clone();
-        let drain = OperatorCarrierDrain::with_result(async move {
-            closing
-                .close_update_check(OPERATOR_UPDATE_CLOSE_TIMEOUT)
-                .await
-        });
-        Self { client, drain }
-    }
-
-    async fn finish(self) -> Result<()> {
-        self.drain.finish().await
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -507,17 +452,32 @@ pub fn load_operator_control(data_dir: &Path) -> Result<OperatorControlConfig> {
     Ok(config)
 }
 
-pub fn save_operator_control(data_dir: &Path, config: &OperatorControlConfig) -> Result<()> {
+fn with_operator_control_lock<T>(data_dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::fs::create_dir_all(data_dir)?;
-    let path = operator_control_path(data_dir);
-    let data = serde_json::to_vec_pretty(config)?;
-    std::fs::write(&path, data)?;
+    let lock_path = data_dir.join("operator-control.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let lock_file = options.open(&lock_path)?;
+    let _guard = crate::host_lock::FileLock::exclusive(lock_file)?;
+    f()
+}
+
+fn save_operator_control_unlocked(data_dir: &Path, config: &OperatorControlConfig) -> Result<()> {
+    let path = operator_control_path(data_dir);
+    let data = serde_json::to_vec_pretty(config)?;
+    crate::auth::atomic_write(&path, &data)?;
     Ok(())
+}
+
+pub fn save_operator_control(data_dir: &Path, config: &OperatorControlConfig) -> Result<()> {
+    with_operator_control_lock(data_dir, || {
+        save_operator_control_unlocked(data_dir, config)
+    })
 }
 
 /// The actions an operator peer's allow list can grant.
@@ -529,7 +489,7 @@ pub fn grantable_actions() -> Vec<&'static str> {
         .collect()
 }
 
-pub fn upsert_peer(data_dir: &Path, mut peer: OperatorPeer) -> Result<OperatorPeer> {
+fn normalize_upsert_peer(mut peer: OperatorPeer) -> Result<OperatorPeer> {
     validate_peer_did(&peer.did)?;
     peer.allow = normalize_actions(&peer.allow)?;
     // Refused only here: a stored config that names it still loads, and the
@@ -547,7 +507,10 @@ pub fn upsert_peer(data_dir: &Path, mut peer: OperatorPeer) -> Result<OperatorPe
     if let Some(ipfs_peer) = peer.ipfs_peer.as_mut() {
         *ipfs_peer = normalize_ipfs_peer(ipfs_peer)?;
     }
+    Ok(peer)
+}
 
+fn upsert_peer_unlocked(data_dir: &Path, mut peer: OperatorPeer) -> Result<OperatorPeer> {
     let mut config = load_operator_control(data_dir)?;
     if let Some(existing) = config.peers.iter_mut().find(|entry| entry.did == peer.did) {
         if !peer.label.is_empty() {
@@ -588,43 +551,78 @@ pub fn upsert_peer(data_dir: &Path, mut peer: OperatorPeer) -> Result<OperatorPe
     }
 
     config.peers.sort_by(|a, b| a.did.cmp(&b.did));
-    save_operator_control(data_dir, &config)?;
+    save_operator_control_unlocked(data_dir, &config)?;
     Ok(peer)
+}
+
+pub fn upsert_peer(data_dir: &Path, peer: OperatorPeer) -> Result<OperatorPeer> {
+    let peer = normalize_upsert_peer(peer)?;
+    with_operator_control_lock(data_dir, || upsert_peer_unlocked(data_dir, peer))
+}
+
+/// Refreshes a registered peer's connect ticket only if the peer still exists
+/// and its stored ticket matches `expected_ticket` from before the probe.
+pub(crate) fn refresh_peer_ticket_if_unchanged(
+    data_dir: &Path,
+    did: &str,
+    expected_ticket: &str,
+    new_ticket: &str,
+) -> Result<bool> {
+    validate_peer_did(did)?;
+    let expected = expected_ticket.trim();
+    let replacement = new_ticket.trim();
+    if expected.is_empty() || replacement.is_empty() || expected == replacement {
+        return Ok(false);
+    }
+    with_operator_control_lock(data_dir, || {
+        let mut config = load_operator_control(data_dir)?;
+        let Some(existing) = config.peers.iter_mut().find(|entry| entry.did == did) else {
+            return Ok(false);
+        };
+        if existing.connect_ticket.trim() != expected {
+            return Ok(false);
+        }
+        existing.connect_ticket = replacement.to_string();
+        save_operator_control_unlocked(data_dir, &config)?;
+        Ok(true)
+    })
 }
 
 /// Adds `action` to `did`'s allow list and keeps every other field and
 /// action, registering `did` when it is unknown. `upsert_peer` replaces a
 /// given allow list, so the list sent is the kept one plus `action`.
 pub(crate) fn grant_peer_action(data_dir: &Path, did: &str, action: &str) -> Result<()> {
-    let mut allow = granted_peer_actions(data_dir, did).unwrap_or_default();
-    if allow.iter().any(|granted| granted == action) {
-        return Ok(());
-    }
-    allow.push(action.to_string());
-    upsert_peer(
-        data_dir,
-        OperatorPeer {
+    validate_peer_did(did)?;
+    with_operator_control_lock(data_dir, || {
+        let mut allow = granted_peer_actions(data_dir, did).unwrap_or_default();
+        if allow.iter().any(|granted| granted == action) {
+            return Ok(());
+        }
+        allow.push(action.to_string());
+        let peer = normalize_upsert_peer(OperatorPeer {
             did: did.to_string(),
             allow,
             ..OperatorPeer::default()
-        },
-    )
-    .map(drop)
+        })?;
+        upsert_peer_unlocked(data_dir, peer).map(drop)
+    })
 }
 
 /// Takes `action` from `did`'s allow list and keeps everything else.
 pub(crate) fn revoke_peer_action(data_dir: &Path, did: &str, action: &str) -> Result<()> {
     validate_peer_did(did)?;
-    let mut config = load_operator_control(data_dir)?;
-    let Some(peer) = config.peers.iter_mut().find(|peer| peer.did == did) else {
-        return Ok(());
-    };
-    let before = peer.allow.len();
-    peer.allow.retain(|granted| granted != action);
-    if peer.allow.len() != before {
-        save_operator_control(data_dir, &config)?;
-    }
-    Ok(())
+    with_operator_control_lock(data_dir, || {
+        let mut config = load_operator_control(data_dir)?;
+        let Some(peer) = config.peers.iter_mut().find(|peer| peer.did == did) else {
+            return Ok(());
+        };
+        let before = peer.allow.len();
+        peer.allow.retain(|granted| granted != action);
+        if peer.allow.len() != before {
+            save_operator_control_unlocked(data_dir, &config)?;
+        }
+        Ok(())
+    })
 }
 
 /// The actions the owner granted to `did` in the operator peer store, or
@@ -640,15 +638,16 @@ pub fn granted_peer_actions(data_dir: &Path, did: &str) -> Option<Vec<String>> {
 
 pub fn remove_peer(data_dir: &Path, did: &str) -> Result<Option<OperatorPeer>> {
     validate_peer_did(did)?;
-
-    let mut config = load_operator_control(data_dir)?;
-    let removed = config
-        .peers
-        .iter()
-        .position(|entry| entry.did == did)
-        .map(|index| config.peers.remove(index));
-    save_operator_control(data_dir, &config)?;
-    Ok(removed)
+    with_operator_control_lock(data_dir, || {
+        let mut config = load_operator_control(data_dir)?;
+        let removed = config
+            .peers
+            .iter()
+            .position(|entry| entry.did == did)
+            .map(|index| config.peers.remove(index));
+        save_operator_control_unlocked(data_dir, &config)?;
+        Ok(removed)
+    })
 }
 
 pub async fn gather_local_node_status(data_dir: &Path) -> Result<OperatorNodeStatus> {
@@ -1232,6 +1231,43 @@ async fn attach_shell_token(
     Ok(response.token)
 }
 
+/// Query only daemons whose coordinates belong to the selected Home.
+pub(crate) async fn probe_local_custody_share(data_dir: &Path, node_key: &str) -> bool {
+    // Never through a proxy: the calls carry this Home's own session.
+    let Ok(client) = build_http_client(2) else {
+        return false;
+    };
+    for path in [
+        crate::runtime_control::gateway_runtime_coord_path(data_dir),
+        data_dir.join("runtime-coords.json"),
+        crate::runtime_control::home_runtime_coord_path(data_dir),
+    ] {
+        let Some(coords) = crate::runtime_control::read_private_runtime_coords(&path) else {
+            continue;
+        };
+        let Ok(token) = attach_shell_token(&client, &coords).await else {
+            continue;
+        };
+        let response = client
+            .get(format!(
+                "{}/api/custody/local-share/{node_key}",
+                coords.api_url
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await;
+        let _ = client
+            .post(format!("{}/api/auth/detach", coords.api_url))
+            .bearer_auth(token)
+            .send()
+            .await;
+        if response.is_ok_and(|r| r.status() == reqwest::StatusCode::NO_CONTENT) {
+            return true;
+        }
+    }
+    false
+}
+
 async fn fetch_runtime_version(client: &reqwest::Client, api_url: &str) -> Option<String> {
     client
         .get(format!("{}/api/health", api_url))
@@ -1473,58 +1509,6 @@ async fn request_remote_typed<T: DeserializeOwned>(
     action: &str,
 ) -> Result<T> {
     request_remote_typed_with_args(data_dir, peer, action, serde_json::Value::Null).await
-}
-
-/// Ask a custody node for its card. An error means the node was not reached
-/// or its answer did not verify; a refusal is the node's own.
-pub(crate) async fn request_remote_custody_node_card(
-    data_dir: &Path,
-    peer: &OperatorPeer,
-) -> Result<OperatorAnswer> {
-    request_remote_custody_node_card_within(
-        data_dir,
-        peer,
-        OPERATOR_CONNECT_TIMEOUT_SECS,
-        CUSTODY_NODE_CARD_WAIT,
-    )
-    .await
-}
-
-/// The card request with the caller's connect timeout and overall wait, for
-/// callers that must not stall on a stopped node.
-pub(crate) async fn request_remote_custody_node_card_within(
-    data_dir: &Path,
-    peer: &OperatorPeer,
-    connect_timeout_secs: u64,
-    wait: Duration,
-) -> Result<OperatorAnswer> {
-    let (client, response) = tokio::time::timeout(wait, async {
-        let client = OperatorClient::connect(peer, connect_timeout_secs).await?;
-        let response = client
-            .exchange(
-                data_dir,
-                peer,
-                OPERATOR_ACTION_CUSTODY_NODE_CARD_READ,
-                serde_json::Value::Null,
-            )
-            .await;
-        anyhow::Ok((client, response))
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("custody node card request timed out"))??;
-    // The answer is in hand: the endpoint closes in the background, outside
-    // the caller's wait. These callers run in the long-lived gateway.
-    drop(client);
-    let response = response?;
-    Ok(if response.accepted {
-        OperatorAnswer::Accepted(response.result)
-    } else {
-        OperatorAnswer::Refused(
-            response
-                .error
-                .unwrap_or_else(|| "operator request was denied".to_string()),
-        )
-    })
 }
 
 async fn request_remote_typed_with_args<T: DeserializeOwned>(
@@ -1878,12 +1862,22 @@ async fn build_operator_response(
                 Ok(root) => root,
                 Err(error) => return error_response(&ctx.local_did, request_id.clone(), error),
             };
+            let include_connect_ticket = request
+                .args
+                .get("include_connect_ticket")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
             match crate::custody_node_card::local_node_card_answer(&ctx.data_dir, &root) {
-                Ok(Some(answer)) => success_response(
-                    &ctx.local_did,
-                    request_id.clone(),
-                    serde_json::to_value(answer),
-                ),
+                Ok(Some(mut answer)) => {
+                    if include_connect_ticket {
+                        answer.connect_ticket = local_endpoint_ticket(&ctx.endpoint);
+                    }
+                    success_response(
+                        &ctx.local_did,
+                        request_id.clone(),
+                        serde_json::to_value(answer),
+                    )
+                }
                 Ok(None) => {
                     denied_response(&ctx.local_did, request_id.clone(), CUSTODY_NODE_HAS_NO_CARD)
                 }
@@ -2230,169 +2224,6 @@ fn extract_request_meta(envelope_bytes: &[u8]) -> Option<OperatorRequestPayload>
         .and_then(|payload| serde_json::from_value(payload).ok())
 }
 
-struct OperatorClient {
-    conn: iroh::endpoint::Connection,
-    /// Closes the short-lived endpoint when the request ends, or in the
-    /// background when the caller drops the request, as an expired wait does.
-    endpoint_drain: OperatorCarrierDrain,
-}
-
-impl OperatorClient {
-    async fn connect_endpoint_addr(addr: iroh::EndpointAddr, timeout_secs: u64) -> Result<Self> {
-        let (endpoint, addr) = crate::carrier::bind_short_lived_carrier_dial(addr).await?;
-        let endpoint_drain = operator_endpoint_drain(&endpoint);
-
-        let connected = match tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            endpoint.connect(addr, OPERATOR_ALPN),
-        )
-        .await
-        {
-            Ok(conn) => conn.context("operator connect failed"),
-            Err(_) => Err(anyhow::anyhow!("operator connection timed out")),
-        };
-        match connected {
-            Ok(conn) => Ok(Self {
-                conn,
-                endpoint_drain,
-            }),
-            Err(error) => {
-                // Closes in the background, so the next ticket endpoint is
-                // tried at once.
-                drop(endpoint_drain);
-                Err(error)
-            }
-        }
-    }
-
-    async fn close(self) {
-        finish_operator_endpoint(self.endpoint_drain).await;
-    }
-
-    async fn connect(peer: &OperatorPeer, timeout_secs: u64) -> Result<Self> {
-        validate_peer_did(&peer.did)?;
-
-        if !peer.connect_ticket.trim().is_empty() {
-            let ticket_endpoints = decode_ticket_endpoints(&peer.connect_ticket);
-            if ticket_endpoints.is_empty() {
-                anyhow::bail!("operator peer '{}' has an invalid connect ticket", peer.did);
-            }
-
-            // The ticket names the addresses the request is written to; every
-            // one of them must be the peer the record names, or the request
-            // could be handed to a different key.
-            let peer_key = public_key_from_did(&peer.did)?;
-            if ticket_endpoints
-                .iter()
-                .any(|endpoint| endpoint.id != peer_key)
-            {
-                anyhow::bail!(
-                    "operator connect ticket endpoint does not match the peer DID '{}'",
-                    peer.did
-                );
-            }
-
-            let mut ticket_errors = Vec::new();
-            for endpoint in ticket_endpoints {
-                match Self::connect_endpoint_addr(endpoint, timeout_secs).await {
-                    Ok(client) => return Ok(client),
-                    Err(err) => ticket_errors.push(err.to_string()),
-                }
-            }
-            anyhow::bail!(
-                "operator connection failed using the explicit ticket route: {}",
-                ticket_errors.join(" | ")
-            );
-        }
-
-        let public_key = public_key_from_did(&peer.did)?;
-        let endpoint = iroh::EndpointAddr::from(public_key);
-        Self::connect_endpoint_addr(endpoint, timeout_secs).await
-    }
-
-    /// Sign one request, send it and return the peer's verified answer to it.
-    async fn exchange(
-        &self,
-        data_dir: &Path,
-        peer: &OperatorPeer,
-        action: &str,
-        args: serde_json::Value,
-    ) -> Result<OperatorResponsePayload> {
-        let (signing_key, requester_did) = elastos_identity::load_or_create_did(data_dir)?;
-        let request_payload = OperatorRequestPayload {
-            version: 1,
-            request_id: random_request_id(),
-            requester_did,
-            target_did: peer.did.clone(),
-            ts: now_ts(),
-            action: action.to_string(),
-            args,
-        };
-        let request = sign_envelope(&signing_key, OPERATOR_REQUEST_DOMAIN, &request_payload)?;
-        let response_bytes = self.send_request(&request).await?;
-        let response = verify_response_envelope(&response_bytes, &peer.did)?;
-
-        if response.request_id != request_payload.request_id {
-            anyhow::bail!(
-                "operator response request_id mismatch: expected {}, got {}",
-                request_payload.request_id,
-                response.request_id
-            );
-        }
-        Ok(response)
-    }
-
-    async fn send_request<T: Serialize>(&self, value: &T) -> Result<Vec<u8>> {
-        let connect = Duration::from_secs(OPERATOR_CONNECT_TIMEOUT_SECS);
-        let (mut send, recv) = tokio::time::timeout(connect, self.conn.open_bi()).await??;
-        send_json_line(&mut send, value).await?;
-
-        let line = crate::carrier::read_peer_line(
-            &mut BufReader::new(recv),
-            OPERATOR_RESPONSE_MAX_BYTES,
-            OPERATOR_RESPONSE_WAIT,
-        )
-        .await?;
-        if line.trim().is_empty() {
-            anyhow::bail!("operator peer returned an empty response");
-        }
-        Ok(line.into_bytes())
-    }
-}
-
-#[cfg(test)]
-tokio::task_local! {
-    static TEST_OPERATOR_CLOSE_GATE: tokio::sync::watch::Receiver<()>;
-}
-
-/// iroh logs an error for an endpoint dropped open. Bound the close so
-/// a hung endpoint cannot hold its task.
-fn operator_endpoint_drain(endpoint: &Endpoint) -> OperatorCarrierDrain {
-    let closing = endpoint.clone();
-    #[cfg(test)]
-    let gate = TEST_OPERATOR_CLOSE_GATE.try_with(Clone::clone).ok();
-    OperatorCarrierDrain::new(async move {
-        // Hold the test close outside the production close bound. The test
-        // releases it after checking the answer, even on unwinding.
-        #[cfg(test)]
-        if let Some(mut gate) = gate {
-            let _ = gate.changed().await;
-        }
-        if tokio::time::timeout(OPERATOR_ENDPOINT_CLOSE_WAIT, closing.close())
-            .await
-            .is_err()
-        {
-            tracing::debug!("operator Carrier endpoint did not close in time");
-        }
-    })
-}
-
-async fn finish_operator_endpoint(drain: OperatorCarrierDrain) {
-    if let Err(error) = drain.finish().await {
-        tracing::debug!(error = %format!("{error:#}"), "operator Carrier endpoint close failed");
-    }
-}
-
 fn public_key_from_did(did: &str) -> Result<iroh::PublicKey> {
     let verifying_key = crate::crypto::decode_did_key(did)?;
     iroh::PublicKey::from_bytes(verifying_key.as_bytes())
@@ -2603,14 +2434,15 @@ pub(crate) mod tests {
             connection.closed().await;
         });
         let (started, starting) = tokio::sync::oneshot::channel();
-        let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
         let path = dir.path().to_path_buf();
         let mut check = tokio::spawn(async move {
             crate::carrier::with_test_client_close(
                 async move {
                     let _lifetime = dropped;
                     let _ = started.send(());
-                    std::future::pending::<()>().await;
+                    let _ = wait_close.await;
                 },
                 gather_local_update_check(&path),
             )
@@ -2632,10 +2464,21 @@ pub(crate) mod tests {
             .expect("real update check must use the bounded close")
             .unwrap();
         assert!(result.is_err(), "fixture has no signed release head");
-        assert!(tokio::time::timeout(Duration::from_secs(1), stopped)
-            .await
-            .unwrap()
-            .is_err());
+        assert!(
+            matches!(
+                stopped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "timed-out close must stay running instead of aborting iroh endpoint shutdown"
+        );
+        let _ = release_close.send(());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), stopped)
+                .await
+                .unwrap()
+                .is_err(),
+            "retained close task must finish and release its endpoint handle once unblocked"
+        );
         server.close().await;
         tokio::time::timeout(Duration::from_secs(5), serving)
             .await
@@ -3367,6 +3210,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn concurrent_upsert_peer_preserves_all_updates_across_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let peers: Vec<String> = (0..8)
+            .map(|_| {
+                let (sk, _) = generate_keypair();
+                elastos_identity::encode_signing_key_did(&sk)
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(peers.len()));
+        let mut handles = Vec::new();
+        for (index, did) in peers.iter().enumerate() {
+            let root = dir.path().to_path_buf();
+            let did = did.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                upsert_peer(
+                    &root,
+                    OperatorPeer {
+                        did,
+                        label: format!("peer-{index}"),
+                        connect_ticket: format!("ticket-{index}"),
+                        allow: vec![OPERATOR_ACTION_STATUS_READ.to_string()],
+                        provides: vec!["custody".to_string()],
+                        ..OperatorPeer::default()
+                    },
+                )
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let stored = load_operator_control(dir.path()).unwrap();
+        assert_eq!(stored.peers.len(), peers.len());
+        for (index, did) in peers.iter().enumerate() {
+            let entry = stored
+                .peers
+                .iter()
+                .find(|peer| &peer.did == did)
+                .expect("concurrently upserted peer must survive");
+            assert_eq!(entry.label, format!("peer-{index}"));
+            assert_eq!(entry.connect_ticket, format!("ticket-{index}"));
+        }
+    }
+
+    #[test]
     fn remove_peer_deletes_existing_entry() {
         let dir = tempfile::tempdir().unwrap();
         let (sk, _) = generate_keypair();
@@ -3691,6 +3580,15 @@ pub(crate) mod tests {
         seed: u8,
         owner: &ed25519_dalek::VerifyingKey,
     ) -> CustodyTestNode {
+        start_custody_test_node_with_relay(seed, owner, None).await
+    }
+
+    #[cfg(unix)]
+    async fn start_custody_test_node_with_relay(
+        seed: u8,
+        owner: &ed25519_dalek::VerifyingKey,
+        relay: Option<url::Url>,
+    ) -> CustodyTestNode {
         use crate::protected_content_config::ensure_owner_only_dir;
         use crate::protected_content_config::tests::{owner_only_dir, safe_ancestor_tempdir};
         use std::os::unix::fs::PermissionsExt;
@@ -3715,9 +3613,19 @@ pub(crate) mod tests {
 
         let (sk, did) = elastos_identity::derive_did(&[seed; 32]);
         // Fixed seeds: an isolated node never answers dials from another run.
-        let node = start_isolated_carrier_node_with_registry(&sk, &did, data_dir.clone(), None)
-            .await
-            .unwrap();
+        let node = match relay {
+            Some(url) => {
+                let node =
+                    crate::carrier::start_carrier_node_with_relay(&sk, &did, data_dir.clone(), url)
+                        .await
+                        .unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(5), node.endpoint.online()).await;
+                node
+            }
+            None => start_isolated_carrier_node_with_registry(&sk, &did, data_dir.clone(), None)
+                .await
+                .unwrap(),
+        };
         let peer = OperatorPeer {
             did,
             connect_ticket: local_endpoint_ticket(&node.endpoint).unwrap(),
@@ -4023,7 +3931,7 @@ pub(crate) mod tests {
         let (release_close, hold_close) = tokio::sync::watch::channel(());
         // The deadline guards against a hung request. The gate, not the
         // deadline, keeps all closes pending until both answers arrive.
-        TEST_OPERATOR_CLOSE_GATE
+        client::TEST_OPERATOR_CLOSE_GATE
             .scope(hold_close, async {
                 for peer in [&node.peer, &two_endpoints] {
                     match request_remote_custody_node_card_within(
@@ -4509,5 +4417,248 @@ pub(crate) mod tests {
         assert_eq!(status.did, did2);
         assert!(!status.runtime_running);
         assert_eq!(status.note.as_deref(), Some("No active local runtime"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn custody_card_read_includes_connect_ticket_only_when_requested() {
+        use crate::custody_node_card::{answer_connect_ticket, tests::carrier_descriptor_bytes};
+
+        let (owner_home, _) = test_home(49);
+        let (owner_sk, _) = elastos_identity::derive_did(&[49; 32]);
+        let node = start_custody_test_node(50, &owner_sk.verifying_key()).await;
+        let descriptor = carrier_descriptor_bytes(&node.device, "WireCompat", "Lisbon");
+        write_custody_node_descriptor(&node.data_dir, &descriptor);
+
+        match request_remote_custody_node_card(owner_home.path(), &node.peer)
+            .await
+            .unwrap()
+        {
+            OperatorAnswer::Accepted(answer) => {
+                assert!(
+                    answer.get("connect_ticket").is_none(),
+                    "legacy callers without include_connect_ticket must not see connect_ticket: {answer}"
+                );
+            }
+            other => panic!("expected accepted card answer, got {other:?}"),
+        }
+
+        let probe = probe_remote_custody_node_card(
+            owner_home.path(),
+            &node.peer,
+            2,
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe.route, Some("direct"));
+        match probe.answer {
+            OperatorAnswer::Accepted(answer) => {
+                let ticket = answer_connect_ticket(&answer).expect("live connect_ticket");
+                let endpoints = decode_ticket_endpoints(&ticket);
+                assert!(!endpoints.is_empty());
+                assert!(endpoints.iter().all(|endpoint| {
+                    crate::carrier::carrier_endpoint_matches_peer(endpoint, &node.peer.did)
+                }));
+            }
+            other => panic!("expected accepted card answer, got {other:?}"),
+        }
+
+        node.node.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_custody_node_card_closes_endpoint_without_wait_on_every_path() {
+        use crate::custody_node_card::tests::{carrier_descriptor_bytes, ticket_at};
+        use std::io::Write;
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        #[derive(Clone)]
+        struct LogWriter(StdArc<StdMutex<Vec<u8>>>);
+        impl Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (owner_home, _) = test_home(51);
+        let (owner_sk, _) = elastos_identity::derive_did(&[51; 32]);
+        let node = start_custody_test_node(52, &owner_sk.verifying_key()).await;
+        write_custody_node_descriptor(
+            &node.data_dir,
+            &carrier_descriptor_bytes(&node.device, "CleanClose", "Lisbon"),
+        );
+        let log = StdArc::new(StdMutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer({
+                let log = log.clone();
+                move || LogWriter(log.clone())
+            })
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let ok = probe_remote_custody_node_card(
+            owner_home.path(),
+            &node.peer,
+            2,
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(ok.answer, OperatorAnswer::Accepted(_)));
+
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let gone_addr = gone.local_addr().unwrap().to_string();
+        drop(gone);
+        let unreachable = OperatorPeer {
+            connect_ticket: ticket_at(&node.device, &gone_addr),
+            ..node.peer.clone()
+        };
+        probe_remote_custody_node_card(
+            owner_home.path(),
+            &unreachable,
+            1,
+            Duration::from_secs(3),
+            true,
+        )
+        .await
+        .unwrap_err();
+
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent_peer = OperatorPeer {
+            connect_ticket: ticket_at(&node.device, &silent.local_addr().unwrap().to_string()),
+            ..node.peer.clone()
+        };
+        probe_remote_custody_node_card(
+            owner_home.path(),
+            &silent_peer,
+            3,
+            Duration::from_millis(300),
+            true,
+        )
+        .await
+        .unwrap_err();
+
+        // Check immediately with NO post-call sleep: all endpoints already closed.
+        let output = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert!(!output.contains("Endpoint dropped"), "{output}");
+
+        node.node.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_custody_node_card_falls_back_to_pinned_relay_and_closes_cleanly() {
+        use crate::custody_node_card::tests::{carrier_descriptor_bytes, ticket_at};
+        use std::io::Write;
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        #[derive(Clone)]
+        struct LogWriter(StdArc<StdMutex<Vec<u8>>>);
+        impl Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut relay_cfg = iroh_relay::server::ServerConfig::default();
+        relay_cfg.relay = Some(iroh_relay::server::RelayConfig::new(
+            "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let relay_server = iroh_relay::server::Server::spawn(relay_cfg).await.unwrap();
+        let relay_url: url::Url = format!("http://{}/", relay_server.http_addr().unwrap())
+            .parse()
+            .unwrap();
+
+        let (owner_home, _) = test_home(53);
+        let (owner_sk, _) = elastos_identity::derive_did(&[53; 32]);
+        let node = start_custody_test_node_with_relay(
+            54,
+            &owner_sk.verifying_key(),
+            Some(relay_url.clone()),
+        )
+        .await;
+        write_custody_node_descriptor(
+            &node.data_dir,
+            &carrier_descriptor_bytes(&node.device, "RelayAlice", "Lisbon"),
+        );
+
+        let log = StdArc::new(StdMutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer({
+                let log = log.clone();
+                move || LogWriter(log.clone())
+            })
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // (a) Stale dead direct IPv4 ticket -> falls back to DID-only pinned relay.
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let gone_addr = gone.local_addr().unwrap().to_string();
+        drop(gone);
+        let stale_ip_peer = OperatorPeer {
+            connect_ticket: ticket_at(&node.device, &gone_addr),
+            ..node.peer.clone()
+        };
+        let probe = probe_remote_custody_node_card_with_relay(
+            owner_home.path(),
+            &stale_ip_peer,
+            2,
+            Duration::from_secs(10),
+            true,
+            Some(relay_url.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe.route, Some("relay"));
+        assert!(matches!(probe.answer, OperatorAnswer::Accepted(_)));
+
+        // (b) Ticket pointing at a foreign unapproved relay URL -> falls back to pinned relay.
+        let foreign_addr = iroh::EndpointAddr::new(node.node.endpoint.id())
+            .with_relay_url("https://foreign.relay.invalid/".parse().unwrap());
+        let foreign_ticket_json = serde_json::json!({
+            "topic": null,
+            "endpoints": [foreign_addr],
+        });
+        let foreign_ticket = data_encoding::BASE32_NOPAD
+            .encode(&serde_json::to_vec(&foreign_ticket_json).unwrap())
+            .to_ascii_lowercase();
+        let foreign_relay_peer = OperatorPeer {
+            connect_ticket: foreign_ticket,
+            ..node.peer.clone()
+        };
+        let probe_foreign = probe_remote_custody_node_card_with_relay(
+            owner_home.path(),
+            &foreign_relay_peer,
+            2,
+            Duration::from_secs(10),
+            true,
+            Some(relay_url),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe_foreign.route, Some("relay"));
+        assert!(matches!(probe_foreign.answer, OperatorAnswer::Accepted(_)));
+
+        let output = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert!(!output.contains("Endpoint dropped"), "{output}");
+
+        node.node.shutdown().await;
+        relay_server.shutdown().await.unwrap();
     }
 }

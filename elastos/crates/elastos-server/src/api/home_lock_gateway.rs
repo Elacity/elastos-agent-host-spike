@@ -450,8 +450,9 @@ pub(crate) async fn unlock(
         Err(error) => return refusal(error.into()),
     };
     let (request, _live) = tokio::sync::oneshot::channel::<()>();
+    let (opened, opener) = (state.clone(), headers.clone());
     let draining = tasks.0.clone();
-    tasks
+    let response = tasks
         .run(move || {
             let registry = state.provider_registry.as_deref();
             if wrap && !body.without_recovery_kit {
@@ -485,7 +486,13 @@ pub(crate) async fn unlock(
                 Err(error) => refusal(error),
             }
         })
-        .await
+        .await;
+    if !wrap && response.status().is_success() {
+        if let Ok(owner) = owner_session(&opened.data_dir, &opener, false) {
+            gateway::provision_deferred_default_evm_wallet(&opened, owner.session_id()).await;
+        }
+    }
+    response
 }
 
 pub(crate) async fn lock(
@@ -516,6 +523,144 @@ pub(crate) async fn lock(
             status_response(&dir)
         })
         .await
+}
+
+/// What the passkey confirms for another passphrase.
+pub(crate) const CHANGE: &str = "home.passphrase.change";
+const WRONG_PASSPHRASE: &str = "That is not the passphrase you have now. Nothing was changed.";
+const LOCKED_NOW: &str = "Home is locked. Unlock it first.";
+const CONFIRM: &str = "Home needs your fingerprint, face or PIN again. Press the button once more.";
+const NOT_CHANGED: &str =
+    "Home could not change the passphrase. The one you have now still opens it.";
+const UNRECORDED: &str = "Home could not save this change in its security record.";
+const APPS_KEEP_OLD: &str =
+    "Home locked itself, because its apps did not take the change. Unlock it with the new passphrase.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChangeBody {
+    passphrase: super::auth_gateway::RecoveryField<String>,
+    new_passphrase: super::auth_gateway::RecoveryField<String>,
+    step_up_token: super::auth_gateway::RecoveryField<String>,
+}
+
+/// Another passphrase for an open Home. As at a lock, everybody stays signed
+/// in; here also everything stays open, and the next unlock needs the new one.
+pub(crate) async fn change_passphrase(
+    State(state): State<GatewayState>,
+    Extension(tasks): Extension<KeyTasks>,
+    headers: HeaderMap,
+    Json(body): Json<ChangeBody>,
+) -> Response {
+    let gate = wallet::operation(&state.data_dir).lock_owned().await;
+    let permit = match wallet::KDF.acquire().await {
+        Ok(permit) => permit,
+        Err(error) => return refusal(error.into()),
+    };
+    let (request, _live) = tokio::sync::oneshot::channel::<()>();
+    tasks
+        .run(move || {
+            let _held = (gate, permit);
+            let go_on = || {
+                anyhow::ensure!(!request.is_closed(), NOT_CHANGED);
+                Ok(())
+            };
+            // `note` is for a change that is done and left something to say.
+            match change(&state, &headers, &body, &go_on) {
+                Ok(note) => Json(serde_json::json!({ "note": note })).into_response(),
+                Err(error) => refuse(error, NOT_CHANGED),
+            }
+        })
+        .await
+}
+
+/// Home's own page asked for the passkey just now, for this and nothing else.
+/// The yes is used up only after `prepare` had nothing against going on.
+fn confirmed_on_home_page(
+    dir: &Path,
+    headers: &HeaderMap,
+    session: &gateway::HomeLaunchTokenContext,
+    token: &str,
+    prepare: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let launch = gateway::require_home_launch_token_binding(dir, headers, &["home"])?;
+    gateway::require_hosted_step_up_launch(session, &launch)?;
+    let (request, once) = (serde_json::json!({}), (false, |_: &_| prepare()));
+    gateway::consume_passkey_step_up_for_effect(dir, token, &launch, 180, CHANGE, &request, once)?;
+    Ok(())
+}
+
+fn change(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    body: &ChangeBody,
+    go_on: &dyn Fn() -> Result<()>,
+) -> Result<Option<&'static str>> {
+    let dir = &*state.data_dir;
+    let owner = || owner_session(dir, headers, true).map_err(|_| anyhow!(OWNER_REQUIRED));
+    let session = owner()?;
+    anyhow::ensure!(
+        custody::passphrase_fits(&body.passphrase, false)
+            && custody::passphrase_fits(&body.new_passphrase, true),
+        LENGTH
+    );
+    // No key file changes while an update is unfinished.
+    let _accepted = crate::update_controller::accepted_installation(dir)?;
+    // The yes with the passkey comes first, so nobody tries passphrases without
+    // it. It is used up only when the passphrase is right and Home can go on.
+    let (mut next, mut confirmed) = (None, false);
+    confirmed_on_home_page(dir, headers, &session, &body.step_up_token, || {
+        confirmed = true;
+        let (present, new) = (body.passphrase.to_string(), body.new_passphrase.to_string());
+        next = Some(HomeKeyVault::next_passphrase(
+            dir,
+            present.into(),
+            new.into(),
+        )?);
+        go_on()
+    })
+    .map_err(
+        |error| match error.is::<custody::HomePassphraseMismatch>() {
+            true => anyhow!(WRONG_PASSPHRASE),
+            false if !confirmed => anyhow!(CONFIRM),
+            false => error,
+        },
+    )?;
+    // Deriving the keys took a while.
+    anyhow::ensure!(
+        owner()?.principal_id() == session.principal_id(),
+        OWNER_REQUIRED
+    );
+    let auth = gateway::home_launch_auth_data_dir(dir);
+    let lock = |why| {
+        let registry = state.provider_registry.as_deref();
+        let locked =
+            wallet::lock_under_gate(dir, &auth, registry, Some(session.principal_id()), why);
+        if let Err(error) = locked {
+            tracing::warn!(%error, "the lock after a change of the passphrase is not finished");
+        }
+    };
+    if let Err(error) = HomeKeyVault::change_passphrase(dir, next.context(NOT_CHANGED)?) {
+        if error.to_string() == custody::CHANGE_UNSURE {
+            lock("the change of the home passphrase is not certain");
+        }
+        return Err(error);
+    }
+    // The apps' own process still has the key from before, and reads nothing
+    // until it has the new one.
+    let apps = tokio::runtime::Handle::current().block_on(open_managed(dir));
+    let recorded = custody::record_home_audit(
+        &auth,
+        "auth.home.passphrase_changed",
+        Some(session.principal_id()),
+        "owner changed the home passphrase",
+        "ok",
+    );
+    if apps.is_err() {
+        lock("the apps did not take the new home key");
+        return Ok(Some(APPS_KEEP_OLD));
+    }
+    Ok(recorded.is_err().then_some(UNRECORDED))
 }
 
 fn change_keys(
@@ -617,8 +762,16 @@ fn change_keys(
 }
 
 fn refusal(error: anyhow::Error) -> Response {
+    refuse(error, CHECK_FAILED)
+}
+
+/// `otherwise` is said about what has no words of its own for a person.
+fn refuse(error: anyhow::Error, otherwise: &'static str) -> Response {
     if error.is::<custody::HomePassphraseMismatch>() {
         return (StatusCode::UNAUTHORIZED, FAILED).into_response();
+    }
+    if error.is::<custody::HomeLockedError>() {
+        return (StatusCode::LOCKED, LOCKED_NOW).into_response();
     }
     if error.is::<tokio::sync::AcquireError>() {
         return (StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE).into_response();
@@ -637,6 +790,11 @@ fn refusal(error: anyhow::Error) -> Response {
         text if wallet::is_wallet_refusal(text) => (StatusCode::CONFLICT, message).into_response(),
         STOP_FAILED | APPS_UNREADY => (StatusCode::SERVICE_UNAVAILABLE, message).into_response(),
         OWNER_REQUIRED => (StatusCode::FORBIDDEN, OWNER_REQUIRED).into_response(),
+        WRONG_PASSPHRASE => (StatusCode::UNAUTHORIZED, message).into_response(),
+        CONFIRM => (StatusCode::PRECONDITION_REQUIRED, message).into_response(),
+        custody::SAME_PASSPHRASE | custody::CHANGE_UNSURE => {
+            (StatusCode::CONFLICT, message).into_response()
+        }
         custody::OTHER_ARCHIVE_KEY | auth::archive_custody::KEY_LOST => {
             (StatusCode::CONFLICT, message).into_response()
         }
@@ -648,7 +806,7 @@ fn refusal(error: anyhow::Error) -> Response {
         }
         _ => {
             tracing::warn!("Home refused a key change: {error:#}");
-            (StatusCode::SERVICE_UNAVAILABLE, CHECK_FAILED).into_response()
+            (StatusCode::SERVICE_UNAVAILABLE, otherwise).into_response()
         }
     }
 }
@@ -779,6 +937,10 @@ fn home_unlock_wipes_passphrase_on_late_rejection() {
     super::auth_gateway::assert_recovery_rejection::<UnlockBody>(
         r#"{"passphrase":"test Home passphrase","zzz_unknown":0}"#,
         1,
+    );
+    super::auth_gateway::assert_recovery_rejection::<ChangeBody>(
+        r#"{"passphrase":"test Home passphrase","new_passphrase":"another passphrase","step_up_token":"yes","zzz_unknown":0}"#,
+        3,
     );
 }
 

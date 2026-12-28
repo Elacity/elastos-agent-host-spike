@@ -402,8 +402,10 @@ Guest changes belong to `scripts/build/build-browser-vm-rootfs.sh`, which stages
 the guest and produces a new image, boot files and manifest together. Source-home
 setup builds the host Runtime and providers; it no longer cross-builds guest
 helpers or patches installed rootfs/initrd files. A host setup alone therefore
-does not establish that its guest was built from the same source. Bind the guest
-build provenance and host installation receipt before product qualification.
+does not establish that its guest was built from the same source: setup compares
+the image's receipt with this checkout, and says when the image is of another
+source and how to build it again. Bind the guest build provenance and host
+installation receipt before product qualification.
 
 Use `scripts/browser-vm-artifact-preflight.sh --verify-image-set` for the
 read-only image-set check, independent of host virtualization. It uses

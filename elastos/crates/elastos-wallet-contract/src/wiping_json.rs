@@ -51,6 +51,11 @@ impl WipingJson {
         }
     }
 
+    /// The value itself, for a change that takes no secret out of it.
+    pub fn value_mut(&mut self) -> &mut Value {
+        &mut self.0
+    }
+
     /// Transfer to another guarded owner or the final response.
     pub fn into_value(mut self) -> Value {
         self.0.take()

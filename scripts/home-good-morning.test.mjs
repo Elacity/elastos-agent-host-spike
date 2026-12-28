@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after, before, describe } from "node:test";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { DESK, NEVER, PHONE, PHRASE, RESTARTED, fits, openDoor, words } from "./lib/home-door-fixture.mjs";
+
+// Each case has this limit for itself. One limit for all of them together ended whichever case a busy machine had reached.
+const CASE = { timeout: 120_000 };
 
 // The next morning: one calm picture with the person's name and one field. The
 // finger comes after the arrow, and both are still needed.
@@ -29,12 +32,13 @@ async function nextDay(t, browser, { time = "08:05", signedIn = false, options =
   return view;
 }
 
-test("Good morning, Maya", { timeout: 180_000 }, async (t) => {
-  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
-  t.after(() => browser.close());
+describe("Good morning, Maya", () => {
+  let browser;
+  before(async () => { browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() }); }, CASE);
+  after(() => browser?.close());
 
   for (const [size, options] of [["computer", DESK], ["phone", PHONE]]) {
-    await t.test(`${size}: the name, one field, and one sentence that says why`, async (t) => {
+    test(`${size}: the name, one field, and one sentence that says why`, CASE, async (t) => {
       const { home, page, desktop, errors } = await nextDay(t, browser, { options });
       assert.equal(await greeting(page).innerText(), "Good morning, Maya");
       assert.equal(await page.locator("#home-unlock-monogram").innerText(), "M");
@@ -58,7 +62,7 @@ test("Good morning, Maya", { timeout: 180_000 }, async (t) => {
     });
   }
 
-  await t.test("a wrong letter needs no second finger", async (t) => {
+  test("a wrong letter needs no second finger", CASE, async (t) => {
     const { home, page, desktop } = await nextDay(t, browser);
     await field(page).fill("seven maple lanternz");
     await arrow(page).click();
@@ -73,7 +77,7 @@ test("Good morning, Maya", { timeout: 180_000 }, async (t) => {
     assert.deepEqual(home.asked, [["sign-in"], ["unlock", "seven maple lanternz"], ["unlock", PHRASE]]);
   });
 
-  await t.test("a closed device window keeps the text, and without the finger nothing is opened", async (t) => {
+  test("a closed device window keeps the text, and without the finger nothing is opened", CASE, async (t) => {
     const { home, page, desktop } = await nextDay(t, browser);
     await page.evaluate(() => { window.device = "closed"; });
     await field(page).fill(PHRASE);
@@ -87,7 +91,7 @@ test("Good morning, Maya", { timeout: 180_000 }, async (t) => {
     assert.deepEqual(home.asked, [["sign-in"], ["unlock", PHRASE]]);
   });
 
-  await t.test("a Home that does not answer keeps the text, and the arrow tries again", async (t) => {
+  test("a Home that does not answer keeps the text, and the arrow tries again", CASE, async (t) => {
     const { home, page, desktop } = await nextDay(t, browser, { signedIn: true });
     let stopped = true;
     await page.route("**/api/auth/home/unlock", (route) => stopped ? route.abort("connectionrefused") : route.fallback());
@@ -101,7 +105,7 @@ test("Good morning, Maya", { timeout: 180_000 }, async (t) => {
     assert.deepEqual(home.asked, [["unlock", PHRASE]]);
   });
 
-  await t.test("a Home that opened with a complaint goes on to its desktop", async (t) => {
+  test("a Home that opened with a complaint goes on to its desktop", CASE, async (t) => {
     const { home, page, desktop } = await nextDay(t, browser, { signedIn: true });
     home.refuse["POST /api/auth/home/unlock"] = [503, "Home could not open its files for apps. Try again."];
     await field(page).fill(PHRASE);
@@ -110,7 +114,7 @@ test("Good morning, Maya", { timeout: 180_000 }, async (t) => {
     await ready(desktop);
   });
 
-  await t.test("who signs in with the picture finds the same field, and who is still signed in types only the passphrase", async (t) => {
+  test("who signs in with the picture finds the same field, and who is still signed in types only the passphrase", CASE, async (t) => {
     for (const signedIn of [false, true]) {
       const { home, page, desktop } = await nextDay(t, browser, { signedIn });
       if (!signedIn) {
@@ -126,14 +130,14 @@ test("Good morning, Maya", { timeout: 180_000 }, async (t) => {
     }
   });
 
-  await t.test("the greeting follows the clock", async (t) => {
+  test("the greeting follows the clock", CASE, async (t) => {
     for (const [time, said] of [["05:00", "Good morning"], ["12:00", "Good afternoon"], ["18:30", "Good evening"], ["02:00", "Good evening"]]) {
       const { page } = await nextDay(t, browser, { time });
       assert.equal(await greeting(page).innerText(), `${said}, Maya`);
     }
   });
 
-  await t.test("Home tells nobody a name, and \"Not me\" makes this browser forget it", async (t) => {
+  test("Home tells nobody a name, and \"Not me\" makes this browser forget it", CASE, async (t) => {
     // Another browser at the same Home knows no name.
     const other = await openDoor(t, browser, RESTARTED);
     await field(other.page).waitFor();
@@ -151,7 +155,7 @@ test("Good morning, Maya", { timeout: 180_000 }, async (t) => {
     }
   });
 
-  await t.test("after Lock Screen it does not speak of a restart", async (t) => {
+  test("after Lock Screen it does not speak of a restart", CASE, async (t) => {
     const { page, desktop } = await openDoor(t, browser, USED);
     await desktop.getByRole("button", { name: "ElastOS menu" }).click();
     await desktop.getByRole("menuitem", { name: "Lock Screen" }).click();
@@ -161,7 +165,7 @@ test("Good morning, Maya", { timeout: 180_000 }, async (t) => {
     await ready(desktop);
   });
 
-  await t.test("only the owner opens Home: a guest reads so, and the arrow asks for another finger", async (t) => {
+  test("only the owner opens Home: a guest reads so, and the arrow asks for another finger", CASE, async (t) => {
     const { home, page, desktop } = await nextDay(t, browser, { guest: true });
     await field(page).fill(PHRASE);
     await arrow(page).click();
@@ -173,7 +177,7 @@ test("Good morning, Maya", { timeout: 180_000 }, async (t) => {
     assert.deepEqual(home.asked, [["sign-in"], ["unlock", PHRASE], ["sign-in"], ["unlock", PHRASE]]);
   });
 
-  await t.test("Recover takes the field away, and the way back brings it", async (t) => {
+  test("Recover takes the field away, and the way back brings it", CASE, async (t) => {
     const { page } = await nextDay(t, browser);
     await field(page).fill(PHRASE);
     await page.getByRole("button", { name: "Recover this Home with your Recovery Kit" }).click();

@@ -1,5 +1,36 @@
 use super::*;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api::gateway) struct WalletApprovalRejectRequest {
+    #[serde(default)]
+    pub(in crate::api::gateway) reason: Option<String>,
+    /// Another wallet got this payment and did not answer. Its owner looked
+    /// there and says that it was not sent.
+    #[serde(default)]
+    pub(in crate::api::gateway) not_sent: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api::gateway) struct WalletApprovalCompleteRequest {
+    #[serde(default)]
+    pub(in crate::api::gateway) declined: bool,
+    /// With `declined`: the wallet was never asked, so it did not say no.
+    #[serde(default)]
+    pub(in crate::api::gateway) not_asked: bool,
+    pub(in crate::api::gateway) payload_hash: String,
+    #[serde(default)]
+    pub(in crate::api::gateway) signature: Option<String>,
+    #[serde(default)]
+    pub(in crate::api::gateway) signature_type: Option<String>,
+    #[serde(default)]
+    pub(in crate::api::gateway) public_key: Option<String>,
+    pub(in crate::api::gateway) signer: String,
+    #[serde(default)]
+    pub(in crate::api::gateway) transaction_hash: Option<String>,
+}
+
 pub(in crate::api::gateway) async fn system_wallet_approvals(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -49,40 +80,62 @@ pub(in crate::api::gateway) async fn reject_wallet_approval_request(
     input: WalletApprovalRejectRequest,
     capsule_id: &'static str,
 ) -> Response {
+    let not_sent = input.not_sent;
+    if not_sent && capsule_id != WALLET_CAPSULE_ID {
+        return system_error_response(anyhow::anyhow!(
+            "Only Wallet can end a payment as not sent. Open Activity there."
+        ));
+    }
+    let reason = if not_sent {
+        elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON.to_string()
+    } else {
+        input.reason.unwrap_or_else(|| {
+            if capsule_id == SYSTEM_CAPSULE_ID {
+                "Rejected in System".to_string()
+            } else {
+                "Rejected in Wallet".to_string()
+            }
+        })
+    };
     match runtime_wallet_data(
         state,
         authority,
         elastos_wallet_contract::WalletProviderOperationV2::RejectApproval {
             request_id: request_id.to_string(),
-            reason: input.reason.unwrap_or_else(|| {
-                if capsule_id == SYSTEM_CAPSULE_ID {
-                    "Rejected in System".to_string()
-                } else {
-                    "Rejected in Wallet".to_string()
-                }
-            }),
+            reason,
         },
     )
     .await
     {
         Ok(rejected) => {
             clear_tx_consent(&state.data_dir, authority, request_id);
-            let dismissed = wallet_approval_is_dismissal(&rejected["approval_request"]);
+            let dismissed =
+                !not_sent && wallet_approval_is_dismissal(&rejected["approval_request"]);
             let _ = append_wallet_approval_audit(
                 &state.data_dir,
                 WalletApprovalAuditInput {
                     capsule_id,
                     event_type: if dismissed {
                         "wallet.approval.dismissed"
+                    } else if not_sent {
+                        "wallet.approval.not_sent"
                     } else {
                         "wallet.approval.rejected"
                     },
                     principal_id: context.principal_id(),
                     session_id: context.session_id(),
                     request_id,
-                    result: if dismissed { "dismissed" } else { "rejected" },
+                    result: if dismissed {
+                        "dismissed"
+                    } else if not_sent {
+                        "not_sent"
+                    } else {
+                        "rejected"
+                    },
                     reason: if dismissed {
                         elastos_wallet_contract::WALLETCONNECT_DISMISSAL_REASON
+                    } else if not_sent {
+                        elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON
                     } else {
                         "Wallet approval rejected through Runtime authority"
                     },
@@ -95,6 +148,8 @@ pub(in crate::api::gateway) async fn reject_wallet_approval_request(
                     "Request dismissed. This does not cancel the transaction in your wallet. Check your wallet before making a new request."
                         .to_string(),
                 );
+            } else if not_sent {
+                summary.receipt_status = Some("not_sent".to_string());
             }
             Json(summary).into_response()
         }
@@ -340,6 +395,10 @@ pub(in crate::api::gateway) async fn complete_external_wallet_approval(
     capsule_id: &str,
     audit_reason: &str,
 ) -> anyhow::Result<SystemWalletApprovalsSummary> {
+    anyhow::ensure!(
+        input.declined || !input.not_asked,
+        "a wallet that was not asked has no result"
+    );
     if input.declined {
         anyhow::ensure!(
             input.signature.is_none()
@@ -360,8 +419,12 @@ pub(in crate::api::gateway) async fn complete_external_wallet_approval(
             .as_array()
             .and_then(|rows| rows.iter().find(|r| r["request_id"] == request_id))
             .ok_or_else(|| anyhow::anyhow!("wallet approval request not found"))?;
+        // A wallet can show its question longer than the request lasts here.
         anyhow::ensure!(
-            request["status"] == "approved"
+            (request["status"] == "approved"
+                || matches!(request["status"].as_str(), Some("expired" | "rejected"))
+                    && !request["approved_at"].is_null())
+                && request["wallet_outcome"].is_null()
                 && request["connector_id"].as_str() == Some(authority.verified_context().actor())
                 && request["principal_id"].as_str()
                     == Some(authority.verified_context().principal_id())
@@ -374,12 +437,17 @@ pub(in crate::api::gateway) async fn complete_external_wallet_approval(
                     .is_some_and(|address| address.eq_ignore_ascii_case(&input.signer)),
             "wallet decline binding changed"
         );
+        let reason = if input.not_asked {
+            elastos_wallet_contract::CONNECTOR_NOT_ASKED_REASON
+        } else {
+            elastos_wallet_contract::CONNECTOR_DECLINED_REASON
+        };
         runtime_wallet_data(
             state,
             authority,
             elastos_wallet_contract::WalletProviderOperationV2::RejectApproval {
                 request_id: request_id.to_string(),
-                reason: "Declined by wallet".to_string(),
+                reason: reason.to_string(),
             },
         )
         .await?;
@@ -393,7 +461,7 @@ pub(in crate::api::gateway) async fn complete_external_wallet_approval(
                 session_id: context.session_id(),
                 request_id,
                 result: "declined",
-                reason: "Declined by wallet",
+                reason,
             },
         )?;
         let mut summary = system_wallet_approvals_summary(state, authority, false).await;
@@ -470,12 +538,17 @@ pub(in crate::api::gateway) async fn system_wallet_approvals_summary(
             note: Some(err.to_string()),
             ..SystemWalletApprovalsSummary::default()
         });
-    // What a request signs goes to Wallet, the one page that shows it.
+    // What a request signs goes to Wallet, the one page that shows it. For Home's
+    // notice only the kind of question stays.
     if authority.verified_context().actor() != WALLET_CAPSULE_ID {
         for request in &mut summary.approval_requests {
             request.review_hash = None;
             if request.intent != "browser_account_access" {
-                request.review = None;
+                let asks = gateway_browser::wallet_request_asks(request).to_string();
+                request.review = request
+                    .review
+                    .is_some()
+                    .then(|| serde_json::json!({ "asks": asks }));
             }
         }
     }
@@ -709,12 +782,14 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
         && value["proof_type"]
             .as_str()
             .is_some_and(is_managed_wallet_proof_type);
-    // Activity shows what a finished payment was: of an instruction to a
-    // contract only its first bytes. There is no review hash, so nobody can
-    // approve it.
+    // Activity shows what a finished payment was, and what another wallet got:
+    // of an instruction to a contract only its first bytes. There is no review
+    // hash, so nobody can approve it.
+    let handed_over = value["connector_id"].is_string() && !value["approved_at"].is_null();
     let finished_payment = || {
         if value["intent"] != "transaction_intent"
-            || matches!(value["status"].as_str(), Some("pending" | "approved"))
+            || value["status"] == "pending"
+            || (value["status"] == "approved" && !handed_over)
         {
             return None;
         }
@@ -725,7 +800,12 @@ pub(in crate::api::gateway) fn system_wallet_approval_summary(
     };
     Some(SystemWalletApprovalSummary {
         wallet_outcome: (value["status"] == "rejected" && value["wallet_outcome"] == "declined")
-            .then(|| "declined".to_string()),
+            .then(|| match value["rejection_reason"].as_str() {
+                Some(elastos_wallet_contract::CONNECTOR_NOT_ASKED_REASON) => "not_asked",
+                Some(elastos_wallet_contract::OWNER_SAYS_NOT_SENT_REASON) => "owner_not_sent",
+                _ => "declined",
+            })
+            .map(ToString::to_string),
         requesting_app_name: Some(gateway_home_runtime::app_shell_title(
             value
                 .get("requested_by_actor")

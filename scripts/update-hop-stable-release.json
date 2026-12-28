@@ -1,0 +1,8 @@
+{
+  "head_cid": "QmTEjZh4JuXA2UrvG9cwBLnrBUCGCwKNvZbXRX4haAThCH",
+  "release_cid": "QmcM9M5u6uPyqbT5bqmKpb1i3MXZygdKou8WLSMggfB13s",
+  "release_sha256": "a29d6c79eab5bba1db1efc2f84e8b5c8012a4ab947e067162a8b7b24b9fe4b88",
+  "schema": "elastos.update-hop.previous-release/v1",
+  "signer_did": "did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe",
+  "version": "2.0.2"
+}

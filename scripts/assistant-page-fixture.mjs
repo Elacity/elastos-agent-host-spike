@@ -25,14 +25,15 @@ export async function until(predicate, label) {
   }
 }
 
-export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = localOffer, sessions = [] } = {}) {
+export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = localOffer, others = [], sessions = [], unread = false } = {}) {
   let stored = { schema, revision: 0, document: { v: 1, liveOfferId: offerId, sessions, activeSessionId: sessions[0]?.id ?? null } };
   const creates = [], cancels = [], errors = [];
   // hold: a run keeps writing ("silent": it has no text yet). failCreate: no run starts.
   // approval: Inbox asks first. gone: Home no longer
   // has the run. fullAt: the largest document Home saves, in characters.
-  // named: Home names a new run only when this promise is done.
-  const ctl = { hold: false, failCreate: null, gone: false, approval: false, fullAt: 0, named: null };
+  // named: Home names a new run only when this promise is done. listed: the same for the list of models.
+  // unread: Home cannot give the saved chats. unsure: nobody can say whether a stopped run has ended.
+  const ctl = { hold: false, failCreate: null, gone: false, approval: false, fullAt: 0, named: null, listed: null, unread, unsure: false };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
     const headers = { "access-control-allow-origin": "null", "access-control-allow-headers": "content-type,x-elastos-home-token",
@@ -43,7 +44,7 @@ export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = loca
       if (url.pathname === "/") {
         const origin = `http://127.0.0.1:${server.address().port}`;
         res.writeHead(200, { "content-type": "text/html" });
-        res.end(`<!doctype html><style>html,body,iframe{width:100%;height:100%;margin:0;border:0}</style>
+        res.end(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><style>html,body,iframe{width:100%;height:100%;margin:0;border:0}</style>
           <iframe sandbox="allow-scripts allow-forms allow-modals" src="/apps/assistant/?home_origin=${encodeURIComponent(origin)}#home_token=fixture"></iframe>
           <script>addEventListener('message',event=>{if(event.data?.type==='home-agent:ready'){
             event.source.postMessage({type:'home-agent:open'},'*');
@@ -55,6 +56,7 @@ export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = loca
         const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : null;
         const op = url.pathname.split("/").pop();
         if (url.pathname === "/api/apps/assistant/workspace-v2") {
+          if (ctl.unread) { json({ code: "unavailable" }, 503); return; }
           if (req.method === "PUT") {
             if (ctl.fullAt && JSON.stringify(body.document).length > ctl.fullAt) {
               json({ schema: "elastos.assistant.workspace.error/v1", code: "assistant_workspace_full", message: "full" }, 413); return;
@@ -64,29 +66,30 @@ export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = loca
           }
           json(stored); return;
         }
-        if (op === "offers_list") { json({ offers: [offer] }); return; }
+        if (op === "offers_list") { await ctl.listed; json({ offers: [offer, ...others] }); return; }
         if (op === "catalog") { json({ schema: "elastos.capsules.catalog/v1", capsules: [] }); return; }
         if (op === "runs_create") {
           if (ctl.approval) { json({ status: "error", code: "approval_required", message: "Approval required" }, 403); return; }
           if (ctl.failCreate) {
-            json({ status: "ok", data: { schema: "elastos.model.run/v1", run_id: `run:failed:${Date.now()}`, offer_id: offerId, operation: "text.generate",
+            json({ status: "ok", data: { schema: "elastos.model.run/v1", run_id: `run:failed:${Date.now()}`, offer_id: body.offer_id, operation: "text.generate",
               status: "failed", sequence_cursor: 1, terminal: { status: "failed", error: ctl.failCreate } } }); return;
           }
           const run = creates.push(body);
           await ctl.named;
-          json({ status: "ok", data: { schema: "elastos.model.run/v1", run_id: `run:${run}`, offer_id: offerId,
+          json({ status: "ok", data: { schema: "elastos.model.run/v1", run_id: `run:${run}`, offer_id: body.offer_id,
             operation: "text.generate", status: "running", sequence_cursor: 0 } }); return;
         }
         if (op === "runs_cancel") { cancels.push(body.run_id); json({ status: "ok", data: { run_id: body.run_id, status: "cancelling" } }); return; }
         if (op === "runs_get") {
           if (ctl.gone) { json({ status: "error", code: "run_not_found", message: "model run is not available for the current caller" }, 404); return; }
-          json({ status: "ok", data: { run_id: body.run_id, status: "running", sequence_cursor: 0 } }); return;
+          json({ status: "ok", data: { run_id: body.run_id, offer_id: creates[Number(body.run_id.split(":").at(-1)) - 1]?.offer_id,
+            status: "running", sequence_cursor: 0 } }); return;
         }
         if (op === "runs_events") {
           const text = reply(Number(body.run_id.split(":").at(-1)));
           const half = Math.ceil(text.length / 2);
           const events = [{ sequence: 1, kind: "text_delta", data: { text: text.slice(0, half) } }];
-          if (cancels.includes(body.run_id)) events.push({ sequence: 2, kind: "cancelled", terminal: true, data: {} });
+          if (cancels.includes(body.run_id)) events.push({ sequence: 2, kind: ctl.unsure ? "settlement_unknown" : "cancelled", terminal: true, data: {} });
           else if (!ctl.hold) events.push({ sequence: 2, kind: "text_delta", data: { text: text.slice(half) } },
             { sequence: 3, kind: "completed", terminal: true, data: {} });
           const page = ctl.hold === "silent" ? [] : events.filter(event => event.sequence > body.after_sequence);
@@ -117,8 +120,9 @@ export async function openAssistant(t, { reply = n => `Reply ${n}`, offer = loca
   });
 
   /** One window of Home with Assistant open in it. */
-  async function openWindow() {
-    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  async function openWindow({ phone = false } = {}) {
+    const page = await browser.newPage(phone ? { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true }
+      : { viewport: { width: 1280, height: 900 } });
     page.on("pageerror", error => errors.push(String(error)));
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     const frame = page.frameLocator("iframe");

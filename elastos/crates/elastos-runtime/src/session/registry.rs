@@ -191,7 +191,7 @@ impl SessionRegistry {
                     ),
                 });
 
-            tracing::info!(
+            tracing::debug!(
                 session_id = %session.id,
                 token = %token[..8.min(token.len())],
                 "Cleaned up stale session"
@@ -479,6 +479,46 @@ mod tests {
             registry.validate_token(&session.token).await.is_none(),
             "Stale-cleaned session must not validate"
         );
+    }
+
+    /// Home's open desktop makes about one short session a second. A line for
+    /// each of them would fill a log that is only emptied at the next start.
+    #[tokio::test]
+    async fn a_forgotten_session_writes_no_line_into_the_log() {
+        use tracing_subscriber::prelude::*;
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<(tracing::Level, &'static str)>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Lines {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let facts = event.metadata();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*facts.level(), facts.target()));
+            }
+        }
+        let lines = Lines::default();
+        let subscriber = tracing_subscriber::registry().with(lines.clone());
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        let registry = create_test_registry();
+        let session = registry.create_session(SessionType::Shell, None).await;
+        registry
+            .get_session_mut(&session.token, |s| s.last_active.unix_secs = 1)
+            .await;
+        lines.0.lock().unwrap().clear();
+        assert_eq!(registry.cleanup_stale_sessions(60).await, 1);
+        assert!(registry.validate_token(&session.token).await.is_none());
+        let lines = lines.0.lock().unwrap();
+        let seen: Vec<_> = lines
+            .iter()
+            .filter(|(_, target)| target.ends_with("session::registry"))
+            .map(|(level, _)| *level)
+            .collect();
+        assert_eq!(seen, [tracing::Level::DEBUG]);
     }
 
     #[tokio::test]

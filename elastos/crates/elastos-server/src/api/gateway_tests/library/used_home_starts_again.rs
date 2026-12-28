@@ -1,23 +1,41 @@
-//! A Home that never ran another version is never refused as one that did,
-//! whatever was used in it.
+//! A Home in which everything was used starts again, updates, and keeps it all.
 
 use super::*;
-use crate::newer_formats::{self, tests::there};
 use elastos_runtime::capability::{
     Action, CapabilityManager, CapabilityStore, CapabilityToken, ResourceId, TokenConstraints,
 };
 use std::path::Path;
 
-/// The places of the list where this version writes too. In every other place
-/// only ElastOS 2.1 writes.
-const WRITTEN_HERE_TOO: [&str; 6] = [
+/// What was used in this Home, by the file that each use leaves. A `*` is any name.
+const USED: [&str; 9] = [
     "protected-content/runtime-mint/*",
     "protected-content/runtime-pool-mints/*.json",
     "protected-content/custody-member-copies.json",
     "protected-content/custody-node-requests-out.json",
     "protected-content/custody-provider/inactive/data/node-shares/*",
     "protected-content/custody-provider/pools/*/data/node-shares/*",
+    "Users/*/.AppData/ElastOS/Runtime/transaction-effects*.json",
+    "Local/Shared/System/*/public-directory-policy.json",
+    "capability_store/use_counts",
 ];
+
+fn there(folder: &Path, place: &str) -> bool {
+    let (name, rest) = match place.split_once('/') {
+        Some((name, rest)) => (name, Some(rest)),
+        None => (place, None),
+    };
+    let (start, end) = name.split_once('*').unwrap_or((name, ""));
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.map(|entry| entry.path()).any(|path| {
+        let own = path.file_name().unwrap().to_string_lossy();
+        let fits = own == name
+            || name.contains('*')
+                && own.len() >= start.len() + end.len()
+                && own.starts_with(start)
+                && own.ends_with(end);
+        fits && rest.map_or(path.exists(), |rest| there(&path, rest))
+    })
+}
 
 /// Adds the files of `from` that `to` does not have.
 fn add(from: &Path, to: &Path) {
@@ -76,7 +94,6 @@ async fn a_home_in_which_everything_was_used_starts_again_and_updates() {
     let kit = axum::body::to_bytes(kit.into_body(), usize::MAX).await;
     let kit: Value = serde_json::from_slice(&kit.unwrap()).unwrap();
     assert!(kit["data_kit"].is_object());
-    assert_eq!(newer_formats::left_in_kit(&kit), None);
 
     // A Yes to both public lists.
     for list in [&MARKET_DIRECTORY, &CREATOR_CHANNEL_DIRECTORY] {
@@ -101,17 +118,8 @@ async fn a_home_in_which_everything_was_used_starts_again_and_updates() {
     assert!(used(&manager, &three).await && used(&manager, &one).await);
     drop(manager);
 
-    assert_eq!(
-        newer_formats::tests::places_with_a_file(home),
-        WRITTEN_HERE_TOO
-    );
-    for place in [
-        "Users/*/.AppData/ElastOS/Runtime/transaction-effects.json",
-        "Local/Shared/System/Marketplace/market-directory-policy.json",
-        "capability_store/use_counts",
-    ] {
-        assert!(there(home, place), "{place}");
-    }
+    let unused: Vec<_> = USED.iter().filter(|place| !there(home, place)).collect();
+    assert!(unused.is_empty(), "nothing used {unused:?}");
 
     crate::host_lock::authorize_host_process_start(home).unwrap();
     crate::update::tests::installer::installs_3_0_0_and_updates_to_3_0_1(home).await;

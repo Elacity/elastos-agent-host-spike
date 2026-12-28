@@ -14,6 +14,7 @@ struct Shop {
     env: ListingEnv,
     /// Wallet's launch, in the same session as Marketplace's.
     wallet_token: String,
+    inbox_token: String,
     notice: CapsuleAnnouncementV1,
     publisher: Publisher,
     /// How the buyer's Home reaches the publisher's.
@@ -123,12 +124,15 @@ impl Shop {
             proof_binding_id: env.authority.proof_binding_id.clone(),
             issued_at: now,
             expires_at: now + 3600,
-            apps: vec![MARKETPLACE_CAPSULE_ID.into(), WALLET_CAPSULE_ID.into()],
+            apps: [MARKETPLACE_CAPSULE_ID, WALLET_CAPSULE_ID, INBOX_CAPSULE_ID]
+                .map(Into::into)
+                .to_vec(),
         };
         let home = env._dir.path();
         crate::auth::store_session_grant(home, grant.clone()).unwrap();
         let launch = |app| issue_home_launch_token_for_auth_grant(home, app, &grant).unwrap();
         let wallet_token = launch(WALLET_CAPSULE_ID);
+        let inbox_token = launch(INBOX_CAPSULE_ID);
         env.token = launch(MARKETPLACE_CAPSULE_ID);
         // As the real Wallet lists it. The check for a pass counts no other.
         for account in env.wallet.accounts.lock().await.iter_mut() {
@@ -159,6 +163,7 @@ impl Shop {
         Self {
             env,
             wallet_token,
+            inbox_token,
             notice: publisher.sign(offer),
             publisher,
             _node: (line.1, line.0),
@@ -222,6 +227,23 @@ impl Shop {
         let one = waiting.next().unwrap_or(&Value::Null).clone();
         assert!(waiting.next().is_none(), "more than one waits: {answer}");
         one
+    }
+
+    /// What Home's own notice says that the waiting request is for.
+    async fn asked_in_inbox(&self) -> Value {
+        let request = test_browser_request("localhost:61180", "null")
+            .uri("/api/apps/inbox/summary")
+            .header("x-elastos-home-token", &self.inbox_token)
+            .body(Body::empty())
+            .unwrap();
+        let response = self.env.app.clone().oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        let entries = home_entries_of_kind(&answer["notifications"], "wallet_approval_request");
+        assert_eq!(entries.len(), 1, "{answer}");
+        entries[0]["asks"].clone()
     }
 
     fn record(&self) -> Option<RuntimeMarketPurchaseRecord> {
@@ -382,12 +404,58 @@ async fn one_purchase_is_one_request_and_one_payment() {
     );
 }
 
+/// A page that is loaded again, or a second window, sees the purchase before
+/// Home has recorded it, and goes on with it.
+#[tokio::test]
+async fn while_home_works_on_a_press_nobody_is_offered_the_pass_again() {
+    let shop = Shop::open().await;
+    assert_eq!(shop.look().await["state"], "offered");
+    // Home asks the chain for the terms once more, and gets no answer.
+    let asks = "resolve_protected_content_purchase";
+    shop.chain().never_answers = Some(asks);
+    let works = async {
+        while !shop.chain().requests.iter().any(|one| one["op"] == asks) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let first = shop.call(
+        &shop.env.token,
+        "buy",
+        json!({"announcement": shop.notice, "agreed": coins()}),
+    );
+    // The page is closed then. What Home does goes on.
+    tokio::select! {
+        answer = first => panic!("the chain has not answered: {answer:?}"),
+        seen = tokio::time::timeout(std::time::Duration::from_secs(30), works) => seen.unwrap(),
+    }
+    let seen = shop.look().await;
+    assert!(shop.record().is_none(), "recorded too early for this test");
+    assert_eq!(
+        (&seen["state"], &seen["paid"], &seen["mine"]),
+        (&json!("buying"), &json!(false), &json!(true))
+    );
+    // These terms go on with the same purchase.
+    let again = agreed(
+        seen["offer"]["seller"].as_str().unwrap(),
+        seen["offer"]["price"].as_str().unwrap(),
+        seen["offer"]["pay_token"].as_str().unwrap(),
+    );
+    shop.chain().never_answers = None;
+    assert_eq!(shop.buy(again).await["stage"], "purchase_approval");
+    assert_eq!(shop.env.wallet_transaction_requests().await, 1);
+    // A press that came to nothing leaves the price there.
+    let shop = Shop::of("marketplace", true).await;
+    assert_eq!(shop.buy(coins()).await["code"], "resident_name_reserved");
+    assert_eq!(shop.look().await["state"], "offered");
+}
+
 #[tokio::test]
 async fn a_pass_in_a_token_is_allowed_first_and_paid_once() {
     let shop = Shop::open().await;
     shop.chain().offers = Some(json!([offer(LISTING_SELLER, "0x42", LISTING_PAY_TOKEN)]));
     let terms = || agreed(LISTING_SELLER, "0x42", LISTING_PAY_TOKEN);
-    assert_eq!(shop.buy(terms()).await["stage"], "allowance_approval");
+    let asked = shop.buy(terms()).await;
+    assert_eq!(asked["stage"], "allowance_approval", "{asked}");
     let reason = |approvals: &[Value]| approvals.last().unwrap()["reason"].clone();
     assert_eq!(
         reason(&shop.env.wallet.approvals.lock().await),
@@ -478,6 +546,9 @@ async fn wallet_shows_the_owner_what_each_request_pays_and_to_whom() {
                 purchase["currency"] = currency.clone();
             }
             assert_eq!(shown["review"]["purchase"], purchase, "{shown}");
+            let asks = [("allow", "allowance"), ("buy", "payment")];
+            let asks = asks.iter().find(|(name, _)| *name == step).unwrap().1;
+            assert_eq!(shop.asked_in_inbox().await, asks);
             shop.env.wallet.complete_latest_transaction_approval().await;
         }
     }
@@ -486,8 +557,9 @@ async fn wallet_shows_the_owner_what_each_request_pays_and_to_whom() {
 #[tokio::test]
 async fn a_refusal_in_wallet_ends_the_purchase_and_pays_nothing() {
     let shop = Shop::open().await;
-    shop.buy(coins()).await;
-    let refused = shop.record().unwrap().attempt_id;
+    let asked = shop.buy(coins()).await;
+    let refused = shop.record().unwrap_or_else(|| panic!("{asked}"));
+    let refused = refused.attempt_id;
     shop.env
         .wallet
         .set_latest_transaction_approval_status("rejected")
@@ -517,7 +589,7 @@ async fn what_cannot_be_bought_is_said_before_wallet_is_asked() {
     shop.chain().balance = Some("0x239a0be14b4fff");
     refused(shop.buy(coins()).await, "not_enough_money");
     shop.untouched("not enough money").await;
-    // The shared stub gives every token account 0x42.
+    shop.chain().token_balance = Some(format!("0x{:064x}", 0x42));
     shop.chain().offers = Some(json!([offer(LISTING_SELLER, "0x43", LISTING_PAY_TOKEN)]));
     let tokens = || agreed(LISTING_SELLER, "0x43", LISTING_PAY_TOKEN);
     shop.chain().balance = None;

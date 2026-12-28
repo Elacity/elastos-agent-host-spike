@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after, before, describe } from "node:test";
 import { requireProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { DESK, NEVER, PHONE, brightness, fits, openDoor, words } from "./lib/home-door-fixture.mjs";
 
 // The first page of a new Home: one question, and Enter goes on.
 const QUESTION = "What should your friends call you?";
 
-test("Hello, in one question", { timeout: 120_000 }, async (t) => {
-  const browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
-  t.after(() => browser.close());
+// Each case has this limit for itself. One limit for all of them together ended whichever case a busy machine had reached.
+const CASE = { timeout: 120_000 };
+
+describe("Hello, in one question", () => {
+  let browser;
+  before(async () => { browser = await requireProductSmokePlaywright().chromium.launch({ headless: true, ...productSmokeLaunchOptions() }); }, CASE);
+  after(() => browser?.close());
 
   for (const [size, options] of [["computer", DESK], ["phone", PHONE]]) {
-    await t.test(`${size}: the name is ready to type, and Enter makes the owner's passkey`, async (t) => {
+    test(`${size}: the name is ready to type, and Enter makes the owner's passkey`, CASE, async (t) => {
       const { home, page, errors } = await openDoor(t, browser, {}, options);
       const card = page.getByRole("dialog", { name: "Welcome to your Home", exact: true });
       const name = card.getByRole("textbox", { name: QUESTION, exact: true });
@@ -39,13 +43,15 @@ test("Hello, in one question", { timeout: 120_000 }, async (t) => {
     });
   }
 
-  await t.test("whoever has a Home finds the Recovery Kit behind a quiet line, and comes back", async (t) => {
+  test("whoever has a Home finds the Recovery Kit behind a quiet line, and comes back", CASE, async (t) => {
     const { home, page, errors } = await openDoor(t, browser);
     const other = page.locator("#home-enrollment-switch");
     await page.getByRole("textbox", { name: QUESTION }).waitFor();
     assert.deepEqual(await page.locator(".home-unlock-card").locator("input:visible, button:visible").evaluateAll((nodes) => nodes.map((node) => node.id)),
       ["home-unlock-name", "home-unlock-primary", "home-enrollment-switch"], "Tab goes from top to bottom");
+    // A press that fails first is the one to report. No wait in this file ends its case by itself before that.
     const picker = page.waitForEvent("filechooser");
+    picker.catch(() => {});
     await other.press("Enter");
     await picker;
     await page.getByLabel("Recovery Kit", { exact: true }).waitFor();
@@ -58,7 +64,7 @@ test("Hello, in one question", { timeout: 120_000 }, async (t) => {
     assert.deepEqual(errors, []);
   });
 
-  await t.test("a closed device window leaves nothing behind, and the same button goes on", async (t) => {
+  test("a closed device window leaves nothing behind, and the same button goes on", CASE, async (t) => {
     const { home, page } = await openDoor(t, browser);
     await page.evaluate(() => { window.device = "closed"; });
     await page.getByRole("textbox", { name: QUESTION }).fill("Maya");
@@ -72,7 +78,7 @@ test("Hello, in one question", { timeout: 120_000 }, async (t) => {
     assert.deepEqual(home.asked.filter(([what]) => what === "register").map(([, intent]) => intent.public_name), ["Maya", "Maya"]);
   });
 
-  await t.test("the sign-in picture takes Enter too", async (t) => {
+  test("the sign-in picture takes Enter too", CASE, async (t) => {
     const { home, page } = await openDoor(t, browser, { registered: true, name: "Maya", kek: "passphrase-argon2id", kit: true });
     await page.locator("#home-unlock-person:focus").waitFor();
     await page.keyboard.press("Enter");

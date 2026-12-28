@@ -65,7 +65,7 @@ export function createLibraryState({ queryParams, storage, perfTarget }) {
     historyKeyCounter: 0,
     clipboard: {
       op: "",
-      uris: [],
+      items: [],
     },
   };
   const perf = perfTarget || {};

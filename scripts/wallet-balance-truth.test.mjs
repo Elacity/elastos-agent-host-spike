@@ -48,6 +48,45 @@ test("a Wallet that cannot read its addresses never says that there are none", a
   assert.equal(await frame.locator("#wallet-accounts").textContent(), UNREAD);
 });
 
+test("a request opened while Wallet cannot read its requests is not called gone", async t => {
+  const state = { accounts: [account], balance: true, approvals: [{ request_id: "r1", status: "completed", intent: "auth_challenge",
+    account_id: account.account_id, chain_namespace: account.chain_namespace, address, proof_type: account.proof_type, created_at: 1_780_000_000, completed_at: 1_780_000_001 }] };
+  const view = await runtimeView(t, "wallet", state);
+  // Home's desktop stands between Home and a Wallet window, and asks it to open a request.
+  await view.page.route("https://runtime.test/desktop", route => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+  const desktop = view.page.frames()[1], src = desktop.url();
+  await desktop.goto("https://runtime.test/desktop");
+  await desktop.evaluate(src => new Promise(done => {
+    const wallet = document.createElement("iframe");
+    wallet.sandbox = "allow-scripts allow-forms";
+    wallet.style = "width:1000px;height:640px";
+    let nonce = "", sequence = 0, answered;
+    addEventListener("message", ({ source, data }) => {
+      if (source !== wallet.contentWindow) return;
+      if (data.type === "home:app-ready") { nonce = data.documentNonce; done(); }
+      if (data.type === "elastos.wallet.window.result/v1") answered(data.ok);
+    });
+    window.review = id => new Promise(result => {
+      answered = result;
+      wallet.contentWindow.postMessage({ type: "elastos:wallet-chrome-command", cmd: "review-request", homeToken: "fixture-token", documentNonce: nonce,
+        requestId: `ask-${++sequence}`, sequence, expiresAt: Date.now() + 10000, query: { wallet_request: id } }, "*");
+    });
+    wallet.src = src;
+    document.body.append(wallet);
+  }), src);
+  const frame = desktop.frameLocator("iframe"), rows = frame.locator("#wallet-activity .wallet-activity-row");
+  await rows.waitFor({ state: "attached" });
+  state.approvalsUnavailable = true;
+  assert.equal(await desktop.evaluate(() => window.review("r1")), false);
+  await frame.getByText("Could not open this request. Refresh Wallet and try again.", { exact: true }).waitFor();
+  // Drawn anew, Activity still has its last list.
+  await frame.locator("#wallet-privacy").click();
+  assert.equal(await rows.count(), 1);
+  state.approvalsUnavailable = false;
+  assert.equal(await desktop.evaluate(() => window.review("r1")), true);
+  await frame.getByText("This question is over. Activity shows it.", { exact: true }).waitFor();
+});
+
 // What each chain says the address holds, as the page asks for it.
 const holds = coins => (path, input) => path === "POST /api/provider/chain/balance"
   ? { body: { status: "ok", data: { balance_hex: `0x${BigInt(coins[input.network] || 0).toString(16)}` } } } : undefined;
@@ -65,6 +104,26 @@ test("different coins are never added to one amount", async t => {
       if (prices.BTC) assert.equal(await total.textContent(), text);
     }
   }
+});
+
+test("a total without the price of a coin that is held says so, and the address names its coins", async t => {
+  const HALF = 5n * 10n ** 17n, TWO = 2n * 10n ** 18n;
+  const card = view => view.frame.locator(".wallet-account .wallet-card-balance"), says = view => view.frame.locator("#wallet-balance-state");
+  const open = (coins, prices) => {
+    const answer = holds(coins);
+    return runtimeView(t, "wallet", { accounts: [account], answer: (path, input) =>
+      path === "GET /api/wallet/prices" ? { body: { prices } } : answer(path, input) });
+  };
+  // Home got the price of ETH and none for ELA.
+  let view = await open({ "esc-mainnet": TWO, "base-mainnet": HALF }, { ETH: { usd: 3000 }, BTC: { usd: 30000 } });
+  await view.frame.locator("#wallet-total-balance").filter({ hasText: /1,500|0\.05/ }).waitFor();
+  assert.equal(await says(view).textContent(), "1 asset without price. The total is incomplete.");
+  assert.equal(await says(view).isVisible(), true);
+  assert.equal(await card(view).textContent(), "2 ELA + 0.5 ETH");
+  // Nothing is missing when the coin without a price is not held.
+  view = await open({ "base-mainnet": HALF }, { ETH: { usd: 3000 }, BTC: { usd: 30000 } });
+  await card(view).filter({ hasText: /1,500|0\.05/ }).waitFor();
+  assert.equal(await says(view).isVisible(), false);
 });
 
 for (const [name, answer, says] of [

@@ -76,6 +76,22 @@ for (const [question, ask, sheet] of [["clipboard", "F8", "#home-clipboard-promp
   }
 }
 
+test("Tab stays in the clipboard question, so what is typed never reaches the app below and Escape answers", async () => {
+  const { app, context, page } = await openField();
+  await page.keyboard.press("F8");
+  const sheet = page.locator("#home-clipboard-prompt"), [yes, cancel] = await sheet.locator("button").all();
+  await cancel.and(page.locator(":focus")).waitFor();
+  for (const [key, button] of [["Tab", yes], ["Tab", cancel], ["Tab", yes], ["Shift+Tab", cancel], ["Shift+Tab", yes]]) {
+    await page.keyboard.press(key);
+    assert.equal(await button.evaluate((node) => node === document.activeElement), true, `${key} stays in the question`);
+  }
+  await page.keyboard.type("bcd");
+  await page.keyboard.press("Escape");
+  await sheet.waitFor({ state: "hidden" });
+  assert.equal(await app.locator("#field").inputValue(), "a");
+  await context.close();
+});
+
 test("a question that comes while the keyboard is on the desktop gives it back to the desktop", async () => {
   const { app, context, desktop, page } = await openField();
   const dock = desktop.locator('#taskbar-targets .taskbar-item[data-target="library"]');

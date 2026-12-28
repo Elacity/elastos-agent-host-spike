@@ -144,6 +144,9 @@ try {
     assert.deepEqual(strangers, [], "Home's page asked another address");
     console.log("PASS no item after the owner took the yes back");
   } else {
+    // The box stands beside the passkey. It is read while Home prepares that question.
+    const read = Promise.withResolvers();
+    await page.route("**/api/auth/passkey-step-up/begin", async (route) => { await read.promise; return route.continue(); });
     await ask.locator("button").click(wait);
 
     const box = page.locator("#home-web-access");
@@ -151,7 +154,9 @@ try {
     assert.deepEqual(await box.locator("li").allInnerTexts(), hosts, "Home's box lists other addresses");
     for (const host of hosts) await readable(page, page.mainFrame(), host);
     if (picture) await page.screenshot({ path: `${picture}/home-asks.png` });
-    await box.locator("#home-web-access-allow").click(wait);
+    assert.deepEqual(await box.getByRole("button").allInnerTexts(), ["Cancel"], "Home's box asks a second time");
+    read.resolve();
+    await box.waitFor({ state: "hidden", ...wait });
 
     if (real) item = await realItem(frame, () => items);
     await readable(page, frame, item);

@@ -1979,14 +1979,17 @@ async fn the_owner_answer_is_refused_at_the_inbox_route() {
     let ended_action = format!("capability-deny-request:agent:{}", ended.id.as_str());
     let (status, body) = post_inbox(&state, &owner_token, &ended_action).await;
     assert_eq!(status, 409, "{body}");
-    assert!(body.contains("the asking session has ended"), "{body}");
-    assert!(!body.contains("belongs to a different principal"), "{body}");
+    assert_eq!(body, "This question is over.");
     let (status, body) = post_inbox(&state, &owner_token, &action).await;
     assert_eq!(status, 200, "{body}");
     plane.shutdown().await;
 }
 
 async fn http_approve(addr: &str, token: &str, request_id: &str) -> (u16, String) {
+    http_answer(addr, token, "approve", request_id).await
+}
+
+async fn http_answer(addr: &str, token: &str, answer: &str, request_id: &str) -> (u16, String) {
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/apps/inbox/actions"))
         .header("host", addr)
@@ -1995,7 +1998,7 @@ async fn http_approve(addr: &str, token: &str, request_id: &str) -> (u16, String
         .header("content-type", "application/json")
         .body(
             json!({
-                "action_id": format!("capability-approve-request:agent:{request_id}"),
+                "action_id": format!("capability-{answer}-request:agent:{request_id}"),
             })
             .to_string(),
         )
@@ -2268,8 +2271,8 @@ async fn two_inbox_approvals_mint_one_grant() {
         "the second approval is a conflict: {left:?} {right:?}"
     );
     assert!(
-        loser.1.contains("not_granted"),
-        "the loser names not_granted: {loser:?}"
+        loser.1 == "This question is over.",
+        "the loser hears that it is over: {loser:?}"
     );
     let rows = grant_audit(&home.data, &request_id);
     assert_eq!(
@@ -6473,6 +6476,73 @@ async fn a_demotion_while_the_approval_waits_on_its_gate_refuses_it_by_name() {
     let rows = grant_audit(&home.data, &request_id);
     assert!(rows.is_empty(), "a refused approval signed {rows:?}");
     assert!(!usable_grant(&home.data, &request_id).await);
+    gateway.shutdown().await;
+}
+
+/// One window says No while the other's Yes gives the right. The No comes too
+/// late: its page is told, and the signed record does not end with a refusal
+/// that never happened.
+#[tokio::test]
+async fn a_no_after_a_yes_signs_no_refusal() {
+    let home = Home::open();
+    let agent = home.create_agent("Notes", "bafkreiyesandno");
+    let gateway = Gateway::start(&home.data).await;
+    register_live(&home, "capsule:yes-and-no", &agent).await;
+    let request_id = plant_pending(&home, "capsule:yes-and-no", &agent).await;
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let pause = super::seams::arm_answer_gate_pause(&home.data);
+    let (addr, other, id) = (gateway.addr.clone(), token.clone(), request_id.clone());
+    let no = tokio::spawn(async move { http_answer(&addr, &other, "deny", &id).await });
+    tokio::time::timeout(Duration::from_secs(15), pause.entered.notified())
+        .await
+        .expect("the No did not reach its gate");
+    let (status, body) = http_approve(&gateway.addr, &token, &request_id).await;
+    assert_eq!(status, 200, "{body}");
+    pause.release.notify_one();
+    let (status, body) = no.await.unwrap();
+    let rows = grant_audit(&home.data, &request_id);
+    assert_eq!(rows.last().unwrap().1, "minted", "{rows:?}");
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body, "This question is over.");
+    assert!(usable_grant(&home.data, &request_id).await);
+    gateway.shutdown().await;
+}
+
+/// Its time runs out, or its agent takes it back, while an answer is on its
+/// way. Nobody answered it, so nobody is told so, and no answer is signed.
+#[tokio::test]
+async fn an_answer_to_a_question_that_ended_by_itself_says_that_it_is_over() {
+    let home = Home::open();
+    let agent = home.create_agent("Notes", "bafkreiranout");
+    let gateway = Gateway::start(&home.data).await;
+    register_live(&home, "capsule:ran-out", &agent).await;
+    let (store, manager, _) = crate::api::agent_plane::plane_runtime(&home.data)
+        .unwrap()
+        .instance_authority_plane()
+        .unwrap();
+    for (answer, taken_back) in [("deny", false), ("approve", false), ("deny", true)] {
+        let request_id = plant_pending(&home, "capsule:ran-out", &agent).await;
+        let token = inbox_token(&home.data, &home.owner, &home.proof);
+        let pause = super::seams::arm_answer_gate_pause(&home.data);
+        let (addr, id) = (gateway.addr.clone(), request_id.clone());
+        let late = tokio::spawn(async move { http_answer(&addr, &token, answer, &id).await });
+        tokio::time::timeout(Duration::from_secs(15), pause.entered.notified())
+            .await
+            .expect("the answer did not reach its gate");
+        if taken_back {
+            let why = crate::api::handlers::capability::NO_LONGER_WAITING;
+            let cancel = crate::api::handlers::capability::cancel_pending_request;
+            cancel(&store, &manager, &request_id, why).await.unwrap();
+        } else {
+            store.expire_request_for_test(&request_id).await;
+        }
+        pause.release.notify_one();
+        let (status, body) = late.await.unwrap();
+        assert_eq!(status, 409, "{answer}: {body}");
+        assert_eq!(body, "This question is over.", "{answer}");
+        assert!(grant_audit(&home.data, &request_id).is_empty(), "{answer}");
+        assert!(!usable_grant(&home.data, &request_id).await);
+    }
     gateway.shutdown().await;
 }
 

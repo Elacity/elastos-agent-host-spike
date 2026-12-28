@@ -39,7 +39,7 @@ export function friend(name, text, { at = now(), outgoing = false, unread = fals
 }
 
 export async function startHome(t, { friends = [], presence = null, consent = "off", contact = null, people = 0,
-  posts = [], entries = [], inbox = true } = {}) {
+  posts = [], entries = [], inbox = true, alone = false } = {}) {
   const home = { errors: [], calls: [], launches: new Map(), stepUps: [], answers: [], presence, asked: 1794312000, consent,
     consentId: "ask-1", contact, friends, posts, opens: [], reads: [], heartbeats: 0, entries, inbox, launchFails: new Set(), summaryFails: 0, refuse: null };
   let serial = 0;
@@ -102,7 +102,8 @@ export async function startHome(t, { friends = [], presence = null, consent = "o
     participants: Array.from({ length: people }, (_, n) => ({ display_name: n ? `Person ${n}` : NAME, device_label: "Home", last_seen_at: now(),
       member_did: `did:key:z6fixture${n}`, role: null, local_session_count: n ? 0 : 1, is_current_session: n === 0 })),
     objects: home.posts, community_presence: home.presence,
-    transport: { configured: true, available: true, community_joined: true, community_state: "live", connected_peer_count: 0, topic: "fixture", status: "" },
+    transport: alone ? { configured: false, available: false, community_state: "isolated", status: "This Home has no chats with other people." }
+      : { configured: true, available: true, community_joined: true, community_state: "live", connected_peer_count: 0, topic: "fixture", status: "" },
   });
 
   const json = (response, value, status = 200) => response.writeHead(status, { "access-control-allow-origin": "*", "cache-control": "no-store",
@@ -117,18 +118,18 @@ export async function startHome(t, { friends = [], presence = null, consent = "o
     const [, action, id] = /^(.*):([^:]*)$/.exec(input.action_id) || [];
     if (home.refuse) return home.refuse;
     if (action?.startsWith("community-presence-")) {
-      if (home.presence !== "requested" || id !== String(home.asked)) return [409, "That Community request is no longer open."];
+      if (home.presence !== "requested" || id !== String(home.asked)) return [409, "This question is over."];
       home.presence = { always: "always", open: "while_open", later: "deferred", never: "refused" }[action.slice(19)];
     } else if (action === "browser-internet-allow") {
       const proof = home.stepUps.find((one) => one.token === input.step_up_token && !one.used);
-      if (home.consent !== "requested" || id !== home.consentId) return [409, "Browser internet request has changed"];
+      if (home.consent !== "requested" || id !== home.consentId) return [409, "This question is over."];
       if (!proof || proof.by !== "inbox" || proof.operation !== "browser.internet.grant" || proof.request.request_id !== id) return [403, "missing passkey"];
       proof.used = true;
       home.consent = "granted";
     } else if (action === "browser-internet-deny") {
       home.consent = "refused";
     } else if (action === "contact-accept-request" || action === "contact-decline-request") {
-      if (home.contact?.id !== id) return [409, "This request is no longer open."];
+      if (home.contact?.id !== id) return [409, "This question is over."];
       if (action === "contact-accept-request") home.friends = [...home.friends, friend(home.contact.name, "")];
       home.contact = null;
     } else if (action !== "notification-read") return [501, `unsupported ${action}`];
@@ -139,6 +140,9 @@ export async function startHome(t, { friends = [], presence = null, consent = "o
   async function api(request, response, url, input) {
     const path = url.pathname;
     const by = whose(request);
+    // A test may answer for the Runtime, for example what Wallet reads.
+    const own = await home.answer?.(`${request.method} ${path}`, input, by);
+    if (own) return json(response, own.body, own.status);
     if (path === "/api/auth/passkeys") return json(response, { passkeys: [] });
     // The Runtime always names the person and the session. Without them each renewal is somebody else's sign-in, and
     // Home refuses what was asked for before it.
@@ -175,7 +179,7 @@ export async function startHome(t, { friends = [], presence = null, consent = "o
         return json(response, { target, attach_kind: "component", title: "People", capsule_id: target, launch_status: "launched", opening: `opening-${serial}` });
       }
       return json(response, { target, attach_kind: "iframe", title: APPS.find(([id]) => id === target)?.[1] || "Desktop", capsule_id: target,
-        launch_status: "launched", route: `/apps/${target}/?${new URLSearchParams({ ...query, home_origin: url.origin })}#home_token=${token}` });
+        launch_status: "launched", expires_at: now() + 3600, route: `/apps/${target}/?${new URLSearchParams({ ...query, home_origin: url.origin })}#home_token=${token}` });
     }
     if (path === "/api/apps/inbox/summary" && home.summaryFails) { home.summaryFails -= 1; return text(response, "no", 500); }
     if (path === "/api/apps/inbox/summary") return by === "inbox" ? json(response, { wallet_session: false, notifications: notices() }) : text(response, "no", 403);
@@ -194,7 +198,7 @@ export async function startHome(t, { friends = [], presence = null, consent = "o
     if (path === "/api/apps/browser/summary") return json(response, { principal_id: principal, net: { exit_provider: { remote_carrier_exits: [] } }, engine: { recoverable_page: null } });
     if (path === "/api/apps/browser/open") { home.opens.push(input.url); return json(response, { schema: "elastos.browser.open-accepted/v1", status_url: "/api/apps/browser/open/fixture" }); }
     if (path === "/api/apps/browser/open/fixture") return json(response, { schema: "elastos.browser.open-status/v1", status: "pending" });
-    if (path === "/api/apps/chat-room/summary") return json(response, { room_slug: "chat-room", pending_count: 0, active_session_count: 0, browser_access_allowed: false,
+    if (path === "/api/apps/chat-room/summary") return json(response, { room_slug: "chat-room", pending_count: 0, active_session_count: 0, browser_access_allowed: alone,
       transport: roomPoll().transport });
     if (path === "/api/apps/chat-room/session/start") {
       if (home.presence === null) { home.presence = "requested"; home.changed(); }
@@ -286,7 +290,7 @@ export async function startHome(t, { friends = [], presence = null, consent = "o
       page, desktop, windowOf, phone,
       /** Presses the app's icon and gives its page. */
       async open(target) {
-        const icon = desktop.locator(`#taskbar-targets .taskbar-item[data-target="${target}"], #phone-home .phone-home-app[data-target="${target}"]`);
+        const icon = desktop.locator(`#taskbar-targets .taskbar-item[data-target="${target}"]:visible, #phone-home .phone-home-app[data-target="${target}"]:visible`);
         await icon.first().click();
         return (await windowOf(target).locator("iframe.window-frame[src]").elementHandle()).contentFrame();
       },

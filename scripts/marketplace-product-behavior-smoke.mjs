@@ -2,6 +2,7 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { catalogCardControl } from "../capsules/marketplace/browser/src/market-card.js";
 
 function assert(condition, message, details = undefined) {
   if (!condition) {
@@ -68,14 +69,21 @@ assert(
     && js.includes("lastHomeMenuManifestSignature"),
   "Marketplace must publish the accepted Home menu and deduplicate unchanged manifests.",
 );
+const homeCommands = js.slice(
+  js.indexOf("  function handleTrustedHomeMessage("),
+  js.indexOf("  function modelsQueryFromLocation("),
+);
 assert(
-  js.includes('if (event.origin !== "null" || event.source !== window.parent) {')
-    && js.includes('if (data?.type !== "elastos:menu-command" || typeof data.cmd !== "string") {')
-    && js.includes('data?.type === "elastos.marketplace.navigate/v1"')
+  homeCommands.includes('if (event.origin !== "null" || event.source !== window.parent) {')
+    && homeCommands.includes('if (data?.type !== "elastos:menu-command" || typeof data.cmd !== "string") {')
+    && homeCommands.includes('data?.type === "elastos.marketplace.navigate/v1"')
     && js.includes('target: "assistant"')
     && js.includes("function applyModelsLaunch")
     && !js.includes("window.location.origin")
-    && !js.includes('event.source !== window.top'),
+    && !homeCommands.includes('event.source !== window.top')
+    && js.includes('if (event.origin !== homeParentOrigin || event.source !== window.top) return;')
+    && js.includes('result?.type !== "elastos.home.passkey-step-up.result/v1"')
+    && js.includes('result.requestId !== requestId'),
   "Marketplace must accept inbound Home commands only from the opaque parent boundary.",
 );
 assert(
@@ -183,9 +191,11 @@ assert(
   // the shape Runtime has always required of it.
   js.includes("async function readMarketListing(start, actionId, cardAccess = false) {")
     && js.includes('postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId)')
-    && js.includes("function marketLinkFromInput(value) {")
+    && js.includes("const start = marketListingStartFromInput(value);")
     && js.includes("function legacyListingUriFromLink(link) {")
-    && js.includes("const MARKET_LINK_URI = ")
+    && listingJs.includes("export function marketListingStartFromInput(value) {")
+    && listingJs.includes("export function marketListingLinkFromInput(value) {")
+    && listingJs.includes("const MARKET_LINK_FOLDER_URI =")
     && js.includes("result.legacy")
     && html.includes('id="import-listing-uri"')
     && html.includes('id="import-listing"')
@@ -249,7 +259,7 @@ assert(
     && js.includes("restoreOfferSheetFocus(focusMark);")
     && js.includes("This offer is no longer available")
     && js.includes("showToast(`${OFFER_IN_PROGRESS_COPY}.`, false);")
-    && js.includes("recordedOfferAttempts.delete(marketItemKey(listing.item));")
+    && layoutSmoke.includes("Reopening a sold-out listing must keep Continue without starting a purchase")
     && layoutSmoke.includes("The purchase confirmation must open with focus on Cancel, not on Buy")
     && marketListingJs.includes('const BUY_OFFER_OFFER_CODES = ["terms_changed", "attempt_in_progress"];')
     && marketListingTests.includes("attempt_in_progress carries the recorded offer, validated like one")
@@ -312,7 +322,8 @@ assert(
     && js.includes("Your wallet asks you to approve the payment.")
     && js.includes("uint256Decimal(listing.price)")
     && js.includes("uint256Decimal(listing.quantity)")
-    && js.includes("abbreviateAddress(listing.sellerAddress)")
+    && js.includes('row("Sold by", abbreviateAddress(listing.sellerAddress)')
+    && js.includes("money.title")
     && js.includes("showBuyConfirmation(target.dataset.mint)"),
   "Marketplace must show a purchase's terms, and what follows them, before it spends anything.",
 );
@@ -450,7 +461,6 @@ assert(
     && cardJs.includes('disabled aria-disabled="true" aria-busy="true" ${watch}>Checking')
     && cardJs.includes('const watch = `data-access-key=')
     && cardAccessTests.includes("settled cards are re-read and repainted when the account switches")
-    && !/data-access-key=[^>]*data-action=/.test(js + cardJs)
     && cardJs.includes('data-action="open-market-item"')
     && cardTests.includes("no answer yet is a disabled Checking… that names the card for the watch -- never Buy")
     && cardTests.includes("a settled unknown is an enabled View that opens the sheet, never Buy")
@@ -463,6 +473,24 @@ assert(
     && marketAccessTests.includes("a failed read is retried with backoff, then settles as unavailable -- never endlessly"),
   "Marketplace must offer Open for an item the chain grants, never Buy before the answer, and bound its reads.",
 );
+
+// A watched price-unavailable card can show a separate action for inspecting
+// chain offers, while its purchase control stays disabled and has no action.
+const unpricedRow = { ledger: "0x" + "ab".repeat(20), tokenId: "0x1", price: "", accessState: "price_unavailable" };
+for (const access of ["checking", "available", "held"]) {
+  const controls = catalogCardControl(unpricedRow, { key: "watched-item", access });
+  const buttons = controls.match(/<button\b[^>]*>/g) || [];
+  assert(controls.includes('data-access-key="watched-item"'), "An unpriced card keeps its access watch.");
+  assert(!controls.includes('data-action="buy-'), "An unpriced card cannot start a purchase.");
+  if (access === "held") {
+    assert(controls.includes('data-action="open-market-item"'), "A confirmed holder can open the item.");
+  } else {
+    assert(buttons.some(button => button.includes(" disabled") && button.includes("data-access-key=")
+      && !button.includes("data-action=")), "The disabled purchase control is watched and has no action.");
+    assert(controls.includes('data-action="view-offers"') === (access === "available"),
+      "The offer sheet is available once Runtime has checked access.");
+  }
+}
 
 // One function reads every listing answer into a card state. A listing no
 // reachable Home serves, or an item the chain does not name, is a final
@@ -487,18 +515,20 @@ assert(
 // every surface says to add the pool in Custody instead of offering Buy,
 // Open or Download.
 assert(
-  marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder"];')
+  marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder", "buyer_balances"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
-    && marketListingJs.includes('"This item’s pool cannot be reached from this Home yet. Add the pool in Custody."')
+    && marketListingJs.includes("Connect the default hosting pool, then try again.")
+    && cardJs.includes('data-action="connect-default-pool"')
+    && js.includes('if (action === "connect-default-pool")')
     && js.includes('const elsewhere = listing.custodyRoute === "unresolved";')
     && js.includes("notes.push(CUSTODY_ELSEWHERE_COPY);")
-    && js.includes("owned: Boolean(ownership) || elsewhere,")
+    && js.includes("readOnly: Boolean(ownership) || elsewhere || checkAccess,")
     && cardJs.includes('title="${escapeAttr(CUSTODY_ELSEWHERE_COPY)}">${CUSTODY_UNRESOLVED_LABEL}</span>')
     && cardJs.includes('if (ctx.access === "elsewhere") {\n      return `${elsewhere}${details}`;')
     && marketListingJs.includes('if (adoption === "custody_elsewhere") {\n    return CUSTODY_ELSEWHERE_PURCHASE_COPY;')
     && js.includes('showToast(buyRefusalCopy({ code: outcome.kind }), true);')
     && js.includes('showToast(buyRefusalCopy(error.answer) || publicError(error.message, "The purchase did not finish."), true);'),
-  "Marketplace must say an item whose pool this Home cannot reach waits for the pool to be added in Custody.",
+  "Marketplace must offer a default pool connection when this Home cannot reach the item’s pool.",
 );
 
 // A download takes minutes. Its control says so -- disabled, "Downloading…",

@@ -5,13 +5,13 @@ import {
   formatBytes,
   formatTime,
   hasCapability,
-  decimalIntegerToHexQuantity,
   inTrash,
   isBlockedObject,
   isDirectory,
   isLink,
   isProtectedContent,
   isSharingBroken,
+  isTaken,
   isWebSpaceUri,
   parentUri,
   pathCrumbs,
@@ -21,6 +21,19 @@ import {
   visibilityContract,
   viewerOptions,
 } from "./model.js?v=home-sixth-1";
+
+export function custodyDeliveryLabel(observation) {
+  if (observation?.acknowledged !== 2 || observation.total !== 3 ||
+      observation.observed_at !== "mint" || observation.state !== "reduced") return "";
+  const observed = "2 of 3 Homes confirmed at mint.";
+  switch (observation.catch_up) {
+    case "delivered": return observed + " The third Home confirmed its share and copy.";
+    case "pending": return observed + " Delivery to the third Home is pending.";
+    case "recovery_reported": return observed + " One custody Home reports an expired delivery. Contact the pool operator.";
+    case "recovery_required": return observed + " Contact the pool operator to recover the outstanding delivery.";
+    default: return observed + " The latest delivery status is unavailable.";
+  }
+}
 
 export function createLibraryDialog({
   allVisible,
@@ -38,8 +51,7 @@ export function createLibraryDialog({
   let askedFrom = null;
   const propertyCopyResetTimers = new WeakMap();
 
-  // General shows what a person can read or act on, omitting a row rather
-  // than showing "-"; Details keeps the one address and content ID.
+  // General leaves out a row that has nothing to say.
   function showProperties(object) {
     const link = isLink(object);
     const file = !isDirectory(object) && !link;
@@ -104,8 +116,7 @@ export function createLibraryDialog({
     dialog.classList.remove("hidden");
   }
 
-  // A folder as the breadcrumbs name it, e.g. "Documents / Projects"; empty
-  // when no place holds it, so General never shows a raw localhost:// URI.
+  // "Documents / Projects", or empty when no place holds it: never a raw URI.
   function placePath(uri) {
     return pathCrumbs(roots(), uri).map((crumb) => crumb.label).join(" / ");
   }
@@ -412,6 +423,7 @@ export function createLibraryDialog({
     const shareGrants = Array.isArray(record?.share_grants) ? record.share_grants : [];
     const firstGrantKeyRelease = shareGrants.find((grant) => grant?.key_release)?.key_release || null;
     const contentSecurity = record?.content_security || null;
+    const custody = custodyDeliveryLabel(payload?.custody_redundancy || contentSecurity?.custody_redundancy);
     const remoteAccess = safeRemoteAccessSummary({
       policy: record?.share_policy,
       grants: shareGrants,
@@ -427,6 +439,7 @@ export function createLibraryDialog({
           <p class="subtitle">Availability and sharing</p>
         </div>
         <div class="details">
+          ${custody ? `<div><strong>Custody</strong><br>${escapeHtml(custody)}</div>` : ""}
           <div><strong>Stored</strong><br>${object.published ? "Published" : "On this Home"}</div>
           <div><strong>Shared</strong><br>${object.shared ? "Yes" : "No"}</div>
         </div>
@@ -543,22 +556,13 @@ export function createLibraryDialog({
             <div>
               <p class="eyebrow">Protect and List</p>
               <h2 id="protect-and-list-title" data-protect-and-list-object>${outsideNameHtml(object.name || "File")}</h2>
-              <p class="subtitle">Protect and list this file. Review the listing terms before you submit them.</p>
+              <p class="subtitle">Creator protects this file and lists it for sale.</p>
             </div>
-            <label class="dialog-field">
-              <span>Copies</span>
-              <input name="copies" type="text" inputmode="numeric" autocomplete="off" value="1" maxlength="78" required>
-            </label>
-            <label class="dialog-field">
-              <span>Price (base units)</span>
-              <input name="price" type="text" inputmode="numeric" autocomplete="off" placeholder="1000000000000000000" maxlength="78" required>
-            </label>
             <p class="dialog-hint protect-and-list-summary" id="protect-and-list-summary" data-protect-and-list-summary></p>
-            <p class="dialog-hint" id="protect-and-list-hint">Price and copies use positive whole-number base units.</p>
-            <p class="dialog-error hidden" role="alert" data-protect-and-list-error></p>
+            <p class="dialog-hint" id="protect-and-list-hint">You set the channel, price, and copies in Creator.</p>
             <div class="button-row">
               <button class="btn" type="button" data-dialog-close>Cancel</button>
-              <button class="btn btn-primary" type="submit">Protect and List</button>
+              <button class="btn btn-primary" type="submit">Open Creator</button>
             </div>
           </form>
         </div>
@@ -566,46 +570,42 @@ export function createLibraryDialog({
       dialog.classList.remove("hidden");
       const form = dialog.querySelector("[data-protect-and-list-form]");
       updateProtectAndListSummary(form);
-      form?.querySelector('input[name="copies"]')?.focus();
+      form?.querySelector('button[type="submit"]')?.focus();
     });
   }
 
   function updateProtectAndListSummary(form) {
     if (!form) return;
     const objectName = form.querySelector("[data-protect-and-list-object]")?.textContent || "this file";
-    const copies = String(form.elements?.copies?.value || "").trim();
-    const price = String(form.elements?.price?.value || "").trim();
     const summary = form.querySelector("[data-protect-and-list-summary]");
     if (!summary) return;
-    elastosSheet.fill(summary, ["Protect ", { name: objectName }, copies && price
-      ? ` and request a listing for ${copies} ${copies === "1" ? "copy" : "copies"} at ${price} base units each.`
-      : ", then create one listing with the copies and price shown here."]);
+    elastosSheet.fill(summary, ["Open Creator for ", { name: objectName }, ". Save your Recovery Kit to back up your identity, keys, and creator recovery records. Keep copies of your files backed up separately."]);
   }
 
-  function confirmDestructive({ title, message, messageHtml, confirmLabel, targetUris = [] }) {
-    return confirmDecision({
-      eyebrow: "Confirm",
-      title,
-      message,
-      messageHtml,
-      confirmLabel,
-      confirmClass: "btn-danger",
-      targetUris,
-    });
-  }
+  const confirmDestructive = (question) =>
+    confirmDecision({ eyebrow: "Confirm", confirmClass: "btn-danger", targetUris: [], ...question });
 
   // `there` are the items whose names new files would take. The answer is
-  // "replace", "both" or, for Cancel, "".
-  async function askSameName(there) {
-    const names = there.map((object) => object.name);
+  // "replace", "both" or, for Cancel, "". `checked` becomes false when Library could
+  // not learn which of them are shared. Only Replace waits for it.
+  async function askSameName(there, checked = true) {
+    const names = [...new Set(there.map((object) => object.name))];
     const s = names.length === 1 ? "" : "s";
-    const replace = there.every((object) => !isDirectory(object) && hasCapability(object, "trash"));
+    const canGo = there.every((object) => !isDirectory(object) && hasCapability(object, "trash"));
+    const words = (known) => {
+      // Home keeps a shared file out of Trash until its sharing is stopped.
+      const shared = there.some((object) => object.published || object.published_document);
+      const other = known && !shared && canGo;
+      return { other, messageHtml: `${other ? `Replace moves the old file${s} to Trash. ` : ""}${shared ? "A shared file cannot be replaced: stop sharing it first. " : known ? "" : "Library could not check whether something here is shared, so nothing is replaced. "}Keep both gives the new file${s} another name.` };
+    };
+    const { other, messageHtml } = words(true);
     const answer = await confirmDecision({
       eyebrow: "Upload",
       titleHtml: s ? `${names.length} of these names are already there` : `&quot;${outsideNameHtml(names[0])}&quot; is already there`,
-      message: `${replace ? `Replace moves the old file${s} to Trash. ` : ""}Keep both gives the new file${s} another name.`,
+      messageHtml,
+      look: other && checked !== true && (async () => words(await checked)),
       lines: s ? [{ html: compactNames(names.map(outsideNameHtml)), attribute: "data-same-names" }] : [],
-      otherLabel: replace ? "Replace" : "",
+      otherLabel: other ? "Replace" : "",
       confirmLabel: "Keep both",
       confirmClass: "btn-primary",
       targetUris: [],
@@ -626,8 +626,6 @@ export function createLibraryDialog({
     });
   }
 
-  // The same confirmation as Delete's, without the eyebrow: the title names
-  // the file, or the count with the names on one line beneath.
   function confirmPublish({ files, excluded = [] }) {
     const names = files.map((object) => object.name || object.uri);
     const lines = [];
@@ -662,9 +660,9 @@ export function createLibraryDialog({
 
   // Shown when the clipboard refuses a published link: the link stays
   // selectable so it can be copied by hand.
-  function showPublishedLink({ name, link }) {
+  async function showPublishedLink({ name, link }) {
+    while (isTaken(dialog)) await aMoment();
     hideMenu();
-    hideDialog();
     dialog.innerHTML = `
       <div class="dialog-card" data-published-link>
         <div>
@@ -686,20 +684,26 @@ export function createLibraryDialog({
     input?.select();
   }
 
-  function confirmDecision({
+  // What comes late takes no question, no window and no half typed name away.
+  const aMoment = () => new Promise((done) => setTimeout(done, 100));
+
+  // The question stands at once. `look` brings what Home has to say, and the button that
+  // needs it waits. Null when there is nothing to ask, or no answer.
+  async function confirmDecision({
     eyebrow = "",
     title,
     titleHtml,
     message,
     messageHtml,
+    look,
     lines = [],
     otherLabel = "",
     confirmLabel,
     confirmClass,
     targetUris,
   }) {
+    while (isTaken(dialog)) await aMoment();
     hideMenu();
-    hideDialog();
     decisionTargetUris = targetUris;
     return new Promise((resolve) => {
       pendingDialogResolve = resolve;
@@ -722,6 +726,22 @@ export function createLibraryDialog({
       // The keyboard starts on Cancel and goes back to the list with the answer.
       askedFrom = dialog.ownerDocument.activeElement;
       dialog.querySelector("[data-dialog-close]").focus();
+      if (!look) return;
+      const words = dialog.querySelector("#library-question-text");
+      const button = dialog.querySelector(otherLabel ? "[data-dialog-other]" : "[data-dialog-confirm]");
+      words.ariaLive = "polite";
+      button.disabled = true;
+      look().catch(() => ({})).then(({ messageHtml, other = true }) => {
+        if (!words.isConnected) return;
+        if (!messageHtml) {
+          resolveDialogDecision(null);
+          hideDialog();
+          return;
+        }
+        words.innerHTML = messageHtml;
+        if (other) button.disabled = false;
+        else button.remove();
+      });
     });
   }
 
@@ -758,29 +778,7 @@ export function createLibraryDialog({
       const protectForm = event.target.closest("[data-protect-and-list-form]");
       if (!protectForm) return;
       event.preventDefault();
-      const formData = new FormData(protectForm);
-      const copies = String(formData.get("copies") || "").trim();
-      const price = String(formData.get("price") || "").trim();
-      const error = protectForm.querySelector("[data-protect-and-list-error]");
-      try {
-        decimalIntegerToHexQuantity(copies);
-      } catch (validationError) {
-        if (error) {
-          error.textContent = validationError?.message || "Copies must be a valid quantity.";
-          error.classList.remove("hidden");
-        }
-        return;
-      }
-      try {
-        decimalIntegerToHexQuantity(price);
-      } catch (validationError) {
-        if (error) {
-          error.textContent = validationError?.message || "Price must be a valid quantity.";
-          error.classList.remove("hidden");
-        }
-        return;
-      }
-      resolveDialogDecision({ copies, price });
+      resolveDialogDecision({ confirmed: true });
       hideDialog();
     });
 

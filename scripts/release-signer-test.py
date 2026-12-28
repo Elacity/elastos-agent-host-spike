@@ -2699,4 +2699,7 @@ class CapsuleRecordTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if not (sys.flags.isolated and sys.flags.no_site):
+        # The signer refuses any other interpreter, so its tests start themselves as it starts.
+        os.execv(sys.executable, [sys.executable, "-I", "-S", *sys.argv])
     unittest.main()

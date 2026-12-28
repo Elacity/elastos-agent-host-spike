@@ -140,9 +140,11 @@ async function preflight(f, kind, fault, type) {
   assert.equal(await f.action('send-request').count(),0);
   assert.equal(await f.action('connect').count(),0);
   await f.assertShared();
-  const first=await f.top.evaluate(()=>({receipts:testState.receipts,requests:testState.requests,calls:testState.calls}));
+  const first=await f.top.evaluate(()=>({receipts:testState.receipts,requests:testState.requests,calls:testState.calls,declines:testState.declines}));
   assert.equal(first.receipts.length,0);
-  assert.equal(first.requests[0].status,'approved');
+  // Home stopped before it asked the wallet and said so, so the app may ask again at once.
+  assert.equal(first.requests[0].status,'rejected');
+  assert.equal(first.declines.length,1);assert.equal(first.declines[0].not_asked,true);
   assert.equal(first.calls.filter(c=>['personal_sign','eth_signTypedData_v4','signMessage','eth_sendTransaction'].includes(c.method)).length,0,'Home refused before signing');
   await f.top.evaluate(()=>{testState.walletAddress=testState.address;testState.network='livenet';testState.refuseSwitch=false;});
   const beforeRead=await f.frame.evaluate(()=>window.__windowReadsFinished||0);

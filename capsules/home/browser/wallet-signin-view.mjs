@@ -150,7 +150,7 @@ export function createHomeWalletSignin({approve,onSignin,onPasskey,onChanged=()=
       dialog.classList.add('one-dialog');
       const choices=[...(signinBrowserWallets().length?signinBrowserWallets().map(p=>({connector:'metamask',providerId:p.rdns,label:p.name})):[{connector:'metamask'}]),{connector:'unisat'},{connector:'walletconnect'}].map(choice=>{
         const rows=(state.methods||[]).filter(m=>m.connector===choice.connector&&(!choice.providerId||m.providerId===choice.providerId));return {...choice,used:rows.length>0&&rows.every(m=>m.sign_in_enabled)};
-      });
+      }).filter(choice=>choice.connector!=='walletconnect'||choice.used||initial.walletConnectOffered?.()!==false);
       renderWalletSigninManagement(body,footer,state,{account:initial.account||'Your account',methods:choices,choose:chooseAdd,confirm:()=>flow.confirm(),approve:()=>flow.approve(),cancel,retry:retryManagement,showRequest:()=>{dialog?.close();onShowRequest({notification_id:'walletconnect-internet:permission'});}});
       const addCancel=[...dialog.querySelectorAll('button')].find((node)=>node.textContent==='Cancel');
       (addCancel||dialog.querySelector('button'))?.focus();
@@ -171,7 +171,7 @@ export function createHomeWalletSignin({approve,onSignin,onPasskey,onChanged=()=
         if(action==='cancel'||action==='close-window')cancel();
         if(action==='copy-link') {
           const control=event.target.closest('button');control.disabled=true;
-          try{await copyHomeWalletConnectionLink(state.pairing.uri);control.textContent='Copied';}
+          try{await copyHomeWalletConnectionLink(state.pairing.uri,{noted:state.action!=='signin'});control.textContent='Copied';}
           catch{control.textContent='Try copying again';}finally{control.disabled=false;}
         }
       });

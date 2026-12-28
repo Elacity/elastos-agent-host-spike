@@ -7255,6 +7255,33 @@ async fn test_services_contact_authority_rechecks_pending_approval_before_delive
     }
 }
 
+/// Two windows remove the same person. Both are told what is true.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_contact_that_another_window_removed_is_removed() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let (trusted_key, _) = generate_keypair();
+    let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
+    let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
+    let bob = services_contact_fixture(right.path(), "Bob", bus, network).await;
+    accept_services_contact_pair(&alice, &bob);
+    let bobs = home_people_contact_id(&bob.profile.document().profile_did);
+    let remove = async |contact: &str| {
+        let (app, token) = (&alice.app, &alice.authority.people_token);
+        let contact = json!({ "contact_id": contact });
+        services_contact_post(app, token, "/api/apps/people/contacts/remove", contact).await
+    };
+    for window in ["first", "second"] {
+        let (status, body) = remove(&bobs).await;
+        assert_eq!(status, StatusCode::OK, "{window}: {body}");
+    }
+    assert!(alice.store.snapshot().unwrap().contacts().is_empty());
+    let stranger = home_people_contact_id(&alice.profile.document().profile_did);
+    assert!(!remove(&stranger).await.0.is_success());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_services_contact_authority_rechecks_pending_decision_before_install() {
@@ -9307,6 +9334,8 @@ async fn test_home_summary_does_not_turn_conversation_members_into_people_contac
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(payload["people"]["schema"], "elastos.people.contacts/v1");
     assert_eq!(payload["people"]["contact_count"], 0);
+    // This Home names no network, and Home's page reads that here.
+    assert_eq!(payload["other_homes"], false);
     assert!(payload["people"]["contacts"].as_array().unwrap().is_empty());
     assert!(payload["people"]["service_offers"]
         .as_array()
@@ -24780,6 +24809,18 @@ async fn guest_cannot_read_or_change_admin_inbox_requests() {
         inbox_has_notification(&admin_after_guest, room_notice_id),
         "guest changed an admin Chat join request: dismiss={room_dismiss_status} {room_dismiss_body}; read={room_read_status} {room_read_body}; {admin_after_guest}"
     );
+    // The admin's Inbox showed something older in this place: it stays unread.
+    for action in ["read", "dismiss"] {
+        let (status, body) = services_contact_post(
+            &app,
+            &admin_inbox,
+            "/api/apps/inbox/actions",
+            json!({"action_id": format!("notification-{action}:{room_notice_id}"), "seen": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("That inbox entry"), "{action}: {body}");
+    }
 
     for action_id in [
         "wallet-price-http-deny:coingecko",

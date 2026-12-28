@@ -3,12 +3,16 @@
 // `src/listing.js`, beside the tests that pin it against Runtime's producer.
 import {
   ACCESS_STATES,
+  DECLINED_COPY,
   MAX_RUNTIME_CUSTODY_LISTINGS,
   RUNTIME_CUSTODY_MINT_ID,
   buyOutcomeFromAnswer,
   parseRuntimeCustodyListings,
   uint256Decimal,
   viewerForListing,
+  marketListingStartFromInput,
+  runtimeListingStateCopy,
+  feeReplacementStatusCopy,
 } from "./src/listing.js";
 // The market listing contract (Runtime's `elastos.marketplace.listing/v1`)
 // and the `buy_offer` answer contract, read exactly as `src/market-listing.js`
@@ -51,7 +55,7 @@ import { createContentReader, hydrateContentImages } from "./src/content-reads.j
 import { sharedModelOffers, REMOTE_MODEL_ID, detailPublisher, rowSubtitle } from "./model-services.js?v=download-progress-20261112";
 import { askForPublisher, foundAction, installFoundApp, readFoundApps, removeInstalledApp } from "./src/found-apps.js";
 // The price of a paid app, and buying its pass.
-import { buyPass, isOver, passView, readPass, whatYouGet } from "./src/app-pass.js";
+import { buyPass, isOver, NOBODY_KNOWS, passView, readPass, whatYouGet } from "./src/app-pass.js";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
 import { createWebAccess, notAllowedText } from "./web-access.js";
 
@@ -60,6 +64,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   let homeToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "";
   const contentReader = createContentReader({ token: homeToken });
   const homeParentOrigin = params.get("home_origin") || "";
+  const DEFAULT_POOL_CONNECT_API = "/api/protected-content/default-pool/connect";
+  const DEFAULT_POOL_CONNECT_OPERATION = "protected_content.default_pool.connect";
+  const DEFAULT_POOL_CONNECT_SCHEMA = "elastos.protected-content.default-pool.connect/v1";
   // Home renews this frame's launch authority before it expires (#532):
   // requests, content reads and an open model detail take the current token.
   createHomeNavigationClient({ homeToken, homeOrigin: homeParentOrigin, target: "marketplace",
@@ -85,9 +92,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     passPresses: new Map(),
     mediaListings: [],
     destination: "discover",
-    // Which of Media's three surfaces is showing. Held here and nowhere else:
-    // this capsule keeps no browser storage, so a reload returns to Explore,
-    // which is the surface that works without anything external.
+    // Which of Media's three surfaces is showing. A reload returns to Explore.
     mediaTab: "explore",
     search: "",
     appLoading: true,
@@ -95,9 +100,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     appLoadError: null,
     mediaLoadError: null,
     mediaTruncated: false,
-    // Runtime policy: protected content (Media) ships after 0.8.0 (#91).
     protectedContent: false,
-    modelCatalogState: "unconfigured",
+    leftOut: null, // Home has not said it yet.
+    modelCatalogState: "",
     sharedModels: [],
     sharedLoading: false,
     sharedLoaded: false,
@@ -151,10 +156,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // What identifies one item on this shelf.
   //
   // A listing this Home holds answers to its mint. An item known only to the
-  // index has no mint here at all, and is named by the asset instead --
-  // channel and token, which is how the chain names it. Keying both on the
-  // mint alone gave every catalogue item the same empty key, so one item's
-  // title and cover appeared on all of them.
+  // index has none, and is named by the asset instead: channel and token,
+  // as the chain names it.
   const itemKey = (item) => item.mintId || item.catalogId || "";
   // What a price is denominated in, keyed by the token's address: its decimals
   // and the name a person knows it by. Read once from this Home, which holds
@@ -162,13 +165,13 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   const payTokens = new Map();
   const listingMetadataAsked = new Set();
 
-  // What each purchase in flight is waiting for, keyed by mint. A purchase
-  // lives in Runtime, not here: this only remembers what to show while this
-  // page stays open, and pressing Buy again after a reload resumes the same
-  // attempt rather than starting a second one.
+  // What each purchase in flight is waiting for, keyed by mint. Runtime
+  // keeps the purchase; this only remembers what to show. After a reload,
+  // Continue resumes the same attempt.
   const pendingMediaBuys = new Map();
   const pendingDownloads = new Set();
   let importInFlight = false;
+  let defaultPoolConnectPending = false;
   const BUY_POLL_MS = 4000;
   // A first market read that fails is asked once more, after this long, and
   // then the page waits for the person. One retry per page open.
@@ -188,19 +191,12 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   const MODEL_CONTENT_CID = /^bafybei[a-z2-7]{51}[aeimquy4]$/;
   const MODEL_OFFER_ID = /^model:[0-9a-f]{64}$/;
 
-  // A market purchase's poll state, keyed by `marketItemKey(listing.item)` --
-  // the same discipline `pendingMediaBuys` keeps for a mint, applied to the
-  // chain's own key because a market item has no mint until it is adopted.
-  // One buy runs per item at a time, so each entry also names which seller
-  // it is for -- `{seller, kind, stage, awaitsPerson, connectorId}` -- read
-  // fresh at render time exactly as `mediaActionButton` reads
-  // `pendingMediaBuys`, rather than threaded through as a render option.
-  // This is also what lets the sheet redraw correctly when it is reopened
-  // for an item whose buy is still running in the background.
+  // Runtime owns each purchase. The page keeps its controls for the same
+  // account and asset, even if the seller changes the price or payment token.
   const pendingOfferBuys = new Map();
   // A purchase of an item Runtime answered is already in progress on terms
   // recorded earlier (`attempt_in_progress`), keyed like `pendingOfferBuys`:
-  // `{offer}`, the recorded offer, or `{offer: null}` when that purchase
+  // The recorded offer belongs to this buyer and asset. It is null if the purchase
   // runs through another path and names no seller here. It lasts for this
   // page's life, and clears on any other answer for the item.
   const recordedOfferAttempts = new Map();
@@ -272,6 +268,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     installedBadge: document.querySelector("#installed-badge"),
     detailModal: document.querySelector("#detail-modal"),
     detailContent: document.querySelector("#detail-content"),
+    feeReplacementDialog: document.querySelector("#fee-replacement-dialog"),
     searchInput: document.querySelector("#search-input"),
     mediaHead: document.querySelector("#media-head"),
     mediaTabs: document.querySelector("#media-tabs"),
@@ -366,7 +363,6 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // query, no seller -- the same shape `market-listing.js`'s own `ASSET_URI`
   // accepts, checked here before Runtime is asked anything.
   const NATIVE_PAY_TOKEN = "0x0000000000000000000000000000000000000000";
-  const MARKET_LINK_URI = /^(?:elastos|ipfs):\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 
   boot();
 
@@ -377,6 +373,10 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     await loadData();
     render();
     applyModelsLaunch(modelsQueryFromLocation());
+    const listingUri = params.get("listing_uri");
+    if (listingUri) {
+      await importListing(listingUri);
+    }
     window.setInterval(() => {
       if (document.visibilityState === "visible" && !state.foundBusy) loadFoundApps();
     }, 20_000);
@@ -468,9 +468,12 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       }
     });
     document.addEventListener("keydown", (event) => {
+      if (els.feeReplacementDialog?.open) return;
       if (event.key === "Escape" && document.querySelector(".menu-list:not([hidden])")) {
         event.preventDefault();
+        const trigger = document.activeElement?.closest(".menu")?.querySelector('[aria-expanded="true"]');
         closeCardMenus();
+        trigger?.focus({ preventScroll: true });
         return;
       }
       if (event.key === "Escape" && els.detailModal.classList.contains("active")) {
@@ -493,7 +496,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       ) {
         return;
       }
-      const items = [...document.querySelectorAll(".store-nav-item")];
+      const items = [...document.querySelectorAll(".store-nav-item:not([hidden])")];
       if (!items.length) {
         return;
       }
@@ -531,7 +534,17 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
           || keys[0] !== "homeToken" || keys[1] !== "query" || keys[2] !== "type") {
         return;
       }
-      applyModelsLaunch(data.query);
+      if (
+        data.query &&
+        typeof data.query === "object" &&
+        !Array.isArray(data.query) &&
+        Object.keys(data.query).length === 1 &&
+        typeof data.query.listing_uri === "string"
+      ) {
+        void importListing(data.query.listing_uri);
+      } else {
+        applyModelsLaunch(data.query);
+      }
       return;
     }
     if (data?.type !== "elastos:menu-command" || typeof data.cmd !== "string") {
@@ -627,6 +640,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       button.className = "store-nav-item";
       button.type = "button";
       button.dataset.destination = category.id;
+      button.hidden = ["models", "content"].includes(category.id);
       button.innerHTML = `
         <span class="store-nav-icon" aria-hidden="true">${icons[category.icon] || icons.package}</span>
         <span class="store-nav-label-text">${escapeHtml(category.label)}</span>
@@ -658,31 +672,44 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     ]);
   }
 
+  function pause(ms) { return new Promise((resolve) => { window.setTimeout(resolve, ms); }); }
+  function asHome(more) { return { fetch: (...args) => fetch(...args), token: homeToken, ...more }; }
+  function foundApp(id) { return state.foundApps.find((app) => app.id === id); }
+
   // Published apps arrive while Home runs, so this list is read again now and
-  // then. A Home that cannot look for them shows no section, not an error.
+  // then. A look that failed changes nothing.
   async function loadFoundApps() {
-    let found = { apps: [], looking: false };
-    try {
-      found = await readFoundApps({ fetch: (...args) => fetch(...args), token: homeToken });
-    } catch {
-      // As if there were none.
-    }
-    const changed = found.looking !== state.foundLooking
-      || JSON.stringify(found.apps) !== JSON.stringify(state.foundApps);
+    const newer = newest("found");
+    const found = await readFoundApps(asHome()).catch(() => null);
+    if (!found || !newer()) return;
+    const changed = JSON.stringify([found.looking, found.apps]) !== JSON.stringify([state.foundLooking, state.foundApps]);
     state.foundApps = found.apps;
     state.foundLooking = found.looking;
     if (changed && !state.appLoading) render();
+    checkShownFound();
   }
 
-  // Home's card for a new publisher stays open for five minutes. This is the
-  // owner's answer to it: "approved", "refused", "ended" when the offer is not
-  // there any more, or nothing. Only an approval goes on.
+  // The offer in the open details can end. A purchase that runs goes on.
+  function checkShownFound() {
+    const press = state.passPresses.get(shownFound);
+    if (!shownFound || foundApp(shownFound) || (press && !isOver(press.answer))) return;
+    const at = (what) => els.detailContent.querySelector(what);
+    els.detailContent.querySelectorAll("[data-app]").forEach((button) => {
+      if (button === document.activeElement) at(".modal-footer [data-action='close-detail']").focus();
+      button.remove();
+    });
+    const chip = at(".trust-chip");
+    if (chip) chip.outerHTML = '<span role="alert">This offer changed or ended. Close it and look again.</span>';
+  }
+
+  // Home's card for a new publisher stays open for five minutes. The owner's
+  // answer to it, "ended" when the offer is gone, or nothing.
   const PUBLISHER_WAIT_MS = 300_000;
   async function publisherAnswer(appId, giveUpAt) {
     while (Date.now() < giveUpAt) {
-      await new Promise((resolve) => window.setTimeout(resolve, 2000));
-      const found = await readFoundApps({ fetch: (...args) => fetch(...args), token: homeToken }).catch(() => null);
-      const row = found?.apps.find((candidate) => candidate.id === appId);
+      await pause(2000);
+      const found = await readFoundApps(asHome()).catch(() => null);
+      const row = found?.apps.find((app) => app.id === appId);
       if (found && !row) return "ended";
       if (row && !row.asked) return row.trusted ? "approved" : "refused";
     }
@@ -691,40 +718,44 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
 
   async function installFound(appId, bought = "") {
     if (state.foundBusy) return;
-    const app = state.foundApps.find((candidate) => candidate.id === appId);
-    if (!app) return;
+    const app = foundApp(appId);
+    if (!app) return showToast(`${bought}This app is no longer offered.`, true);
     if (!bought || shownFound === app.id) closeDetail();
     state.foundBusy = app.id;
     render();
-    const install = () => attempt(() => installFoundApp({ fetch: (...args) => fetch(...args), token: homeToken, app }));
+    const install = () => attempt(installFoundApp, app);
     const giveUpAt = Date.now() + PUBLISHER_WAIT_MS;
     let answer = await install();
     if (answer.waiting) showToast(answer.message);
-    let owner = "";
     while (answer.waiting) {
-      owner = await publisherAnswer(app.id, giveUpAt);
-      if (owner !== "approved") break;
-      answer = await install();
-    }
-    if (answer.waiting) {
-      answer = { failed: true, message: owner === "ended"
+      const owner = await publisherAnswer(app.id, giveUpAt);
+      answer = owner === "approved" ? await install() : { failed: true, message: owner === "ended"
         ? "This offer changed or ended. The app was not installed. If you still see it, press Install again."
         : "The publisher was not approved. The app was not installed." };
     }
     state.foundBusy = "";
-    await Promise.all([loadCatalogData(), loadFoundApps()]);
-    render();
-    showToast(`${bought}${answer.message}`, Boolean(answer.failed));
+    await sayInstalled(answer, bought);
   }
 
-  // Which paid app the details show now, if any, and what its price says.
+  async function sayInstalled({ message, failed }, first = "") {
+    await Promise.all([loadCatalogData(), loadFoundApps()]);
+    render();
+    showToast(first + message, Boolean(failed));
+  }
+
+  // Which found app the details show now, if any, and what its price says.
   let shownFound = "";
   let shownPrice = "";
 
+  // Only Home's answer to the last look has a price to press.
   async function lookAtPass(app) {
-    const pass = await readPass({ fetch: (...args) => fetch(...args), token: homeToken, app })
+    newest(app.id)();
+    state.passes.delete(app.id);
+    paintPass(app.id);
+    const newer = newest(app.id);
+    const pass = await readPass(asHome({ app }))
       .catch(() => ({ state: "refused", code: "pass_unchecked" }));
-    state.passes.set(app.id, pass);
+    if (newer()) state.passes.set(app.id, pass);
     paintPass(app.id);
   }
 
@@ -738,15 +769,15 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       paintPass(appId);
     };
     say(null);
-    const deadline = Date.now() + BUY_POLL_BUDGET_MS;
-    let app = null;
-    let answer = null;
-    while (Date.now() < deadline) {
+    const signal = AbortSignal.timeout(BUY_POLL_BUDGET_MS);
+    let app, answer;
+    while (!signal.aborted) {
       // The publisher signs the offer again from time to time.
-      app = state.foundApps.find((candidate) => candidate.id === appId) || app;
+      app = foundApp(appId) || app;
       if (!app) break;
-      const last = answer;
-      answer = await buyPass({ fetch: (...args) => fetch(...args), token: homeToken, app, offer }).catch(() => last || { state: "unknown" });
+      answer = await buyPass(asHome({ app, offer, signal })).catch(() => ({ state: "unknown" }));
+      // If that was the end, the same request buys anew. Home is only asked what is so.
+      if (answer.state === "unknown") break;
       if (answer?.state === "trust") {
         showToast("Home asks if you trust this publisher. You can pay when you agree.");
         const owner = await publisherAnswer(appId, Date.now() + PUBLISHER_WAIT_MS);
@@ -754,17 +785,17 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       }
       if (isOver(answer)) break;
       say(answer);
-      await new Promise((resolve) => { window.setTimeout(resolve, BUY_POLL_MS); });
+      await pause(BUY_POLL_MS);
     }
     if (answer?.state === "held") {
       state.passPresses.delete(appId);
+      newest(appId)(); // Older looks are over.
       state.passes.set(appId, answer);
       paintPass(appId);
       await installFound(appId, "You have the pass. ");
       return;
     }
-    // The time to wait is over. Home has the purchase, and Continue asks again.
-    if (answer?.state === "refused") say(answer);
+    if (isOver(answer)) say(answer);
     else state.passPresses.delete(appId);
     if (app) await lookAtPass(app);
   }
@@ -777,32 +808,27 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     const removable = shownInstallation;
     if (!removable) return;
     closeDetail();
-    const answer = await attempt(() => removeInstalledApp({
-      fetch: (...args) => fetch(...args), token: homeToken, app: removable }));
-    await Promise.all([loadCatalogData(), loadFoundApps()]);
-    render();
-    showToast(answer.message, Boolean(answer.failed));
+    await sayInstalled(await attempt(removeInstalledApp, removable));
   }
 
   async function askPublisher() {
     const asked = shownInstallation;
     if (!asked) return;
     closeDetail();
-    const answer = await attempt(() => askForPublisher({ fetch: (...args) => fetch(...args), token: homeToken, app: asked }));
+    const answer = await attempt(askForPublisher, asked);
     showToast(answer.message, Boolean(answer.failed));
     const closed = () => state.apps.some((app) => !app.publisherApproved && app.removable?.publisher_did === asked.publisher_did);
-    // Home's card stays open for five minutes.
-    const giveUpAt = Date.now() + 300_000;
+    const giveUpAt = Date.now() + PUBLISHER_WAIT_MS;
     while (answer.done && closed() && Date.now() < giveUpAt) {
-      await new Promise((resolve) => window.setTimeout(resolve, 5000));
+      await pause(5000);
       await loadCatalogData();
     }
     if (answer.done) render();
   }
 
-  async function attempt(work) {
+  async function attempt(ask, app) {
     try {
-      return await work();
+      return await ask(asHome({ app }));
     } catch {
       return { failed: true, message: "Home did not answer. Try again." };
     }
@@ -834,7 +860,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   }
 
   async function loadCatalogData() {
-    state.appLoadError = null;
+    const newer = newest("catalog");
     try {
       const [catalogResponse, interfacesResponse] = await Promise.all([
         fetch("/api/capsules/catalog", { headers: { "x-elastos-home-token": homeToken } }),
@@ -842,15 +868,14 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       ]);
       const catalog = await catalogResponse.json().catch(() => ({}));
       const interfaces = await interfacesResponse.json().catch(() => ({}));
-      if (!catalogResponse.ok) {
-        throw new Error(catalogErrorMessage(catalogResponse, catalog));
+      if (!newer()) return;
+      for (const [response, body, list] of [[catalogResponse, catalog, catalog.capsules], [interfacesResponse, interfaces, interfaces.interfaces]]) {
+        if (!response.ok || !Array.isArray(list)) throw new Error(catalogErrorMessage(response, body));
       }
-      if (!interfacesResponse.ok) {
-        throw new Error(catalogErrorMessage(interfacesResponse, interfaces));
-      }
-      const capsules = Array.isArray(catalog.capsules) ? catalog.capsules : [];
-      state.modelCatalogState = catalog.model_catalog_state || "unconfigured";
+      const { capsules } = catalog;
+      state.modelCatalogState = catalog.model_catalog_state || "";
       state.protectedContent = catalog.policy?.protected_content === true;
+      state.leftOut = catalog.policy?.left_out || [];
       const modelCids = new Set();
       for (const capsule of capsules.filter(item => item.source === "signed-model-catalog")) {
         if (catalog.model_catalog_state !== "verified" || capsule.role !== "content" || capsule.installed !== false || capsule.launchable !== false ||
@@ -863,7 +888,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       }
       const capsulesByName = new Map(capsules.map((capsule) => [String(capsule.name || ""), capsule]));
       const interfacesByCapsule = new Map();
-      for (const entry of Array.isArray(interfaces.interfaces) ? interfaces.interfaces : []) {
+      for (const entry of interfaces.interfaces) {
         const capsule = String(entry && entry.capsule || "");
         if (!capsule) {
           continue;
@@ -880,7 +905,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
           interfacesByCapsule.get(String(capsule.name || "")) || [],
         ))
         .sort((left, right) => appSortKey(left).localeCompare(appSortKey(right)));
+      state.appLoadError = null;
     } catch (error) {
+      if (!newer()) return;
       state.apps = [];
       state.appLoadError = publicError(error.message, "Couldn’t load apps.");
     } finally {
@@ -888,15 +915,28 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
   }
 
+  // An older answer never replaces a newer one: true when this one may be shown.
+  function newest(what) {
+    const turn = state.turn = (state.turn || 0) + 1;
+    const shown = state.shown ||= {};
+    return () => turn >= (shown[what] || 0) && Boolean(shown[what] = turn);
+  }
+
   async function loadMediaData() {
-    state.mediaLoadError = null;
+    const newer = newest("media");
     try {
       const payload = await postObjectProvider("list_runtime_custody", {});
+      if (!newer()) return;
+      state.mediaLoadError = null;
       const parsed = parseRuntimeCustodyListings(payload);
       state.mediaListings = parsed.listings;
       state.mediaTruncated = parsed.truncated;
       state.mediaRejected = parsed.rejected;
+      if (typeof ensureFreeChannelAccess === "function") {
+        ensureFreeChannelAccess(state.mediaListings);
+      }
     } catch (error) {
+      if (!newer()) return;
       state.mediaListings = [];
       state.mediaTruncated = false;
       state.mediaRejected = 0;
@@ -906,9 +946,6 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
   }
 
-  // The channels publishing protected items. Discovery, never authority: what
-  // it lists is what exists, and what a Home may do with any of it is decided
-  // on chain when it tries.
   // The market: everything anyone has minted, not only what this Home holds.
   //
   // Runtime has already converted the index's dialect into the values this
@@ -955,9 +992,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // A refused address and an outage look the same to a read that failed. Home
   // says which it is; when it cannot, the last answer stands.
   async function readWebAccess() {
-    const saves = state.webAccessSaves;
+    const saves = ++state.webAccessSaves;
     const answer = await webAccess.load().catch(() => state.webAccess);
-    // An answer from before the last saved yes still names what was allowed.
+    // An answer from before the last look or saved yes is old.
     if (saves === state.webAccessSaves) state.webAccess = answer;
   }
 
@@ -993,10 +1030,10 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   async function readCatalogOnce(current) {
     let answer = null;
     try {
-      const response = await fetch("/api/apps/marketplace/items", {
+      const response = await fetchWithTimeout("/api/apps/marketplace/items", {
         headers: { accept: "application/json", "x-elastos-home-token": homeToken },
       });
-      const payload = await response.json().catch(() => ({}));
+      const payload = await response.json();
       if (response.ok && !(payload.unavailable === true && payload.needsApproval !== true)) {
         answer = payload;
       }
@@ -1020,14 +1057,21 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     // An item the index published inside the finality window may not be
     // final yet, so its card starts waiting. Only shown cards are then read,
     // a few at a time; this asks the chain nothing by itself.
+    // Runtime sends how long finality usually trails a mint; without it no
+    // card is presumed waiting, and each one's own read decides.
     const nowSecs = Math.floor(Date.now() / 1000);
     for (const item of state.catalog) {
-      const readyAt = item.catalogOnly && item.accessState === "available"
-        ? estimatedReadyAt(item.publishedAt, nowSecs)
+      const isFreeItem = item.quantity !== "" && uint256Decimal(item.quantity) === "0"
+        && item.price !== "" && uint256Decimal(item.price) === "0";
+      const readyAt = !isFreeItem && item.catalogOnly && item.accessState === "available"
+        ? estimatedReadyAt(item.publishedAt, nowSecs, answer.finalityLagSecs)
         : null;
       if (readyAt !== null) {
         finalityWatch.estimate(catalogLedgerKey(item), readyAt);
       }
+    }
+    if (typeof ensureFreeChannelAccess === "function") {
+      ensureFreeChannelAccess(state.catalog);
     }
     state.catalogNeedsApproval = answer.needsApproval === true;
     state.catalogReady = true;
@@ -1046,6 +1090,12 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       return null;
     }
     const accessState = String(entry && entry.accessState || "available");
+    // A local holding can change the access state while its index price remains unknown.
+    const rawPrice = String(entry.price ?? "");
+    const amount = /^(?:[0-9]{1,78}|0x[0-9a-f]{1,64})$/i.test(rawPrice) ? BigInt(rawPrice) : null;
+    const price = accessState !== "price_unavailable" && amount !== null && amount < (1n << 256n)
+      ? `0x${amount.toString(16)}`
+      : "";
     return {
       // A catalog item is identified by its asset until this Home holds a
       // listing for it; then it answers to that listing's mint like any other.
@@ -1065,13 +1115,15 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       // which says what it cannot show.
       contentKind: ["media", "object"].includes(entry && entry.contentKind) ? entry.contentKind : "",
       quantity: `0x${Math.max(0, Number(entry && entry.quantity) || 0).toString(16)}`,
-      price: `0x${(BigInt(String(entry && entry.price || "0"))).toString(16)}`,
+      price,
       payToken: String(entry && entry.payToken || ""),
       sellerAddress: String(entry && entry.sellerAddress || ""),
       publishedAt: Number(entry && entry.publishedAt) || 0,
       views: Number(entry && entry.views) || 0,
       metadataCid: cidOrEmpty(entry && entry.metadataCid),
-      accessState: ACCESS_STATES.includes(accessState) ? accessState : "available",
+      accessState: accessState === "price_unavailable" || ACCESS_STATES.includes(accessState)
+        ? accessState
+        : "available",
       purchaseInFlight: false,
       availability: null,
       // What this Home can do about it. An item it holds no listing for can be
@@ -1100,7 +1152,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // configuration rather than anything this Home has to reach out for.
   async function loadPayTokens() {
     try {
-      const response = await fetch("/api/apps/marketplace/pay-tokens", {
+      const response = await fetchWithTimeout("/api/apps/marketplace/pay-tokens", {
         headers: { accept: "application/json", "x-elastos-home-token": homeToken },
       });
       if (!response.ok) {
@@ -1125,14 +1177,14 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     state.shopsLoadError = null;
     renderSurfaceState();
     try {
-      const response = await fetch("/api/apps/marketplace/channels", {
+      const response = await fetchWithTimeout("/api/apps/marketplace/channels", {
         headers: { accept: "application/json", "x-elastos-home-token": homeToken },
       });
       const answer = await response.json().catch(() => ({}));
-      if (!response.ok) {
+      if (!response.ok || !Array.isArray(answer.channels)) {
         throw new Error(catalogErrorMessage(response, answer));
       }
-      state.shops = Array.isArray(answer.channels) ? answer.channels.map(shopFromAnswer) : [];
+      state.shops = answer.channels.map(shopFromAnswer);
       state.shopsNeedsApproval = answer.needsApproval === true;
       state.shopsUnavailable = answer.unavailable === true;
       state.shopsLoaded = true;
@@ -1151,15 +1203,15 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
   }
 
-  // What this Home already holds on each of these channels. Its failure is not
-  // the surface's failure: every card simply stays at "checking", which is a
-  // state it draws, and no card claims access it could not confirm.
+  const shopAccessPending = new Set();
+
   async function loadShopAccess(addresses) {
     if (!addresses.length) {
       return;
     }
+    const answered = new Set();
     try {
-      const response = await fetch("/api/apps/marketplace/channel-access", {
+      const response = await fetchWithTimeout("/api/apps/marketplace/channel-access", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -1168,20 +1220,72 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         },
         body: JSON.stringify({ channels: addresses }),
       });
-      if (!response.ok) {
-        return;
-      }
-      const answer = await response.json().catch(() => ({}));
-      for (const entry of Array.isArray(answer.channels) ? answer.channels : []) {
-        const channel = String(entry && entry.channel || "");
-        const access = String(entry && entry.state || "");
-        if (channel && SHOP_ACCESS_STATES.includes(access)) {
-          state.shopAccess.set(channel, access);
+      if (response.ok) {
+        const answer = await response.json().catch(() => ({}));
+        if (answer?.unavailable !== true) {
+          for (const entry of Array.isArray(answer.channels) ? answer.channels : []) {
+            const channel = String(entry && entry.channel || "");
+            const access = String(entry && entry.state || "");
+            if (channel && SHOP_ACCESS_STATES.includes(access)) {
+              state.shopAccess.set(channel, access);
+              const lower = channel.toLowerCase();
+              if (lower !== channel) {
+                state.shopAccess.set(lower, access);
+              }
+              answered.add(channel);
+              answered.add(lower);
+            }
+          }
         }
       }
     } catch {
-      // Nothing to say and nothing to stop: the cards keep checking.
+      // Unsettled or unavailable cards settle below to "unknown" ("Access unknown")
+      // instead of remaining stuck on "Checking…".
     }
+    for (const address of addresses) {
+      const lower = String(address || "").toLowerCase();
+      if (!answered.has(address) && !answered.has(lower)) {
+        state.shopAccess.set(address, "unknown");
+        if (lower && lower !== address) {
+          state.shopAccess.set(lower, "unknown");
+        }
+      }
+    }
+  }
+
+  function ensureFreeChannelAccess(listings) {
+    if (!Array.isArray(listings) || !listings.length) {
+      return;
+    }
+    const missing = [];
+    const seen = new Set();
+    for (const item of listings) {
+      if (!item || !item.ledger || item.price === "" || item.price === undefined || item.price === null) {
+        continue;
+      }
+      if (uint256Decimal(item.quantity) !== "0" || uint256Decimal(item.price) !== "0") {
+        continue;
+      }
+      const lower = String(item.ledger).toLowerCase();
+      if (seen.has(lower) || shopAccessPending.has(lower) || state.shopAccess.has(lower) || state.shopAccess.has(item.ledger)) {
+        continue;
+      }
+      seen.add(lower);
+      missing.push(lower);
+    }
+    if (!missing.length) {
+      return;
+    }
+    for (const addr of missing) {
+      shopAccessPending.add(addr);
+    }
+    loadShopAccess(missing)
+      .finally(() => {
+        for (const addr of missing) {
+          shopAccessPending.delete(addr);
+        }
+      })
+      .then(() => render());
   }
 
   // Runtime has already bounded and screened these; this keeps the page's own
@@ -1407,9 +1511,25 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   }
 
   function syncProtectedContent() {
+    // What the release leaves out has no empty category here.
+    const left = state.leftOut, gone = (part) => !left || left.includes(part);
+    const noPaid = gone("paid-content");
+    document.querySelectorAll('[data-destination="models"], [data-destination="content"]').forEach((node) => {
+      const id = node.dataset.destination;
+      node.hidden = gone(id === "content" ? "paid-content" : id) && !state.apps.some((app) => app.category === id);
+    });
+    const context = document.querySelector?.(".store-product-context");
+    if (left && context) {
+      if (noPaid) context.textContent = "Apps on this Home";
+      context.style.visibility = "";
+    }
     document.querySelectorAll('[data-destination="media"]').forEach((node) => {
       node.hidden = !state.protectedContent;
     });
+    const mediaOffNote = document.querySelector?.("#media-off-note");
+    if (mediaOffNote) {
+      mediaOffNote.hidden = state.appLoading || Boolean(state.appLoadError) || state.protectedContent || noPaid;
+    }
     if (!state.protectedContent && state.destination === "media") selectDestination("discover", { silent: true });
   }
 
@@ -1490,22 +1610,19 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
   }
 
-  // The chrome each surface needs. Adding a listing belongs to the shelves it
-  // adds to, and filtering by kind belongs where there are kinds to filter.
+  // The chrome each surface needs. Open link and Explore filters belong on Explore only.
   function syncMediaChrome(onMedia) {
-    const shelf = onMedia && state.mediaTab !== "shops";
-    els.importForm.classList.toggle("hidden", !shelf);
-    els.mediaToolbar.classList.toggle("hidden", !shelf);
+    const explore = onMedia && state.mediaTab === "explore";
+    els.importForm.classList.toggle("hidden", !explore);
+    els.mediaToolbar.classList.toggle("hidden", !explore);
     ensureMediaTabData();
   }
 
   // Read this surface again, because a person asked.
   //
   // The market is an outside service and this Home's own records are on disk;
-  // either can have moved since the page was drawn, and until now the only
-  // way to find out was to reopen the app. A failure to reach the market used
-  // to leave Explore quietly showing this Home's own items -- so this also
-  // says what it found, which is how anyone would notice it found nothing.
+  // either can have moved since the page was drawn. It also says what it
+  // found, so that finding nothing is noticed.
   async function refreshMediaSurface(control) {
     if (state.mediaRefreshing) {
       return;
@@ -1518,6 +1635,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     try {
       state.catalogLoaded = false;
       state.shopsLoaded = false;
+      state.shopAccess?.clear();
       // Every card's settled, failed or final state goes with the refresh
       // (D5, STAB-29): a card stuck on Unavailable is asked again.
       accessWatch.forget();
@@ -1526,7 +1644,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         : [loadMediaData(), loadCatalogItems(), loadPayTokens()];
       await Promise.all(reads);
       render();
-      showToast(refreshSummary());
+      const found = refreshSummary();
+      if (found) showToast(found);
     } finally {
       state.mediaRefreshing = false;
       if (control) {
@@ -1536,8 +1655,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
   }
 
-  // What the refresh found, in the terms a person would check it against.
+  // What the refresh found. Only a list that was read has a count.
   function refreshSummary() {
+    const { destination, loading, error } = surfaceState();
+    if (destination === "apps" || loading) return "";
+    if (error) return error;
     if (state.mediaTab === "shops") {
       if (state.shopsNeedsApproval) {
         return "Channels need your approval.";
@@ -1548,10 +1670,10 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
     const mine = state.mediaListings.filter((listing) => listing.accessState === "creator").length;
     const total = exploreSourceItems().length;
-    if (state.catalogFailed && state.mediaTab === "explore") {
-      // The important half: the market was not read, which is not the same
-      // as a market with nothing in it.
-      return "Couldn’t reach the market.";
+    if (state.mediaTab === "explore") {
+      if (state.catalogLoading) return "";
+      if (state.catalogFailed) return "Couldn’t reach the market.";
+      if (state.catalogNeedsApproval) return "The market needs your approval.";
     }
     return `${total} ${total === 1 ? "item" : "items"} · ${mine} yours.`;
   }
@@ -1716,8 +1838,22 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
     sectionsRenderDeferred = false;
     const focusMark = storeSectionsFocusMark();
+    // A paint that a person asked for does not wait for an open menu: the
+    // same menu opens again on the new card, with the action they were on.
+    const openMenu = els.storeSections.querySelector?.('[data-action="card-menu"][aria-expanded="true"]');
+    const focusedAction = openMenu?.parentElement.contains(document.activeElement)
+      ? document.activeElement.dataset.action : null;
     drawSections();
     restoreStoreSectionsFocus(focusMark);
+    if (openMenu && !openMenu.isConnected) {
+      const trigger = cardMenuTrigger(openMenu.dataset.mint);
+      if (trigger) {
+        openCardMenu(trigger);
+        const action = focusedAction && Array.from(trigger.parentElement.querySelectorAll("button:enabled"))
+          .find((button) => button.dataset.action === focusedAction);
+        if (focusedAction) (action || trigger).focus({ preventScroll: true });
+      }
+    }
     // Every paint says which waiting items are on screen; only those keep a
     // re-check running.
     syncFinalityWatch();
@@ -1800,6 +1936,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       els.storeSections.innerHTML = state.sharedLoading ? skeletonRows(3)
         : state.search ? emptyState("No results", "Try a different search.", icons.search)
         : state.modelCatalogState === "unavailable" ? emptyState("Models are not available right now.", "", icons.search)
+        : state.modelCatalogState === "unconfigured" ? emptyState("No models to show", "This version of Home offers none that run on it. Online models work with a key of your own: open System, then Models.", icons.search)
         : emptyState("No models to show", "Choose another category from the sidebar.", icons.search);
       return;
     }
@@ -1874,7 +2011,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         ${emptyState(
           "Channels need your approval",
           state.shopsAwaitingApproval
-            ? "Approve “Marketplace requests the channel and sales index” in your Inbox, then choose Check again."
+            ? "Approve “Marketplace requests the channel list” in your Inbox, then choose Check again."
             : "Marketplace can list the channels publishing protected items by reading an on-chain index. Buying and opening work without it.",
           icons.package,
         )}
@@ -2044,6 +2181,10 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     if (state.exploreSort === "price-asc" || state.exploreSort === "price-desc") {
       const direction = state.exploreSort === "price-asc" ? 1n : -1n;
       return sorted.sort((left, right) => {
+        // Either price order puts unpriced listings after all known prices, including zero.
+        if (left.price === "" || right.price === "") {
+          return Number(left.price === "") - Number(right.price === "");
+        }
         const difference = (BigInt(left.price) - BigInt(right.price)) * direction;
         return difference === 0n ? 0 : difference < 0n ? -1 : 1;
       });
@@ -2056,13 +2197,46 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     return (meta && meta.title) || listing.displayName;
   }
 
+  // Keep Home listings in their own section while the catalog is unavailable
+  // or still needs approval.
+  function exploreSplitListings(listings) {
+    if (state.mediaTab !== "explore" || (state.catalogReady && !state.catalogNeedsApproval)) {
+      return { local: [], market: listings };
+    }
+    return {
+      local: listings.filter((listing) => !listing.catalogOnly),
+      market: listings.filter((listing) => listing.catalogOnly),
+    };
+  }
+
+  function exploreLocalSectionMarkup(localListings) {
+    if (!localListings.length) {
+      return "";
+    }
+    return `
+      <section class="section explore-local-section">
+        <div class="section-head">
+          <h2>${state.catalogReady ? "Your items" : "Listings on this Home"} <span class="n">${localListings.length}</span></h2>
+        </div>
+        <div class="grid videos">
+          ${localListings.map(renderMediaCard).join("")}
+        </div>
+      </section>
+    `;
+  }
+
   function renderExploreSections() {
-    if (state.mediaTab === "explore" && !state.catalogReady) {
-      renderMarketPending();
+    const marketPending = state.mediaTab === "explore" && !state.catalogReady;
+    const listings = marketPending
+      ? filteredMediaListings(state.mediaListings.filter((listing) => listing.accessState !== "creator"))
+      : filteredMediaListings();
+    const notice = shelfNotice() + (marketPending ? marketPendingMarkup(listings.length > 0) : "");
+    if (marketPending && !listings.length) {
+      renderExploreChips(new Map(), 0);
+      els.storeSections.innerHTML = notice;
+      bindAppActions(els.storeSections);
       return;
     }
-    const listings = filteredMediaListings();
-    const notice = shelfNotice();
     if (!listings.length) {
       // The notes ride with the empty shelf too. A person whose only item was
       // refused, or whose market still needs approval, is looking at an empty
@@ -2076,20 +2250,25 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       return;
     }
     const sorted = sortExploreListings(listings);
+    const { local: localShelf, market: marketShelf } = exploreSplitListings(sorted);
     const counts = new Map();
     for (const listing of sorted) {
       const id = exploreGroupId(listing);
       counts.set(id, (counts.get(id) || 0) + 1);
     }
     renderExploreChips(counts, sorted.length);
-    const groups = groupExploreListings(sorted)
+    const filteredLocalShelf = state.exploreFilter === "all"
+      ? localShelf
+      : localShelf.filter((listing) => exploreGroupId(listing) === state.exploreFilter);
+    const groups = groupExploreListings(marketShelf)
       .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
-    if (!groups.length) {
-      els.storeSections.innerHTML = notice + emptyState(
+    if (!groups.length && !filteredLocalShelf.length) {
+      els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         "Nothing of that kind",
         "This shelf holds nothing in the kind you picked.",
         icons.media,
       );
+      bindAppActions(els.storeSections);
       return;
     }
     // A group opened from its own "More" link shows everything it has.
@@ -2113,7 +2292,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       return;
     }
     const arriving = state.mediaTab === "explore" && state.catalogLoading;
-    els.storeSections.innerHTML = notice + marketNotice() + groups.map((group) => `
+    const localSection = exploreLocalSectionMarkup(filteredLocalShelf);
+    els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => `
       <section class="section">
         <div class="section-head">
           <h2>${escapeHtml(group.title)} <span class="n">${group.listings.length}</span></h2>
@@ -2168,27 +2348,23 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     `;
   }
 
-  // Explore before the market has answered: loading while a read is in
-  // flight (the automatic retry included), and a plain statement with a way
-  // to ask again once it could not be reached. This Home's own items stay in
-  // My listings meanwhile; standing alone here they would read as the market.
-  function renderMarketPending() {
-    renderExploreChips(new Map(), 0);
+  // Keep catalog status separate from listings already verified by this Home.
+  // With no listing to draw this is the whole shelf, so it asks for web access.
+  function marketPendingMarkup(hasLocalListings) {
+    const asks = hasLocalListings ? "" : webAccessNotice();
     if (state.catalogFailed && !state.catalogLoading && state.webAccess?.items) {
-      els.storeSections.innerHTML = webAccessNotice() + emptyState(
+      return hasLocalListings ? "" : asks + emptyState(
         "Other people’s items are not shown yet",
         "Your own items are in My listings.",
         icons.media,
       );
-      bindAppActions(els.storeSections);
-      return;
     }
     if (state.catalogFailed && !state.catalogLoading) {
-      els.storeSections.innerHTML = `${webAccessNotice()}
+      return `${asks}
         <div class="market-unreachable" role="status">
           ${emptyState(
             "Couldn’t reach the market.",
-            "Other people’s items could not be read just now. Your own items are in My listings.",
+            "Try again to load the public catalog.",
             icons.media,
           )}
         </div>
@@ -2196,11 +2372,13 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
           <button type="button" class="store-pill" data-action="retry-market">Try again</button>
         </div>
       `;
-      bindAppActions(els.storeSections);
-      return;
     }
-    els.storeSections.innerHTML = `
-      <p class="sr-only" role="status">Loading the market…</p>
+    const loading = '<p class="sr-only" role="status">Loading the market…</p>';
+    if (hasLocalListings) {
+      return loading;
+    }
+    return `
+      ${loading}
       <section class="section" aria-hidden="true">
         <div class="grid videos">${skeletonCards("video", EXPLORE_ROW_LIMIT)}</div>
       </section>
@@ -2216,9 +2394,16 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
     if (state.catalogNeedsApproval) {
       return `${webAccessNotice()}
-        <p class="store-inline-note">
-          Other people’s items need your approval. Approve “Marketplace requests the channel list” in your Inbox, then refresh.
-        </p>
+        <section class="store-catalog-approval" aria-labelledby="catalog-approval-title">
+          <h2 id="catalog-approval-title" class="store-catalog-approval-title">Allow Elacity Marketplace catalog access</h2>
+          <p class="store-catalog-approval-copy">
+            Approve Marketplace requests the channel list in your Inbox to browse items from other Homes.
+          </p>
+          <div class="store-empty-actions">
+            <button type="button" class="btn btn-primary" data-action="open-inbox">Open Inbox</button>
+            <button type="button" class="store-pill" data-action="retry-market">Check again</button>
+          </div>
+        </section>
       `;
     }
     return webAccessNotice();
@@ -2321,7 +2506,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // Nothing left to sell. Read from the quantity Runtime published, as a
   // string, because a uint256 is not a number this app may hold.
   function isSoldOut(listing) {
-    return uint256Decimal(listing.quantity) === "0";
+    if (uint256Decimal(listing.quantity) !== "0") {
+      return false;
+    }
+    // Free (no-sale / channel-access) listings are minted with 0 copies and 0 price.
+    return !(listing.price !== undefined && listing.price !== null && listing.price !== "" && uint256Decimal(listing.price) === "0");
   }
 
   // A price, short enough for a card and still exactly itself.
@@ -2377,7 +2566,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     const meta = listingMetadata.get(itemKey(listing));
     const title = (meta && meta.title) || listing.displayName;
     const cover = meta && meta.coverCid ? escapeAttr(meta.coverCid) : "";
-    const stock = `${escapeHtml(uint256Decimal(listing.quantity))} available`;
+    const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
+      && uint256Decimal(listing.quantity) === "0"
+      && listing.price !== undefined && listing.price !== null && listing.price !== ""
+      && uint256Decimal(listing.price) === "0";
+    const stock = freeNoSale ? "Channel access" : `${escapeHtml(uint256Decimal(listing.quantity))} available`;
     const seller = listing.accessState === "creator" ? " · by you" : "";
     if (kind === "doc") {
       const thumb = cover
@@ -2409,7 +2602,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     const previewIcon = exploreGroupId(listing) === "images" ? "i-eye" : "i-play";
     // Only a mint this Home holds opens here; a bought market item without
     // one has nothing for the play control to open.
-    const play = state !== "soldout" && listing.accessState !== "available" && !listing.catalogOnly
+    const play = (state === "owned" || state === "mine") && !listing.catalogOnly
       ? `<button class="play" type="button" data-action="open-media" data-mint="${mint}" aria-label="Open ${escapeAttr(title)}">${spriteIcon(previewIcon, "fill", "width:22px;height:22px")}</button>`
       : "";
     return `
@@ -2455,7 +2648,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     if (listing.accessState === "purchased") {
       return seller || ownedLabel(listing);
     }
-    const stock = `${uint256Decimal(listing.quantity)} available`;
+    const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
+      && uint256Decimal(listing.quantity) === "0"
+      && listing.price !== undefined && listing.price !== null && listing.price !== ""
+      && uint256Decimal(listing.price) === "0";
+    const stock = freeNoSale ? "Channel access" : `${uint256Decimal(listing.quantity)} available`;
     return seller ? `${stock} · ${seller}` : stock;
   }
 
@@ -2466,6 +2663,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
     if (listing.accessState === "creator") {
       return "mine";
+    }
+    if (listing.price === "" || listing.accessState === "price_unavailable") {
+      return "unavailable";
     }
     return isSoldOut(listing) ? "soldout" : "default";
   }
@@ -2487,6 +2687,14 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     if (state === "owned") {
       return `<div class="price owned">✓ ${escapeHtml(ownedLabel(listing))}</div>`;
     }
+    if (listing.price === "" || listing.accessState === "price_unavailable") {
+      return '<div class="price sold">Price unavailable</div>';
+    }
+    const zeroQuantity = listing.quantity === "0x0" || listing.quantity === "0" || listing.quantity === 0;
+    const zeroPrice = listing.price === "0x0" || listing.price === "0" || listing.price === 0;
+    if (zeroQuantity && zeroPrice) {
+      return '<div class="price">Free</div>';
+    }
     const money = formatMoney(listing);
     return `<div class="price${state === "soldout" ? " sold" : ""}" title="${escapeAttr(money.title)}">${escapeHtml(money.value)}${money.unit ? ` <small>${escapeHtml(money.unit)}</small>` : ""}</div>`;
   }
@@ -2505,6 +2713,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // confident wrong one. The native token (the zero address) is the one
   // exception, because its decimals are the chain's, not a contract's.
   function formatMoney(listing) {
+    if (listing.price === "") {
+      return { value: "Price unavailable", unit: "", title: "" };
+    }
     const full = uint256Decimal(listing.price);
     const payToken = String(listing.payToken || "").toLowerCase();
     // The zero address is the chain's native token: 18 decimals whether or
@@ -2522,6 +2733,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     return mark
       ? { value: `${mark}${shown}`, unit: "", title: `${exact} ${token.symbol}` }
       : { value: shown, unit: token.symbol, title: `${exact} ${token.symbol}` };
+  }
+
+  // The pay token's symbol, when this Home's table names it.
+  function payTokenSymbol(payToken) {
+    return payTokens.get(String(payToken || "").toLowerCase())?.symbol || "";
   }
 
   // `digits` divided by 10^decimals, exactly, as a decimal string. No
@@ -2575,13 +2791,20 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     return value.replace(/0+$/, "").replace(/\.$/, "");
   }
 
-  // The design's secondary icons and primary button, carrying this app's
-  // actions. A sold-out item keeps the design's disabled control rather than
-  // its "Notify me": this Home cannot tell anyone when a copy frees up.
+  // The last copy can sell while its purchase is still settling. Keep the
+  // controls for that purchase. A decline supersedes an older shelf read.
   function cardActions(listing, state, size = "", overflow = false) {
-    const mint = escapeAttr(listing.mintId);
+    if (!listing.catalogOnly && listing.accessState === "available") {
+      const pending = pendingMediaBuys.get(listing.mintId);
+      if (pending ? pending.kind !== "declined" : listing.purchaseInFlight) {
+        return mediaActionButton(listing, size);
+      }
+    }
     if (state === "soldout") {
       return `<button class="btn btn-ghost ${size}" type="button" disabled>Sold out</button>`;
+    }
+    if (state === "unavailable") {
+      return catalogActionButton(listing, size);
     }
     // Share and Download both answer to a mint this Home holds. A catalog
     // item known only to the index has none, so it offers neither -- only
@@ -2712,8 +2935,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     );
   }
 
-  function filteredMediaListings() {
-    return exploreSourceItems().filter((listing) => {
+  function filteredMediaListings(source = exploreSourceItems()) {
+    return source.filter((listing) => {
       if (!state.search) {
         return true;
       }
@@ -2726,7 +2949,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         listing.mimeType,
         listing.codecs || "",
         `quantity ${uint256Decimal(listing.quantity)}`,
-        `price ${money.value} ${money.title}`,
+        listing.accessState === "purchased" ? ownedLabel(listing) : money.value,
+        money.title && `price ${money.value} ${money.title}`,
         listing.payToken,
         listing.accessState,
       ].join(" ").toLowerCase();
@@ -2766,29 +2990,6 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
           ${rowSubtitle(app) ? `<div class="store-row-sub">${escapeHtml(rowSubtitle(app))}</div>` : ""}
         </div>
         ${actionButton(app)}
-      </article>
-    `;
-  }
-
-  function renderMediaRow(listing) {
-    return `
-      <article class="store-row store-row-static store-row-media" data-mint="${escapeAttr(listing.mintId)}">
-        <span class="app-icon gradient-blue store-row-icon" aria-hidden="true">${icons.media}</span>
-        <div class="store-row-text">
-          <div class="store-row-title">${escapeHtml(listing.displayName)}</div>
-          <div class="store-row-sub">${escapeHtml(mediaSubtitle(listing))}</div>
-          <div class="store-row-facts">
-            <span class="store-row-fact">Quantity ${escapeHtml(uint256Decimal(listing.quantity))}</span>
-            <span class="store-row-fact">Price ${escapeHtml(uint256Decimal(listing.price))} base units</span>
-            <span class="store-row-fact">Token ${escapeHtml(abbreviateAddress(listing.payToken))}</span>
-            <span class="store-row-fact">${escapeHtml(availabilitySummary(listing.availability))}</span>
-            <span class="store-row-fact">${escapeHtml(accessStateLabel(listing.accessState))}</span>
-          </div>
-          <div class="store-row-facts">
-            ${buyStateNoteMarkup(listing)}
-          </div>
-        </div>
-        ${mediaActionButton(listing)}
       </article>
     `;
   }
@@ -2835,15 +3036,20 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       return `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Continue</button>`;
     }
     if (buyState) {
-      // Whose turn it is decides what the control does. When it is the
-      // person's, the control takes them to the wallet holding the request;
-      // when it is the network's, there is nothing to press.
       if (buyState.kind === "declined") {
         return `<button class="btn btn-primary ${size}" type="button" data-action="buy-media" data-mint="${mint}">Buy again</button>`;
       }
+      // A wallet request can outlast polling. Keep both actions available.
+      const checkAgain = buyState.paused
+        ? `<button class="btn btn-primary ${size}" type="button" data-action="resume-buy" data-mint="${mint}">Check status</button>`
+        : "";
       if (buyState.awaitsPerson) {
-        return `<button class="btn btn-primary ${size}" type="button" data-action="open-wallet" data-mint="${mint}">Approve in wallet</button>`;
+        return `<button class="btn btn-primary ${size}" type="button" data-action="open-wallet" data-mint="${mint}">Approve in wallet</button>${checkAgain}`;
       }
+      if (buyState.feeReplacementEffectId) {
+        return `${checkAgain}<button class="btn btn-ghost ${size}" type="button" data-action="replace-buy-hash" data-mint="${mint}">Replacement hash</button>`;
+      }
+      if (checkAgain) return checkAgain;
       return `<button class="btn btn-ghost ${size}" type="button" data-action="buy-media" data-mint="${mint}" disabled aria-busy="true">${escapeHtml(buyStateLabel(buyState))}</button>`;
     }
     // The one control that acts on the item itself. What surrounds it -- the
@@ -2879,11 +3085,20 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     const answered = listing.mintId ? accessWatch.listing(key) : null;
     const otherChain = Boolean(answered && answered.item && listing.chainNamespace
       && answered.item.chainNamespace !== listing.chainNamespace);
+    const freeNoSale = listing.quantity !== undefined && listing.quantity !== null && listing.quantity !== ""
+      && uint256Decimal(listing.quantity) === "0"
+      && listing.price !== undefined && listing.price !== null && listing.price !== ""
+      && uint256Decimal(listing.price) === "0";
+    const channelAccess = freeNoSale
+      ? (state.shopAccess?.get(listing.ledger) || state.shopAccess?.get(String(listing.ledger || "").toLowerCase()) || "")
+      : "";
     return catalogCardControl(listing, {
       key,
       size,
       // A held listing's own mint: its card buys and opens through it.
       mint: listing.mintId || "",
+      freeNoSale,
+      channelAccess,
       finalityPending: finalityWatch.pendingReadyAt(key) !== null,
       access: otherChain ? "available" : accessWatch.state(key),
       noHolder: !otherChain && accessWatch.listing(key)?.noReachableHolder === true,
@@ -3033,12 +3248,15 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
 
   function buyStateNote(buyState) {
     if (buyState.kind === "declined") {
-      return "You declined this in your wallet.";
+      return DECLINED_COPY;
     }
     if (buyState.awaitsPerson) {
       return buyState.connectorId
         ? `Approve this purchase in ${buyState.connectorId}.`
         : "Approve this purchase in your wallet.";
+    }
+    if (buyState.stage === "external_wallet_result") {
+      return NOBODY_KNOWS;
     }
     if (buyState.stage === "chain_settlement") {
       return "Your purchase is being confirmed.";
@@ -3049,11 +3267,14 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     return "";
   }
 
-  function availabilitySummary(availability) {
+  function availabilitySummary(availability, { detailed = false } = {}) {
     if (availability.kind === "verified_fetch") {
       return "Manifest checked";
     }
-    return `${availability.observedReplicas}/${availability.requiredReplicas} replicas checked`;
+    if (!detailed) {
+      return "Hosting pool availability checked";
+    }
+    return `${availability.observedReplicas}/${availability.requiredReplicas} custody Homes checked`;
   }
 
   function accessStateLabel(accessState) {
@@ -3098,11 +3319,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // Everything a person needs before Install: who published it, whether they
   // approved that publisher, and what the app asks for.
   function showFoundDetail(appId) {
-    const app = state.foundApps.find((candidate) => candidate.id === appId);
+    const app = foundApp(appId);
     if (!app) return;
     // An old refusal is not what a person opens this for.
     if (isOver(state.passPresses.get(app.id)?.answer)) state.passPresses.delete(app.id);
-    const price = app.paid ? passSection(app) : "";
+    const price = app.paid ? passSection(appId) : "";
     renderDetail({
       icon: appIconHtml(FOUND_ICON, "modal-icon-size"), title: app.name, version: app.version, badges: "",
       isolateTitle: true,
@@ -3116,28 +3337,28 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       actions: foundAction(app) ? foundButton(app, `modal-btn ${app.paid ? "secondary" : "primary"}`) : "",
     });
     activateDetail();
+    shownFound = app.id;
     if (app.paid) {
-      shownFound = app.id;
       shownPrice = price;
       lookAtPass(app);
     }
   }
 
-  function passSection(app) {
-    const view = passView({ pass: state.passes.get(app.id), press: state.passPresses.get(app.id) });
-    const button = (action, label, more = "") => `<button class="modal-btn primary" type="button" data-action="${action}" data-app="${escapeAttr(app.id)}"${more}>${label}</button>`;
+  function passSection(id) {
+    const view = passView({ pass: state.passes.get(id), press: state.passPresses.get(id) });
+    const button = (action, label, more = "") => `<button class="modal-btn primary" type="button" data-action="${action}" data-app="${escapeAttr(id)}"${more}>${label}</button>`;
     const rows = view.offers.map(({ price, seller }, index) => `
       <li class="offer-row">
         <div class="offer-row-text"><div class="offer-row-price">${escapeHtml(price)}</div><div class="offer-row-meta">${escapeHtml(seller)}</div></div>
         <div class="offer-row-action">${button("buy-pass", "Buy", ` data-offer="${index}" aria-label="${escapeAttr(`Buy for ${price}`)}"`)}</div>
       </li>`).join("");
-    const next = { wallet: () => button("open-wallet", "Open Wallet"), continue: () => button("buy-pass", "Continue"),
-      wait: () => '<button class="modal-btn secondary" type="button" aria-disabled="true" aria-busy="true">Buying…</button>' }[view.button];
+    const next = { wallet: button("open-wallet", "Open Wallet"), continue: button("buy-pass", "Continue"),
+      wait: '<button class="modal-btn secondary" type="button" aria-disabled="true" aria-busy="true">Buying…</button>' }[view.button];
     return `<section class="modal-section">
       <div class="modal-section-title">Price</div>
       ${rows ? `<ul class="offer-list">${rows}</ul>` : ""}
       ${view.text ? `<div class="modal-description">${escapeHtml(view.text)}</div>` : ""}
-      ${next ? `<div class="offer-row-action found-pass-action">${next()}</div>` : ""}
+      ${next ? `<div class="offer-row-action found-pass-action">${next}</div>` : ""}
     </section>`;
   }
 
@@ -3145,15 +3366,16 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // else. The control that had the focus keeps it.
   function paintPass(appId) {
     const box = els.detailContent.querySelector("#found-pass");
-    const app = state.foundApps.find((candidate) => candidate.id === appId);
-    if (shownFound !== appId || !box || !app) return;
-    const price = passSection(app);
-    if (price === shownPrice) return;
-    shownPrice = price;
-    const focused = box.contains(document.activeElement);
-    box.innerHTML = price;
-    bindAppActions(box);
-    if (focused) (box.querySelector("button") || els.detailContent.querySelector("[data-action='close-detail']")).focus();
+    if (shownFound !== appId || !box) return;
+    const price = passSection(appId);
+    if (price !== shownPrice) {
+      shownPrice = price;
+      const focused = box.contains(document.activeElement);
+      box.innerHTML = price;
+      bindAppActions(box);
+      if (focused) (box.querySelector("button") || els.detailContent.querySelector("[data-action='close-detail']")).focus();
+    }
+    checkShownFound();
   }
 
   function pressBuyPass(appId, index) {
@@ -3327,7 +3549,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // has already waited minutes to see them.
   function showBuyConfirmation(mintId) {
     const listing = state.mediaListings.find((entry) => entry.mintId === mintId);
-    if (!listing || listing.accessState !== "available" || pendingMediaBuys.has(mintId)) {
+    const pending = pendingMediaBuys.get(mintId);
+    if (!listing || listing.accessState !== "available" || (pending && pending.kind !== "declined")) {
       return;
     }
     detailPreviousFocus = document.activeElement;
@@ -3339,6 +3562,10 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     const price = known ? `${money.value}${money.unit ? ` ${money.unit}` : ""}` : money.title;
     const row = (label, value, { className = "", title = "" } = {}) => `
             <div class="item-property${className}"><dt>${escapeHtml(label)}</dt><dd${title ? ` title="${escapeAttr(title)}"` : ""}>${escapeHtml(value)}</dd></div>`;
+    const operative = listing.item?.operative;
+    const operativeLine = operative && operative.toLowerCase() !== String(listing.sellerAddress || "").toLowerCase()
+      ? row("Operative", operative)
+      : "";
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <div class="modal-title-section">
@@ -3362,7 +3589,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
               ${row("Coin", listing.payToken)}
               ${row("Amount", `${uint256Decimal(listing.price)} base units`)}
               ${row("Type", mediaSubtitle(listing))}
-              ${row("Copies kept", availabilitySummary(listing.availability))}
+              ${row("Token ID", String(listing.tokenId ?? ""))}
+              ${operativeLine}
+              ${row("Copies kept", availabilitySummary(listing.availability, { detailed: true }))}
             </dl>
           </details>
         </section>
@@ -3399,7 +3628,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     if (!listing || listing.accessState !== "creator") {
       return;
     }
-    detailPreviousFocus = document.activeElement;
+    // Share replaces the card menu. A single Escape returns to the card.
+    detailPreviousFocus = cardMenuTrigger(mintId) || document.activeElement;
+    closeCardMenus();
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <div class="modal-title-section">
@@ -3469,9 +3700,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
     const isCardAnswer = cardAccess && answer?.schema === MARKET_CARD_ACCESS_SCHEMA_V1;
     const parsed = isCardAnswer ? parseMarketCardAccess(answer) : parseMarketListing(answer);
-    if (!parsed.ok || (isCardAnswer && catalogLedgerKey(parsed.listing.item)
-      !== catalogLedgerKey({ ledger: start.item.ledger, tokenId: start.item.token_id }))) {
+    if (!parsed.ok) {
       throw Object.assign(new Error("That listing could not be read."), { code: "malformed" });
+    }
+    if (start.item && catalogLedgerKey(parsed.listing.item) !== catalogLedgerKey(start.item)) {
+      throw Object.assign(new Error(marketListingErrorMessage("asset_mismatch")), { code: "asset_mismatch" });
     }
     return { legacy: false, listing: parsed.listing };
   }
@@ -3497,14 +3730,17 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       if (readyAt !== null) {
         throw Object.assign(new Error(finalityCopy(readyAt, Date.now())), { code, readyAt });
       }
-      throw Object.assign(new Error(marketListingErrorMessage(code)), {
-        code: code === PENDING_FINALITY_CODE ? "malformed" : code,
-      });
+      const errorCode = code === PENDING_FINALITY_CODE ? "malformed" : code;
+      throw Object.assign(new Error(marketListingErrorMessage(errorCode)), { code: errorCode });
     }
     return data;
   }
 
   function marketListingErrorMessage(code) {
+    const typed = runtimeListingStateCopy(code);
+    if (typed) {
+      return typed;
+    }
     if (code === "asset_mismatch") {
       return "That link doesn’t match this item.";
     }
@@ -3517,7 +3753,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     if (code === "unavailable") {
       return MARKET_UNREACHABLE_COPY;
     }
-    return "That listing could not be loaded.";
+    return "This listing could not be opened right now.";
   }
 
   // What this page actually learned the last time it read a `ListingObject`
@@ -3543,11 +3779,27 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
   }
 
+  function offerPurchaseKey(listing) {
+    return JSON.stringify([marketItemKey(listing.item), listing.item.kid, listing.asset.uri, listing.accessSubject]);
+  }
+
   function openOfferSheet(listing, { properties = false, returnFocus = null } = {}) {
-    // A fresh listing read re-asks Runtime rather than trusting an earlier
-    // `attempt_in_progress`: if that purchase is still live, the next Buy is
-    // answered the same way again and raises nothing.
-    recordedOfferAttempts.delete(marketItemKey(listing.item));
+    // A named purchase can outlive every live offer. Keep Continue for
+    // this buyer and asset. A hold with no seller ends on a fresh read.
+    const key = offerPurchaseKey(listing);
+    const recorded = recordedOfferAttempts.get(key);
+    if (recorded && (!recorded.offer || offerSheetOwnershipCopy(listing.accessState))) {
+      recordedOfferAttempts.delete(key);
+    }
+    // A new account or a different asset on this row stops the old poll.
+    // Returning to the original listing offers an explicit status check.
+    for (const [other, pending] of pendingOfferBuys) {
+      const item = pending.body.item;
+      if (!pending.paused && other !== key && item.chain_namespace === listing.item.chainNamespace
+          && (pending.subject !== listing.accessSubject || marketItemKey(item) === marketItemKey(listing.item))) {
+        pendingOfferBuys.set(other, { ...pending, paused: true });
+      }
+    }
     detailPreviousFocus = returnFocus || document.activeElement;
     currentOfferListing = listing;
     currentOfferSheetProperties = properties;
@@ -3558,13 +3810,10 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     els.detailContent.querySelector("[data-action='close-detail']")?.focus();
   }
 
-  // The poll state for this item's offer, if a buy is running -- read fresh
-  // at render time (like `mediaActionButton` reads `pendingMediaBuys`)
-  // rather than threaded in as a render option. This is what lets the sheet
-  // show the right row as busy whether this call is a poll tick or a fresh
-  // reopen of a sheet whose buy kept running in the background.
-  function offerBuyStateFor(item, seller) {
-    const pending = pendingOfferBuys.get(marketItemKey(item));
+  // The poll state for this item's offer, if a buy is running: read at every
+  // paint, so a sheet that is opened again shows the right row as busy.
+  function offerBuyStateFor(listing, seller) {
+    const pending = pendingOfferBuys.get(offerPurchaseKey(listing));
     return pending && pending.seller === seller ? pending : null;
   }
 
@@ -3573,11 +3822,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // purchase of an item runs at a time, so every other seller's Buy waits.
   // `{seller, recorded}`: `seller` is `null` when Runtime named none, and
   // `recorded` is the offer Runtime recorded (what Continue sends).
-  function offerItemPurchaseInProgress(item) {
-    const key = marketItemKey(item);
+  function offerItemPurchaseInProgress(listing) {
+    const key = offerPurchaseKey(listing);
     const pending = pendingOfferBuys.get(key);
     if (pending) {
-      return { seller: pending.seller, recorded: null };
+      return { seller: pending.seller, recorded: pending.offer || null };
     }
     const recorded = recordedOfferAttempts.get(key);
     if (recorded) {
@@ -3607,6 +3856,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   }
 
   const OFFER_IN_PROGRESS_COPY = "Another purchase of this item is in progress";
+  const LOST = "Home’s answer did not arrive. ";
+  const LOST_OFFER_COPY = LOST + "If you said no in your wallet, Check status asks your wallet again.";
   // Runtime could not reach the market or the chain: nothing was bought and
   // pressing again is the whole remedy (R48). Said the same way for a
   // listing read and for a Buy.
@@ -3637,7 +3888,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     // The properties say where the item opens, so the header does not.
     const readabilityCopy = properties ? "" : offerSheetReadabilityCopy(listing.asset.readability);
     const ownership = offerSheetOwnershipCopy(listing.accessState);
-    const inProgress = ownership ? null : offerItemPurchaseInProgress(listing.item);
+    const inProgress = ownership ? null : offerItemPurchaseInProgress(listing);
     // A purchase Runtime recorded keeps its row even when its seller no
     // longer lists the item (R44): Continue on its recorded terms is the
     // only press that moves it on.
@@ -3646,6 +3897,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     // downloaded or opened until the pool is added in Custody, and the sheet
     // says so instead of offering it.
     const elsewhere = listing.custodyRoute === "unresolved";
+    const checkAccess = !elsewhere && !properties && !ownership && !inProgress
+      && listing.accessUnknown && Boolean(listing.accessSubject);
     const download = !elsewhere && listing.accessState === "purchased" && listing.asset.readability !== "foreign";
     const downloadState = downloadControl(download && pendingMarketDownloads.has(catalogLedgerKey(listing.item)));
     const notes = [];
@@ -3654,10 +3907,17 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
     if (ownership) {
       notes.push(`${ownership}.`);
+    } else if (checkAccess) {
+      notes.push("We couldn’t check whether you already own this item.");
     }
     if (downloadState.status) {
       notes.push(downloadState.status);
     }
+    const pending = pendingOfferBuys.get(offerPurchaseKey(listing));
+    if (pending?.stage === "external_wallet_result") {
+      notes.push(buyStateNote(pending));
+    }
+    if (pending?.lost) notes.push(LOST_OFFER_COPY);
     if (inProgress && !offers.some((entry) => entry.seller === inProgress.seller)) {
       notes.push(`${OFFER_IN_PROGRESS_COPY}.`);
     }
@@ -3684,10 +3944,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
           <ul class="offer-list">
             ${offers.length
               ? offers.map((offer) => renderOfferRow(offer, {
-                busy: offerBuyStateFor(listing.item, offer.seller),
+                busy: offerBuyStateFor(listing, offer.seller),
                 highlighted: offer.seller === changedFor && !offer._gone,
-                owned: Boolean(ownership) || elsewhere,
+                readOnly: Boolean(ownership) || elsewhere || checkAccess,
                 inProgress,
+                buyerBalances: listing.buyerBalances,
               })).join("")
               : `<li class="offer-row offer-row-empty">No live offers.</li>`}
           </ul>
@@ -3699,6 +3960,12 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       <footer class="modal-footer">
         <div class="modal-footer-price"></div>
         <div class="modal-footer-actions">
+          ${elsewhere
+            ? `<button class="modal-btn primary" type="button" data-action="connect-default-pool" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Connect default hosting pool</button>`
+            : ""}
+          ${checkAccess
+            ? `<button class="modal-btn primary" type="button" data-action="view-offers" data-ledger="${escapeAttr(listing.item.ledger)}" data-token="${escapeAttr(listing.item.tokenId)}">Check access</button>`
+            : ""}
           ${download
             ? `<button class="modal-btn primary" type="button" data-action="download-market-copy"${downloadState.busy ? ' disabled aria-busy="true" aria-disabled="true"' : ""}>${escapeHtml(downloadState.label)}</button>`
             : ""}
@@ -3791,8 +4058,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // A control that cannot act right now is `aria-disabled`, not `disabled`:
   // it keeps focus through a repaint, and it carries no `data-action`, so
   // pressing it does nothing.
-  function renderOfferRow(offer, { busy, highlighted, owned, inProgress } = {}) {
-    const money = formatMoney(offer);
+  function renderOfferRow(offer, { busy, highlighted, readOnly, inProgress, buyerBalances } = {}) {
+    // A seller can change the pay token while a purchase settles. Use the
+    // recorded terms for both the price and the balance on that row.
+    const terms = inProgress?.recorded?.seller === offer.seller ? inProgress.recorded : offer;
+    const money = formatMoney(terms);
     const sellerLabel = abbreviateAddress(offer.seller);
     const seller = escapeAttr(offer.seller);
     let meta = `${escapeHtml(uint256Decimal(offer.quantity))} available${highlighted ? " · new terms" : ""}`;
@@ -3801,24 +4071,37 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     if (offer._gone) {
       meta = "This offer is no longer available";
       rowClass = " offer-row-gone";
-    } else if (owned) {
+    } else if (readOnly) {
       action = "";
-    } else if (busy) {
+    } else if (busy && !busy.paused) {
       action = busy.awaitsPerson
         ? `<button class="modal-btn primary" type="button" data-action="open-wallet" data-seller="${seller}">Approve in wallet</button>`
         : `<button class="modal-btn secondary" type="button" aria-disabled="true" aria-busy="true" data-seller="${seller}">${escapeHtml(buyStateLabel(busy))}</button>`;
     } else if (inProgress && inProgress.seller === offer.seller) {
       // The purchase Runtime recorded for this seller: Continue sends exactly
       // the recorded terms, which is what lets Runtime resume it.
-      const recordedMoney = inProgress.recorded ? formatMoney(inProgress.recorded) : money;
-      meta = `Purchase in progress · ${escapeHtml(recordedMoney.value)}${recordedMoney.unit ? ` ${escapeHtml(recordedMoney.unit)}` : ""}`;
+      meta = "Purchase in progress";
       rowClass = " offer-row-in-progress";
-      action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(`Continue the purchase from ${offer.seller}`)}">Continue</button>`;
+      const label = busy?.paused ? "Check status" : "Continue";
+      const accessibleLabel = label === "Continue" ? `Continue the purchase from ${offer.seller}` : `Check status of the purchase from ${offer.seller}`;
+      action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(accessibleLabel)}">${label}</button>`;
+      if (busy?.awaitsPerson) {
+        action += `<button class="modal-btn secondary" type="button" data-action="open-wallet" data-seller="${seller}">Approve in wallet</button>`;
+      }
     } else if (inProgress) {
       meta = OFFER_IN_PROGRESS_COPY;
       action = `<button class="modal-btn secondary" type="button" aria-disabled="true" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${offer.seller}: ${OFFER_IN_PROGRESS_COPY}`)}">Buy</button>`;
     } else {
       action = `<button class="modal-btn primary" type="button" data-action="buy-offer" data-seller="${seller}" aria-label="${escapeAttr(`Buy from ${offer.seller} for ${money.title}`)}" title="${escapeAttr(`Buy from ${offer.seller}`)}">Buy</button>`;
+    }
+    // Balance is informational. Runtime decides whether a new payment can start.
+    const held = buyerBalances?.[terms.payToken];
+    if (held && !offer._gone) {
+      const balance = formatMoney({ price: held, payToken: terms.payToken });
+      meta += ` · You have ${escapeHtml(balance.value)}${balance.unit ? ` ${escapeHtml(balance.unit)}` : ""}`;
+    }
+    if (busy?.feeReplacementEffectId && !readOnly && !offer._gone) {
+      action += `<button class="modal-btn secondary" type="button" data-action="replace-buy-hash" data-seller="${seller}">Replacement hash</button>`;
     }
     const price = offer._gone
       ? ""
@@ -3860,41 +4143,54 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     };
   }
 
-  function offerBareOutcomeMessage(kind) {
+  function offerBareOutcomeMessage(kind, payToken) {
     if (kind === "own_offer") {
       return "You can’t buy your own offer.";
     }
     if (kind === "already_owned") {
       return "You already own this.";
     }
-    return "This listing no longer matches the item.";
+    if (kind === "asset_mismatch") {
+      return "This listing no longer matches the item.";
+    }
+    return buyRefusalCopy({ code: kind }, payTokenSymbol(payToken)) || "The purchase did not finish.";
   }
 
-  // Mirrors `buyMedia`: the same poll budget, the same stages, resumed by
-  // pressing Buy again rather than by this loop retrying on its own. Unlike
-  // `buyMedia`, progress is shown in the sheet itself (one row per offer,
-  // Task 9), not on a card, and `terms_changed` re-renders the sheet with
-  // the fresh terms rather than ever retrying with the old ones. Every
-  // repaint goes through `renderOfferSheetIfShowing`, so a poll tick for one
-  // item can never overwrite the sheet once it is showing something else.
+  // Mirrors `buyMedia`, with its progress in the sheet. Check status sends the
+  // original request again after polling pauses, and `terms_changed` shows the
+  // fresh terms and never retries. Every repaint goes through
+  // `renderOfferSheetIfShowing`, so it never overwrites another item's sheet.
   async function buyOffer(listing, offer) {
-    const key = marketItemKey(listing.item);
+    const key = offerPurchaseKey(listing);
+    const pending = pendingOfferBuys.get(key);
+    if (pending && !pending.paused) return;
     // One purchase of an item at a time: while one runs, or while Runtime
     // holds one recorded for another seller, only that seller's row acts.
-    const inProgress = offerItemPurchaseInProgress(listing.item);
+    const inProgress = offerItemPurchaseInProgress(listing);
     if (inProgress && (inProgress.recorded === null || inProgress.seller !== offer.seller)) {
       return;
     }
-    const body = buyOfferRequestBody(listing, offer);
-    pendingOfferBuys.set(key, { seller: offer.seller, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" });
+    // A reopened sheet may have fresh terms. Keep the original request.
+    const body = pending?.body || buyOfferRequestBody(listing, offer);
+    const purchase = { seller: offer.seller, offer, body, subject: listing.accessSubject };
+    let active = { ...purchase, kind: "wait", stage: "", awaitsPerson: false, connectorId: "" };
+    pendingOfferBuys.set(key, active);
     renderOfferSheetIfShowing(listing.item);
     const deadline = Date.now() + BUY_POLL_BUDGET_MS;
-    for (;;) {
+    while (pendingOfferBuys.get(key) === active) {
       let answer;
       try {
         answer = await postObjectProvider("buy_offer", body);
       } catch (error) {
         answer = error.answer;
+      }
+      if (pendingOfferBuys.get(key) !== active) return;
+      if (!answer) {
+        // If that was the end, the same request buys anew: only a press sends it.
+        pendingOfferBuys.set(key, { ...active, paused: true, lost: true });
+        renderOfferSheetIfShowing(listing.item);
+        showToast(LOST_OFFER_COPY, true);
+        return;
       }
       const outcome = parseBuyOfferAnswer(answer);
       // A running purchase keeps its recorded terms: a Continue row added
@@ -3938,9 +4234,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       if (outcome.kind === "terms_changed") {
         pendingOfferBuys.delete(key);
         applyTermsChanged(listing, offer.seller, outcome.current);
-        // The sheet may have been closed and reopened while this answer was
-        // on its way, onto a fresh listing object: the terms go there too,
-        // or the sheet would say "new terms" beside the old price.
+        // A sheet that was opened again meanwhile has a listing of its own:
+        // without the terms it would say "new terms" beside the old price.
         if (offerSheetShowingItem(listing.item) && currentOfferListing !== listing) {
           applyTermsChanged(currentOfferListing, offer.seller, outcome.current);
         }
@@ -3966,17 +4261,25 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       }
       if (outcome.kind === "wallet_default") {
         // Refused before any Wallet request: this Home has no usable Wallet
-        // account for the chain (D5, STAB-24). Nothing was paid; the words
-        // say what to add, and the card offers Add a Wallet account once
-        // its own read learns the same.
+        // account for the chain (D5, STAB-24). The words say what to add.
         pendingOfferBuys.delete(key);
         showToast(buyRefusalCopy(answer), true);
         renderOfferSheetIfShowing(listing.item);
         return;
       }
-      if (outcome.kind === "own_offer" || outcome.kind === "already_owned" || outcome.kind === "asset_mismatch") {
+      if (
+        outcome.kind === "own_offer"
+        || outcome.kind === "already_owned"
+        || outcome.kind === "asset_mismatch"
+        || outcome.kind === "transaction_reverted"
+        || outcome.kind === "allowance_reverted"
+        || outcome.kind === "transaction_cannot_land"
+        || outcome.kind === "insufficient_balance"
+        || outcome.kind === "insufficient_allowance"
+        || outcome.kind === "insufficient_gas"
+      ) {
         pendingOfferBuys.delete(key);
-        showToast(offerBareOutcomeMessage(outcome.kind), true);
+        showToast(offerBareOutcomeMessage(outcome.kind, offer.payToken), true);
         renderOfferSheetIfShowing(listing.item);
         return;
       }
@@ -3989,15 +4292,15 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         return;
       }
       if (outcome.kind === "wait") {
-        if (Date.now() > deadline) {
-          pendingOfferBuys.delete(key);
-          showToast("This purchase is still settling. Press Buy to pick it up again.", false);
+        active = { ...purchase, ...outcome };
+        if (active.stage === "external_wallet_result" || Date.now() > deadline) {
+          pendingOfferBuys.set(key, { ...active, paused: true });
           renderOfferSheetIfShowing(listing.item);
           return;
         }
-        pendingOfferBuys.set(key, { seller: offer.seller, ...outcome });
+        pendingOfferBuys.set(key, active);
         renderOfferSheetIfShowing(listing.item);
-        await new Promise((resolve) => { window.setTimeout(resolve, BUY_POLL_MS); });
+        await pause(BUY_POLL_MS);
         continue;
       }
       // failed -- a real failed purchase, including a declined approval,
@@ -4006,7 +4309,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       pendingOfferBuys.delete(key);
       showToast(
         outcome.stage === "declined"
-          ? "You declined this in your wallet."
+          ? DECLINED_COPY
           : buyRefusalCopy(answer) || "The purchase did not finish.",
         true,
       );
@@ -4059,11 +4362,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
   }
 
-  // An Explore Buy says it is working while its listing is read. The flag is
+  // Both Explore controls show when they are reading the listing. The flag is
   // set on whatever card controls are on screen now; `catalogActionButton`
   // reads `catalogListingLoading` so a repaint in between keeps it.
   function markCatalogListingBusy(ledger, tokenId, busy) {
-    for (const node of document.querySelectorAll('[data-action="buy-listing"]')) {
+    for (const node of document.querySelectorAll('[data-action="buy-listing"], [data-action="view-offers"]')) {
       if (node.dataset.ledger !== ledger || node.dataset.token !== tokenId) {
         continue;
       }
@@ -4135,6 +4438,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         // what lets that merge happen; nothing here invents a way to open it.
         await Promise.all([loadMediaData(), loadCatalogItems()]);
       }
+      if (els.detailModal.classList.contains("active") && offerSheetShowingItem(result.listing.item)) {
+        openOfferSheet(result.listing, { properties: currentOfferSheetProperties });
+      }
       render();
     } catch (error) {
       if (!notePendingFinality(ledger, tokenId, error)) {
@@ -4152,7 +4458,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     shownFound = "";
     currentOfferListing = null;
     currentOfferSheetProperties = false;
-    const restore = detailPreviousFocus;
+    const restore = detailPreviousFocus?.dataset?.action === "card-menu"
+      ? cardMenuTrigger(detailPreviousFocus.dataset.mint) : detailPreviousFocus;
     detailPreviousFocus = null;
     if (restore && typeof restore.focus === "function" && document.contains(restore)) {
       restore.focus();
@@ -4269,7 +4576,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
 
   function openApp(appId) {
     const app = state.apps.find((candidate) => candidate.id === appId);
-    if (!app || !app.launchable || !app.launchTarget) {
+    if (!app?.launchable || !app.launchTarget) {
+      showToast("This app cannot open now.", true);
       return;
     }
     if (window.top === window || !homeParentOrigin) {
@@ -4338,8 +4646,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // `ListingObject`, which opens the offer sheet instead -- nothing here
   // decides that an item is genuine either way.
   async function importListing(value) {
-    const link = marketLinkFromInput(value);
-    if (!link) {
+    const start = marketListingStartFromInput(value);
+    if (!start) {
       showToast("That does not look like a listing link.", true);
       return;
     }
@@ -4357,11 +4665,17 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       const actionId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
         : `listing-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-      const result = await readMarketListing({ token_uri: link }, actionId);
+      const result = await readMarketListing(start, actionId);
       if (result.legacy) {
-        await postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId);
-        els.importInput.value = "";
-        showToast("Listing added.", false);
+        const link = start.token_uri;
+        if (!link) {
+          showToast("That item could not be loaded.", true);
+          return;
+        }
+        const said = await postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId)
+          .then(() => "Listing added.", (error) => { if (error.answer) throw error; });
+        if (said) els.importInput.value = "";
+        showToast(said || LOST + "Your items show whether it was added.", !said);
         await loadMediaData();
         return;
       }
@@ -4379,14 +4693,16 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
   }
 
-  // Only `elastos://` or `ipfs://` plus exactly a folder CID -- a shared link
-  // names the asset alone (shared-context.md D3), never a seller. The one
-  // path Runtime also accepts, `ipfs://<cid>/<file>` (a token URI names the
-  // file inside the folder), is cut back to its folder first. Checked before
-  // Runtime is asked anything.
-  function marketLinkFromInput(value) {
-    const text = String(value ?? "").trim().replace(/^(ipfs:\/\/[^/]+)\/[^/]+$/, "$1");
-    return MARKET_LINK_URI.test(text) ? text : "";
+  function openInboxFromMarketplace() {
+    if (window.top === window || !homeParentOrigin) {
+      showToast("Open Marketplace from Home to open Inbox.", true);
+      return;
+    }
+    window.top.postMessage({
+      type: "home:open-target",
+      target: "inbox",
+      homeToken,
+    }, homeParentOrigin);
   }
 
   // The old import path only ever recognised `elastos://`. Both schemes name
@@ -4397,16 +4713,15 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   }
 
   // A purchase is a sequence of waits, and re-issuing the identical buy is how
-  // each one is collected: Runtime resumes the attempt it already holds against
-  // the same effect, so asking again continues the purchase rather than making
-  // a second one. Asking stops when the answer stops being a wait, when the
-  // budget runs out, or when the person leaves the page.
+  // each one is collected: while Runtime answers that it waits, asking again
+  // goes on with that attempt. Any other answer, none, or the budget ends it.
   async function buyMedia(mintId) {
     if (!RUNTIME_CUSTODY_MINT_ID.test(mintId)) {
       showToast("This item cannot be bought.", true);
       return;
     }
-    if (pendingMediaBuys.has(mintId)) {
+    const pending = pendingMediaBuys.get(mintId);
+    if (pending && !pending.paused) {
       return;
     }
     setBuyState(mintId, { kind: "waiting", stage: "", awaitsPerson: false, connectorId: "" });
@@ -4420,6 +4735,13 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
           await loadMediaData();
           return;
         } catch (error) {
+          if (!error.answer) {
+            // As in buyOffer. Home's list says what is so.
+            await loadMediaData();
+            pendingMediaBuys.delete(mintId);
+            showToast(LOST + "Look at the item before you buy again.", true);
+            return;
+          }
           const outcome = buyOutcomeFromAnswer(error.answer);
           if (outcome.kind === "failed") {
             pendingMediaBuys.delete(mintId);
@@ -4431,16 +4753,12 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
             setBuyState(mintId, outcome);
             return;
           }
-          if (Date.now() > deadline) {
-            // Out of the time this page will spend watching. The purchase is
-            // still Runtime's, so say what is true rather than calling it
-            // failed: pressing Buy picks the same attempt back up.
-            pendingMediaBuys.delete(mintId);
-            showToast("This purchase is still settling. Press Buy to pick it up again.", false);
+          if (outcome.stage === "external_wallet_result" || Date.now() > deadline) {
+            setBuyState(mintId, { ...outcome, paused: true });
             return;
           }
           setBuyState(mintId, outcome);
-          await new Promise((resolve) => { window.setTimeout(resolve, BUY_POLL_MS); });
+          await pause(BUY_POLL_MS);
         }
       }
     } finally {
@@ -4448,10 +4766,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     }
   }
 
-  // Ask Runtime to build this copy again. It reads the chain to see the item is
-  // theirs, fetches the metadata the token URI points at and the content the
-  // listing names, and files the result where the person will find it. Nothing
-  // here decides ownership, and nothing here is a second way to get a copy.
+  // Only Home's own refusal says that there is no copy.
+  const LOST_COPY_COPY = LOST + "Library shows whether the copy is there.";
+
+  // Runtime reads the chain to see that the item is theirs, builds the copy
+  // again and files it in Library. Nothing here decides ownership.
   async function downloadOwnedCopy(mintId) {
     if (!RUNTIME_CUSTODY_MINT_ID.test(mintId) || pendingDownloads.has(mintId)) {
       flushDeferredSectionsRender();
@@ -4463,20 +4782,17 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       await postObjectProvider("download_owned_copy", { mint_id: mintId });
       showToast(DOWNLOAD_SAVED_COPY, false);
     } catch (error) {
-      showToast(downloadRefusalCopy(error), true);
+      if (!error.answer) showToast(LOST_COPY_COPY, true);
+      else showToast(downloadRefusalCopy(error), true);
     } finally {
       pendingDownloads.delete(mintId);
       render();
     }
   }
 
-  // A held market item's copy, asked for by its item. Runtime reruns
-  // adoption for a completed purchase, or adopts the item for an account the
-  // chain grants it to without one, and then fetches the copy exactly as
-  // `downloadOwnedCopy` does for a mint. It never pays, and it is refused
-  // for an account the chain grants no access. A download runs for minutes
-  // (the grant, the content, the copy): while it does, every control for the
-  // item -- the sheet's, reopened or not, and the card's -- says so.
+  // A held market item's copy, asked for by its item. Runtime adopts the item
+  // first when the chain grants it to this account, and never pays. While the
+  // download runs, every control for the item says so.
   // `open` is a card's Open: the copy, once built, opens in its viewer.
   async function downloadMarketCopy(item, { open = false } = {}) {
     const key = catalogLedgerKey(item);
@@ -4503,7 +4819,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
       if (error && error.answer && error.answer.code === "custody_elsewhere") {
         markListingCustodyUnresolved({ item });
       }
-      showToast(downloadRefusalCopy(error), true);
+      if (!error.answer) showToast(LOST_COPY_COPY, true);
+      else showToast(downloadRefusalCopy(error), true);
     } finally {
       pendingMarketDownloads.delete(key);
       render();
@@ -4516,6 +4833,86 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     render();
   }
 
+  // The sheet and cards repaint while their buy polls. This one dialog stays
+  // mounted so the text and focus survive, and holds the exact effect it opened for.
+  function openPurchaseReplacement(target) {
+    if (!target.isConnected) return;
+    const { mint, seller } = target.dataset;
+    const listing = seller ? currentOfferListing : null;
+    if (seller && !listing) return;
+    const readState = listing
+      ? () => offerBuyStateFor(listing, seller)
+      : () => pendingMediaBuys.get(mint);
+    const effectId = readState()?.feeReplacementEffectId;
+    const dialog = els.feeReplacementDialog;
+    if (!effectId || !dialog || dialog.open) return;
+    const form = dialog.querySelector("form");
+    const submit = form.querySelector("button[type=submit]");
+    const status = form.querySelector("[role=status]");
+    form.reset();
+    status.textContent = "";
+    submit.disabled = false;
+    const close = () => dialog.close();
+    form.querySelector("[data-close-replacement]").onclick = close;
+    const send = async (event) => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      if (readState()?.feeReplacementEffectId !== effectId) {
+        status.textContent = "This purchase is no longer waiting for that transaction.";
+        return;
+      }
+      const replacementHash = form.elements.replacement_hash.value.trim();
+      if (!/^0x[0-9a-fA-F]{64}$/.test(replacementHash)) {
+        status.textContent = "Enter a transaction hash with 0x followed by 64 hexadecimal characters.";
+        return;
+      }
+      submit.disabled = true;
+      status.textContent = "Checking the replacement transaction…";
+      try {
+        const response = await fetch("/api/apps/protected-content/fee-replacement", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-elastos-home-token": homeToken },
+          body: JSON.stringify({ effect_id: effectId, replacement_hash: replacementHash }),
+        });
+        const body = await response.json();
+        if (!response.ok || body.status !== "verified") {
+          if (form.onsubmit !== send || !dialog.open) return;
+          status.textContent = feeReplacementStatusCopy(body);
+          submit.disabled = false;
+          return;
+        }
+      } catch {
+        if (form.onsubmit !== send || !dialog.open) return;
+        status.textContent = feeReplacementStatusCopy(null);
+        submit.disabled = false;
+        return;
+      }
+      if (form.onsubmit !== send || !dialog.open) return;
+      close();
+      const waiting = readState();
+      if (waiting?.feeReplacementEffectId === effectId) {
+        showToast("Replacement verified. Checking the purchase…", false);
+      }
+      if (waiting?.feeReplacementEffectId === effectId && waiting.paused) {
+        if (listing) void buyOffer(listing, waiting.offer);
+        else void buyMedia(mint);
+      }
+    };
+    form.onsubmit = send;
+    dialog.onclose = () => {
+      if (dialog.open) return;
+      if (target.isConnected) {
+        target.focus();
+      } else if (!listing || offerSheetShowingItem(listing.item)) {
+        const next = [...document.querySelectorAll("[data-action='replace-buy-hash']")].find(
+          (node) => node.dataset.mint === mint && node.dataset.seller === seller,
+        );
+        (next || (listing ? els.detailContent.querySelector("[data-action='close-detail']") : null))?.focus();
+      }
+    };
+    dialog.showModal();
+  }
+
   function openWalletForApproval() {
     if (window.top === window || !homeParentOrigin) {
       showToast("Open Apps from Home to reach your wallet.", true);
@@ -4526,6 +4923,91 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   }
 
   const REMOVE_QUESTION_GUARD_MS = 500;
+
+  function requestHomePasskeyStepUp(operation, request) {
+    return new Promise((resolve, reject) => {
+      if (!homeToken || !homeParentOrigin || !window.top || window.top === window) {
+        reject(new Error("Open Marketplace from Home to confirm this action."));
+        return;
+      }
+      const requestId = window.crypto?.randomUUID?.()
+        || `passkey-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const finish = (error, token) => {
+        window.removeEventListener("message", receive);
+        window.clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(token);
+      };
+      const receive = (event) => {
+        if (event.origin !== homeParentOrigin || event.source !== window.top) return;
+        const result = event.data;
+        if (
+          result?.type !== "elastos.home.passkey-step-up.result/v1" ||
+          result.requestId !== requestId
+        ) return;
+        const stepUpToken = typeof result.stepUpToken === "string" ? result.stepUpToken.trim() : "";
+        const expectedKeys = stepUpToken
+          ? ["requestId", "stepUpToken", "type"]
+          : ["error", "requestId", "type"];
+        const actualKeys = result && typeof result === "object" && !Array.isArray(result)
+          ? Object.keys(result).sort()
+          : [];
+        if (
+          actualKeys.length !== expectedKeys.length ||
+          !actualKeys.every((key, index) => key === expectedKeys[index])
+        ) {
+          finish(new Error("Passkey confirmation returned an invalid result."));
+          return;
+        }
+        finish(
+          stepUpToken ? null : new Error(result.error || "Passkey confirmation was refused."),
+          stepUpToken,
+        );
+      };
+      window.addEventListener("message", receive);
+      const timer = window.setTimeout(
+        () => finish(new Error("Passkey confirmation timed out.")),
+        120000,
+      );
+      window.top.postMessage({
+        type: "elastos.home.passkey-step-up.request/v1",
+        homeToken,
+        operation,
+        request,
+        requestId,
+      }, homeParentOrigin);
+    });
+  }
+
+  async function connectDefaultHostingPool(ledger, tokenId) {
+    if (defaultPoolConnectPending) return;
+    defaultPoolConnectPending = true;
+    const request = { schema: DEFAULT_POOL_CONNECT_SCHEMA };
+    try {
+      const stepUpToken = await requestHomePasskeyStepUp(DEFAULT_POOL_CONNECT_OPERATION, request);
+      const response = await fetch(DEFAULT_POOL_CONNECT_API, {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          "x-elastos-home-token": homeToken,
+        },
+        body: JSON.stringify({ ...request, step_up_token: stepUpToken }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok || body.configured !== true) {
+        throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
+      }
+      const key = catalogLedgerKey({ ledger, tokenId });
+      accessWatch.forget(key);
+      await openCatalogPurchase(ledger, tokenId);
+      showToast(body.connected === true ? "Default hosting pool connected." : "This Home already uses the default hosting pool.", false);
+    } catch (error) {
+      showToast(String(error?.message || "The default hosting pool could not be connected."), true);
+    } finally {
+      defaultPoolConnectPending = false;
+    }
+  }
 
   function bindAppActions(root) {
     bindRasterIconFallbacks(root);
@@ -4622,18 +5104,19 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         if (action === "card-menu") {
           // One menu open at a time, and the control says which state it is
           // in so a screen reader is told the same thing the arrow shows.
-          const menu = target.parentElement?.querySelector(".menu-list");
           const open = target.getAttribute("aria-expanded") === "true";
           closeCardMenus({ flush: false });
-          if (menu && !open) {
-            menu.hidden = false;
-            target.setAttribute("aria-expanded", "true");
+          if (!open) {
+            openCardMenu(target);
           } else {
             flushDeferredSectionsRender();
           }
         }
         if (action === "open-creator") {
           openApp(CREATOR_CAPSULE_ID);
+        }
+        if (action === "open-inbox") {
+          openInboxFromMarketplace();
         }
         if (action === "explore-filter") {
           state.exploreFilter = String(target.dataset.filter || "all");
@@ -4686,10 +5169,16 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         if (action === "confirm-buy") {
           const mintId = target.dataset.mint;
           closeDetail();
+          if (pendingMediaBuys.get(mintId)?.kind === "declined") {
+            pendingMediaBuys.delete(mintId);
+          }
           buyMedia(mintId);
         }
         if (action === "open-wallet") {
           openWalletForApproval();
+        }
+        if (action === "connect-default-pool") {
+          void connectDefaultHostingPool(target.dataset.ledger, target.dataset.token);
         }
         if (action === "retry-access") {
           // One card's failed read, asked again now (D5, STAB-26).
@@ -4701,6 +5190,9 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         }
         if (action === "resume-buy") {
           buyMedia(target.dataset.mint);
+        }
+        if (action === "replace-buy-hash") {
+          openPurchaseReplacement(target);
         }
         if (action === "download-copy") {
           closeCardMenus({ flush: false });
@@ -4719,7 +5211,8 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         if (action === "open-media") {
           openMedia(target.dataset.mint);
         }
-        if (action === "buy-listing") {
+        if (action === "buy-listing" || action === "view-offers") {
+          if (els.detailContent.contains(target)) closeDetail();
           buyCatalogItem(target.dataset.ledger, target.dataset.token);
         }
         if (action === "view-listing") {
@@ -4741,7 +5234,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
           const seller = target.dataset.seller;
           // A purchase Runtime recorded for this seller continues on the
           // recorded terms; anything else buys the row's live offer.
-          const inProgress = offerItemPurchaseInProgress(currentOfferListing.item);
+          const inProgress = offerItemPurchaseInProgress(currentOfferListing);
           const offer = inProgress?.recorded && inProgress.seller === seller
             ? inProgress.recorded
             : currentOfferListing.offers.find((entry) => entry.seller === seller && !entry._gone);
@@ -4773,6 +5266,17 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // A menu stays open only while it is being used. Anywhere else, Escape and
   // the next click close it -- including a click on the control that opened
   // it, which is what makes it a toggle.
+  function cardMenuTrigger(mintId) {
+    return Array.from(els.storeSections.querySelectorAll('[data-action="card-menu"]'))
+      .find(button => button.dataset.mint === mintId);
+  }
+
+  function openCardMenu(trigger) {
+    const menu = trigger.parentElement.querySelector(".menu-list");
+    menu.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+  }
+
   function closeCardMenus({ flush = true, asyncFlush = false } = {}) {
     const openMenus = [...document.querySelectorAll(".menu-list:not([hidden])")];
     openMenus.forEach((menu) => {
@@ -4847,8 +5351,29 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
     return publicError(payload.error || payload.message, "Apps and services could not be loaded.");
   }
 
+  async function fetchWithTimeout(url, init = {}, timeoutMs = 15_000) {
+    if (init && init.signal) {
+      return fetch(url, init);
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : 0;
+    try {
+      return await fetch(
+        url,
+        controller ? { ...init, signal: controller.signal } : init,
+      );
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   async function postObjectProvider(operation, payload, actionId) {
-    const response = await fetch(`/api/provider/object/${operation}`, {
+    const timeoutMs = operation === "list_runtime_custody" ? 15_000 : 0;
+    const requestInit = {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -4856,8 +5381,11 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
         ...(actionId ? { "x-elastos-action-id": actionId } : {}),
       },
       body: JSON.stringify(payload),
-    });
-    const data = await response.json().catch(() => ({}));
+    };
+    const response = timeoutMs > 0 && typeof fetchWithTimeout === "function"
+      ? await fetchWithTimeout(`/api/provider/object/${operation}`, requestInit, timeoutMs)
+      : await fetch(`/api/provider/object/${operation}`, requestInit);
+    const data = await response.json().catch((error) => { if (response.ok) throw error; return {}; });
     if (!response.ok) {
       throw providerFailure(response, data);
     }
@@ -4910,7 +5438,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
 
   function publicError(value, fallback) {
     const message = String(value || "").trim();
-    if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)) {
+    if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+|\bcustody\b|\bpool\b|eligible storage|decrypt server/i.test(message)) {
       return fallback;
     }
     return message;

@@ -2727,3 +2727,66 @@ fn network_summary_is_ready_with_no_peers_and_no_ticket() {
     snapshot.runtime.peer_count = None;
     assert_eq!(network_summary(&snapshot), "starting up");
 }
+
+#[test]
+fn a_release_without_other_people_has_no_people_tab() {
+    let mut snapshot = sample_snapshot();
+    let official = TuiState::for_home(&snapshot);
+    assert_eq!(official.tabs, DEFAULT_TABS);
+    assert!(render_tabs(&official, 120).contains("People"));
+
+    snapshot.capsule_catalog.as_mut().unwrap()["policy"] =
+        serde_json::json!({ "left_out": ["people", "browser"] });
+    let mut state = TuiState::for_home(&snapshot);
+    assert!(!render_tabs(&state, 120).contains("People"));
+    let mut walked = Vec::new();
+    for _ in 0..4 {
+        walked.push(state.tab);
+        state.next_tab();
+    }
+    assert_eq!(walked, [Tab::Home, Tab::Inbox, Tab::Apps, Tab::System]);
+    state.prev_tab();
+    assert_eq!(state.tab, Tab::System);
+    let right_end = MouseEvent {
+        button: 0,
+        x: 119,
+        y: TUI_TAB_ROW,
+        released: false,
+    };
+    assert!(state.handle_mouse(right_end, 120, &snapshot));
+    assert_eq!(state.tab, Tab::System);
+    snapshot.notifications = NotificationStatus::default();
+    snapshot.actions.clear();
+    let next = home_next_step(&snapshot, None).unwrap();
+    assert!(!next.contains("People"), "{next}");
+}
+
+#[test]
+fn a_release_without_people_and_updates_offers_neither_in_words() {
+    let mut snapshot = sample_snapshot();
+    snapshot.version = "3.0.0".into();
+    snapshot.runtime.running = true;
+    snapshot.runtime.peer_count = Some(0);
+    let help = |snapshot: &HomeSnapshot| {
+        ["", "tabs", "advanced", "people", "exits"]
+            .map(|topic| offered_help(help_lines(topic), snapshot).join("\n"))
+    };
+    let named = |text: &str| {
+        (text.lines()).any(|line| line.trim_start().starts_with("people") || line.contains("exits"))
+    };
+    let official = help(&snapshot);
+    assert!(official.iter().all(|text| named(text)), "{official:?}");
+    assert!(source_update_policy_label(&snapshot).starts_with("manual updates allowed"));
+    assert!(network_summary(&snapshot).contains("Collaboration ready"));
+
+    snapshot.capsule_catalog.as_mut().unwrap()["policy"] =
+        serde_json::json!({ "left_out": ["people", "updates"] });
+    let left = help(&snapshot);
+    assert!(!left.iter().any(|text| named(text)), "{left:?}");
+    assert!(left[0].contains("inbox") && left[2].contains("wallet"));
+    assert_eq!(left[3], NO_PEOPLE_TEXT);
+    let hints = offered_help(dashboard_command_hint_lines(), &snapshot).join("\n");
+    assert!(hints.contains("inbox") && !named(&hints), "{hints}");
+    assert!(source_update_policy_label(&snapshot).starts_with("no check"));
+    assert!(!network_summary(&snapshot).contains("Collaboration"));
+}

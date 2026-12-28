@@ -1,12 +1,8 @@
 import "./yes-no-sheet.js?v=yes-no-sheet-1";
 import {
-  DISPLAY_CURRENCY_STORAGE_KEY,
   METHOD_MONOGRAMS,
   shortAddress,
   namesForMethod,
-  readStoredBoolean,
-  readStoredValue,
-  storeValue,
   isPasskeyManagedAccount,
   walletDisplay,
   accountDisplayName,
@@ -46,8 +42,16 @@ export function createWalletPreferences({
   const methodsNode = document.querySelector("#wallet-methods");
 
   let methodsKey;
-  let privacyMode = readStoredBoolean("wallet.privacy");
-  let displayCurrency = readStoredValue(DISPLAY_CURRENCY_STORAGE_KEY, "btc", ["btc", "usd", "ela"]);
+  const CURRENCIES = ["usd", "btc", "ela"];
+  // Home keeps these two for the person. What is pressed here is newer than any
+  // answer that was asked for before Home kept the press.
+  let privacyMode = false;
+  let displayCurrency = CURRENCIES[0];
+  let viewRead = false;
+  let pressed = {};
+  let kept = {};
+  let saves = 0;
+  let keeping = Promise.resolve();
   let activeDrawer = "";
   let drawerCloseTimer = 0;
   const DRAWER_MS = 320;
@@ -113,7 +117,7 @@ export function createWalletPreferences({
     const walletConnectConnected = connectedNames("wc");
     const walletConnectAvailable = approvalMethods.walletconnect?.available === true;
     const methods = [
-      { id: "passkey", label: "Built-in addresses", hint: "Passkey-controlled · Wallet Send and sites in Browser need one", connected: connectedNames("passkey") },
+      { id: "passkey", label: "Built-in addresses", hint: `Passkey-controlled · Wallet Send ${approvalMethods.left_out?.includes("browser") ? "needs one" : "and sites in Browser need one"}`, connected: connectedNames("passkey") },
       { id: "metamask", label: "MetaMask", hint: "MetaMask or another wallet in this browser", connected: connectedNames("metamask"), target: "wallet-metamask", addLabel: "Connect", openLabel: "Add address" },
       { id: "btc", label: "UniSat", hint: "Connect with UniSat", connected: connectedNames("btc"), target: "wallet-unisat", addLabel: "Connect", openLabel: "Add address" },
       {
@@ -127,20 +131,16 @@ export function createWalletPreferences({
       },
     ].filter((method) => method.id !== "wc" || walletConnectAvailable || method.connected.length > 0);
 
-    const wanted = [];
-    const passkey = methods.find((method) => method.id === "passkey");
-    const connectors = methods.filter((method) => method.id !== "passkey");
-    if (passkey) wanted.push(passkey);
-    wanted.push(...connectors);
-
     const existing = new Map();
     for (const group of methodsNode.querySelectorAll(":scope > .wallet-method-group")) {
       existing.set(group.dataset.walletMethodId, group);
     }
-    const nextGroups = wanted.map((method) => {
+    const nextGroups = methods.map((method) => {
       const items = useInventory
         ? entries.filter(entry => methodIdForInventoryEntry(entry) === method.id)
         : accounts.filter(account => account.method === method.id);
+      // One address stands here once for each chain, and is still one address.
+      method.addresses = new Set(items.map(({ address }) => readText(address).toLowerCase())).size;
       const group = existing.get(method.id);
       if (group) {
         existing.delete(method.id);
@@ -262,9 +262,7 @@ export function createWalletPreferences({
 
   function methodHeadSubtitle(method) {
     return method.connected.length > 0
-      ? method.id === "passkey"
-        ? `Passkey (${method.connected.length})`
-        : `(${method.connected.length})`
+      ? `${method.id === "passkey" ? "Passkey" : "Connected"} · ${method.addresses} address${method.addresses === 1 ? "" : "es"}`
       : method.hint;
   }
 
@@ -458,22 +456,20 @@ export function createWalletPreferences({
     if (!remove) {
       return;
     }
-    const accountId = readStoredValueFromDataset(remove.dataset.walletRemoveAccount);
+    const accountId = readText(remove.dataset.walletRemoveAccount);
     if (!accountId) {
       return;
     }
-    const name = readStoredValueFromDataset(remove.dataset.walletAccountName) || "address";
-    const displayName = readStoredValueFromDataset(remove.dataset.walletDisplayName) || name;
+    const name = readText(remove.dataset.walletAccountName) || "address";
+    const displayName = readText(remove.dataset.walletDisplayName) || name;
     // Keep peer identity separate from the trusted confirmation sentence.
     const heading = textNode("h2", "");
     heading.append("Remove ", elastosSheet.nameNode(displayName), "?");
-    // In-window confirm sheet (same modal the flows use); the passkey prompt
-    // that follows remains the real authority gate.
     openFlowModal(
       `Remove ${displayName}?`,
       remove.dataset.walletAccountManaged === "true"
         ? "Built-in addresses require their Wallet recovery key to restore later. Passkey confirmation is required."
-        : "Remove this address from Wallet. Your funds stay unchanged. This does not cancel a transaction in your wallet. Removing the last address connected through your wallet also clears Home's saved connection. Confirm with your passkey to remove the address.",
+        : "Remove this address from Wallet. Your funds stay unchanged. This does not cancel a transaction in your wallet. Removing the last address connected through your wallet also clears Home's saved connection. Your wallet can still list this Home until you remove it there. Confirm with your passkey to remove the address.",
       [textNode("p", remove.dataset.walletAccountDescription || "", "wallet-state")],
       [
         modalButton("Cancel", closeModal, true),
@@ -496,7 +492,7 @@ export function createWalletPreferences({
         headers: shellHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ step_up_token: stepUpToken }),
       });
-      showStatus(`${name} removed.`, "success");
+      showStatus(`${name} removed.`, "success", { safe: true });
       notifyHomeSummaryChanged();
       await refreshWalletState();
     } catch (error) {
@@ -504,10 +500,6 @@ export function createWalletPreferences({
     } finally {
       remove.disabled = false;
     }
-  }
-
-  function readStoredValueFromDataset(value) {
-    return typeof value === "string" ? value.trim() : "";
   }
 
   function openDrawer(name) {
@@ -558,19 +550,52 @@ export function createWalletPreferences({
     drawerCloseTimer = window.setTimeout(finish, DRAWER_MS);
   }
 
+  /**
+   * What Home kept, also from another window. `asked` is what `viewAsked` said when this
+   * was asked for. Null: Home cannot read it. Then amounts are hidden, or stay as they are.
+   */
+  function applyView(view, otherPerson = false, asked = saves) {
+    if (otherPerson) pressed = kept = {};
+    else if (viewRead && !view) return;
+    viewRead = true;
+    const fromHome = (name) => !pressed[name] && asked >= (kept[name] ?? 0);
+    if (fromHome("hidden")) privacyMode = view === null || view?.hidden === true;
+    if (fromHome("currency")) displayCurrency = CURRENCIES.includes(view?.currency) ? view.currency : CURRENCIES[0];
+    applyCurrencySelection();
+    applyPrivacyState();
+  }
+
+  // One after the other, in the order of the presses, also while the window closes.
+  function keep(change) {
+    const names = Object.keys(change);
+    for (const name of names) pressed = { ...pressed, [name]: change };
+    keeping = keeping.then(() => fetchJson("/api/apps/wallet/view", {
+      method: "POST",
+      keepalive: true,
+      headers: shellHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify(change),
+    })).then(() => {
+      saves += 1;
+      for (const name of names) if (pressed[name] === change) {
+        pressed = { ...pressed, [name]: null };
+        kept = { ...kept, [name]: saves };
+      }
+    }).catch(() => showStatus("Home could not keep this choice. It lasts until you close Wallet.", "error", { safe: true }));
+  }
+
   function onTogglePrivacy() {
     privacyMode = !privacyMode;
-    storeValue("wallet.privacy", privacyMode ? "1" : "0");
+    keep({ hidden: privacyMode });
     applyPrivacyState();
     renderAll();
   }
 
   function setDisplayCurrency(currency) {
-    if (!["usd", "ela", "btc"].includes(currency)) {
+    if (!CURRENCIES.includes(currency)) {
       return;
     }
     displayCurrency = currency;
-    storeValue(DISPLAY_CURRENCY_STORAGE_KEY, currency);
+    keep({ currency });
     applyCurrencySelection();
     renderAll();
   }
@@ -584,19 +609,15 @@ export function createWalletPreferences({
   function applyPrivacyState() {
     const label = privacyMode ? "Show balances" : "Hide balances";
     const short = privacyMode ? "Show" : "Hide";
-    const eyeSvg = privacyMode
-      ? '<svg class="wallet-nav-icon-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.25 2.25l11.5 11.5" /><path d="M6.6 6.7A1.75 1.75 0 0 0 9.3 9.4" /><path d="M4.2 4.55C2.85 5.55 1.75 8 1.75 8s2.5 3.75 6.25 3.75c1.05 0 2-.3 2.8-.75" /><path d="M7.1 4.35c.3-.05.6-.1.9-.1 3.75 0 6.25 3.75 6.25 3.75a12.4 12.4 0 0 1-1.55 1.7" /></svg>'
-      : '<svg class="wallet-nav-icon-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.75 8s2.5-3.75 6.25-3.75S14.25 8 14.25 8s-2.5 3.75-6.25 3.75S1.75 8 1.75 8Z" /><circle cx="8" cy="8" r="1.75" /></svg>';
     if (privacyButton) {
-      privacyButton.innerHTML = `${eyeSvg}<span>${short}</span>`;
+      privacyButton.querySelector("span").textContent = short;
       privacyButton.setAttribute("aria-label", label);
       privacyButton.setAttribute("aria-pressed", privacyMode ? "true" : "false");
       privacyButton.title = label;
       privacyButton.classList.toggle("is-active", privacyMode);
     }
     if (window.parent !== window) {
-      // Parent is the opaque-sandboxed GUI frame ("null" origin): post with
-      // "*" — a boolean chrome hint, no secrets cross the boundary.
+      // The parent has no origin of its own, and this is no secret.
       window.parent.postMessage(
         {
           type: "wallet:privacy-state",
@@ -611,23 +632,25 @@ export function createWalletPreferences({
     onTogglePrivacy();
   }
 
-  function openApprovalMethod(target) {
+  // `start`: this press was for connecting, and the window begins with it.
+  function openApprovalMethod(target, start = false) {
     const activeHomeToken = getHomeToken();
     if (!target || !activeHomeToken || !homeParentOrigin || window.top === window) {
       return;
     }
-    // Host-owned connector launch: exact keys only. Home launches the
-    // connector and attaches it — Wallet does not pick the surface.
+    // Home opens the connector and says where.
     window.top.postMessage({
       type: "home:open-target",
       target,
       homeToken: activeHomeToken,
+      ...(start ? { query: { start: "1" } } : {}),
     }, homeParentOrigin);
   }
 
   return {
     applyCurrencySelection,
     applyPrivacyState,
+    applyView,
     bindPreferenceEvents,
     closeDrawers,
     getDisplayCurrency: () => displayCurrency,
@@ -636,5 +659,6 @@ export function createWalletPreferences({
     openDrawer,
     renderMethods,
     togglePrivacy,
+    viewAsked: () => saves,
   };
 }

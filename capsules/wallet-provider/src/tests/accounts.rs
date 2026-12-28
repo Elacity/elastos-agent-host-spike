@@ -1417,6 +1417,213 @@ fn revoke_account_hides_account_by_default() {
 }
 
 #[test]
+fn revoke_default_evm_account_adopts_sole_remaining_active_evm_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal_id = "person:local:alice";
+
+    let first_id = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: "eip155:20".into(),
+            label: Some("Primary".into()),
+            create_new: false,
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            data["account"]["account_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected first managed account, got {other:?}"),
+    };
+
+    let second_id = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: "eip155:20".into(),
+            label: Some("Secondary".into()),
+            create_new: true,
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            data["account"]["account_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected second managed account, got {other:?}"),
+    };
+    assert_ne!(first_id, second_id);
+
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            "wallet",
+            WalletProviderOperationV2::RevokeAccount {
+                account_id: first_id,
+            },
+        ),
+        Response::Ok { .. }
+    ));
+
+    match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::DefaultAccount {
+            chain_namespace: "eip155:8453".into(),
+            intent: "transaction_intent".into(),
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            assert_eq!(data["account"]["account_id"], second_id);
+        }
+        other => {
+            panic!("expected remaining EVM account to become transaction default, got {other:?}")
+        }
+    }
+}
+
+/// One EVM address is saved once for each chain. It is still one address: left
+/// alone it pays, and a new, empty address never takes its place.
+#[test]
+fn a_new_address_never_becomes_the_default_before_one_that_is_there() {
+    let principal_id = "person:local:alice";
+    let create = |provider: &mut WalletProvider, chain: &str, create_new: bool| match invoke_wallet(
+        provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: chain.into(),
+            label: None,
+            create_new,
+        },
+    ) {
+        Response::Ok { data: Some(data) } => (
+            data["account"]["account_id"].as_str().unwrap().to_string(),
+            data["account"]["address"].as_str().unwrap().to_string(),
+        ),
+        other => panic!("expected a managed account, got {other:?}"),
+    };
+    let remove = |provider: &mut WalletProvider, account_id: &str| {
+        let operation = WalletProviderOperationV2::RevokeAccount {
+            account_id: account_id.into(),
+        };
+        let response = invoke_wallet(provider, principal_id, "wallet", operation);
+        assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+    };
+    let set_default = |provider: &mut WalletProvider, account_id: &str| {
+        let operation = WalletProviderOperationV2::SetDefaultAccount {
+            chain_namespace: "eip155:20".into(),
+            intent: "transaction_intent".into(),
+            account_id: account_id.into(),
+        };
+        let response = invoke_wallet(provider, principal_id, "wallet", operation);
+        assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+    };
+    let payer = |provider: &mut WalletProvider| match invoke_wallet(
+        provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::DefaultAccount {
+            chain_namespace: "eip155:8453".into(),
+            intent: "transaction_intent".into(),
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            Some(data["account"]["address"].as_str().unwrap().to_string())
+        }
+        Response::Error { ref code, .. } if code == "not_found" => None,
+        other => panic!("unexpected default answer, got {other:?}"),
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let (_, old) = create(&mut provider, "eip155:20", false);
+    assert_eq!(create(&mut provider, "eip155:8453", false).1, old);
+    let (chosen_id, chosen) = create(&mut provider, "eip155:20", true);
+    set_default(&mut provider, &chosen_id);
+    assert_eq!(payer(&mut provider).as_deref(), Some(chosen.as_str()));
+    remove(&mut provider, &chosen_id);
+    assert_eq!(payer(&mut provider).as_deref(), Some(old.as_str()));
+    let (second_id, second) = create(&mut provider, "eip155:20", true);
+    assert_eq!(payer(&mut provider).as_deref(), Some(old.as_str()));
+
+    // Saved without a default by an earlier version: a new address does not
+    // take over there either.
+    provider.store.default_accounts.clear();
+    let (third_id, _) = create(&mut provider, "eip155:20", true);
+    assert_eq!(payer(&mut provider), None, "between two the person chooses");
+    remove(&mut provider, &third_id);
+    remove(&mut provider, &second_id);
+    assert_eq!(payer(&mut provider).as_deref(), Some(old.as_str()));
+    provider.store.default_accounts.clear();
+    let (_, fourth) = create(&mut provider, "eip155:20", true);
+    assert!(fourth != old && fourth != second);
+    assert_eq!(payer(&mut provider).as_deref(), Some(old.as_str()));
+}
+
+#[test]
+fn revoke_account_restores_store_on_save_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal_id = "person:local:alice";
+
+    let first_id = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: "eip155:20".into(),
+            label: Some("Primary".into()),
+            create_new: false,
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            data["account"]["account_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected first managed account, got {other:?}"),
+    };
+
+    let _second_id = match invoke_wallet(
+        &mut provider,
+        principal_id,
+        "wallet",
+        WalletProviderOperationV2::CreateManagedAccount {
+            chain_namespace: "eip155:20".into(),
+            label: Some("Secondary".into()),
+            create_new: true,
+        },
+    ) {
+        Response::Ok { data: Some(data) } => {
+            data["account"]["account_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected second managed account, got {other:?}"),
+    };
+
+    let saved_path = provider.store_path.clone().unwrap();
+    let disk_before = std::fs::read(&saved_path).unwrap();
+    let store_before = serde_json::to_value(&provider.store).unwrap();
+
+    provider.store_path = Some(dir.path().join("missing").join("wallet-state.json"));
+    assert!(matches!(
+        invoke_wallet(
+            &mut provider,
+            principal_id,
+            "wallet",
+            WalletProviderOperationV2::RevokeAccount {
+                account_id: first_id,
+            },
+        ),
+        Response::Error { ref code, .. } if code == "storage_error"
+    ));
+
+    assert_eq!(serde_json::to_value(&provider.store).unwrap(), store_before);
+    assert_eq!(std::fs::read(&saved_path).unwrap(), disk_before);
+}
+
+#[test]
 fn rename_account_updates_active_label_only() {
     let dir = tempfile::tempdir().unwrap();
     let mut provider = init_provider(dir.path());

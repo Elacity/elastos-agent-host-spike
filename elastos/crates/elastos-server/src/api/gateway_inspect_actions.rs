@@ -17,7 +17,9 @@ use store::{
     InspectActionRequestRecord, AGENT_PLAN_KIND, INSPECT_ACTION_KIND, INSPECT_ACTION_SCHEMA,
 };
 
-pub(crate) use plan_steps::{note_refused_plan, pick_model, plan_asks_model, PlanNote, ASK_MODEL};
+pub(crate) use plan_steps::{
+    model_answer, note_refused_plan, plan_asks_model, plan_model, PlanNote, ASK_MODEL,
+};
 
 /// The one entry point an agent's Bus submission uses: write the pending
 /// agent plan record and return it. The record's principal is the owner, so
@@ -1130,23 +1132,6 @@ pub(crate) fn drop_unsettled_dispatch_for_test(data_dir: &FsPath, request_id: &s
     };
 }
 
-/// What a failed step's record says. A step of a plan names what Home itself
-/// found wrong, so that its owner reads why the plan ended.
-fn plan_failure_code<'a>(
-    record: &InspectActionRequestRecord,
-    result: &'a serde_json::Value,
-) -> &'a str {
-    let own = [
-        "model_no_answer",
-        "model_failed",
-        "not_usable_text",
-        "stopped",
-    ];
-    let code = result["code"].as_str().filter(|code| own.contains(code));
-    code.filter(|_| record.part.is_some())
-        .unwrap_or("provider_result_error")
-}
-
 /// Claim the stored step, audit the claim, then let its settlement outlive the
 /// Inbox request. A stopped process still leaves a one-way claim.
 pub(in crate::api) async fn dispatch_approved_agent_plan(
@@ -1271,7 +1256,7 @@ async fn dispatch_claimed_agent_plan(
             ),
             Ok(response) if response["type"] == "resource_result" => (
                 "failed",
-                serde_json::json!({"status": "error", "code": plan_failure_code(&record, &response["result"])}),
+                serde_json::json!({"status": "error", "code": plan_steps::failure_code(&record, &response["result"])}),
                 crate::resource_bridge::take_parked_plan_guard(&request_id),
             ),
             Ok(response) => (

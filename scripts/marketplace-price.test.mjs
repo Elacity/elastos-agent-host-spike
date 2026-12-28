@@ -66,7 +66,7 @@ test("the purchase sheet says the card's price, the exact coin and the seller, a
     await summary.focus();
     await page.keyboard.press("Enter");
     const details = await page.locator("details").innerText();
-    for (const part of [seller, coin, "3000000 base units", "avc1.640028", "3/3 replicas checked"]) assert.ok(details.includes(part), part);
+    for (const part of [seller, coin, "3000000 base units", "avc1.640028", "3/3 custody Homes checked"]) assert.ok(details.includes(part), part);
 
     // A coin this Home does not know is not turned into a price in words.
     const unknown = await page.evaluate((item) => window.show(item), listing("0x2dc6c0", { payToken: `0x${"9".repeat(40)}` }));

@@ -115,6 +115,36 @@ struct Pass {
     coin: String,
 }
 
+/// The presses on Buy that Home works on now: whose, for which pass, and on
+/// which terms. The purchase itself is recorded only after the app came from
+/// its publisher, and until then this tells every page that one is under way.
+static PRESSED: std::sync::Mutex<Vec<(String, Value)>> = std::sync::Mutex::new(Vec::new());
+
+struct Pressed((String, Value));
+
+impl Pressed {
+    fn begin(whose: String, offer: &RuntimeMarketOffer) -> Self {
+        let press = (whose, json!(runtime_market_recorded_offer(offer)));
+        PRESSED.lock().unwrap().push(press.clone());
+        Self(press)
+    }
+
+    fn offer(whose: &str) -> Option<Value> {
+        let all = PRESSED.lock().unwrap();
+        let press = all.iter().find(|press| press.0 == whose)?;
+        Some(press.1.clone())
+    }
+}
+
+impl Drop for Pressed {
+    fn drop(&mut self) {
+        let mut all = PRESSED.lock().unwrap();
+        if let Some(at) = all.iter().position(|press| *press == self.0) {
+            all.remove(at);
+        }
+    }
+}
+
 /// One person who asks about one pass.
 struct Asker {
     state: GatewayState,
@@ -199,7 +229,7 @@ fn told(error: &anyhow::Error, started: bool) -> (StatusCode, Value) {
     } else if error.is::<custody::RuntimeCustodyBuyProgress>() {
         answer["code"] = json!("declined");
     } else if let Some(closed) = error.downcast_ref::<custody::RuntimeCustodyApprovalClosed>() {
-        answer["code"] = json!("handoff_expired");
+        answer["code"] = json!(closed.reason_label());
         answer["message"] = json!(closed.to_string());
     } else if error.is::<custody::RuntimeCustodyWalletDefaultUnusable>() {
         answer["code"] = json!("no_wallet");
@@ -213,6 +243,12 @@ fn told(error: &anyhow::Error, started: bool) -> (StatusCode, Value) {
 impl Asker {
     fn person(&self) -> &str {
         self.authority.verified_context().principal_id()
+    }
+
+    /// This person's purchase of this pass, in this Home.
+    fn whose(&self, pass: &Pass) -> String {
+        let item = (&pass.policy.contract, &pass.token_id, pass.chain_id);
+        format!("{:?}", (&self.state.data_dir, self.person(), item))
     }
 
     async fn look(&self, notice: &CapsuleAnnouncementV1) -> Response {
@@ -243,6 +279,7 @@ impl Asker {
                 return (status, Json(answer)).into_response();
             }
         };
+        let _pressed = Pressed::begin(self.whose(&pass), &agreed);
         // An app that Home would not take is not worth its price. Once the
         // payment is out, only its end counts.
         let recorded = self.recorded(&pass);
@@ -388,16 +425,18 @@ impl Asker {
             external_signer: false,
             connector_id: None,
         };
-        self.drive_from(record, payer).await
+        self.drive_from(record, payer, true).await
     }
 
     async fn drive_from(
         &self,
         record: RuntimeMarketPurchaseRecord,
         buyer: RuntimeCustodyCreatorAccount,
+        resuming: bool,
     ) -> anyhow::Result<Value> {
         let registry = self.registry.clone();
-        drive_runtime_market_purchase(&self.state, &self.authority, registry, record, buyer).await
+        let (state, authority) = (&self.state, &self.authority);
+        drive_runtime_market_purchase(state, authority, registry, record, buyer, resuming).await
     }
 
     async fn offers(&self, pass: &Pass) -> anyhow::Result<MarketItemOffers> {
@@ -420,6 +459,8 @@ impl Asker {
     /// What is so now: the pass is held, a purchase of it is under way, or it
     /// is for sale at these prices.
     async fn now(&self, pass: &Pass) -> anyhow::Result<Value> {
+        // Before the record: a press that ends in between has left one.
+        let pressed = Pressed::offer(&self.whose(pass));
         let record = self
             .recorded(pass)
             .map_err(|_| anyhow::Error::from(PassRefusal::Unchecked))?;
@@ -448,6 +489,10 @@ impl Asker {
             return Ok(json!({"state": "buying", "paid": record.is_paid(),
                 "mine": record.app_pass().is_some(), "chain": pass.chain_name,
                 "offer": offer.as_ref().and_then(named)}));
+        }
+        if let Some(offer) = pressed {
+            return Ok(json!({"state": "buying", "paid": false, "mine": true,
+                "chain": pass.chain_name, "offer": named(&offer)}));
         }
         let offers = self.offers(pass).await?.offers;
         if offers.is_empty() {
@@ -508,11 +553,12 @@ impl Asker {
                     &pass.namespace(),
                 )
                 .await?;
+                let resuming = recorded.is_some();
                 let (record, buyer) = match recorded {
                     Some(record) => self.resume(record, agreed, &buyer).await?,
                     None => self.start(pass, agreed, buyer).await?,
                 };
-                self.drive_from(record, buyer).await
+                self.drive_from(record, buyer, resuming).await
             }
         };
         done.map_err(|error| {
@@ -733,6 +779,44 @@ mod tests {
             .map(|offer| offer["seller"].as_str().unwrap())
             .collect();
         assert_eq!(shown, ["b", "c"]);
+    }
+
+    /// A request that nobody answered in time was not declined, and one that may
+    /// have been sent is neither.
+    #[test]
+    fn a_closed_wallet_request_is_named_for_what_became_of_it() {
+        use custody::{RuntimeCustodyApprovalClosed, RuntimeCustodyApprovalClosedReason as Reason};
+        use RuntimeCustodyPurchaseStageOutcome as Outcome;
+        let account = RuntimeCustodyCreatorAccount {
+            account_id: String::new(),
+            address: String::new(),
+            external_signer: false,
+            connector_id: None,
+        };
+        let after = |outcome: Outcome| {
+            assert!(outcome.ends_attempt());
+            let stage = custody::RuntimeCustodyBuyStage::PurchaseApproval;
+            told(
+                &runtime_custody_buy_stage_answer(outcome, stage, &account, line!()),
+                false,
+            )
+            .1
+        };
+        assert_eq!(after(Outcome::Declined)["code"], "declined");
+        let lapsed = after(Outcome::Lapsed);
+        assert_eq!(lapsed["code"], "approval_expired");
+        assert_eq!(
+            lapsed["message"],
+            "This request expired before you answered it in your wallet. Try again."
+        );
+        for (reason, code) in [
+            (Reason::Rejected, "approval_rejected"),
+            (Reason::Expired, "approval_expired"),
+            (Reason::MaybeSent, "maybe_sent"),
+        ] {
+            let closed = RuntimeCustodyApprovalClosed::new(reason);
+            assert_eq!(told(&anyhow::Error::new(closed), true).1["code"], code);
+        }
     }
 
     #[test]

@@ -48,7 +48,7 @@ for (const phone of [false, true]) {
     await choose(visit, add, "press");
     await library.locator(".item").filter({ hasText: "sea.jpg" }).waitFor();
     await library.locator(".place").filter({ hasText: "Trash" }).click();
-    await library.locator(".empty").waitFor();
+    await library.getByText("Trash is empty", { exact: true }).waitFor();
     assert.equal(await library.locator(".empty").innerText(), "Trash is empty");
     assert.equal(await add.isVisible(), false);
     assert.deepEqual(home.errors, []);

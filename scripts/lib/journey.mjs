@@ -8,6 +8,7 @@ import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "../pro
 import {
   DESKTOP_VIEWPORT, PHONE_VIEWPORT, assertPlainUserSurface, attachVirtualPasskey, captureView, pressPhoneIcon,
 } from "./e2e-journey-common.mjs";
+import { pressTopPageControl } from "./home-top-page-press.mjs";
 
 export const WAIT = { timeout: 60000 };
 const SIZES = { desk: DESKTOP_VIEWPORT, phone: PHONE_VIEWPORT };
@@ -41,6 +42,51 @@ export async function until(what, question, seconds = 120) {
     await new Promise((done) => setTimeout(done, 300));
   }
   throw new Error(`${what}: not within ${seconds} seconds${last ? ` (${last.message})` : ""}`);
+}
+
+// How one sees that an app can be used. Its page has words before its scripts have done anything, so words alone show
+// nothing. An app without a line here counts when nothing on its page says any more that it still loads.
+const USABLE = {
+  assistant: '#agent-harness.is-visible[aria-hidden="false"]',
+  browser: "#browser-internet-request:not([hidden])",
+  "chat-room": "[data-conversation-choice]",
+  "gba-emulator": "#rom-library-list > *",
+  inbox: "#empty-state:not(.hidden), #entry-rows > *",
+  library: "#content .item, #content [data-empty-action]",
+  marketplace: ".store-row",
+  wallet: "#wallet-receive:enabled",
+};
+const LOADS = /\b(Loading|Starting|Opening|is checking)\b/;
+const PEOPLE = /^(Contacts \(|Invite someone you know)/m;
+
+// What an app's page says of itself: { refused } with its reason, { usable }, or nothing yet.
+async function howItIs(target, page) {
+  const visible = (selector) => page.locator(selector).filter({ visible: true });
+  if (target.startsWith("gba-") && !USABLE[target]) {
+    const wrong = visible("#status.error");
+    if (await wrong.count()) return { refused: await wrong.innerText() };
+    // The game has drawn: its picture has more than one colour.
+    return { usable: await page.evaluate(() => new Promise((done) => {
+      const game = document.querySelector("#canvas");
+      if (!game || document.querySelector("#power-led")?.classList.contains("off") !== false) return done(false);
+      return requestAnimationFrame(() => {
+        const copy = Object.assign(document.createElement("canvas"), { width: 60, height: 40 }).getContext("2d");
+        copy.drawImage(game, 0, 0, 60, 40);
+        done(new Set(new Uint32Array(copy.getImageData(0, 0, 60, 40).data.buffer)).size > 1);
+      });
+    })) };
+  }
+  // Allowed to open websites, Browser starts its engine and then says that one can type, or what is wrong.
+  if (target === "browser" && !await visible(USABLE.browser).count()) {
+    const said = visible(".browser-status-message");
+    if (!await said.count() || await page.evaluate(() => document.body.dataset.loading === "true")) return null;
+    const words = await said.innerText();
+    return words.startsWith("Type a website address") ? { usable: true } : { refused: words };
+  }
+  if (USABLE[target]) return { usable: await visible(USABLE[target]).count() > 0 };
+  const text = await page.locator("body").innerText();
+  const drawn = text.trim() || await visible("canvas, img, video").count();
+  return { usable: Boolean(drawn) && !LOADS.test(text) && await page.evaluate(() => document.readyState === "complete") };
 }
 
 export class Person {
@@ -87,8 +133,9 @@ export class Person {
     again.catch(() => {});
     await desktop.locator("#toolbar-home").click(WAIT);
     await desktop.locator("#identity-menu-sign-out").click(WAIT);
-    const sure = desktop.getByRole("button", { name: /^Sign out$/i }).last();
-    if (await sure.isVisible().catch(() => false)) await sure.click();
+    // Home asks when an app is open.
+    const sure = this.page.getByRole("dialog", { name: "Sign Out?" }).getByRole("button", { name: "Sign Out" });
+    await Promise.race([again, sure.click(WAIT).catch(() => {})]);
     await again;
     await this.page.waitForFunction(() => document.body && document.body.dataset.homeAuthority !== "signed", null, WAIT);
   }
@@ -134,7 +181,8 @@ export class Person {
   async press(target) {
     const desktop = await this.desktop();
     const dock = desktop.locator(`#taskbar-targets .taskbar-item[data-target="${target}"]`).first();
-    if (await dock.isVisible()) {
+    // The Dock is away while the Assistant's room goes. What stands in it comes back, and the press waits for that.
+    if (await dock.count()) {
       await dock.click(WAIT);
     } else if (this.size === "phone") {
       await pressPhoneIcon(desktop, target, WAIT);
@@ -195,20 +243,25 @@ export class Person {
     const room = desktop.locator("#assistant-space-frame"); // Assistant has a room and no window
     const shown = target === "assistant" ? room
       : desktop.locator(`section.window[data-target="${target}"] iframe.window-frame`).last();
-    const words = async () => {
+    const now = async () => {
       if (await error.count()) return { refused: await error.first().innerText() };
-      if (await drawn.isVisible()) return { text: await drawn.innerText() };
+      if (await drawn.isVisible()) {
+        const text = await drawn.innerText();
+        return { text, usable: target === "people" ? PEOPLE.test(text) : text.trim() && !LOADS.test(text) };
+      }
       if (!await shown.isVisible()) return null;
+      // Browser goes on when the person has answered what Home asks over it.
+      const asks = desktop.frameLocator(`section.window[data-target="${target}"] .window-question iframe`).locator(".question-actions button");
+      if (await asks.filter({ visible: true }).count()) return { usable: true, text: "" };
       const page = await (await shown.elementHandle()).contentFrame();
-      // An app that only draws, as a game does, has a picture in place of words.
-      return page && { text: await page.locator("body").innerText(), picture: await page.locator("canvas, img, video").filter({ visible: true }).count() > 0 };
+      return page && { ...await howItIs(target, page), text: await page.locator("body").innerText() };
     };
     await this.press(target);
     let seen;
     try {
       seen = await until(`the page of ${target}`, async () => {
-        const now = await words();
-        return (now?.refused || now?.text?.trim() || now?.picture) && now;
+        const one = await now();
+        return (one?.refused || one?.usable) && one;
       }, 60);
     } catch (late) {
       seen = { refused: late.message };
@@ -216,7 +269,7 @@ export class Person {
     await this.page.screenshot({ path: `${this.screens}/icon-${target}-${this.size}.png` });
     const refused = seen.refused ?? seen.text.match(/[^\n]*(could not (be )?open|did not start)[^\n]*/i)?.[0];
     if (await drawn.isVisible()) {
-      await drawn.getByRole("button", { name: "Close", exact: true }).click(WAIT);
+      await pressTopPageControl(drawn.getByRole("button", { name: "Close", exact: true }), WAIT);
       await drawn.waitFor({ state: "hidden", ...WAIT });
     }
     if (target === "assistant" && await room.isVisible()) {

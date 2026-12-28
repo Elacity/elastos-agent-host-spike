@@ -1,4 +1,5 @@
 import { readText } from "./wallet-format.js?v=wallet-20261225a";
+import { SAFE_RUNTIME_WALLET_HTTP_ERRORS } from "./wallet-render.js?v=wallet-20261225a";
 
 export function readQueryParam(name) {
   const value = new URLSearchParams(window.location.search).get(name);
@@ -33,7 +34,8 @@ const NOT_FOR_PEOPLE = /\b(?:[Ii]nternet|[Nn]etworks?|[Cc]arrier|DID|RPC)\b/;
  */
 function homeSentence(answer) {
   const text = answer.trim();
-  return /^[A-Z][^{}<>]*[.!?]$/.test(text) && !NOT_FOR_PEOPLE.test(text) ? text : "request failed";
+  if (NOT_FOR_PEOPLE.test(text)) return "request failed";
+  return SAFE_RUNTIME_WALLET_HTTP_ERRORS.has(text) || /^[A-Z][^{}<>]*[.!?]$/.test(text) ? text : "request failed";
 }
 
 export function createWalletApi({ getHomeToken }) {

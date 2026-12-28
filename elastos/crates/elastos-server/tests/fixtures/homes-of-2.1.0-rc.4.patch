@@ -1,0 +1,166 @@
+--- a/elastos/crates/elastos-server/src/api/auth_gateway.rs	2026-12-16 19:57:27
++++ b/elastos/crates/elastos-server/src/api/auth_gateway.rs	2026-12-26 07:22:35
+@@ -6320,6 +6320,8 @@
+         };
+         assert_eq!(mint_ids, vec![hex::encode(mint_id.as_bytes())]);
+ 
++        std::fs::write(temp.path().join("the-kit.json"), serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
++        crate::rc4_homes::keep(temp.path(), "kit");
+         let entries = bundle["creator_recovery_wraps"].as_array().unwrap();
+         assert_eq!(entries.len(), 1);
+         assert_eq!(bundle["included"]["creator_recovery_wrap_count"], 1);
+--- a/elastos/crates/elastos-server/src/api/gateway_tests/library.rs	2026-12-16 19:57:27
++++ b/elastos/crates/elastos-server/src/api/gateway_tests/library.rs	2026-12-26 07:22:45
+@@ -21384,3 +21384,72 @@
+ // AUDIT-REPRO J1 (red tests, no fix).
+ #[cfg(unix)]
+ mod audit_j1_mint;
++
++/// The files of a creator, of a person who bought, and of one whose payment is on its way.
++#[tokio::test]
++async fn rc4_homes_creator_and_buyers() {
++    let _guard = protected_content_gateway_mock_test_guard().lock().await;
++    reset_mock_chain_raw_requests();
++    reset_mock_protected_content_chain_mode();
++    reset_mock_protected_content_purchase_fixture();
++    set_mock_protected_content_purchase_native();
++    let asset = publish_two_runtime_market_asset().await;
++    let package = asset.package.clone();
++    crate::rc4_homes::keep(asset._runtime_a.path(), "creator");
++
++    let bought = adoption_buyer(&asset).await;
++    let complete = complete_adoption_market_purchase(&bought, &package).await;
++    let (_, download) = post_library(
++        bought.app.clone(),
++        &bought.library_token,
++        "download_owned_copy",
++        json!({ "item": adoption_buy_offer_body(&package)["item"] }),
++    )
++    .await;
++    eprintln!("bought {complete} {download}");
++    crate::rc4_homes::keep(bought.runtime.path(), "bought");
++
++    set_mock_protected_content_purchase_access_denied();
++    let (buyer, mint_id) = buyer_holding_an_imported_listing(&asset).await;
++    {
++        let mut accounts = buyer.wallet.provider.accounts.lock().await;
++        for account in accounts.iter_mut() {
++            account["connector_id"] = json!("wallet-metamask");
++            account["proof_type"] = json!("siwe");
++            account["signing_status"] = json!("external_connector_available");
++        }
++    }
++    start_library_buy(&buyer, mint_id).await;
++    let old_id = buyer
++        .wallet
++        .provider
++        .latest_transaction_approval_request_id()
++        .await
++        .unwrap();
++    {
++        let mut approvals = buyer.wallet.provider.approvals.lock().await;
++        let approval = approvals.iter_mut().find(|a| a["request_id"] == old_id).unwrap();
++        approval["status"] = json!("expired");
++        approval["approved_at"] = json!(crate::auth::now_ts() - 2);
++    }
++    let (_, waiting) = post_library(
++        buyer.app.clone(),
++        &buyer.library_token,
++        "buy",
++        json!({"mint_id": package.mint_id}),
++    )
++    .await;
++    assert_eq!(waiting["buy_progress"]["stage"], "external_wallet_result", "{waiting}");
++
++    // A right for three uses, used once; one for one use, used; one taken back; and a revoke-all
++    // before all of them.
++    use elastos_runtime::capability::{token::TokenId, CapabilityStore};
++    let store = CapabilityStore::with_persistence(buyer.runtime.path().join("capability_store"))
++        .await
++        .unwrap();
++    store.try_advance_epoch().unwrap();
++    assert_eq!(store.try_use_token(&TokenId::from_bytes([1; 16]), 3).await, Ok(1));
++    assert_eq!(store.try_use_token(&TokenId::from_bytes([2; 16]), 1).await, Ok(1));
++    store.revoke_token(TokenId::from_bytes([3; 16])).await.unwrap();
++    crate::rc4_homes::keep(buyer.runtime.path(), "paying");
++}
+--- a/elastos/crates/elastos-server/src/api/gateway_tests/market_directory.rs	2026-12-16 19:57:27
++++ b/elastos/crates/elastos-server/src/api/gateway_tests/market_directory.rs	2026-12-26 07:29:05
+@@ -502,6 +502,7 @@
+             "Rejected shared public directory HTTP source through Inbox",
+         )
+         .unwrap();
++    crate::rc4_homes::keep(denied.path(), "directory-no");
+     assert!(MARKET_DIRECTORY.validate_source(denied.path()).is_err());
+     assert!(CREATOR_CHANNEL_DIRECTORY
+         .validate_source(denied.path())
+--- a/elastos/crates/elastos-server/src/custody_owner_requests/tests.rs	2026-12-16 19:57:27
++++ b/elastos/crates/elastos-server/src/custody_owner_requests/tests.rs	2026-12-26 07:29:05
+@@ -1649,6 +1649,7 @@
+     let request_id = initial[0].request_id.clone();
+ 
+     let dismissed = dismiss_request(&data_dir, &request_id, NOW + 80).unwrap();
++    crate::rc4_homes::keep(&data_dir, "dismissed");
+     assert_eq!(dismissed.state, OwnerRequestState::Dismissed);
+     assert!(dismissed.card.is_none());
+ 
+--- a/elastos/crates/elastos-server/src/custody_pool_setup.rs	2026-12-16 19:57:27
++++ b/elastos/crates/elastos-server/src/custody_pool_setup.rs	2026-12-26 07:22:35
+@@ -3621,6 +3621,7 @@
+         );
+ 
+         let installed = install(&data_dir, &cards, 365).await.unwrap();
++        crate::rc4_homes::keep(&data_dir, "pool");
+         assert!(installed.verified);
+         assert_eq!(installed.registered.len(), 2, "{:?}", installed.registered);
+         assert!(installed.registered.iter().all(|entry| entry.ok));
+--- a/elastos/crates/elastos-server/src/lib.rs	2026-12-16 19:57:27
++++ b/elastos/crates/elastos-server/src/lib.rs	2026-12-26 07:22:35
+@@ -104,3 +104,6 @@
+ pub mod update;
+ pub mod update_controller;
+ pub mod vm_provider;
++
++#[cfg(test)]
++pub(crate) mod rc4_homes;
+--- a/elastos/crates/elastos-server/src/protected_content_runtime/tests/owner_member_mint.rs	2026-12-16 19:57:27
++++ b/elastos/crates/elastos-server/src/protected_content_runtime/tests/owner_member_mint.rs	2026-12-26 07:22:35
+@@ -1151,6 +1151,10 @@
+         assert!(remote_copy.prelisting);
+         assert_eq!(remote_copy.pool_fingerprint, pool_fp);
+         assert_eq!(remote_copy.bytes, local_copy.bytes);
++        if initially_offline {
++            crate::rc4_homes::keep(&owner_dir, "share-owner");
++            crate::rc4_homes::keep(&member_b_dir, "share-member");
++        }
+         return;
+     }
+     assert!(persisted.quorum_evidence().is_none());
+--- a/elastos/crates/elastos-server/src/rc4_homes.rs	1970-01-01 07:00:00
++++ b/elastos/crates/elastos-server/src/rc4_homes.rs	2026-12-26 07:30:57
+@@ -0,0 +1,25 @@
++//! Keeps the files that the tests of 2.1.0-rc.4 wrote, for the tests of a later version.
++use std::path::Path;
++
++pub(crate) fn keep(from: &Path, name: &str) {
++    let Some(out) = std::env::var_os("RC4_HOMES") else {
++        return;
++    };
++    let to = Path::new(&out).join(name);
++    let _ = std::fs::remove_dir_all(&to);
++    copy(from, &to);
++}
++
++fn copy(from: &Path, to: &Path) {
++    std::fs::create_dir_all(to).unwrap();
++    std::fs::set_permissions(to, from.metadata().unwrap().permissions()).unwrap();
++    for entry in std::fs::read_dir(from).unwrap() {
++        let entry = entry.unwrap();
++        let (kind, to) = (entry.file_type().unwrap(), to.join(entry.file_name()));
++        if kind.is_dir() {
++            copy(&entry.path(), &to);
++        } else if kind.is_file() {
++            std::fs::copy(entry.path(), to).unwrap();
++        }
++    }
++}

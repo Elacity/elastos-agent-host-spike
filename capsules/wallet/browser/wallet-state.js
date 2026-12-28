@@ -66,7 +66,7 @@ export function createWalletStateLoader({ fetchJson, shellHeaders }) {
         amount: 0,
         rawValue: 0n,
         available: false,
-        note: "No balance source for this network yet",
+        note: "Home cannot look up balances on this chain yet",
       };
     }
     let refused = false;

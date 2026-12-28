@@ -107,12 +107,10 @@ assert(
   "Wallet must not add browser authority or browser confirm fallbacks.",
 );
 assert(
-  walletFormatJs.includes('localStorage.getItem(key)')
-    && walletFormatJs.includes('localStorage.setItem(key, value)')
-    && walletPreferencesJs.includes('readStoredBoolean("wallet.privacy")')
-    && walletPreferencesJs.includes('DISPLAY_CURRENCY_STORAGE_KEY')
-    && !walletJs.includes("localStorage"),
-  "Wallet browser storage must stay limited to display-only currency and privacy preferences.",
+  [walletJs, walletFormatJs, walletPreferencesJs, walletSendFlowJs, walletReceiveFlowJs, walletAccountActionsJs, walletRequestsJs]
+    .every((source) => !source.includes("localStorage"))
+    && walletPreferencesJs.includes('fetchJson("/api/apps/wallet/view"'),
+  "Wallet must keep nothing in the browser. Home keeps the display-only currency and privacy preferences.",
 );
 assert(
   walletJs.includes('return `${method}:eip155:${address}`;')
@@ -123,9 +121,9 @@ assert(
   "Grouped EVM cards must stay display-only while Send and Receive bind the exact reviewed address or asset record.",
 );
 assert(
-  walletAccountActionsJs.includes("Choose the exact network")
-    && walletAccountActionsJs.includes("This grouped card updates")
-    && walletAccountActionsJs.includes("This grouped card removes")
+  walletAccountActionsJs.includes("Choose the chain")
+    && walletAccountActionsJs.includes("The new name is for all of them.")
+    && walletAccountActionsJs.includes("from this Wallet, on all")
     && walletAccountActionsJs.includes("Promise.all(accountIds(account).map((accountId) =>")
     && walletAccountActionsJs.includes("for (const accountId of accountIds(account))")
     && walletAccountActionsJs.includes("defaultIntentLabel(record)")
@@ -137,7 +135,7 @@ const walletFormatModule = await import(pathToFileURL(resolve(walletRoot, "walle
 
 assert(
   walletFormatModule.accountDisplayBalance(
-    { balanceAvailable: true, assets: [{ symbol: "ETH", amount: 1.5 }], priceAvailable: false, usd: 0, symbol: "ELA" },
+    { balanceAvailable: true, assets: [{ symbol: "ETH", amount: 1.5, rawValue: 15n * 10n ** 17n, decimals: 18 }], priceAvailable: false, usd: 0, symbol: "ELA" },
     {},
     "usd",
   ) === "1.5 ETH",

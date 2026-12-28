@@ -33,7 +33,7 @@ async fn r8d_child_presence_request_and_grant_are_refused_for_the_passkey_person
     // Building the test Community port wrote nothing into the child.
     person.assert_child_holds_only(&[]);
     // The request reads the Profile on the child, finds none and stops.
-    let asked = request_community_presence(&state, &person.ctx, true);
+    let asked = request_community_presence(&state, &person.ctx, true).await;
     assert_eq!(
         refusal(asked).as_deref(),
         Some("Create your Profile before choosing how Community shows you.")

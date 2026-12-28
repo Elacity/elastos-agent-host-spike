@@ -26,6 +26,8 @@ struct Owner {
     state: GatewayState,
     marketplace: String,
     home: String,
+    /// It reaches no other computer.
+    alone: bool,
 }
 
 /// A device of a Home with these files. Each call makes another device.
@@ -98,7 +100,7 @@ impl Publisher {
 impl Owner {
     fn router(&self) -> Router {
         crate::api::gateway::gateway_router(GatewayState {
-            carrier_endpoint: Some(self.node.endpoint.clone()),
+            carrier_endpoint: (!self.alone).then(|| self.node.endpoint.clone()),
             ..self.state.clone()
         })
     }
@@ -218,6 +220,7 @@ async fn homes() -> Result<(Publisher, Owner)> {
         state,
         marketplace,
         home,
+        alone: false,
     };
     owner.finds(&publisher.node);
     Ok((publisher, owner))
@@ -264,6 +267,52 @@ async fn an_app_removed_while_its_update_loads_stays_removed() -> Result<()> {
         ("0.1.0", "0.2.0")
     );
     assert_eq!(before[0].2, after[0].2);
+    Ok(())
+}
+
+/// Two windows install the same new app. The owner removes it while the slower
+/// one still loads. It stays removed, and it can be installed again.
+#[tokio::test]
+async fn an_app_removed_while_another_window_installs_it_stays_removed() -> Result<()> {
+    let (publisher, owner) = homes().await?;
+    let offer = publisher.publish("0.1.0")?;
+    let (loaded, go_on) = hold::next_install(&owner.dir);
+    let meanwhile = async {
+        soon(loaded).await?;
+        owner.install(&offer).await?;
+        owner.remove().await?;
+        go_on.send(()).ok().context("the install did not wait")?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (answer, meanwhile) = tokio::join!(owner.press("/install", json!(offer)), meanwhile);
+    meanwhile?;
+    let (status, body) = answer?;
+    assert!(owner.installed()?.is_empty(), "{body}");
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["message"],
+        "You removed this app while another window was loading it. It stays removed."
+    );
+    owner.install(&offer).await?;
+    assert_eq!(owner.installed()?.len(), 1);
+    Ok(())
+}
+
+/// A Home that reaches no other computer. Its owner still removes an app and
+/// asks for its publisher again; only looking for apps and installing wait.
+#[tokio::test]
+async fn a_home_that_reaches_nobody_still_removes_an_app() -> Result<()> {
+    let (publisher, mut owner) = homes().await?;
+    let offer = publisher.publish("0.1.0")?;
+    owner.install(&offer).await?;
+    owner.alone = true;
+    assert_eq!(owner.press("", Value::Null).await?.0, 503);
+    assert_eq!(owner.press("/install", json!(offer)).await?.0, 503);
+    let app = json!({"publisher_did": publisher.did, "app_name": "notes"});
+    let (status, body) = owner.press("/ask-publisher", app).await?;
+    assert_eq!((status, &body["asked"]), (200, &json!("notes")), "{body}");
+    owner.remove().await?;
+    assert!(owner.installed()?.is_empty());
     Ok(())
 }
 
@@ -725,7 +774,10 @@ async fn a_found_app_is_there_when_home_starts_again() -> Result<()> {
     let (publisher, mut owner) = homes().await?;
     let list = |owner: &Owner| owner.press("", Value::Null);
     let (_, none) = list(&owner).await?;
-    assert_eq!(none, json!({"capsules": [], "looking": true}));
+    assert_eq!(
+        none,
+        json!({"capsules": [], "looking": true, "other_homes": false})
+    );
 
     let offer = publisher.publish("0.1.0")?;
     let topic = "__elastos_internal/marketplace-capsules-v1";

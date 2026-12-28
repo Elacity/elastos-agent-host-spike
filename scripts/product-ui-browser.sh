@@ -20,6 +20,7 @@ PAGES=(
   scripts/people-product-layout-smoke.mjs
   scripts/inbox-product-layout-smoke.mjs
   scripts/marketplace-product-layout-smoke.mjs
+  scripts/creator-dialog-layout-smoke.mjs
   scripts/marketplace-card-states-dom-smoke.mjs
   scripts/marketplace-third-party-install-smoke.mjs
   scripts/marketplace-paid-app-smoke.mjs

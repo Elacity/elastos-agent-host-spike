@@ -13,7 +13,7 @@ use elastos_protected_content_contracts::{
     RuntimeReleaseOperationAnyV1, WalletAddress, MAX_RIGHTS_EVIDENCE_LIFETIME_SECS,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -26,11 +26,13 @@ mod lifecycle;
 #[path = "../../../elastos/crates/elastos-server/src/named_addresses.rs"]
 mod named_addresses;
 mod outbound_tls;
+mod protected_content_tx;
 mod protocol;
 #[path = "../../../elastos/crates/elastos-common/src/public_ip.rs"]
 mod public_ip;
 mod rpc;
 mod validation;
+use protected_content_tx::{reverted_mint_receipt_answer, rpc_source_host, RevertedMintReceipt};
 
 #[cfg(test)]
 mod tests;
@@ -110,6 +112,7 @@ impl ProtectedContentAccessMethod {
 /// encoding and the price check need.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedPayToken {
+    symbol: String,
     address: String,
     decimals: u8,
 }
@@ -124,6 +127,7 @@ fn protected_content_pay_token_choices(
 ) -> Vec<ResolvedPayToken> {
     if mint.pay_tokens.is_empty() {
         return vec![ResolvedPayToken {
+            symbol: PROTECTED_CONTENT_NATIVE_PAY_TOKEN_SYMBOL.to_string(),
             address: normalize_evm_address(&mint.pay_token),
             decimals: PROTECTED_CONTENT_NATIVE_PAY_TOKEN_DECIMALS,
         }];
@@ -131,21 +135,10 @@ fn protected_content_pay_token_choices(
     mint.pay_tokens
         .iter()
         .map(|token| ResolvedPayToken {
+            symbol: token.symbol.clone(),
             address: normalize_evm_address(&token.address),
             decimals: token.decimals,
         })
-        .collect()
-}
-
-/// What each offered pay token is called, in the same order as the choices.
-/// Display only -- the address is what is encoded and what is checked.
-fn protected_content_pay_token_symbols(mint: &ProtectedContentCreatorMintMethod) -> Vec<String> {
-    if mint.pay_tokens.is_empty() {
-        return vec![PROTECTED_CONTENT_NATIVE_PAY_TOKEN_SYMBOL.to_string()];
-    }
-    mint.pay_tokens
-        .iter()
-        .map(|token| token.symbol.clone())
         .collect()
 }
 
@@ -160,6 +153,12 @@ fn resolve_protected_content_pay_token(
 ) -> Result<ResolvedPayToken, String> {
     let choices = protected_content_pay_token_choices(mint);
     let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        if choices.len() > 1 {
+            return Err(
+                "pay_token must be explicitly specified when multiple pay tokens are offered"
+                    .to_string(),
+            );
+        }
         return choices
             .first()
             .cloned()
@@ -216,6 +215,7 @@ const PROTECTED_CONTENT_CHANNEL_ACCESS_MAX: usize = 64;
 const PROTECTED_CONTENT_CHANNEL_ACCESS_WORKERS: usize = 8;
 const PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FINALIZED_AGE_SECS: u64 = 30 * 60;
 const PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FUTURE_SKEW_SECS: u64 = 30;
+const PROTECTED_CONTENT_KEY_RELEASE_MAX_FINALIZED_AGE_SECS: u64 = 60 * 60;
 const PROTECTED_CONTENT_UNBOUND_CONTENT_ID_SELECTOR: [u8; 4] = [0xca, 0xd8, 0x82, 0x23];
 /// `error IPAlreadyBound(bytes16 contentId);` (v3-drm-protocol ed00fe4,
 /// `contracts/storage/IIPTracker.sol:15`; selector from Foundry `cast sig`).
@@ -242,6 +242,48 @@ const RIGHTS_READ_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// would expire on its way to the custody node, so it is refused here as
 /// `rights_evidence_expired` instead.
 const RIGHTS_EVIDENCE_MIN_REMAINING_SECS: u64 = 2;
+const RIGHTS_CACHE_CAPACITY: usize = 256;
+const RIGHTS_CACHE_TTL_SECS: u64 = 15;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RightsCacheKey {
+    network_id: String,
+    chain_id: u64,
+    contract: String,
+    data: String,
+    query_kind: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct RightsCacheEntry {
+    observation: ProtectedContentRightsObservation,
+    cached_at: u64,
+}
+
+#[derive(Default)]
+struct RightsCache {
+    entries: VecDeque<(RightsCacheKey, RightsCacheEntry)>,
+}
+
+#[derive(Default)]
+struct RpcOriginHealth {
+    cooldown_until: u64,
+}
+
+#[derive(Default)]
+struct RpcHealthState {
+    origins: HashMap<String, RpcOriginHealth>,
+    next_healthy_start: usize,
+}
+
+fn deterministic_rpc_retry_jitter(rpc_url: &str, retry: usize) -> Duration {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in rpc_url.bytes().chain((retry as u64).to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    Duration::from_millis(hash % 101)
+}
 
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// The whole time one plain read may take. One queue serves every chain, so a
@@ -292,9 +334,13 @@ struct ChainProvider {
     /// How a rate-limited RPC request waits before its retry. Injected, like
     /// the clock, so tests never wait.
     sleep: fn(Duration),
-    /// Origins that still answered HTTP 429 after their retries, with the
-    /// Unix second their cooldown ends. Corroborated reads ask them last.
-    rate_limited_origins: Mutex<HashMap<String, u64>>,
+    /// Bounded deterministic jitter for transient retries. Tests inject exact
+    /// values without real time or randomness.
+    retry_jitter: fn(&str, usize) -> Duration,
+    /// Per-origin cooldowns and the next healthy origin to ask first.
+    rpc_health: Mutex<RpcHealthState>,
+    /// Positive, corroborated `Finalized` rights observations only (`Head` reads bypass the cache).
+    rights_cache: Mutex<RightsCache>,
     /// The bounds of a corroborated rights read. Fields, like the clock, so
     /// tests can shorten them.
     rights_read_budget: Duration,
@@ -305,6 +351,9 @@ struct ChainProvider {
     /// The kinds of plain reads that got no answer in time, with the Unix
     /// second until which they are refused.
     silent_until: HashMap<PlainRead, u64>,
+    /// The oldest finalized block that can authorize an irreversible key
+    /// release. Configurable for deployments and focused tests.
+    protected_content_max_finalized_block_age_secs: u64,
 }
 
 /// A read that carries no payment and no decision about access.
@@ -379,13 +428,81 @@ impl ChainProvider {
             bitcoin_rpc_password: None,
             now_unix_seconds: now_ts,
             sleep: backends::wait_for_retry,
-            rate_limited_origins: Mutex::new(HashMap::new()),
+            retry_jitter: deterministic_rpc_retry_jitter,
+            rpc_health: Mutex::new(RpcHealthState::default()),
+            rights_cache: Mutex::new(RightsCache::default()),
             rights_read_budget: RIGHTS_READ_BUDGET,
             rights_read_request_timeout: RIGHTS_READ_REQUEST_TIMEOUT,
             plain_read_timeout: PLAIN_READ_TIMEOUT,
             plain_read: None,
             silent_until: HashMap::new(),
+            protected_content_max_finalized_block_age_secs:
+                PROTECTED_CONTENT_KEY_RELEASE_MAX_FINALIZED_AGE_SECS,
         }
+    }
+
+    fn cached_rights_observation(
+        &self,
+        key: &RightsCacheKey,
+        now: u64,
+        operation_expires_at: u64,
+    ) -> Option<RightsCacheEntry> {
+        let mut cache = self
+            .rights_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let max_block_age = self.protected_content_max_finalized_block_age_secs;
+        cache.entries.retain(|(_, entry)| {
+            now >= entry.cached_at
+                && now.saturating_sub(entry.cached_at) <= RIGHTS_CACHE_TTL_SECS
+                && now.saturating_sub(entry.observation.finalized_block_timestamp) <= max_block_age
+                && entry
+                    .cached_at
+                    .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
+                    .is_some_and(|expires_at| {
+                        expires_at >= now.saturating_add(RIGHTS_EVIDENCE_MIN_REMAINING_SECS)
+                    })
+        });
+        if operation_expires_at < now.saturating_add(RIGHTS_EVIDENCE_MIN_REMAINING_SECS) {
+            return None;
+        }
+        cache
+            .entries
+            .iter()
+            .find_map(|(candidate, entry)| (candidate == key).then_some(*entry))
+    }
+
+    fn cache_rights_observation(
+        &self,
+        key: RightsCacheKey,
+        observation: ProtectedContentRightsObservation,
+        now: u64,
+    ) {
+        if observation.outcome != ProtectedContentRightsObservationKind::HasAccess(true)
+            || now.saturating_sub(observation.finalized_block_timestamp)
+                > self.protected_content_max_finalized_block_age_secs
+        {
+            return;
+        }
+        let mut cache = self
+            .rights_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.entries.retain(|(candidate, entry)| {
+            candidate != &key
+                && now >= entry.cached_at
+                && now.saturating_sub(entry.cached_at) <= RIGHTS_CACHE_TTL_SECS
+        });
+        if cache.entries.len() >= RIGHTS_CACHE_CAPACITY {
+            cache.entries.pop_front();
+        }
+        cache.entries.push_back((
+            key,
+            RightsCacheEntry {
+                observation,
+                cached_at: now,
+            },
+        ));
     }
 
     fn handle(&mut self, req: Request) -> Response {
@@ -474,6 +591,26 @@ impl ChainProvider {
             Request::Logs { network, filter } => self.logs(&network, filter),
             Request::Transaction { network, hash } => self.transaction(&network, &hash),
             Request::Receipt { network, hash } => self.receipt(&network, &hash),
+            Request::ObserveProtectedContentTransaction { network, hash } => {
+                self.observe_protected_content_transaction(&network, &hash)
+            }
+            Request::VerifyProtectedContentFeeReplacement {
+                network,
+                original,
+                expected_intent,
+                replacement_hash,
+            } => self.verify_protected_content_fee_replacement(
+                &network,
+                original.as_deref(),
+                expected_intent.as_deref(),
+                &replacement_hash,
+            ),
+            Request::CheckProtectedContentNonceSpent {
+                network,
+                from,
+                nonce,
+                hash,
+            } => self.check_protected_content_nonce_spent(&network, &from, &nonce, &hash),
             Request::ProtectedContentRightsEvidence {
                 signed_runtime_release_operation,
             } => self.protected_content_rights_evidence(&signed_runtime_release_operation),
@@ -657,6 +794,17 @@ impl ChainProvider {
                 "node_supervisor is refused at admission: the fence does not run an operator supervisor",
             );
         }
+        let next_max_finalized_block_age =
+            match extra.get("protected_content_max_finalized_block_age_secs") {
+                Some(value) => match value.as_u64() {
+                    Some(value) if value > 0 => value,
+                    _ => return Response::error(
+                        "invalid_config",
+                        "protected_content_max_finalized_block_age_secs must be a positive integer",
+                    ),
+                },
+                None => self.protected_content_max_finalized_block_age_secs,
+            };
         let configured_networks = config
             .get("extra")
             .and_then(|extra| extra.get("networks"))
@@ -783,6 +931,12 @@ impl ChainProvider {
         self.protected_content_runtime_issuer = next_runtime_issuer;
         self.bitcoin_rpc_user = staged_user;
         self.bitcoin_rpc_password = staged_password;
+        self.protected_content_max_finalized_block_age_secs = next_max_finalized_block_age;
+        self.rights_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .clear();
         Response::ok(json!({
             "provider": "chain",
             "protocol_version": "1.0",
@@ -1499,23 +1653,47 @@ impl ChainProvider {
                 }
             }
         };
-        let observation = match self.observe_protected_content_rights(
-            network,
-            &policy_source.evidence_rpc_urls,
-            policy.chain_id(),
-            ProtectedContentRightsCall {
-                contract: &method.contract,
-                data: &data,
-                expected_content_access_id: Some(&policy.content_access_id()),
-                // Evidence that authorizes releasing a content key.
-                // Irreversible once released, so it rests only on finalized
-                // state.
-                block: ProtectedContentRightsBlock::Finalized,
-            },
-        ) {
-            Ok(observation) => observation,
-            Err(response) => return response,
+        let cache_key = RightsCacheKey {
+            network_id: network.id.clone(),
+            chain_id: policy.chain_id(),
+            contract: method.contract.clone(),
+            data: data.clone(),
+            query_kind: "finalized_rights",
         };
+        let call = ProtectedContentRightsCall {
+            contract: &method.contract,
+            data: &data,
+            expected_content_access_id: Some(&policy.content_access_id()),
+            // Evidence that authorizes releasing a content key: corroborated
+            // `Head` (`"latest"`) pinned across >= 2 independent RPC sources
+            // with `requireCanonical: true`.
+            block: ProtectedContentRightsBlock::Head,
+        };
+        let use_cache = matches!(call.block, ProtectedContentRightsBlock::Finalized);
+        let (observation, observation_acquired_at, cache_hit) = match use_cache
+            .then(|| self.cached_rights_observation(&cache_key, now, operation_expires_at))
+            .flatten()
+        {
+            Some(entry) => (entry.observation, entry.cached_at, true),
+            None => match self.observe_protected_content_rights(
+                network,
+                &policy_source.evidence_rpc_urls,
+                policy.chain_id(),
+                call,
+            ) {
+                Ok(observation) => (observation, 0, false),
+                Err(response) => return response,
+            },
+        };
+        let checked_at = (self.now_unix_seconds)().max(now);
+        if let Err(err) = validate_finalized_observation_freshness(
+            observation.finalized_block_timestamp,
+            checked_at,
+            self.protected_content_max_finalized_block_age_secs,
+            PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FUTURE_SKEW_SECS,
+        ) {
+            return Response::error("stale_rights_finalized_observation", &err);
+        }
         let has_access = match observation.outcome {
             ProtectedContentRightsObservationKind::HasAccess(has_access) => has_access,
             ProtectedContentRightsObservationKind::Unbound(_) => {
@@ -1528,7 +1706,12 @@ impl ChainProvider {
         // The evidence is as old as the chain read that produced it, so it is
         // stamped when that read ends. Stamped with the clock read before the
         // read, a slow read returned evidence that had already expired.
-        let read_ended_at = (self.now_unix_seconds)().max(now);
+        // An answer kept from a short time ago is as old as the read behind it.
+        let read_ended_at = if cache_hit {
+            observation_acquired_at
+        } else {
+            checked_at
+        };
         let operation_issued_at = match &authenticated {
             AuthenticatedRuntimeReleaseOperationAnyV1::V1(operation) => {
                 operation.statement().issued_at()
@@ -1552,11 +1735,14 @@ impl ChainProvider {
             read_ended_at,
         )
         .filter(|&(acquired_at, expires_at)| {
-            expires_at >= acquired_at.saturating_add(RIGHTS_EVIDENCE_MIN_REMAINING_SECS)
+            expires_at
+                >= checked_at
+                    .max(acquired_at)
+                    .saturating_add(RIGHTS_EVIDENCE_MIN_REMAINING_SECS)
         }) else {
             eprintln!(
                 "chain-provider: rights evidence expired during the read operation_left_secs={}",
-                operation_expires_at.saturating_sub(read_ended_at),
+                operation_expires_at.saturating_sub(checked_at),
             );
             return Response::error(
                 "rights_evidence_expired",
@@ -1591,6 +1777,9 @@ impl ChainProvider {
             Ok(hash) => hash,
             Err(err) => return Response::error("invalid_evidence", &err.to_string()),
         };
+        if use_cache && !cache_hit {
+            self.cache_rights_observation(cache_key, observation, acquired_at);
+        }
         Response::ok(json!({
             "schema": "elastos.chain.protected-content-rights-evidence/v1",
             "chain_id": observation.chain_id,
@@ -1717,7 +1906,7 @@ impl ChainProvider {
         if binding.ledger == EVM_ZERO_ADDRESS && binding.token_id == "0x0" {
             return Err(Response::error(
                 "item_binding_not_final",
-                "the content access id is not bound at the finalized block",
+                "the content access id is not bound at the corroborated head block",
             ));
         }
         if parse_evm_contract_address(&binding.ledger).ok() != Some(channel)
@@ -1780,9 +1969,8 @@ impl ChainProvider {
             // price in.
             "pay_tokens": protected_content_pay_token_choices(mint)
                 .into_iter()
-                .zip(protected_content_pay_token_symbols(mint))
-                .map(|(token, symbol)| json!({
-                    "symbol": symbol,
+                .map(|token| json!({
+                    "symbol": token.symbol,
                     "address": token.address,
                     "decimals": token.decimals,
                 }))
@@ -1867,10 +2055,18 @@ impl ChainProvider {
                 )
             }
         };
-        let pay_token = match resolve_protected_content_pay_token(mint, pay_token) {
-            Ok(pay_token) => pay_token,
-            Err(err) => {
-                return Response::error("invalid_protected_content_creator_mint_request", &err)
+        let pay_token = if method.is_paid() {
+            match resolve_protected_content_pay_token(mint, pay_token) {
+                Ok(pay_token) => pay_token,
+                Err(err) => {
+                    return Response::error("invalid_protected_content_creator_mint_request", &err)
+                }
+            }
+        } else {
+            ResolvedPayToken {
+                symbol: PROTECTED_CONTENT_NATIVE_PAY_TOKEN_SYMBOL.to_string(),
+                address: EVM_ZERO_ADDRESS.to_string(),
+                decimals: PROTECTED_CONTENT_NATIVE_PAY_TOKEN_DECIMALS,
             }
         };
 
@@ -1900,12 +2096,18 @@ impl ChainProvider {
                 return Response::error("invalid_protected_content_creator_mint_request", &err);
             }
         };
-        // A free mint creates no access token, so a supply is not a thing it
-        // can express. A paid one must grant at least one.
-        if method.is_paid() && copies == "0x0" {
+        // A free mint creates no access token, so zero copies is required.
+        if method.is_paid() {
+            if copies == "0x0" {
+                return Response::error(
+                    "invalid_protected_content_creator_mint_request",
+                    "copies must be greater than zero",
+                );
+            }
+        } else if copies != "0x0" {
             return Response::error(
                 "invalid_protected_content_creator_mint_request",
-                "copies must be greater than zero",
+                "a free mint must have zero copies",
             );
         }
         let price = match normalize_hex_quantity(price, "price") {
@@ -2922,9 +3124,9 @@ impl ChainProvider {
                 // `Latest` is the upfront "is this copy theirs" check. The
                 // grant is readable at the block that carries the
                 // acquisition, so reading it at finality would deny a
-                // transaction the caller watched confirm. Releasing the key
-                // is gated separately, on finalized evidence; `Finalized`
-                // lets the open ask that same question before custody does.
+                // transaction the caller watched confirm. Key release also
+                // reads corroborated `Head` (`"latest"`) uncached across
+                // >= 2 RPC sources; `Finalized` remains when explicitly requested.
                 block: match block {
                     ProtectedContentAccessBlock::Finalized => {
                         ProtectedContentRightsBlock::Finalized
@@ -3348,9 +3550,12 @@ impl ChainProvider {
         if let Some(response) = first_error {
             return Err(response);
         }
-        if let Some(response) =
-            reverted_mint_receipt_answer(&reverted, !successful.is_empty(), any_pending)
-        {
+        if let Some(response) = reverted_mint_receipt_answer(
+            &reverted,
+            !successful.is_empty(),
+            any_pending,
+            first_disagreement.is_some(),
+        ) {
             return Err(response);
         }
         // A deep block that one source's canonical chain does not carry is that
@@ -3625,10 +3830,45 @@ impl ChainProvider {
                     &receipt_block_hash,
                 )
                 .unwrap_or(MintRevertKind::Other);
+            // Finalized ordinary reverts unlock a fresh creator attempt even when
+            // non-archive RPC nodes cannot replay historical eth_call state.
+            let finalized = if kind == MintRevertKind::Other {
+                self.evm_rpc(
+                    &source_network,
+                    "eth_getBlockByNumber",
+                    json!(["finalized", false]),
+                )
+                .ok()
+                .and_then(|value| evm_finalized_block(&value).ok())
+                .map(|block| {
+                    if block.finalized_block_number == receipt_block_number {
+                        return block.finalized_block_hash == receipt_block_hash;
+                    }
+                    block.finalized_block_number > receipt_block_number
+                        && self
+                            .evm_rpc(
+                                &source_network,
+                                "eth_getBlockByNumber",
+                                json!([format!("0x{receipt_block_number:x}"), false]),
+                            )
+                            .is_ok_and(|block| {
+                                check_mint_receipt_canonical_block(
+                                    &block,
+                                    receipt_block_number,
+                                    &receipt_block_hash,
+                                    hash,
+                                )
+                                .is_ok()
+                            })
+                })
+            } else {
+                None
+            };
             return Ok(MintReceiptSourceReading::Reverted(RevertedMintReceipt {
                 block_number: receipt_block_number,
                 block_hash: receipt_block_hash,
                 kind,
+                finalized,
             }));
         }
         let logs = match receipt.get("logs").and_then(Value::as_array) {
@@ -3865,7 +4105,7 @@ impl ChainProvider {
             .evm_rpc(
                 &source_network,
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
             )
             .ok()
             .and_then(|value| evm_finalized_block(&value).ok())
@@ -4250,7 +4490,7 @@ impl ChainProvider {
                 "item",
                 "finalized_block",
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
             )
             .and_then(|value| evm_finalized_block(&value).ok())
         {
@@ -4485,7 +4725,7 @@ impl ChainProvider {
                 "kid_binding",
                 "finalized_block",
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
             )
             .and_then(|value| evm_finalized_block(&value).ok())
         {
@@ -4708,7 +4948,7 @@ impl ChainProvider {
                 "item_offers",
                 "finalized_block",
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
             )
             .and_then(|value| evm_finalized_block(&value).ok())
         {
@@ -5012,17 +5252,15 @@ impl ChainProvider {
             }
             return Err(Response::error(
                 "insufficient_rights_observations",
-                "protected-content evidence sources produced fewer than two matching finalized observations",
+                "protected-content evidence sources produced fewer than two matching observations",
             ));
         }
-        // Independent sources legitimately lag each other by a block or more
-        // in what they consider finalized (finality is monotone, so the
-        // lowest finalized head is final on every source). `pin_to_lowest_finalized`
-        // pins every source to that lowest finalized block -- the block must
-        // be canonical there by hash -- and the rights call is re-evaluated
-        // at exactly that block, so the corroboration compares the same
-        // finalized state everywhere instead of racing finality. R32 reuses
-        // this same algorithm for the item / kid-binding / item-offers reads.
+        // Independent sources legitimately lag each other by a block or more;
+        // `lowest_finalized_pin` pins every source to the lowest common block
+        // observed across sources (finalized or canonical head according to `call.block`),
+        // verified canonical by hash before re-evaluating the rights call so corroboration
+        // never races across block heights. R32 reuses this same algorithm for
+        // the item / kid-binding / item-offers reads.
         let successful = match lowest_finalized_pin(&observed) {
             None => observed
                 .iter()
@@ -5050,7 +5288,7 @@ impl ChainProvider {
         if successful.len() < 2 {
             return Err(Response::error(
                 "insufficient_rights_observations",
-                "protected-content evidence sources produced fewer than two matching finalized observations",
+                "protected-content evidence sources produced fewer than two matching observations",
             ));
         }
         let reference = successful[0];
@@ -5166,10 +5404,9 @@ impl ChainProvider {
         deadline: RpcReadDeadline,
     ) -> Option<ProtectedContentRightsObservationKind> {
         let response = self
-            .client
-            .post(&network.rpc_url)
-            .timeout(deadline.next_request_timeout()?)
-            .json(&json!({
+            .post_evm_rpc(
+                &network.rpc_url,
+                &json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "eth_call",
@@ -5180,12 +5417,11 @@ impl ChainProvider {
                         "requireCanonical": true
                     }
                 ],
-            }))
-            .send()
+                }),
+                "EVM RPC source is unreachable",
+                Some(deadline),
+            )
             .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
         let body = response.json::<Value>().ok()?;
         if let Some(error) = body.get("error") {
             return decode_protected_content_unbound_content_id(
@@ -5366,7 +5602,7 @@ impl ChainProvider {
         if let Some(funds) = funds {
             intent["funds"] = json!({
                 "balance": format!("0x{:x}", funds.balance),
-                "data_fee": format!("0x{:x}", funds.data_fee),
+                "data_fee": funds.data_fee.map(|fee| format!("0x{fee:x}")),
             });
         }
         Response::ok(intent)
@@ -5382,16 +5618,16 @@ impl ChainProvider {
                 .map_err(|err| Response::error("upstream_invalid_balance", &err))?;
             balance = balance.min(capped_quantity(&held));
         }
-        let mut data_fee = 0;
+        let mut data_fee = Some(0);
         if network.chain_id == Some(BASE_CHAIN_ID) {
             let call = json!([{ "to": BASE_FEE_CONTRACT, "data": BASE_DATA_FEE_CALL }, "latest"]);
             let fee = self.evm_rpc(network, "eth_call", call).ok();
             let fee = fee.as_ref().and_then(Value::as_str).unwrap_or_default();
-            // Without such an answer only the check is less exact.
-            if validate_hex(fee, Some(32), "data fee").is_ok() {
-                // It moves with every block, so twice of it is kept back.
-                data_fee = capped_quantity(fee).saturating_mul(2);
-            }
+            // It moves with every block, so twice of it is kept back. Without
+            // such an answer it is not known, which is not the same as none.
+            data_fee = validate_hex(fee, Some(32), "data fee")
+                .is_ok()
+                .then(|| capped_quantity(fee).saturating_mul(2));
         }
         Ok(PayerFunds { balance, data_fee })
     }
@@ -5505,10 +5741,10 @@ impl ChainProvider {
     }
 }
 
-/// What an address can pay with, and what the chain takes beside the gas.
+/// What an address can pay with, and what the chain takes beside the gas, or `None` if it did not say.
 struct PayerFunds {
     balance: u128,
-    data_fee: u128,
+    data_fee: Option<u128>,
 }
 
 /// Base takes a fee for the data of each payment beside its gas. Its own
@@ -5632,71 +5868,6 @@ enum MintReceiptSourceReading {
     /// at the confirmation depth.
     Reverted(RevertedMintReceipt),
     DisagreesWithCanonical(Response),
-}
-
-/// One source's deep, canonical reading of a reverted mint receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RevertedMintReceipt {
-    block_number: u64,
-    block_hash: Digest32,
-    kind: MintRevertKind,
-}
-
-/// What the sources' reverted readings decide, or `None` while the answer is
-/// still pending.
-///
-/// A revert never outweighs a source that saw the mint succeed: while any
-/// source is still pending the answer waits, and once none is left the sources
-/// conflict. A duplicate-mint answer makes the Runtime stop this attempt, so
-/// it needs two sources that agree on the reverted block and its
-/// classification. One duplicate reading alone waits for a second source and,
-/// with none left, stays the plain failure it was before the replay. Any
-/// other revert is the plain failure, as a reverted receipt always was.
-fn reverted_mint_receipt_answer(
-    reverted: &[RevertedMintReceipt],
-    any_successful: bool,
-    any_pending: bool,
-) -> Option<Response> {
-    let conflicting = |message: &str| {
-        Response::error(
-            "conflicting_protected_content_mint_receipt_observations",
-            message,
-        )
-    };
-    let failed = || {
-        Response::error(
-            "protected_content_mint_receipt_failed",
-            "protected-content mint transaction failed",
-        )
-    };
-    let first = reverted.first()?;
-    if any_successful {
-        return (!any_pending).then(|| {
-            conflicting(
-                "protected-content mint receipt sources disagree on whether the mint reverted",
-            )
-        });
-    }
-    if reverted.iter().any(|revert| {
-        revert.block_number != first.block_number || revert.block_hash != first.block_hash
-    }) {
-        return Some(conflicting(
-            "protected-content mint receipt sources disagree on the block of the reverted mint",
-        ));
-    }
-    if reverted
-        .iter()
-        .any(|revert| revert.kind != MintRevertKind::AlreadyBound)
-    {
-        return Some(failed());
-    }
-    if reverted.len() >= 2 {
-        return Some(Response::error(
-            PROTECTED_CONTENT_MINT_RECEIPT_ALREADY_BOUND_CODE,
-            "protected-content mint transaction reverted: its content id is already bound",
-        ));
-    }
-    (!any_pending).then(failed)
 }
 
 /// Whether an `eth_getTransactionByHash` answer is the attempted transaction
@@ -5977,21 +6148,15 @@ enum ProtectedContentRightsObservationKind {
     Unbound(ContentAccessIdV1),
 }
 
-/// Which block a rights call is evaluated at. The two readers of `hasAccess`
-/// want genuinely different answers, so neither may assume the other's.
+/// Which block a rights call is evaluated at.
 ///
-/// `Finalized` is for evidence that authorizes releasing a content key: that
-/// decision is irreversible once the key is out, so it may only rest on state
-/// no reorg can take back.
+/// `Head` (`"latest"`) is used for both upfront access checks and key-release
+/// rights evidence so users do not wait 13–18 minutes for L1 finality on L2s.
+/// Every source is still pinned to one common block (`requireCanonical: true`)
+/// and corroborated across >= 2 independent RPC sources.
 ///
-/// `Head` is for the upfront check that decides whether a principal may be
-/// shown an asset as theirs. The grant lands in the very block that carries
-/// the acquisition -- a mint is readable by `hasAccess` at its own block --
-/// while finality on an L2 trails the head by many minutes. Reading that
-/// check at `Finalized` would answer "no such content" about a transaction
-/// the caller has already watched confirm, which is why this exists.
-/// Corroboration is unchanged either way: every source is pinned to one
-/// common block and must agree there.
+/// `Finalized` (`"finalized"`) remains available when a caller explicitly asks
+/// for L1 finality (e.g., mixed-version diagnostics).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProtectedContentRightsBlock {
     Finalized,
@@ -6332,13 +6497,4 @@ fn main() {
     }
 
     eprintln!("chain-provider exiting");
-}
-
-/// The host of a configured RPC URL, for logs: never the path or query,
-/// which may carry an API key.
-fn rpc_source_host(rpc_url: &str) -> String {
-    reqwest::Url::parse(rpc_url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| "unparseable".to_string())
 }

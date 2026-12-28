@@ -135,14 +135,18 @@ For automated provisioning, use `--install-only`:
 curl -fsSL https://elastos.elacitylabs.com/install.sh | bash -s -- --install-only
 ```
 
+Setup is then a step of its own. To keep that Home out of Community, run
+`elastos setup --isolated`: the installer refuses `--isolated` together with
+`--install-only`, because it would be forgotten.
+
 `ELASTOS_INSTALL_ONLY=1` also selects bootstrap only. Test scripts use this
 setting to own setup, launch, and cleanup; older installers ignore it and already
 stop after bootstrap.
 
 The current default Home exposes Assistant, Chat (Community), System, People,
-Wallet, Documents, Library, Marketplace, and Inbox. On Apple Silicon
-Macs it also exposes Browser. On supported Linux ARM64 computers with KVM,
-Browser is optional; see [Jetson](#jetson) for `elastos setup --browser`.
+Wallet, Library, Marketplace, Creator, and Inbox. Documents has no icon: it
+shows a text that you open in Library. On Apple Silicon Macs it also exposes
+Browser. On supported Linux ARM64 computers with KVM, Browser is optional; see [Jetson](#jetson) for `elastos setup --browser`.
 People is installed as a
 separate app capsule; Home presents it but does not own its state or authority.
 
@@ -218,9 +222,11 @@ checks the model against its signed catalog entry, downloads it and keeps it on
 this device. Then open it in Assistant. Retry and Stop work on the same
 row, and an interrupted download resumes by itself a few times first.
 
-Getting other apps, games and data this way is not available yet. Until it is,
-raw `url` entries and setup-only downloads remain operator provisioning
-details, not Home catalog items. See
+Apps of other publishers are in Marketplace too, under Apps. The owner approves an
+app's publisher first; see [Apps from other people](RELEASE_3.0.md#apps-from-other-people).
+Getting games and data this way is not available yet. Until it is, raw `url`
+entries and setup-only downloads remain operator provisioning details, not Home
+catalog items. See
 [Content capsule distribution](CONTENT_CAPSULE_DISTRIBUTION.md).
 
 ## Models on Linux
@@ -370,7 +376,10 @@ SHA-256 and size. The Runtime stages everything beside the running Home and
 restarts Home. A download fails only after 30 seconds without data.
 
 **If it fails.** If the new release does not start, the previous release is
-restored. If the computer loses power while Home restarts, run
+restored. An update sets aside what the way back needs, and begins only when
+that, its files and 2 GB more fit on the disk. So the previous release comes back and
+starts when the disk has filled up meanwhile, and without a connection. If the
+computer loses power while Home restarts, run
 `elastos home --browser` afterwards: it finishes the update or goes back to the
 previous release. The version that ran the update decides how; see
 [Recover an interrupted update](#recover-an-interrupted-update).
@@ -384,7 +393,8 @@ elastos update
 
 A terminal update or Undo leaves Home stopped, even if it was running before.
 Start it again with `elastos home --browser`. An update from System restarts
-Home by itself.
+Home by itself. While System installs an update, `elastos update` and Undo say so
+and change nothing: let that update finish, then run the command again.
 
 After install, the web is used only to look up the publisher's current Carrier
 address from the `gateways` in `sources.json`; that answer is accepted only when
@@ -415,7 +425,7 @@ How releases get to the seed is in
 
 ### Before you update to 3.0
 
-After the update to 3.0 has finished, no command brings 2.0.2 or older back, and
+After the update to 3.0 has finished, no command brings 2.1, 2.0.2 or older back, and
 those releases cannot open the app files that 3.0 has moved. Keep a copy if you
 may want to run your present release again:
 
@@ -424,7 +434,8 @@ may want to run your present release again:
 3. Copy the whole data directory and the Runtime binary with their file rights,
    for example with `cp -a`. The table in [Installed files](#installed-files)
    says where they are.
-4. Start Home and update.
+4. Have at least 5 GB free, or 10 GB if you use Browser. Start Home and update.
+   Keep the computer powered and do not close it until Home is back.
 
 The copy holds your keys, wallets and files, and opens them without a passphrase,
 also after you set one in 3.0. Protect it as you protect Home.
@@ -439,22 +450,20 @@ the next 3.0 release. It installs as a normal update.
 
 ### A Home that ran 2.1
 
-2.1 is a test version made beside 3.0. It saves some things in files that 3.0 cannot
-read yet: payments, what you publish in Creator, what Custody keeps for others,
-and a No to the public list of channels. The update, the installer and every start
-of 3.0 look for these files before they change anything. If your Home has any, 3.0
-stops and names them. Every file stays as it is, and 2.1 goes on running.
+3.0 updates a Home on the test version 2.1 as it updates one on 2.0.2, and reads what
+2.1 wrote: payments that are not finished, what you bought and what you publish, how
+often apps used a right, the pools and shares in Custody, and your No to the public
+list of channels. A Recovery Kit of 2.1 also brings back the keys of what you published
+in Creator.
 
-- **What you see.** System of 2.1 only says that the update could not be completed
-  and that your current version is unchanged. To see why, run
-  `elastos update` in a terminal.
-- **What to do.** Keep using 2.1. Update when the notes of a later version say that it
-  reads the files of 2.1.
-- **Recovery Kits of 2.1** can also hold the keys of what you published in Creator.
-  3.0 restores the rest of such a kit and says that these keys did not come back. Keep
-  the kit, and import it again when a later version can use them.
+You cannot go back from 3.0 to 2.1 with Undo. Undo then says "This Home cannot go back
+from 3.0.0 to 2.1.0-rc.4 with Undo.", gives the reason and changes nothing. To be able
+to run 2.1 again, [copy your data](#before-you-update-to-30) before the update.
 
-A Home that never ran 2.1 has none of these files.
+If a Recovery Kit of a later version has a part that 3.0 does not know, Home restores
+the rest and names that part. Keep that kit, and import it again when a later version
+can use that part. If 3.0 cannot check the keys in the kit safely, it changes nothing
+and says that a later version made the kit. Update Home first, then import the kit.
 
 ### Undo an update
 
@@ -475,7 +484,7 @@ release is refused.
 
 Undo goes back only to a release with signed app records. Version 3.0 is the
 first that has them, so a Home on 3.0 or later can go back to 3.0.0 at the
-earliest. It cannot go back to 2.0.2 or older. Undo then says "This Home cannot
+earliest. It cannot go back to 2.1, 2.0.2 or older. Undo then says "This Home cannot
 go back from 3.0.0 to 2.0.2 with Undo.", gives the reason and changes nothing.
 This is not the case where an update does not start: then the previous release
 comes back by itself. [Copy your data](#before-you-update-to-30) before the
@@ -516,7 +525,10 @@ in place, and stay connected to the network Home updates over.
 
 1. Run `elastos home --browser`. It finishes recovery of a System update. If it
    says to run `elastos update` again, the update was started with
-   `elastos update`: run `elastos update`, then `elastos home --browser`. Use
+   `elastos update`: run `elastos update`, then `elastos home --browser`. The
+   command first finishes that update or puts the version from before back, and
+   needs no connection for it. Without one it then says that it could not look for
+   updates, and Home starts all the same. Use
    this order also when System and a Home start name different commands; each
    command names the other when the recovery is not its own.
 2. After a failed `elastos update`, the next `elastos update` or Home start
@@ -593,9 +605,11 @@ from the environment. Other provider and Browser settings stay in their installe
 private configuration files. Keep the receipt's owner-only permissions and
 share only a safe error summary.
 
-Home reuses a verified controller when its signed Runtime already matches.
-If a new controller cannot fit, ordinary Home can open with Home update controls
-unavailable.
+Home reuses a verified controller when its signed Runtime already matches, and
+then needs room for a few small files only. The first start after a terminal update, an Undo
+or `install.sh` copies the new Runtime there. When that copy and 2 GB more do not
+fit, Home does not start, changes nothing and says "Home needs more free disk
+space. Free some disk space and run `elastos home --browser` again."
 Free disk space before updating. An interrupted update or uncertain controller
 ownership keeps its recovery step.
 
@@ -606,7 +620,7 @@ Operators can install one known signed release head with
 
 The maintainer release DID is
 `did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe`. Compare the
-installer's `Maintainer DID:` line with the complete DID in the repository
+installer's `Maintainer key:` line with the complete DID in the repository
 [README](../README.md#install-from-the-publisher).
 
 An existing Home with the old source pin refuses a release signed by the new
@@ -619,7 +633,7 @@ Error: Signer DID mismatch: trusted set = ["<old DID>"], got did:key:z6MkgwHd2BC
 
 Newer Runtimes add a second line: `This release is signed by a new publisher
 key. Run the publisher's install.sh to trust it; this installation was not
-changed.`
+changed.` From 3.0 the first line begins with `Signer key mismatch: trusted keys =`.
 
 The trusted set shows your Home's current DID. To re-trust once, run the
 publisher's installer over the existing installation, using the same command
@@ -716,6 +730,11 @@ the rest of the copy, such as your website sign-ins in Browser, your keys for
 online AI and the publisher key. The
 [storage table](../SECURITY.md#stored-keys-and-recovery) says which data stays
 plain. Protect the backup with the same care as the running Home.
+
+You can change the passphrase in **System > Security**. A copy from before the change
+still opens with the old passphrase, and a copy made later only with the new one. If
+somebody else may know the old passphrase, delete the older copies. Your Recovery Kit
+does not depend on the passphrase, so you need no new one.
 
 Close Home before you copy the folder, and copy it when no update is open. A copy
 opens in another place when its ElastOS program is where it was; if not, run the
@@ -816,6 +835,38 @@ A guest who lost every passkey creates a new guest account. An admin then choose
 Recovery Kit of the old account in System > Security. Only an admin can bring another
 account into this Home. Until the admin chooses **Make guest** again, the new account
 can do everything that an admin can.
+
+### Restore or save a large Recovery Kit
+
+Home and System normally open the Recovery Kit in the browser. If its contents
+exceed 32 MiB, run this command on the destination Home as its operator. Use the
+original plain or password-protected archive.
+
+```sh
+elastos recovery-kit stage --file "/path/to/recovery-kit.json"
+```
+
+The command preserves the input file and prints the path to a small private
+reference. Select that reference in the usual Home or System recovery screen.
+Use the original kit password when prompted and approve recovery with your
+passkey. A reference works on the Home that prepared it. To restore on another
+Home, take the original archive there and stage it again.
+
+For a large export, run `elastos recovery-kit enable-export` on the Home. In
+System, choose the option to save the Recovery Kit on this Home and approve the
+export. System shows the archive filename inside `recovery-kit-transfer` in the
+Home data directory and clearly notes when an unpassworded save is plain text.
+Copy the archive to private offline storage and keep its password if set.
+After you verify your offline copy, remove the saved local `.json` archive and
+its `.reference.json` file in System (`Remove from Home computer`) or with
+`elastos recovery-kit list` and `elastos recovery-kit remove --sha256 <digest>`
+(or `--all`). Protect the reference like the kit itself. Operators who use a
+custom Home data directory can add `--data-dir <directory>` to any recovery-kit
+command.
+
+Runtime admits one large archive operation per Home at a time and checks available
+memory and disk space. If the Home has insufficient resources, free space or
+memory and retry with the original archive on a Home with sufficient capacity.
 
 ## Trust model
 

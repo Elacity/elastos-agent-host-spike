@@ -2077,15 +2077,19 @@ mod assistant_workspace_v2;
 mod browser_profile;
 mod browser_reconciliation;
 mod buy_offer;
+mod buy_offer_fork;
 mod cli_mint;
 mod collaboration_presence;
 mod content_sandbox;
 mod creator_channels;
+#[cfg(unix)]
+mod creator_pending_terms;
 pub(in crate::api) mod cs_child_saves;
 #[cfg(unix)]
 mod custody;
 mod documents;
 mod esp;
+mod fee_replacement_route;
 #[cfg(unix)]
 mod found_app_installs;
 mod frontdoor;
@@ -2099,6 +2103,8 @@ mod home_authority_inventory;
 mod home_held_authority;
 #[cfg(all(unix, feature = "passphrase-unlock"))]
 mod home_lock;
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+mod home_passphrase;
 pub(in crate::api) mod home_system;
 mod home_view;
 mod inbox_audit_rows;
@@ -2124,6 +2130,8 @@ mod r3_stored_roots;
 mod r8c_child_rows;
 pub(in crate::api) mod r8d_passkey_rows;
 mod recovery;
+#[cfg(unix)]
+mod release_left_out;
 #[cfg(unix)]
 mod remote_engine;
 mod remote_model;
@@ -2201,6 +2209,57 @@ async fn inbox_kept_elsewhere_refusal_answers_403() {
         String::from_utf8_lossy(&body),
         "protected record is kept only on the Runtime this person signed in on"
     );
+}
+
+/// Whoever or whatever ended a question, an answer that comes later hears one
+/// sentence, and never a fault of Home. A question that waits, and one that
+/// Home itself refuses, keep their own words.
+#[tokio::test]
+async fn an_answer_that_comes_too_late_hears_one_sentence() {
+    let answer = async |refusal: &str| {
+        let response = inbox_error_response(anyhow::anyhow!(refusal.to_string()));
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        (status, body)
+    };
+    for over in [
+        "the asking session has ended",
+        "that request is no longer pending",
+        "This request is no longer open.",
+        "That Community request is no longer open.",
+        "Browser internet request has changed",
+        "Review the current Browser internet request in Inbox",
+        "Request req-1 is not pending",
+        "Request req-1 has expired",
+        "Request not found: req-1",
+        "service request not found",
+        "hosted egress request is no longer pending",
+        "provider install request is not pending",
+        "agent plan is not pending",
+        "agent plan is instance ended and cannot be approved",
+        "agent plan is expired and cannot be approved",
+        "Inspector action request is not pending",
+        "wallet approval request cannot be rejected",
+        "contact request already has a different terminal decision",
+        "contact request is not waiting for a decision",
+        "discovery request is not waiting for a decision",
+    ] {
+        let (status, body) = answer(over).await;
+        assert!(status.is_client_error(), "{over}: {status}");
+        assert_eq!(body, "This question is over.", "{over}");
+    }
+    for other in [
+        "This step cannot be approved yet: the one before it is not done.",
+        "Your Browser Engine is not shared, so this request cannot be approved.",
+        "a path outside the agent's own folder is not pending",
+    ] {
+        assert_eq!(answer(other).await.1, other);
+    }
+    // One that can wait again is not over.
+    let later = "This question cannot be answered right now. Look at Inbox again.";
+    let said = answer(later).await;
+    assert_eq!(said, (StatusCode::CONFLICT, later.to_string()));
 }
 
 /// The mint counter starts at zero for a new Home, in every test build.

@@ -125,6 +125,7 @@ fn wrapper_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_home_wallet_connector_authority", (true, "")),
         ("require_paired_wallet_authority", (true, "")),
         ("require_passkey_add_launch", (true, "")),
+        ("require_full_recovery_import_launch", (true, "")),
         ("require_library_object_viewer_context", (true, "")),
         ("require_viewer_library_launch_context", (true, "")),
         ("require_viewer_bound_launch_token_context", (true, "")),
@@ -276,6 +277,13 @@ fn rows() -> Vec<AuthorityRow> {
             "runtime-admin:home_admin_context+require_hosted_step_up_launch+fresh intent-bound passkey",
         ),
         row(
+            "elastos-server/src/api/home_lock_gateway.rs",
+            "confirmed_on_home_page",
+            "require_home_launch_token_binding",
+            1,
+            "runtime-admin:owner_session+require_hosted_step_up_launch+fresh passkey for one operation",
+        ),
+        row(
             AUTH,
             "require_passkey_add_launch",
             "require_home_token_context",
@@ -311,15 +319,36 @@ fn rows() -> Vec<AuthorityRow> {
             "home-own:their own kit, by the id of a file this Home gave them; it only ends a reminder",
         ),
         row(
+            "elastos-server/src/api/auth_recovery_local.rs",
+            "remove_local_recovery_archives",
+            "require_home_launch_token_binding",
+            1,
+            "home-own:their own saved kits, after a passkey approval for this very file",
+        ),
+        row(
+            AUTH,
+            "require_full_recovery_import_launch",
+            "require_home_launch_token_binding",
+            1,
+            "home-own:the signed-in person's own launch, before their kit is read",
+        ),
+        row(
+            AUTH,
+            "full_recovery_bundle_import_upload",
+            "require_full_recovery_import_launch",
+            1,
+            "home-own:who may send a kit is looked at before its bytes are taken",
+        ),
+        row(
             AUTH,
             "full_recovery_bundle_import_inner",
-            "require_home_launch_token_binding",
+            "require_full_recovery_import_launch",
             1,
             "runtime-admin:require_active_passkey_principal_for_context+runtime_wallet_authority; conditional did via recovery_kit_import_inner -> verify_did_recovery_import_proof",
         ),
         row(
             AUTH,
-            "full_recovery_bundle_import_inner",
+            "full_recovery_bundle_import_approved",
             "require_carried_home_launch_token",
             1,
             "home-own:names the session this recovery just made, to bind it to the restored Profile; conditional did via recovery_kit_import_inner -> verify_did_recovery_import_proof",
@@ -745,7 +774,7 @@ fn rows() -> Vec<AuthorityRow> {
             "app-own:Wallet or Marketplace reads which addresses its own requests still need, never the owner's list; chain names the addresses it would ask, no request leaves"),
         row(WALLETCONNECT, "internet", "require_runtime_wallet_authority", 1,
             "runtime-admin:WalletConnect internet consent; a new request needs ensure_admin_context"),
-        row(AUTH, "recovery_kit_import_inner", "require_auth_home_or_system_context", 1,
+        row(AUTH, "recovery_kit_import_inner_with_creator_recovery_wraps", "require_auth_home_or_system_context", 1,
             "runtime-admin:active passkey principal+request binding; conditional did via verify_did_recovery_import_proof"),
         row(AUTH, "recovery_status_inner", "require_auth_home_or_system_context", 1,
             "runtime-admin:active passkey principal"),
@@ -753,6 +782,8 @@ fn rows() -> Vec<AuthorityRow> {
             "runtime-admin:active principal+self or admin"),
         row(CATALOG, "capsule_catalog", "require_capsule_catalog_token", 2,
             "home-own:catalog read"),
+        row(CATALOG, "capsule_catalog", "require_home_launch_token_for_any_context", 1,
+            "home-own:Marketplace alone is told about the default pool"),
         row(CATALOG, "capsule_interfaces", "require_capsule_catalog_token", 1,
             "home-own:interface read"),
         row(HOME_CONNECTOR, "home_tx_review", "require_paired_wallet_authority", 1, "delegates:wallet review"),
@@ -1654,14 +1685,28 @@ fn home_sources_name_only_the_listed_protected_key_and_share_symbols() {
         (
             "elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
             "CustodyPoolIdentityV1",
+            1,
+        ),
+        // 2.1's listing that waits for the pool's quorum names the kind of a
+        // sale's end twice; it is a public word, no key.
+        (
+            "elastos-server/src/api/gateway_provider_proxy/creator_publish/quorum_listing.rs",
+            "RuntimeCustodyTerminalKind",
+            2,
         ),
         (
-            "elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
+            "elastos-server/src/api/gateway_provider_proxy/creator_publish_reconcile.rs",
+            "RuntimeCustodyTerminalKind",
+            1,
+        ),
+        (
+            "elastos-server/src/api/gateway_provider_proxy/creator_publish_reconcile.rs",
             "RuntimeMintRoyaltyShare",
+            1,
         ),
     ]
     .into_iter()
-    .map(|(file, name)| ((file.to_string(), name.to_string()), 1))
+    .map(|(file, name, count)| ((file.to_string(), name.to_string()), count))
     .collect();
     assert_eq!(
         hits, open,

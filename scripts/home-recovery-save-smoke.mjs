@@ -40,6 +40,7 @@ function hostFixture({ invalid = false, fail = false, ordinary = false } = {}) {
     requireWindowHooks: () => hooks,
     targetById: () => target,
     pendingWindowLaunches: new Map(), ignoreRepeatedAction: () => false,
+    CATALOG_GATED_TARGETS: ["custody"], catalogListsTarget: () => false,
     browserWindowCount: () => state.windows.size,
     activateWindowEntry: () => { focusCount += 1; return true; },
     topBrowserWindowEntryForTarget: () => [...state.windows.values()][0],
@@ -220,6 +221,7 @@ for (const cancelled of [false, true]) {
     await pending;
     assert.equal(f.exports(), cancelled ? 0 : 1);
     assert.equal(f.focused(), cancelled ? 0 : 1);
+    assert.equal(f.context.settingsTypedLast, cancelled ? undefined : false, "a waiting search does not take the person away from it");
     await f.send({ ...request, requestId: "second-request", sequence: 2 });
     assert.equal(f.exports(), cancelled ? 0 : 2, "each explicit request may save in the current document");
     await f.send(request);

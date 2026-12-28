@@ -92,7 +92,8 @@ assert.ok(turnStart.includes("startLiveTurnForPrompt(userText)"));
 assert.ok(!turnStart.includes("startMockStream"), "no mock reply when no model is live");
 assert.ok(!agentStream.includes("Preview mock"), "live failures are reported, never replaced by a mock");
 assert.ok(agentStream.includes("NO_MODEL_OFFER_STATUS"), "the no-offer state is an honest status line");
-assert.ok(agentLive.includes("selectedModelOffer(models.map"), "the model menu resolves exact current offer and optional content identity");
+assert.ok(agentLive.includes("const offers = models.map(m => ({ ...m, id: m.offerId }));") && agentLive.includes("selectedModelOffer(joined, id, selectedContentCid, content || [])"),
+  "the model menu resolves exact current offer and optional content identity");
 
 /* ---- workspace: a Runtime object ----------------------------------------- */
 

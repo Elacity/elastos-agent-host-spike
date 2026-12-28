@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // The owner in a real browser on their installed Home: set the passphrase, lock
-// Home, unlock it, sign out and come back. Every step is a click or typed text
+// Home, unlock it, change the passphrase, sign out and come back. Every step is a click or typed text
 // on Home's own page. Path 8 of scripts/v3-acceptance runs this.
 import assert from "node:assert/strict";
+import { pointerOnTopPageControl, pressTopPageControl } from "./lib/home-top-page-press.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
-const [base, phrase] = process.argv.slice(2);
+const [base, first] = process.argv.slice(2);
+let phrase = first;
 assert(base && phrase, "usage: home-keys-installed-browser.mjs <Home URL> <passphrase>");
 const { chromium } = requireProductSmokePlaywright();
 let browser;
@@ -33,7 +35,7 @@ const steady = async (ask) => {
     try {
       return await ask();
     } catch (error) {
-      if (tries === 20 || !/context was destroyed|Failed to fetch|Cannot find context|[Ff]rame (was|got) detached|contentFrame/
+      if (tries === 20 || !/context was destroyed|Failed to fetch|Cannot find context|[Ff]rame (was|got) detached|contentFrame|Target page, context or browser has been closed/
         .test(error.message)) throw error;
       await page.waitForLoadState().catch(() => {});
       await new Promise((done) => setTimeout(done, 200));
@@ -52,18 +54,33 @@ const becomes = async (locked, when) => {
   }
   assert.fail(`${when}: Home says ${JSON.stringify(await state())}`);
 };
+// A press goes to what the browser has drawn. Right after a sheet has closed that is still the sheet, and the press on
+// the desktop below is lost. A picture is there only when the page is drawn anew.
+const press = async (control) => {
+  await control.waitFor(wait);
+  await page.screenshot();
+  await control.click(wait);
+};
 const menu = (item) => steady(async () => {
   await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
     && document.body.dataset.homeAuthority === "signed", null, wait);
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   assert(shell, "contentFrame: Home's desktop is just loading");
   await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible", ...wait });
-  if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
+  if (await shell.locator("#setup-sheet").isVisible()) await press(shell.locator("#setup-sheet-close"));
   const list = shell.locator("#toolbar-identity-menu");
-  if (!await list.isVisible()) await shell.locator("[aria-controls=toolbar-identity-menu]").first().click();
+  if (!await list.isVisible()) {
+    // Right after a sheet of the top page has gone, the browser still sends a press to the page above the desktop.
+    const logo = shell.locator("[aria-controls=toolbar-identity-menu]").first();
+    await pointerOnTopPageControl(logo, wait);
+    await logo.click();
+  }
   await shell.locator(item).click(wait);
   return shell;
 });
+// An open Home greets the person and then loads its page again. What is pressed before that is gone with the old page.
+const markPage = () => page.evaluate(() => { window.pageBefore = true; });
+const loadedAgain = () => steady(() => page.waitForFunction(() => document.body && !window.pageBefore, null, wait));
 const card = async () => {
   await keys.waitFor({ state: "visible", ...wait });
   await main.filter({ hasText: "Unlock Home" }).waitFor(wait);
@@ -82,6 +99,7 @@ const mistype = async () => {
 };
 const unlock = async () => {
   await card();
+  await markPage();
   await fields.first().fill(phrase);
   await main.click();
   // Home takes four tries in a minute, and the card says how long to wait. This test is faster than a person.
@@ -99,6 +117,7 @@ const unlock = async () => {
     await main.click();
   }
   await becomes(false, "after the passphrase");
+  await loadedAgain();
   await keys.waitFor({ state: "hidden", ...wait });
 };
 
@@ -130,8 +149,10 @@ try {
   const kit = page.waitForEvent("download", wait);
   await main.click();
   assert.match((await kit).suggestedFilename(), /^Home Recovery Kit \d{1,2} [A-Z][a-z]+ \d{4}\.json$/);
+  await markPage();
   await keys.getByRole("button", { name: "I have the file", exact: true }).click(wait);
   await becomes(false, "after the passphrase was set");
+  await loadedAgain();
   await keys.waitFor({ state: "hidden", ...wait });
 
   step = "lock Home from its menu";
@@ -145,10 +166,39 @@ try {
   assert.equal(refusal, "That is not your passphrase. Look at what you typed and correct it.");
   await unlock();
 
+  step = "change the passphrase in System";
+  const desktop = await menu("#identity-menu-system");
+  const system = desktop.frameLocator('section.window[data-target="system"] iframe');
+  await system.locator('[data-settings="security"]').first().click(wait);
+  await system.getByRole("button", { name: "Change passphrase", exact: true }).click(wait);
+  const sheet = page.locator("#home-passphrase");
+  await sheet.waitFor({ state: "visible", ...wait });
+  for (const [field, text] of [["now", phrase], ["new", `${phrase} again`], ["again", `${phrase} again`]]) {
+    await sheet.locator(`#pass-${field}`).fill(text);
+  }
+  await page.keyboard.press("Enter");
+  // It counts with the tries at the lock, and says how long to wait.
+  const pause = await (await page.waitForFunction(() => {
+    const said = document.querySelector("#pass-said").textContent;
+    if (document.querySelector("#pass-title").textContent === "Your new passphrase is set") return { said: "" };
+    return said.startsWith("Too many Home unlock attempts.") ? { said } : null;
+  }, null, wait)).jsonValue();
+  if (pause.said) {
+    await page.waitForTimeout((Number(pause.said.match(/Try again in (\d+) seconds\.$/)[1]) + 1) * 1000);
+    await page.keyboard.press("Enter");
+  }
+  await sheet.getByRole("heading", { name: "Your new passphrase is set", exact: true }).waitFor(wait);
+  assert.equal((await state()).locked, false, "the change locked Home");
+  await sheet.getByRole("button", { name: "Done", exact: true }).click();
+  phrase = `${phrase} again`;
+
   step = "sign out";
-  const shell = await menu("#identity-menu-sign-out");
-  const sure = shell.getByRole("button", { name: /^Sign out$/i }).last();
-  if (await sure.isVisible().catch(() => false)) await sure.click();
+  await menu("#identity-menu-sign-out");
+  // System is still open, so Home asks first. Nobody is signed out before the answer.
+  const leave = page.getByRole("dialog", { name: "Sign Out?" });
+  await leave.waitFor({ state: "visible", ...wait });
+  assert.equal(await page.evaluate(() => document.body.dataset.homeAuthority), "signed", "Home signed out before the answer");
+  await pressTopPageControl(leave.getByRole("button", { name: "Sign Out", exact: true }), wait);
   await page.waitForFunction(() => document.body && document.body.dataset.homeAuthority !== "signed", null, wait);
   // Nobody is signed in any more, so Home closes its keys by itself.
   await becomes(true, "after the last person signed out");
@@ -159,7 +209,7 @@ try {
   await unlock();
   await menu("#identity-menu-keys");
   await main.filter({ hasText: "Lock Home" }).waitFor(wait);
-  console.log("sets the passphrase, locks Home, is refused with a wrong passphrase, unlocks it, signs out, which locks "
+  console.log("sets the passphrase, locks Home, is refused with a wrong passphrase, unlocks it, changes the passphrase, signs out, which locks "
     + "Home, and comes back");
 } catch (error) {
   const shown = await page.evaluate(() => document.querySelector("#home-keys")?.innerText).catch(() => "");

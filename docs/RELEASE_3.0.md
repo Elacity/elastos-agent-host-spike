@@ -18,12 +18,16 @@ on your computer.
 
 1. **Install it, or update.** For a new Home, follow the [install guide](INSTALL.md).
    If you use 2.0.2, read [Update from 2.0.2](UPGRADE_FROM_2.0.2.md) first. Without the
-   copy that it describes you cannot go back. If you use the test version 2.1, 3.0
-   may not be able to read your Home yet. It then says so, changes nothing, and you
-   [stay on 2.1](INSTALL.md#a-home-that-ran-21) for now.
+   copy that it describes you cannot go back. The test version 2.1 updates in the
+   same way, and [3.0 reads what 2.1 saved](INSTALL.md#a-home-that-ran-21).
+   **Keep the computer powered and do not close it until Home is back.** An update
+   that stops halfway can need [one more step](UPGRADE_FROM_2.0.2.md#the-update).
+   **Have at least 5 GB free before you update from 2.0.2**, or 10 GB if you use
+   Browser: it loads a new engine afterwards. If the disk is full halfway, make room
+   and run `elastos home --browser` once in a terminal. Nothing is lost.
 2. **Set a passphrase** of 12 to 128 characters when Home asks. It protects your
-   private files and your Wallet. Nobody can reset it, and you cannot change it yet.
-   In an updated Home you can choose **Later**: Home then works as before.
+   private files and your Wallet. Nobody can reset it. An owner who knows it can change
+   it in **System > Security**. In an updated Home you can choose **Later**: Home then works as before.
 3. **Save your Recovery Kit.** It is one file, in **System > Security**. If you forget
    the passphrase, it brings your Profile and the Wallet accounts that Home made
    into a new Home. Without a kit, they and your private files are lost for good.
@@ -50,6 +54,11 @@ on your computer.
 - Such a Home also locks by itself: when the last owner signs out or uses **Lock
   Screen**, and 12 hours after an owner last had Home open. Everybody's apps end then, also
   while somebody else is working. Only an owner can unlock Home.
+- To change the passphrase you need the one you have now and your passkey. Everybody
+  stays signed in, and from the next unlock on only the new one works, for every owner.
+  A Recovery Kit that you saved before still works. A copy of Home's data folder from
+  before the change still opens with the old passphrase, so delete the copies that you
+  do not need.
 
 ## Wallet shows what you sign
 

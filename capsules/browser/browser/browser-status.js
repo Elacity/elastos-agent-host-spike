@@ -119,7 +119,7 @@ export function friendlyOpenError(error) {
       case "control_unavailable":
         return "Browser Engine is unavailable. Restore its connection or choose another approved Engine.";
       default:
-        return "Browser Engine needs preparation. Prepare it or choose another approved Engine.";
+        return "Browser Engine needs preparation. Part of what this version needs is missing on the computer that runs this Engine. Check its internet connection, then open Browser again. If this message stays, close Home there, run: elastos setup, then start Home. Or choose another approved Engine.";
     }
   }
   if (outcome?.state === "terminal_pre_effect_failure" && error?.payload?.stage === "engine_compatibility") {
@@ -303,4 +303,35 @@ export function browserMetricsText(status, {
     `decoded ${decodedFrames}`,
     `vdrop ${droppedFrames}`,
   ].join(" | ");
+}
+
+const CHAIN_NAMES = { "eip155:1": "Ethereum", "eip155:10": "Optimism", "eip155:56": "BNB Smart Chain", "eip155:137": "Polygon", "eip155:42161": "Arbitrum", "eip155:43114": "Avalanche" };
+
+/** What Browser says when a site asks Wallet for something that is not there, or
+ * "" when there is nothing to say. The site's name is what Chromium recorded. */
+export function walletNoticeText(notice) {
+  if (notice?.schema !== "elastos.browser.wallet-notice/v1" || typeof notice.site !== "string" || !notice.site) return "";
+  if (notice.about === "address") {
+    return `${notice.site} asks for a wallet address. Sites can use only an address made in Home. Open Wallet to make one or to unlock it.`;
+  }
+  if (notice.about !== "chain" || !/^eip155:\d+$/.test(notice.chain)) return "";
+  const chain = CHAIN_NAMES[notice.chain] || `chain ${notice.chain.slice(7)}`;
+  return `${notice.site} wants to use ${chain}. Wallet does not have it: sites can use Elastos Smart Chain and Base here.`;
+}
+
+/** Says each notice once. A site that leaves takes its notice along. */
+export function createWalletNotice(show) {
+  let said = "", text = "";
+  return (notice) => {
+    const next = walletNoticeText(notice);
+    if (next && notice.id !== said) {
+      said = notice.id;
+      text = next;
+      show(text);
+    } else if (!next && text) {
+      const gone = text;
+      text = "";
+      show("", gone);
+    }
+  };
 }

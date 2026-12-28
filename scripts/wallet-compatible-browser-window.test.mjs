@@ -64,6 +64,24 @@ test('V2-1 Home-only choice is a whole-row button and completes the chosen link'
   assert.equal(await f.frame.locator('.connection-account-name').innerText(),'Rabby Wallet');
 }));
 
+for (const ending of ['extension-cancelled', 'connection-declined']) test(`after ${ending} the wallets are offered again and the chosen one connects`, async () => windowCase({ dualAlt: true }, async f => {
+  const rabbyRow = () => f.frame.getByRole('button', { name: 'Rabby Wallet', exact: true });
+  await click(f, 'connect', 'extension-choose-wallet');
+  await f.top.evaluate(mode => { testState.mode = mode; }, ending === 'connection-declined' ? 'decline' : 'pending');
+  await rabbyRow().click();
+  if (ending === 'extension-cancelled') {
+    await f.top.waitForFunction(() => testState.pending.length === 1);
+    await f.action('stop-waiting').click();
+  }
+  await f.state(ending);
+  await click(f, 'connect', 'extension-choose-wallet');
+  await f.top.evaluate(() => { testState.mode = 'approve'; });
+  await rabbyRow().click();
+  await f.top.evaluate(() => { const p = testState.pending.shift(); p?.resolve(p.result); });
+  await f.state('linked');
+  assert.equal(await f.top.evaluate(() => testState.receipts.length), 1);
+}));
+
 test('V2-2 MetaMask alone keeps the build request bytes and has no list',async()=>{
   const traces=[];
   for(const hostSource of [historicalTestSource('9b855f6ca:capsules/home/browser/home-wallet-connector-host.js'),undefined]) {

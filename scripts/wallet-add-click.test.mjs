@@ -17,18 +17,23 @@ async function requestBarrier(promise) {
 // Observe the task after the real response body has been consumed. Product
 // promise continuations (including a render or a press wait) run before it.
 function observeAccountReads() {
-  window.fixtureAccountReads = {inventory:0,summary:0};
-  window.fixtureAccountReadTasks = {inventory:0,summary:0};
+  window.fixtureAccountReads = {inventory:0,summary:0,passkeys:0};
+  window.fixtureAccountReadTasks = {inventory:0,summary:0,passkeys:0};
   const originalFetch = window.fetch;
   window.fetch = async (...args) => {
     const response = await originalFetch(...args);
-    const kind = new URL(response.url).pathname.match(/\/api\/apps\/wallet\/wallet\/(inventory|summary)$/)?.[1];
-    if (kind) {
+    const kind = new URL(response.url).pathname.match(/\/api\/(?:apps\/wallet\/wallet|auth)\/(inventory|summary|passkeys)$/)?.[1];
+    const consumed = () => {
+      const read = ++window.fixtureAccountReads[kind];
+      setTimeout(() => {window.fixtureAccountReadTasks[kind] = read;}, 0);
+    };
+    // A refusal can be known by its number alone.
+    if (kind && !response.ok) consumed();
+    else if (kind) {
       const json = response.json.bind(response);
       response.json = async () => {
         const body = await json();
-        const read = ++window.fixtureAccountReads[kind];
-        setTimeout(() => {window.fixtureAccountReadTasks[kind] = read;}, 0);
+        consumed();
         return body;
       };
     }
@@ -38,17 +43,22 @@ function observeAccountReads() {
 async function accountReads(frame) {
   return frame.locator('body').evaluate(() => ({...window.fixtureAccountReads}));
 }
-async function waitForAccountRead(frame, before, target = 'system') {
-  await frame.locator('body').evaluate((_body,{before,target}) => new Promise((resolve,reject) => {
+async function waitForAccountRead(frame, before, target = 'system', kind = 'inventory') {
+  await frame.locator('body').evaluate((_body,{before,target,kind}) => new Promise((resolve,reject) => {
     const deadline = Date.now() + 15000;
     function check() {
       const reads = window.fixtureAccountReadTasks;
-      if (reads.inventory > before.inventory && (target === 'system' || reads.summary > before.summary)) return resolve();
+      if (reads[kind] > before[kind] && (target === 'system' || reads.summary > before.summary)) return resolve();
       if (Date.now() >= deadline) return reject(new Error('Account response body was not consumed: ' + JSON.stringify({before,reads,target})));
       setTimeout(check, 10);
     }
     check();
-  }), {before,target});
+  }), {before,target,kind});
+}
+
+// A page can still be reading when its test is done. Closed in the middle, that answer would be an error of the test.
+async function leave(context, release = () => {}) {
+  release();await context.unrouteAll({behavior:'wait'});await context.close();
 }
 
 // Real capsule documents and native presses: locator.click() can retry a
@@ -63,13 +73,14 @@ for (const engine of ['chromium', 'webkit']) for (const target of ['system']) {
       browser = await requireProductSmokePlaywright()[engine].launch({headless:true, ...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
       for (let trial = 0; trial < 12; trial++) {
         const context = await browser.newContext({viewport:{width:1440,height:1000}});
+        let release = () => {};
         try {
           await context.addInitScript(installSigninProviders, {evmAddress,bitcoinAddress});
           await context.addInitScript(observeAccountReads);
           const page = await context.newPage(); page.setDefaultTimeout(15000);
           const errors = []; page.on('pageerror', error => errors.push(error.message));
           await context.route('**/api/auth/passkeys', async route => {await delay(80); await route.continue();});
-          let hold = false, release = () => {}, requested = () => {}, finished = () => {};
+          let hold = false, requested = () => {}, finished = () => {};
           let held = Promise.resolve();
           await context.route('**/api/apps/wallet/wallet/inventory', async route => {
             const response = await route.fetch();
@@ -112,7 +123,7 @@ for (const engine of ['chromium', 'webkit']) for (const target of ['system']) {
           await connector.waitFor({state:'visible'});
           counts.connector++; group.connector++;
           assert.deepEqual(errors, []);
-        } finally {await context.close();}
+        } finally {await leave(context, release);}
       }
       console.log('ADD_WALLET_COUNTS ' + JSON.stringify(counts));
       assert.equal(counts.chooser, counts.attempts, JSON.stringify(counts));
@@ -180,7 +191,7 @@ for (const engine of ['chromium', 'webkit']) {
           counts[during ? 'during' : 'settled']++;
           console.log(`WALLET_CONNECT ${engine} ${method} ${during ? 'held' : 'settled'} PASS`);
           assert.deepEqual(errors, []);
-        } finally {release(); await context.close();}
+        } finally {await leave(context, release);}
       }
       assert.deepEqual(counts, {engine,during:3,settled:3});
       console.log('WALLET_CONNECT_COUNTS ' + JSON.stringify(counts));
@@ -245,7 +256,7 @@ for (const engine of ['chromium', 'webkit']) {
         await page.locator('iframe[title=wallet-metamask]').waitFor({state:'visible'});
         await page.frameLocator('iframe[title=wallet-metamask]').getByRole('heading',{name:'MetaMask',exact:true}).waitFor();
         assert.deepEqual(errors, []);
-      } finally {release(); await context.close();}
+      } finally {await leave(context, release);}
     } finally {await browser?.close(); await fixture.close();}
   });
 }
@@ -274,6 +285,7 @@ for (const engine of ['chromium', 'webkit']) {
         const context = await browser.newContext({viewport:{width:1440,height:1000}});
         let release = () => {};
         try {
+          await context.addInitScript(observeAccountReads);
           const page = await context.newPage();page.setDefaultTimeout(15000);
           const errors=[];page.on('pageerror',error=>errors.push(error.message));
           await page.goto(fixture.baseUrl + '/fixture?settings=account');
@@ -281,7 +293,13 @@ for (const engine of ['chromium', 'webkit']) {
           await frame.locator('[data-wallet-method]').waitFor();
           const name = ['Remove from sign-in','Add passkey'].includes(ending) ? ending : 'Add wallet';
           const control = frame.getByRole('button',{name,exact:true});await control.scrollIntoViewIfNeeded();
-          await delay(100);
+          // A press gives System the focus, and then it reads the list. That is done before, so the read below is the only one.
+          await frame.locator('body').evaluate(body => {
+            body.tabIndex = -1;body.focus();
+            window.fixtureSettled = new Promise(resolve => document.addEventListener('elastos-system-accounts-settled', event => {if (event.detail.requestId === 'fixture-quiet') resolve();}));
+          });
+          await page.evaluate(() => document.querySelector('#system-frame').contentWindow.postMessage({type:'home:wallet-signin-changed',requestId:'fixture-quiet'},'*'));
+          await frame.locator('body').evaluate(() => window.fixtureSettled);
           const endpoint = ending === 'passkeys-failed' ? '/api/auth/passkeys' : '/api/apps/wallet/wallet/inventory';
           let requested,finished;
           const seen = new Promise(resolve => requested = resolve), done = new Promise(resolve => finished = resolve);
@@ -294,13 +312,16 @@ for (const engine of ['chromium', 'webkit']) {
           label = 'Refresh ' + ending;
           await page.evaluate(() => document.querySelector('#system-frame').contentWindow.postMessage({type:'home:wallet-signin-changed'},'*'));
           await requestBarrier(seen);
+          const before = await accountReads(frame);
           const keyboard = ending === 'Space' || ending === 'Enter' || ending === 'focusout', key = ending === 'Enter' ? 'Enter' : 'Space';
           if (keyboard) {await control.focus();await page.keyboard.down(key);}
           else {
             await control.evaluate(node=>node.addEventListener('pointerdown',event=>node.dataset.fixturePointerId=String(event.pointerId),{once:true}));
             const box = await control.boundingBox();await page.mouse.move(box.x+box.width/2,box.y+box.height/2);await page.mouse.down();
           }
-          release();await requestBarrier(done);await delay(80);
+          release();await requestBarrier(done);
+          // System has the answer in its hands while the press goes on.
+          await waitForAccountRead(frame, before, 'system', ending === 'passkeys-failed' ? 'passkeys' : 'inventory');
           if (keyboard) {
             if (ending === 'focusout') {
               await frame.locator('body').evaluate(body=>{body.tabIndex=-1;body.focus();});
@@ -326,7 +347,9 @@ for (const engine of ['chromium', 'webkit']) {
           } else await page.mouse.up();
           const cancelled = ['outside','pointercancel','lostpointercapture','blur','focusout'].includes(ending);
           if (cancelled) {
-            await delay(80);assert.equal(await page.evaluate(()=>window.intents.length),0,ending);
+            // A press that counted would have asked Home before the list is drawn anew.
+            await frame.getByText(label,{exact:true}).waitFor();
+            assert.equal(await page.evaluate(()=>window.intents.length),0,ending);
           } else {
             await page.waitForFunction(()=>window.intents.length===1);
             const intent = await page.evaluate(()=>window.intents[0]);
@@ -337,7 +360,7 @@ for (const engine of ['chromium', 'webkit']) {
           if (!ending.endsWith('-failed')) await frame.getByText(label,{exact:true}).waitFor();
           else await frame.getByText(ending === 'passkeys-failed' ? 'Home could not load sign-in methods.' : 'Home could not load your wallets.',{exact:true}).waitFor();
           assert.deepEqual(errors,[]);
-        } finally {release();await context.close();}
+        } finally {await leave(context, release);}
       }
       assert.deepEqual(fixture.requestFailures,[]);
     } finally {await browser?.close();await fixture.close();}
@@ -367,7 +390,7 @@ for (const engine of ['chromium', 'webkit']) {
           if (method === 'walletconnect') await page.locator('.signin-dialog[data-state=pairing]').waitFor();
           else await chooser.getByRole('button',{name:'Sign message',exact:true}).waitFor();
           console.log(`ADD_METHOD ${engine} ${target} ${method} PASS`);assert.deepEqual(errors,[]);
-        } finally {await context.close();}
+        } finally {await leave(context);}
       }
     } finally {await browser?.close();await fixture.close();}
   });
@@ -410,6 +433,30 @@ for (const engine of ['chromium', 'webkit']) {
       assert.equal(heldInToolbar,true,'first render keeps the pressed toolbar control in place');
       await frame.getByRole('heading',{name:'Wallets for sign-in',exact:true}).waitFor();
       assert.deepEqual(errors,[]);assert.deepEqual(fixture.requestFailures,[]);
+      await leave(context);
     } finally {release();await browser?.close();await fixture.close();}
   });
 }
+
+test('Add wallet offers WalletConnect only where Home can connect it', async t => {
+  const fixture = await signinFixture(); t.after(() => fixture.close());
+  fixture.state.methods = []; fixture.state.connected = [];
+  const browser = await requireProductSmokePlaywright().chromium.launch({headless:true, ...productSmokeLaunchOptions()}); t.after(() => browser.close());
+  const choices = async (summary, methods = []) => {
+    fixture.state.methods = methods;
+    fixture.state.connected = methods.map(() => ({account_id:'app:phone',connector_id:'wallet-walletconnect',address:sampleMethod('walletconnect').address,chain_namespace:'eip155:20',proof_type:'siwe'}));
+    const page = await browser.newPage(); page.setDefaultTimeout(15000);
+    await page.addInitScript(value => {window.fixtureHomeSummary = value;}, summary);
+    await page.goto(fixture.origin + '/home/'); await page.waitForFunction(() => window.fixtureReady); await page.evaluate(() => window.showFixtureApps());
+    await pressSeen(page.frameLocator('iframe[title=system]').getByRole('button', {name:'Add wallet',exact:true}));
+    const rows = page.locator('.signin-dialog .connection-options-list .connection-option'); await rows.first().waitFor();
+    const names = await rows.evaluateAll(all => all.map(row => row.querySelector('span').firstChild.textContent)); await page.close(); return names;
+  };
+  const catalog = (...names) => ({capsule_catalog:{capsules:names.map(name => ({name}))}});
+  assert.deepEqual(await choices(catalog('wallet','wallet-metamask','wallet-walletconnect')), ['MetaMask','UniSat','WalletConnect']);
+  assert.deepEqual(await choices(catalog('wallet','wallet-metamask')), ['MetaMask','UniSat']);
+  // Until Home knows its catalog, nothing leads to what it may not have.
+  assert.deepEqual(await choices(null), ['MetaMask','UniSat']);
+  // A wallet that signs in already stays in the list.
+  assert.deepEqual(await choices(catalog('wallet'), [sampleMethod('walletconnect', true)]), ['MetaMask','UniSat','WalletConnect']);
+});

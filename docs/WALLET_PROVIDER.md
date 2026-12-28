@@ -39,10 +39,31 @@ wallet-provider owns app use, defaults and approval requests.
 
 Wallet's dashboard shows addresses, balances, Send and Receive. Wallets & signers
 groups built-in addresses and connected MetaMask, UniSat and WalletConnect
-addresses. Connect opens a connection flow; Add address opens it again for an
-already connected wallet. Settings manages addresses and Wallet recovery keys.
+addresses. Connect opens a connection flow and starts it; Add address does the
+same for an already connected wallet. A wallet on a phone needs a new code for
+that, which ends the saved connection, so its window says so first. A window that
+has connected closes by itself, unless a request waits in it, and the wallet's
+row says "Connected". For one more address the wallet asks which addresses this
+Home may see, and Home links the first one that Wallet does not have. When
+there is none, the window asks for another account and nothing is signed. In a browser without a wallet the MetaMask window leads
+to the one for a wallet on a phone. Settings manages addresses and Wallet recovery keys.
 A fresh passkey approval removes one selected address from Wallet. Each later
 app request has its own approval.
+
+Totals stand in dollars until the person chooses another currency. Home keeps
+that choice, and whether amounts are hidden, for each person in
+`.AppData/ElastOS/Wallet/view.json` of their own root. Wallet reads both as
+`view` in its summary and sends one change at a time to
+`POST /api/apps/wallet/view`, `{"currency": "usd" | "btc" | "ela"}` or
+`{"hidden": true | false}`. A file that Home cannot read gives `view: null`, and
+Wallet then opens with every amount hidden. An open Wallet follows each later
+read, and keeps what it shows when one fails. The setting has no authority.
+
+A wallet request in a list of notifications carries `asks`, Home's own word for
+what it is for: `address`, `message`, `data`, `payment`, `allowance`,
+`instruction`, `transaction` or `other`. The desktop's notice uses it and names
+Browser, Marketplace or Creator, never a site. The site stands in Inbox and in
+Wallet, also in its Activity, as `requesting_origin` (N7).
 
 The built-in EVM card lists each network's balance. The built-in Bitcoin card
 keeps its own balance, Receive and key management. UniSat proves Bitcoin address
@@ -286,9 +307,47 @@ Send shows a payment only when the address can pay the amount and the highest
 fee. Otherwise `send/review` answers with what the address has, the fee and the
 most it can send, and Runtime keeps nothing that could be signed.
 
+Several Wallet windows can each show a payment of their own, up to eight for one
+person and sign-in, and each signs exactly what it showed. The chain takes one
+payment for each number of an address: when another window used that number
+first, the payment has to be reviewed again.
+
+On Base the review also has `extra_fee`: twice of what Base takes beside the gas
+now, because it changes with every block. It is null when Base did not say, and
+the page then says that it is not known. It is never counted as nothing.
+
+Every page of Send names the address that pays in its first line. When Wallet
+shows another address as the chosen one, the page says why that one does not
+pay: another wallet's address cannot be used here, or it has no coins that Send
+knows. A review that Home prepared for a different address is not shown.
+"Transaction sent" is a sheet of its own that stays until the person closes it.
+While they work in another sheet it waits. Wallet's one status line stands where
+the person is: when its place at the top is scrolled away or covered, it lies in
+front of the page.
+
 When a person opens Activity, `POST /api/apps/wallet/wallet/activity/check` asks
 the chain once about each payment that Runtime signed for this person and could
 not confirm, at most the 12 newest. It signs and sends nothing.
+
+A payment that another wallet has to sign is handed over once. Home looks for
+that wallet and for the paying address first, so a wrong address or a slow
+wallet uses nothing up. How the handover can end:
+
+| What happened | What is known | The same payment again |
+|---|---|---|
+| The wallet said no, to the payment or to the chain it needs | surely nothing signed (`declined`) | asked anew at once |
+| Home stopped before it asked the wallet: another address, another chain, or the window is closed | surely nothing signed (`declined` with `not_asked`) | asked anew at once |
+| The wallet gave a hash, in time or late, also after its owner gave the payment up | signed and sent | asked anew with the words that it was sent before |
+| The wallet did not answer, failed after it was asked, or the browser was closed | not known | the same request; nothing new |
+
+Only an answer that says "nothing was signed" frees a payment. What is not known
+stands first in Activity with its amount and receiver and two buttons. "Look at
+the chain" sends `request_id` to `activity/check`, which answers `number_used`:
+whether the address used the payment's number or a later one, or null when
+nobody could look. It ends nothing, because the wallet can still hold its
+question. "It was not sent" is the owner's own word, asked once more and sent as
+`not_sent` to the reject route, which only Wallet may use. A hash that comes
+after it is still recorded, and Activity then says both.
 
 For built-in EVM transaction requests, wallet-provider only signs
 `elastos.chain.unsigned_transaction_intent/v1` payloads produced by
@@ -357,6 +416,15 @@ that reports the linked address first, preferring MetaMask among matches. If non
 reports it, the request stays pending and the window offers Check again and
 Close window. Home retains the signer check after the handoff. Each selected
 wallet is checked again before dispatch. UniSat uses its own provider contract.
+
+A yes in the wallet counts only while the window that asked is there and waits.
+Closing the window, Cancel, and 60 seconds without an answer end the attempt in
+Home: no signature is asked for any more, and one that comes is not used. Only
+when Home is already saving the address does it finish, and the window shows it
+as connected. Home tells an open Wallet what it saved, also when the window is
+gone. A wallet shows its account question once, so a new attempt waits for the
+one that is still open. A payment or a signature for an app has no such end: its
+real answer is recorded whenever it comes.
 
 The window retains wallet identity only for its current action. A successful
 link or approval returns the selected wallet's name, rdns and optional data-image

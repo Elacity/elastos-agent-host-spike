@@ -100,6 +100,24 @@ pub(crate) async fn community_status(
     )
 }
 
+/// Mounted only behind the daemon's shell authentication. Answer for the one
+/// requested public key so the private provider root inventory stays local.
+pub(crate) fn custody_share_probe_router<S: Clone + Send + Sync + 'static>(
+    data_dir: Option<std::path::PathBuf>,
+) -> axum::Router<S> {
+    axum::Router::new().route(
+        "/api/custody/local-share/:node_key",
+        axum::routing::get(move |Path(key): Path<String>| async move {
+            if let Some(dir) = data_dir {
+                if crate::custody_pool_setup::local_share_online(&dir, &key).await {
+                    return StatusCode::NO_CONTENT;
+                }
+            }
+            StatusCode::SERVICE_UNAVAILABLE
+        }),
+    )
+}
+
 // Capsule management
 
 #[derive(Serialize)]
@@ -241,11 +259,11 @@ pub(crate) async fn resident_frame(
         }
     }
     if app.is_none() {
-        // The person whose app ended with an error reads why, for as long as
-        // the ended app is listed. Nobody else hears of it.
+        // The person whose app ended with an error, or was opened again, reads
+        // why, for as long as the ended app is listed. Nobody else hears of it.
         let info = runtime.get_capsule(&query.app).await;
         let mine = info.filter(|info| info.principal.as_deref() == Some(principal.as_str()));
-        if let Some(why) = mine.and_then(|info| info.error_for_its_person()) {
+        if let Some(why) = mine.and_then(|info| crate::app_openers::why_it_ended(&info)) {
             return Json(ended_frame(&why)).into_response();
         }
     }

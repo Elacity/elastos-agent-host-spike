@@ -18,7 +18,6 @@ let activationFailure = false;
 let dispatchPending = false;
 let dispatchUnavailableReason = null;
 let failure = false;
-let delayStatus = null;
 let delayUse = null;
 let delayRetention = null;
 let wrongIdentity = false;
@@ -35,6 +34,46 @@ let useRefusal = null;
 let modelMemoryFit = "fits";
 let modelStartBlockedBy;
 const fixtureErrors = [];
+/** What the page has to send comes, or the run ends and says what did not. */
+function comes(sent, what) {
+  let timer;
+  const late = new Promise((_, refuse) => { timer = setTimeout(() => refuse(new Error(`${what} did not come`)), 30000); });
+  return Promise.race([sent, late]).finally(() => clearTimeout(timer));
+}
+/** Holds the next answer about a preparation in the page. `held` ends when it is there. `give` lets the page read it,
+    also after it stopped waiting for it, and ends with what it said when the page has done with it. */
+async function holdNextLook(frame) {
+  const body = frame.locator("body");
+  await body.evaluate(node => {
+    delete node.dataset.look;
+    const nativeFetch = window.fetch;
+    const given = new Promise(give => { window.giveLook = give; });
+    window.fetch = async (url, options) => {
+      if (url !== "/api/capsules/interfaces/invoke" || JSON.parse(options?.body || "{}").method !== "content.status") {
+        return nativeFetch(url, options);
+      }
+      window.fetch = nativeFetch;
+      const response = await nativeFetch(url, { ...options, signal: undefined });
+      const words = await response.text();
+      response.text = async () => {
+        node.dataset.look = "held";
+        await given;
+        // A task runs after the request/invoke/poll continuation microtasks settle.
+        setTimeout(() => { window.lookSaid = JSON.parse(words).output; node.dataset.look = "read"; }, 0);
+        return words;
+      };
+      return response;
+    };
+  });
+  return {
+    held: () => frame.locator('body[data-look="held"]').waitFor(),
+    async give() {
+      await body.evaluate(() => window.giveLook());
+      await frame.locator('body[data-look="read"]').waitFor();
+      return body.evaluate(() => window.lookSaid);
+    },
+  };
+}
 function preparation() {
   return phase === "unprepared" ? null : { operation_id: operation, cid: selectedCid, state: phase,
     total_bytes: 1024, completed_bytes: phase === "capacity_pending" ? 0 : ["admitted", "reclaimed"].includes(phase) ? 1024 : 256,
@@ -125,7 +164,6 @@ const server = createServer(async (req, res) => {
       const result = { schema: "elastos.capsules.invoke-result/v1", status: "ok", capsule: input.capsule, interface: input.interface, method: input.method,
         request_id: wrongIdentity ? "other-request" : input.request_id, request_binding: {}, output };
       const reply = () => json(result);
-      if (method.operation === "status" && delayStatus) { delayStatus(reply); return; }
       if (method.operation === "use" && delayUse) { delayUse(reply); return; }
       if (method.operation === "retention" && delayRetention) { delayRetention(reply, output); return; }
       reply(); return;
@@ -329,7 +367,7 @@ try {
     let releaseUse;
     const useReceived = new Promise(resolveUse => { delayUse = reply => { releaseUse = reply; resolveUse(); }; });
     await frame.getByRole("button", { name: acquire, exact: true }).evaluate(button => { button.click(); button.click(); });
-    await useReceived;
+    await comes(useReceived, "Get");
     assert.equal(calls.filter(c => c.method === "content.use").length, 1, "double-click dispatches once");
     delayUse = null; releaseUse();
     await frame.getByRole("button", { name: stop, exact: true }).waitFor();
@@ -397,7 +435,7 @@ try {
         delayRetention = reply => { releaseOpen = reply; resolveRetention(); };
       });
       await frame.getByRole("button", { name: "Open in Assistant", exact: true }).click();
-      await openRetention;
+      await comes(openRetention, "Keep of Open");
       assert.equal((await page.evaluate(() => window.homeMessages)).filter(message => message?.type === "home:open-target").length, 0,
         "Open waits for Keep acknowledgement");
       assert.deepEqual(calls.at(-1).input, { cid, keep: true });
@@ -459,7 +497,7 @@ try {
       });
       // Click does not wait for the checked state while the test holds the ack.
       await frame.getByRole("checkbox", { name: "Keep on this Home" }).click();
-      const pendingRetentionAck = await retentionReceived;
+      const pendingRetentionAck = await comes(retentionReceived, "Keep");
       assert.equal(pendingRetentionAck.admitted, false, "retention acknowledgement captures the pending preparation");
       assert.equal(pendingRetentionAck.kept, true);
       phase = "admitted";
@@ -538,7 +576,7 @@ try {
     else await frame.locator("body").evaluate(() => window.dispatchEvent(new MessageEvent("message", {
       origin: "null", source: window.parent, data: { type: "elastos:menu-command", cmd: "refresh" },
     })));
-    await catalogReceived;
+    await comes(catalogReceived, "Refresh");
     assert.equal(await frame.getByRole("button", { name: acquire, exact: true }).isDisabled(), true);
     await frame.getByRole("button", { name: acquire, exact: true }).evaluate(n => n.click());
     assert.equal(calls.filter(c => c.method === "content.use").length, beforeRefreshUses, "catalog refresh blocks old-model mutation");
@@ -615,31 +653,10 @@ try {
     await refreshModels();
     await frame.getByText("Models are unavailable. Check your connection and trusted catalog, then retry.", { exact: true }).waitFor();
     malformedRuntime = false; phase = "preparing";
-    await frame.locator("body").evaluate(() => {
-      const nativeFetch = window.fetch;
-      let delivered;
-      window.modelStatusDelivered = new Promise(resolveDelivery => { delivered = resolveDelivery; });
-      // Let one real status reply survive abort, proving identity guards after delivery.
-      window.fetch = async (url, options) => {
-        if (url !== "/api/capsules/interfaces/invoke" || JSON.parse(options?.body || "{}").method !== "content.status") {
-          return nativeFetch(url, options);
-        }
-        window.fetch = nativeFetch;
-        const response = await nativeFetch(url, { ...options, signal: undefined });
-        const readText = response.text.bind(response);
-        response.text = async () => {
-          const text = await readText();
-          // A task runs after the request/invoke/poll continuation microtasks settle.
-          setTimeout(() => delivered(JSON.parse(text).output), 0);
-          return text;
-        };
-        return response;
-      };
-    });
-    let releaseStatus;
-    const statusReceived = new Promise(resolveStatus => { delayStatus = reply => { releaseStatus = reply; resolveStatus(); }; });
+    // One real status reply survives abort, proving identity guards after delivery.
+    const oldLook = await holdNextLook(frame);
     await refreshModels();
-    await statusReceived;
+    await oldLook.held();
     await frame.locator("body").evaluate(() => {
       Object.defineProperty(document, "hidden", { configurable: true, value: true });
       document.dispatchEvent(new Event("visibilitychange"));
@@ -679,8 +696,7 @@ try {
     if (app === "system") await frame.getByText("Content details", { exact: true }).click();
     if (app === "marketplace") await frame.getByText("Technical details", { exact: true }).click();
     await frame.locator(app === "marketplace" ? ".technical-details li" : ".model-identity").filter({ hasText: selectedCid }).waitFor();
-    delayStatus = null; releaseStatus();
-    const deliveredStatus = await frame.locator("body").evaluate(() => window.modelStatusDelivered);
+    const deliveredStatus = await oldLook.give();
     assert.equal(deliveredStatus.cid, cid, "old status actually reaches the consumer after the CID switch");
     assert.equal(deliveredStatus.operation_id, operation);
     assert.equal(await frame.getByRole("button", { name: stop, exact: true }).count(), 0, "late old operation cannot replace new identity");
@@ -698,7 +714,7 @@ try {
       await frame.locator("body").evaluate(() => window.dispatchEvent(new MessageEvent("message", {
         origin: "null", source: window.parent, data: { type: "elastos:menu-command", cmd: "refresh" },
       })));
-      await frame.getByText("No verified model is available. Ask your administrator to configure a trusted catalog.", { exact: true }).waitFor();
+      await frame.getByText("No verified model is available. This version of Home offers none for this computer.", { exact: true }).waitFor();
       assert.equal(await frame.locator("[data-model-management]").evaluate(node => node === window.fixtureOpenModelDetail), true, "CID rotation leaves the same detail controller mounted");
       assert.match(await frame.locator(".technical-details li:has-text('Content ID:')").innerText(), new RegExp(detailCid), "the open detail keeps its original CID");
       assert.equal(await frame.locator('[data-model-control="use"], [data-model-control="keep"], [data-model-control="cancel"]').count(), 0, "the previous detail exposes no actions for the replacement CID");

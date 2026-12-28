@@ -42,6 +42,7 @@ test("a superseded wallet change cannot settle a newer account refresh", async (
       readText: () => "",
       readWalletInventory: async () => ({ principal_id: "" }),
       walletSigninMethods: { principal_id: "" },
+      signedInAccountId: "",
       waitForAccountListRelease: async () => {},
       renderAccounts: () => events.push("render"),
       document: { querySelector: () => button, dispatchEvent: event => events.push([event.type, event.detail.requestId, event.detail.generation]) },

@@ -82,6 +82,9 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/marketplace/channel-access",
     "POST /api/apps/marketplace/listing",
     "POST /api/apps/people/contacts/look",
+    // New with 2.1. It writes down which payment took the place of another one: only for
+    // Creator and Marketplace, and only for the payments of the person who asks.
+    "POST /api/apps/protected-content/fee-replacement",
     "POST /api/apps/people/contacts/remove",
     "POST /api/apps/people/contacts/request",
     "POST /api/apps/people/discovery",
@@ -120,6 +123,7 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/system/wallet/default",
     "POST /api/apps/system/wallet/managed",
     "POST /api/apps/system/www-policy",
+    "POST /api/apps/wallet/view",
     "POST /api/apps/wallet/web-access",
     "POST /api/apps/wallet-walletconnect/internet",
     "POST /api/apps/wallet-walletconnect/relay-admission",
@@ -138,6 +142,7 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/wallet/wallet/managed-approvals/:request_id/approve",
     "POST /api/apps/wallet/wallet/send",
     "POST /api/apps/wallet/wallet/send/review",
+    "POST /api/auth/home/change-passphrase",
     "POST /api/auth/home/lock",
     "POST /api/auth/home/unlock",
     "POST /api/auth/home/wrap-keys",
@@ -147,6 +152,8 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/auth/passkeys/:proof_binding_id/promote-admin",
     "POST /api/auth/recovery/full-export",
     "POST /api/auth/recovery/kit-saved",
+    // New with 2.1. It deletes Recovery Kits that lie on this Home, after a new passkey check.
+    "POST /api/auth/recovery/local-archives/remove",
     "POST /api/apps/home/frame/picker",
     "POST /api/auth/home/later",
     "POST /api/auth/recovery/full-import",
@@ -172,6 +179,8 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/home/publisher-trust/request",
     "POST /api/home/publisher-trust/revoke",
     "POST /api/home/publisher-trust/waiting",
+    // New with 2.1. It changes where this Home keeps its shares, so it is the owner's alone.
+    "POST /api/protected-content/default-pool/connect",
     "PUT /api/provider/object/upload",
     "DELETE /api/provider/object/upload/:upload_id",
     "PUT /api/provider/object/upload/:upload_id/chunk",
@@ -493,6 +502,8 @@ async fn a_visitor_can_still_read_open_apps_and_sign_out() {
         ("POST", "/api/provider/model/offers_list", false),
         ("POST", "/api/provider/object/write", true),
         ("POST", "/api/provider/object/publish", true),
+        // New with 2.1: Marketplace buys one item of a seller with it.
+        ("POST", "/api/provider/object/buy_offer", true),
         ("POST", "/api/provider/model/runs_create", true),
         // A provider operation nobody has classified.
         ("POST", "/api/provider/object/unknown", true),

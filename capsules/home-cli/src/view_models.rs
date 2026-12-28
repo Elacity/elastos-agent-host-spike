@@ -2,6 +2,29 @@ fn home_action_indices(snapshot: &HomeSnapshot) -> Vec<usize> {
     prioritized_action_indices(snapshot, HOME_ACTION_IDS)
 }
 
+fn leaves_out(snapshot: &HomeSnapshot, name: &str) -> bool {
+    let catalog = snapshot.capsule_catalog.as_ref();
+    (catalog.and_then(|catalog| catalog["policy"]["left_out"].as_array()))
+        .is_some_and(|parts| parts.iter().any(|part| part == name))
+}
+
+/// False where the installed release leaves out chats, contacts and sharing.
+fn has_people(snapshot: &HomeSnapshot) -> bool {
+    !leaves_out(snapshot, "people")
+}
+
+/// Help names no command that leads to something the release leaves out.
+fn offered_help(lines: Vec<String>, snapshot: &HomeSnapshot) -> Vec<String> {
+    let of_people = |line: &String| {
+        let command = line.split_whitespace().next();
+        !has_people(snapshot) && matches!(command, Some("people" | "exits"))
+    };
+    if lines.first().is_some_and(of_people) {
+        return vec![NO_PEOPLE_TEXT.to_string()];
+    }
+    lines.into_iter().filter(|line| !of_people(line)).collect()
+}
+
 fn people_actions(snapshot: &HomeSnapshot) -> Vec<PeopleAction> {
     let mut actions = Vec::new();
     for contact in &snapshot.people.contacts {
@@ -432,7 +455,10 @@ fn home_next_step(snapshot: &HomeSnapshot, notice: Option<&str>) -> Option<Strin
         );
     }
     if quick_launch_action_indices(snapshot).is_empty() {
-        return Some("Use Tab to choose Inbox, People, Apps, or System.".to_string());
+        let people = if has_people(snapshot) { "People, " } else { "" };
+        return Some(format!(
+            "Use Tab to choose Inbox, {people}Apps, or System."
+        ));
     }
     Some("Press Enter for the selected action, or Tab to choose another area.".to_string())
 }

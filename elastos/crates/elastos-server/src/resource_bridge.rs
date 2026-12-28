@@ -1885,8 +1885,8 @@ struct PlanStep {
     capsule_id: String,
     data_dir: PathBuf,
     book: Option<Arc<std::sync::Mutex<crate::runtime::PlanBook>>>,
-    /// The step asks the owner's model, and ends with the answer.
-    asks_model: bool,
+    /// The step asks the owner's model: the one that stood there for their yes.
+    asks_model: Option<String>,
 }
 
 tokio::task_local! {
@@ -2795,7 +2795,7 @@ pub(crate) async fn dispatch_agent_plan_step(
         capsule_id: capsule_id.to_string(),
         data_dir: data_dir.to_path_buf(),
         book: ctx.plan_book.clone(),
-        asks_model,
+        asks_model: asks_model.then(|| step["revision"].as_str().unwrap_or_default().into()),
     };
     let response = PLAN_STEP
         .scope(step, authorize_and_dispatch_resource_invoke(&request, &ctx))
@@ -4641,11 +4641,7 @@ async fn dispatch_admitted_effect(
 
     // The parent owns principal storage in a managed Home. The scoped,
     // authorized path above handles protected reads and writes.
-    if dispatch.scheme == "localhost"
-        && matches!(
-            elastos_common::localhost::parse_localhost_uri(&dispatch.resource),
-            Some(("Users" | "UsersAI", _))
-        )
+    if crate::library::in_a_persons_folders(&dispatch.resource)
         && principal_data_dir(bridge_ctx.data_dir.as_deref()).as_deref()
             != bridge_ctx.data_dir.as_deref()
     {
@@ -4675,7 +4671,7 @@ async fn dispatch_admitted_effect(
                     resource_error_response("denied", AGENT_ACCOUNT_UNAVAILABLE),
                 );
             }
-            if current_plan_step().is_some_and(|step| step.asks_model) {
+            if current_plan_step().is_some_and(|step| step.asks_model.is_some()) {
                 // The account counts a run by what the model's offer allows, and
                 // knows only offers that were listed.
                 let _ = list_model_offers(bridge_ctx).await;
@@ -4715,7 +4711,7 @@ async fn dispatch_admitted_effect(
         }
     }
 
-    let asks_model = current_plan_step().is_some_and(|step| step.asks_model);
+    let asks_model = current_plan_step().is_some_and(|step| step.asks_model.is_some());
     let result = if dispatch.scheme == "model" && asks_model {
         Ok(answer_plan_question(bridge_ctx, &dispatch.request, token).await)
     } else if dispatch.scheme == "model" && dispatch.operation == "runs_get" {
@@ -4726,10 +4722,12 @@ async fn dispatch_admitted_effect(
         let registry = bridge_ctx.provider_registry.clone();
         runs.create(registry, dispatch.request.clone()).await
     } else {
-        bridge_ctx
-            .provider_registry
-            .send_raw(&dispatch.scheme, &dispatch.request)
-            .await
+        let asked = (&*dispatch.scheme, &*dispatch.operation, &*dispatch.resource);
+        let (registry, home) = (
+            &bridge_ctx.provider_registry,
+            bridge_ctx.data_dir.as_deref(),
+        );
+        crate::library::send_raw_between_moves(registry, home, asked, &dispatch.request).await
     };
     match result {
         Ok(mut result) => {
@@ -4813,14 +4811,15 @@ fn acting_agent_owner(data_dir: &Path, requester_id: &str) -> anyhow::Result<Str
 async fn owners_model(
     ctx: &BridgeContext,
     data_dir: &Path,
-    owner_id: &str,
+    (owner_id, agent_id): (&str, &str),
 ) -> Result<serde_json::Value, &'static str> {
     let chosen = crate::api::gateway::GatewayState::chosen_model(data_dir, owner_id)
         .map_err(|_| "Home could not read which model you chose. Unlock Home and try again.")?;
-    let offers = list_model_offers(ctx)
+    let listed = list_model_offers(ctx)
         .await
         .map_err(|()| "Home's models do not answer. Open Assistant and look there.")?;
-    let offer = crate::api::gateway::pick_model(&offers, chosen.as_deref())?;
+    let chosen = chosen.as_deref();
+    let offer = crate::api::gateway::plan_model(&listed, chosen, data_dir, agent_id)?;
     // The app's signed list bounds the run too. A plan that this list would end
     // is not shown to the owner first.
     let run = serde_json::json!({ "offer_id": offer["id"] });
@@ -4846,21 +4845,16 @@ async fn submit_agent_plan_response(
     bridge_ctx: &BridgeContext,
     plan: &serde_json::Value,
 ) -> serde_json::Value {
+    let refused = |why: &str| resource_error_response("submit_agent_plan_refused", why);
     let Some(data_dir) = bridge_ctx.data_dir.as_deref() else {
-        return resource_error_response(
-            "submit_agent_plan_refused",
-            "agent plan submission requires the Runtime data directory",
-        );
+        return refused("agent plan submission requires the Runtime data directory");
     };
     let Some(requester_id) = bridge_ctx.principal_id.as_deref() else {
-        return resource_error_response(
-            "submit_agent_plan_refused",
-            "agent plan submission requires an admitted agent principal",
-        );
+        return refused("agent plan submission requires an admitted agent principal");
     };
     let owner_id = match acting_agent_owner(data_dir, requester_id) {
         Ok(owner_id) => owner_id,
-        Err(err) => return resource_error_response("submit_agent_plan_refused", &err.to_string()),
+        Err(err) => return refused(&err.to_string()),
     };
     if let Some(request_id) = plan.get("request_id").and_then(serde_json::Value::as_str) {
         return park_for_agent_plan_result(
@@ -4873,28 +4867,22 @@ async fn submit_agent_plan_response(
         .await;
     }
     let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return resource_error_response(
-            "submit_agent_plan_refused",
-            "the system clock is before the Unix epoch",
-        );
+        return refused("the system clock is before the Unix epoch");
     };
     let now = elapsed.as_secs();
     // The agent that Home admitted for this run signs, and no other.
     let signer = crate::agents::live_agent_did(data_dir, &owner_id, requester_id);
     let admitted = bridge_ctx.principal_did.as_deref();
     if admitted.is_none() || !matches!(&signer, Ok(did) if did.as_deref() == admitted) {
-        return resource_error_response(
-            "submit_agent_plan_refused",
-            "the agent's identity is not the one this run was started with",
-        );
+        return refused("the agent's identity is not the one this run was started with");
     }
     let offer = if crate::api::gateway::plan_asks_model(plan) {
-        match owners_model(bridge_ctx, data_dir, &owner_id).await {
+        match owners_model(bridge_ctx, data_dir, (&owner_id, requester_id)).await {
             Ok(offer) => Some(offer),
             Err(why) => {
                 // The owner reads this beside the agent in System.
                 crate::api::gateway::note_refused_plan(data_dir, requester_id, Some(why));
-                return resource_error_response("submit_agent_plan_refused", why);
+                return refused(why);
             }
         }
     } else {
@@ -4924,7 +4912,7 @@ async fn submit_agent_plan_response(
                 if let Err(err) =
                     retain_agent_plan_dispatch_authority(request_id, &owner_id, bridge_ctx, step)
                 {
-                    return resource_error_response("submit_agent_plan_refused", &err.to_string());
+                    return refused(&err.to_string());
                 }
             }
             serde_json::json!({
@@ -4935,7 +4923,7 @@ async fn submit_agent_plan_response(
                 },
             })
         }
-        Err(err) => resource_error_response("submit_agent_plan_refused", &err.to_string()),
+        Err(err) => refused(&err.to_string()),
     }
 }
 
@@ -5451,7 +5439,7 @@ async fn list_model_offers(ctx: &BridgeContext) -> Result<serde_json::Value, ()>
     if let Some(ref budget) = ctx.model_budget {
         cache_model_offers(budget, &listed);
     }
-    Ok(listed["data"]["offers"].clone())
+    Ok(listed["data"].clone())
 }
 
 /// How long a step waits for the model. It ends inside the time that a plan's
@@ -5470,8 +5458,9 @@ async fn answer_plan_question(
         return ended("model_failed");
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(PLAN_ANSWER_SECS);
-    let registry = ctx.provider_registry.clone();
-    let Ok(mut now) = runs.create(registry, request.clone()).await else {
+    let gone = || instance_has_ended(ctx);
+    let asked = runs.create_when_free(&ctx.provider_registry, request, deadline, gone);
+    let Ok(mut now) = asked.await else {
         return ended("model_failed");
     };
     let Some(run) = now["data"]["run_id"].as_str().map(str::to_string) else {
@@ -5492,16 +5481,15 @@ async fn answer_plan_question(
     };
     let mut was_read = false;
     loop {
-        // What a new run says first can leave out the answer. A read has it.
+        // What a completed run says first can leave out the answer. A read has it.
         let output = &now["data"]["terminal"]["output"];
         let over = crate::api::gateway::run_result_is_terminal(&now);
-        if over && (output.is_object() || was_read) {
+        if over && (output.is_object() || now["data"]["status"] != "completed" || was_read) {
             runs.note(&run, &now);
-            let whole = now["data"]["status"] == "completed";
-            return match output["text"].as_str().filter(|_| whole) {
-                Some(text) => serde_json::json!({"status": "ok", "data": {"text": text}}),
-                None if instance_has_ended(ctx) => ended("stopped"),
-                None => ended("model_failed"),
+            return match crate::api::gateway::model_answer(&now) {
+                Ok(text) => serde_json::json!({"status": "ok", "data": {"text": text}}),
+                Err(_) if instance_has_ended(ctx) => ended("stopped"),
+                Err(why) => ended(why),
             };
         }
         if instance_has_ended(ctx) {
@@ -5834,6 +5822,12 @@ async fn reserve_model_create(
         .get(offer_id)
         .cloned()
         .ok_or_else(|| invalid("model offer must be listed before a run"))?;
+    // `bound` goes out with the run, so this is the last look at what is there.
+    let allowed = current_plan_step().and_then(|step| step.asks_model);
+    if allowed.is_some_and(|revision| revision != bound.revision) {
+        let why = "the model or its settings changed since this plan was made";
+        return Err(resource_error_response("model_changed", why));
+    }
     let binding = RuntimeCreateBinding {
         schema: RUNTIME_CREATE_BINDING_SCHEMA.to_string(),
         principal_id: budget.agent.principal().to_string(),
@@ -13979,6 +13973,217 @@ pub(crate) mod tests {
         assert_eq!(provider.requests().await.len(), 1);
     }
 
+    /// The helper that saves and deletes in such a root may lock nothing in its
+    /// box. Home asks it only when Library is not in the middle of a move.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_and_a_delete_on_a_root_without_protection_wait_for_a_move() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:unprotected";
+        let root = crate::auth::principal_localhost_root(principal_id);
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(principal_id.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        crate::auth::store_test_human_principal(temp.path(), principal_id);
+        ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
+        let provider = Arc::new(CapturingProvider::default());
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let note = format!("{root}/Documents/note.txt");
+        let body = serde_json::json!({"content": [42], "append": false});
+        let ask = |operation: &str, action: Action, body: serde_json::Value| {
+            let request = serde_json::json!({
+                "uri": note, "operation": operation, "body": body,
+                "token": bridge_token(&ctx, &note, action),
+            });
+            let ctx = ctx.clone();
+            async move { authorize_and_dispatch_resource_invoke(&request, &ctx).await }
+        };
+        let changes = [
+            ("write", Action::Write, body),
+            ("delete", Action::Delete, serde_json::json!({})),
+        ];
+        for (number, (operation, action, body)) in changes.into_iter().enumerate() {
+            let library_moves = crate::library::no_move_during("write", &note).await;
+            assert!(library_moves.is_some());
+            // Looking changes nothing and waits for nobody.
+            ask("stat", Action::Read, serde_json::json!({})).await;
+            assert_eq!(provider.requests().await.len(), 2 * number + 1);
+            let change = tokio::spawn(ask(operation, action, body));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let asked = provider.requests().await.len();
+            assert_eq!(asked, 2 * number + 1, "{operation} did not wait");
+            drop(library_moves);
+            let answer = change.await.unwrap();
+            assert_eq!(answer["type"], "resource_result", "{operation}: {answer}");
+            assert_eq!(provider.requests().await.len(), 2 * number + 2);
+        }
+    }
+
+    /// A helper that is in the middle of a request. It finishes that also when
+    /// nobody waits for the answer any more, or it never does.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct BusyHelper {
+        path: std::path::PathBuf,
+        begun: tokio::sync::Notify,
+        may_end: Arc<tokio::sync::Notify>,
+        ended: tokio::sync::Notify,
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Provider for BusyHelper {
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("not used".into()))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["localhost"]
+        }
+
+        fn name(&self) -> &'static str {
+            "busy-localhost"
+        }
+
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            let (path, may_end) = (self.path.clone(), self.may_end.clone());
+            let deletes = request["op"] == "delete";
+            let work = tokio::spawn(async move {
+                may_end.notified().await;
+                match deletes {
+                    true => std::fs::remove_file(path).is_ok(),
+                    false => std::fs::write(path, b"new text").is_ok(),
+                }
+            });
+            self.begun.notify_one();
+            let done = work.await.unwrap();
+            Ok(serde_json::json!({"status": if done { "ok" } else { "error" }}))
+        }
+
+        async fn shutdown(&self) -> Result<(), ProviderError> {
+            self.ended.notify_one();
+            Ok(())
+        }
+    }
+
+    /// A Home whose person has no protection yet, with a note in Documents.
+    #[cfg(unix)]
+    async fn home_with_a_busy_helper() -> (tempfile::TempDir, BridgeContext, Arc<BusyHelper>, String)
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:unprotected";
+        let root = crate::auth::principal_localhost_root(principal_id);
+        crate::auth::store_test_human_principal(temp.path(), principal_id);
+        let note = format!("{root}/Documents/a.txt");
+        let path = elastos_common::localhost::rooted_localhost_fs_path(temp.path(), &note).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"old text").unwrap();
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(principal_id.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
+        let helper = Arc::new(BusyHelper {
+            path,
+            ..BusyHelper::default()
+        });
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", helper.clone())
+            .await
+            .expect("test provider claim");
+        (temp, ctx, helper, note)
+    }
+
+    /// The app is stopped, or its caller leaves, while the helper saves or deletes.
+    /// A rename in Library still waits for the helper, so it moves what is saved.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rename_waits_for_the_helper_when_the_app_has_left() {
+        for (operation, action) in [("write", Action::Write), ("delete", Action::Delete)] {
+            let (temp, ctx, helper, note) = home_with_a_busy_helper().await;
+            let body = match operation {
+                "write" => serde_json::json!({"content": b"new text", "append": false}),
+                _ => serde_json::json!({}),
+            };
+            let request = serde_json::json!({
+                "uri": note, "operation": operation, "body": body,
+                "token": bridge_token(&ctx, &note, action),
+            });
+            let app = tokio::spawn(async move {
+                authorize_and_dispatch_resource_invoke(&request, &ctx).await
+            });
+            helper.begun.notified().await;
+            app.abort();
+            assert!(app.await.unwrap_err().is_cancelled());
+
+            let library = crate::library::ObjectProvider::new(
+                temp.path().to_path_buf(),
+                std::sync::Weak::new(),
+            );
+            let rename = tokio::spawn(async move {
+                let rename = serde_json::json!({
+                    "op": "rename", "principal_id": "person:local:unprotected",
+                    "uri": note, "name": "b.txt",
+                });
+                library.send_raw(&rename).await.unwrap()
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(
+                !rename.is_finished(),
+                "{operation}: the rename did not wait"
+            );
+            helper.may_end.notify_one();
+            let renamed = tokio::time::timeout(std::time::Duration::from_secs(60), rename);
+            let renamed = renamed.await.expect("the turn never ends").unwrap();
+            assert!(!helper.path.exists(), "{operation}: {renamed}");
+            let moved = std::fs::read(helper.path.with_file_name("b.txt")).ok();
+            if operation == "write" {
+                assert_eq!(renamed["status"], "ok", "{renamed}");
+                assert_eq!(moved.unwrap(), b"new text");
+            } else {
+                assert_eq!(renamed["status"], "error", "{renamed}");
+                assert_eq!(moved, None);
+            }
+        }
+    }
+
+    /// A helper that never answers is ended, and only then may Library move the
+    /// file. The person is told, and no app waits for that helper again.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_that_never_answers_is_ended_and_holds_no_folder() {
+        let (temp, ctx, helper, note) = home_with_a_busy_helper().await;
+        let request = serde_json::json!({
+            "uri": note, "operation": "delete", "body": {},
+            "token": bridge_token(&ctx, &note, Action::Delete),
+        });
+        let asked = (request.clone(), ctx.clone());
+        let app = tokio::spawn(async move {
+            authorize_and_dispatch_resource_invoke(&asked.0, &asked.1).await
+        });
+        // No time runs before: another test may have the turn.
+        helper.begun.notified().await;
+        let hour = std::time::Duration::from_secs(3600);
+        let ended = tokio::time::timeout(hour, helper.ended.notified()).await;
+        assert!(ended.is_ok(), "nothing ends it");
+        let answer = app.await.unwrap();
+        assert_eq!(answer["code"], "provider_error", "{answer}");
+        assert!(crate::library::no_move_during("delete", &note)
+            .await
+            .is_some());
+        let told = crate::local_apps::local_apps_refusal(temp.path()).unwrap();
+        assert!(told.ends_with("Restart Home."), "{told}");
+        let mut again = request;
+        again["token"] = bridge_token(&ctx, &note, Action::Delete).into();
+        let again = authorize_and_dispatch_resource_invoke(&again, &ctx).await;
+        let off = crate::local_apps::LOCAL_APPS_OFF_TO_OTHERS;
+        assert!(again.to_string().contains(off), "{again}");
+        crate::local_apps::set_local_apps_refusal(temp.path(), None);
+    }
+
     /// Paths that reach the journal file but are not its canonical URI. The file
     /// path and token matching drop empty and `.` segments.
     #[cfg(unix)]
@@ -17799,6 +18004,8 @@ fn after() {
             production_counts_ignoring_cfg_test("issue_home_launch_token_for_auth_grant("),
             expected_counts(&[
                 ("elastos-server/src/api/auth_gateway.rs", 4),
+                // The owner's own session makes the default wallet at sign-up.
+                ("elastos-server/src/api/gateway_home_token.rs", 1),
                 // v2.0.2 WalletConnect sign-in completion: the Home and System
                 // tokens go through the same stored-root person issuer.
                 ("elastos-server/src/api/gateway_wallet_signin.rs", 2),
@@ -17867,6 +18074,11 @@ fn after() {
                 // The Bus request resolves its principal root from Runtime state.
                 ("elastos-server/src/api/gateway_provider_proxy.rs", 1),
                 ("elastos-server/src/api/gateway_transaction_effects.rs", 1),
+                // 2.1 moved the watcher that finishes a payment here.
+                (
+                    "elastos-server/src/api/gateway_transaction_effects/reconcile.rs",
+                    1
+                ),
             ]),
             "launch context construction sites"
         );
@@ -17945,8 +18157,8 @@ fn after() {
         assert!(
             one_line.contains(
                 "if home_keys && super::super::home_lock_gateway::owner_session( \
-                 &state.data_dir, headers, matches!(path, \"/api/auth/home/wrap-keys\" | \
-                 \"/api/auth/home/later\"), \
+                 &state.data_dir, headers, !matches!(path, \"/api/auth/home/lock\" | \
+                 \"/api/auth/home/unlock\"), \
                  ) .is_err() { return refused(); } if !public"
             ),
             "Home key changes require an owner before the shared launch gate"

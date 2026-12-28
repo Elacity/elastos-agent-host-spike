@@ -1,5 +1,8 @@
 use super::*;
-use crate::backends::{interpret_evm_rpc_batch, rate_limit_cooldown_log, rate_limit_retry_log};
+use crate::backends::{
+    interpret_evm_rpc_batch, rate_limit_cooldown_log, rate_limit_retry_log, transient_cooldown_log,
+    transient_retry_log,
+};
 
 /// The channel the creator-mint fixtures publish into. A mint now names its
 /// channel, so the tests name one too rather than leaning on a configured
@@ -31,6 +34,7 @@ use sha3::Digest as _;
 use x_wing::kem::{Decapsulator as _, KeyExport as _};
 use x_wing::TryKeyInit as _;
 
+mod fee_replacement;
 mod item_finality;
 mod mint_revert;
 mod rate_limit;
@@ -2109,22 +2113,23 @@ fn prepares_typed_evm_transaction_intent_without_node_write() {
 }
 
 /// With `with_funds` the answer also says what the address can pay with, and a
-/// payment over the balance still gets its fee.
+/// payment over the balance still gets its fee. What Base takes beside the gas
+/// is not known without its answer, and is never called nothing then.
 #[test]
 fn prepares_a_payment_with_what_the_address_can_pay() {
     const FROM: &str = "0x0000000000000000000000000000000000000001";
     const TO: &str = "0x0000000000000000000000000000000000000002";
     for (chain_id, latest, pending, value, estimated, funds) in [
         // The whole balance: the caller sees that nothing is left for the fee.
-        (20, "0x64", "0x64", "0x64", "0x64", ("0x64", "0x0")),
+        (20, "0x64", "0x64", "0x64", "0x64", ("0x64", Some("0x0"))),
         // More than the balance is not estimated as such.
-        (20, "0x64", "0x64", "0x65", "0x0", ("0x64", "0x0")),
+        (20, "0x64", "0x64", "0x65", "0x0", ("0x64", Some("0x0"))),
         // Coins on their way out, and coins on their way in.
-        (20, "0x64", "0xa", "0x1", "0x1", ("0xa", "0x0")),
-        (20, "0xa", "0x64", "0x1", "0x1", ("0xa", "0x0")),
-        (8453, "0x64", "0x64", "0x1", "0x1", ("0x64", "0xe")),
+        (20, "0x64", "0xa", "0x1", "0x1", ("0xa", Some("0x0"))),
+        (20, "0xa", "0x64", "0x1", "0x1", ("0xa", Some("0x0"))),
+        (8453, "0x64", "0x64", "0x1", "0x1", ("0x64", Some("0xe"))),
         // A chain with Base's number and without its fee contract.
-        (8453, "0x64", "0x64", "0x2", "0x2", ("0x64", "0x0")),
+        (8453, "0x64", "0x64", "0x2", "0x2", ("0x64", None)),
     ] {
         let (url, _) = spawn_scripted_rpc_server(
             [
@@ -2141,7 +2146,7 @@ fn prepares_a_payment_with_what_the_address_can_pay() {
                     json!([{"to": BASE_FEE_CONTRACT, "data": BASE_DATA_FEE_CALL}, "latest"]),
                     // Twice of 7 is kept back.
                     json!(match funds.1 {
-                        "0xe" => format!("0x{:064x}", 7),
+                        Some("0xe") => format!("0x{:064x}", 7),
                         _ => "0x".to_string(),
                     }),
                 ),
@@ -2605,7 +2610,7 @@ fn protected_content_rights_evidence_returns_canonical_evidence_at_finalized_blo
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x27", block_hash),
         ),
         (
@@ -2714,6 +2719,88 @@ fn protected_content_rights_evidence_after_a_backward_clock_step_keeps_the_opera
 }
 
 #[test]
+fn protected_content_rights_evidence_rejects_stale_finalized_block() {
+    let operation = protected_content_signed_operation();
+    let expected_data = encode_has_access_by_content_id_call(
+        "0x12345678",
+        operation
+            .statement()
+            .policy_body()
+            .content_access_id()
+            .as_bytes(),
+        &wallet_subject_hex(&operation),
+    )
+    .unwrap();
+    let block_hash = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sequence = vec![
+        ("eth_chainId", json!([]), json!("0x14")),
+        (
+            "eth_getBlockByNumber",
+            json!(["latest", false]),
+            finalized_block_json_at("0x27", block_hash, RIGHTS_EVIDENCE_NOW - 3_601),
+        ),
+        (
+            "eth_call",
+            json!([
+                { "to": "0x0000000000000000000000000000000000000001", "data": expected_data },
+                { "blockHash": block_hash, "requireCanonical": true }
+            ]),
+            evm_bool_word(true),
+        ),
+    ];
+    let mut provider = provider_with_rights_rpc_and_policies(
+        "http://127.0.0.1:9".to_string(),
+        "0x12345678",
+        protected_content_policy_sources(
+            "view",
+            vec![
+                spawn_rpc_sequence_asserting_server(sequence.clone()),
+                spawn_rpc_sequence_asserting_server(sequence),
+            ],
+        ),
+    );
+
+    assert_eq!(
+        error_code(provider.handle(Request::ProtectedContentRightsEvidence {
+            signed_runtime_release_operation: contract_hex(&operation),
+        })),
+        "stale_rights_finalized_observation"
+    );
+}
+
+#[test]
+fn protected_content_rights_evidence_rejects_missing_finalized_block_timestamp() {
+    let operation = protected_content_signed_operation();
+    let block_hash = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sequence = vec![
+        ("eth_chainId", json!([]), json!("0x14")),
+        (
+            "eth_getBlockByNumber",
+            json!(["latest", false]),
+            json!({ "number": "0x27", "hash": block_hash }),
+        ),
+    ];
+    let mut provider = provider_with_rights_rpc_and_policies(
+        "http://127.0.0.1:9".to_string(),
+        "0x12345678",
+        protected_content_policy_sources(
+            "view",
+            vec![
+                spawn_rpc_sequence_asserting_server(sequence.clone()),
+                spawn_rpc_sequence_asserting_server(sequence),
+            ],
+        ),
+    );
+
+    assert_eq!(
+        error_code(provider.handle(Request::ProtectedContentRightsEvidence {
+            signed_runtime_release_operation: contract_hex(&operation),
+        })),
+        "insufficient_rights_observations"
+    );
+}
+
+#[test]
 fn protected_content_rights_evidence_captures_denial_without_caller_supplied_result() {
     let operation = protected_content_signed_operation();
     let policy = operation.statement().policy_body();
@@ -2727,7 +2814,7 @@ fn protected_content_rights_evidence_captures_denial_without_caller_supplied_res
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json(
                 "0x2a",
                 "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -2775,7 +2862,7 @@ fn protected_content_rights_evidence_rejects_fewer_than_two_matching_sources() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json(
                 "0x2a",
                 "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -2849,7 +2936,7 @@ fn protected_content_rights_evidence_rejects_chain_and_finalized_block_mismatche
         ("eth_chainId", json!([]), json!("0x15")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json(
                 "0x2a",
                 "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -2908,7 +2995,7 @@ fn protected_content_rights_evidence_rejects_chain_and_finalized_block_mismatche
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json(
                 "0x2a",
                 "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -2930,7 +3017,7 @@ fn protected_content_rights_evidence_rejects_chain_and_finalized_block_mismatche
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json(
                 "0x2a",
                 "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -2970,7 +3057,7 @@ fn protected_content_rights_evidence_rejects_chain_and_finalized_block_mismatche
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2a", "0x1234"),
         ),
     ];
@@ -3008,7 +3095,7 @@ fn protected_content_rights_evidence_rejects_when_eip1898_call_does_not_succeed_
         ("eth_chainId", json!([]), RpcReply::Result(json!("0x14"))),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             RpcReply::Result(finalized_block_json("0x2a", finalized_hash)),
         ),
         (
@@ -3027,7 +3114,7 @@ fn protected_content_rights_evidence_rejects_when_eip1898_call_does_not_succeed_
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2a", finalized_hash),
         ),
         (
@@ -3073,7 +3160,7 @@ fn protected_content_rights_evidence_classifies_exact_matching_unbound_content_i
         ("eth_chainId", json!([]), RpcReply::Result(json!("0x14"))),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             RpcReply::Result(finalized_block_json("0x2a", finalized_hash)),
         ),
         (
@@ -3119,7 +3206,7 @@ fn protected_content_rights_evidence_requires_two_matching_unbound_sources() {
         ("eth_chainId", json!([]), RpcReply::Result(json!("0x14"))),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             RpcReply::Result(finalized_block_json("0x2a", finalized_hash)),
         ),
         (
@@ -3165,7 +3252,7 @@ fn protected_content_rights_evidence_rejects_unbound_conflicts_and_wrong_reverts
         ("eth_chainId", json!([]), RpcReply::Result(json!("0x14"))),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             RpcReply::Result(finalized_block_json("0x2a", finalized_hash)),
         ),
         (
@@ -3181,7 +3268,7 @@ fn protected_content_rights_evidence_rejects_unbound_conflicts_and_wrong_reverts
         ("eth_chainId", json!([]), RpcReply::Result(json!("0x14"))),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             RpcReply::Result(finalized_block_json("0x2a", finalized_hash)),
         ),
         (
@@ -3217,7 +3304,7 @@ fn protected_content_rights_evidence_rejects_unbound_conflicts_and_wrong_reverts
         ("eth_chainId", json!([]), RpcReply::Result(json!("0x14"))),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             RpcReply::Result(finalized_block_json("0x2a", finalized_hash)),
         ),
         (
@@ -3263,7 +3350,7 @@ fn protected_content_rights_evidence_rejects_unbound_conflicts_and_wrong_reverts
         ("eth_chainId", json!([]), RpcReply::Result(json!("0x14"))),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             RpcReply::Result(finalized_block_json("0x2a", finalized_hash)),
         ),
         (
@@ -3300,7 +3387,7 @@ fn protected_content_rights_evidence_rejects_unbound_conflicts_and_wrong_reverts
         ("eth_chainId", json!([]), RpcReply::Result(json!("0x14"))),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             RpcReply::Result(finalized_block_json("0x2a", finalized_hash)),
         ),
         (
@@ -3360,7 +3447,7 @@ fn mint_v2_seal_requires_the_finalized_key_binding_for_the_expected_asset() {
             ("eth_chainId", json!([]), json!("0x14")),
             (
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
                 finalized_block_json("0x2c", block_hash),
             ),
             (
@@ -3457,7 +3544,7 @@ fn resolve_protected_content_policy_returns_canonical_policy_and_evidence_accept
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x1e", block_hash),
         ),
         (
@@ -4129,6 +4216,34 @@ fn resolve_protected_content_creator_mint_prices_in_the_token_that_was_chosen() 
         error_code(provider.handle(request(Some("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913")))),
         "invalid_protected_content_creator_mint_request"
     );
+
+    // When multiple pay tokens are offered, an omitted pay_token must be refused (#694).
+    let mut multi = ChainProvider::new();
+    let multi_usdc = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+    let mut multi_cfg = creator_mint_init_config(
+        "http://127.0.0.1:9".to_string(),
+        vec![
+            "https://rpc-a.example".into(),
+            "https://rpc-b.example".into(),
+        ],
+    );
+    multi_cfg["extra"]["protected_content_network"]["protected_content_creator_mint"]
+        ["pay_tokens"] = json!([
+        { "symbol": "ETH", "address": "0x0000000000000000000000000000000000000000", "decimals": 18 },
+        { "symbol": "USDC", "address": multi_usdc, "decimals": 6 }
+    ]);
+    assert!(matches!(
+        multi.handle(Request::Init { config: multi_cfg }),
+        Response::Ok { .. }
+    ));
+    assert_eq!(
+        error_code(multi.handle(request(None))),
+        "invalid_protected_content_creator_mint_request"
+    );
+    assert_eq!(
+        ok_data(multi.handle(request(Some(multi_usdc))))["pay_token"],
+        multi_usdc
+    );
 }
 
 /// A free mint carries the content id and nothing else.
@@ -4158,6 +4273,26 @@ fn resolve_protected_content_creator_mint_encodes_a_free_mint_as_the_content_id_
     );
     assert_eq!(data["op_type_code"], 0);
     assert!(data.get("reseller_cut").is_none());
+    assert_eq!(data["pay_token"], EVM_ZERO_ADDRESS);
+    assert_eq!(data["pay_token_decimals"], 18);
+
+    // Free mints do not depend on a pay_token offered for paid sales.
+    let unoffered = ok_data(
+        provider.handle(Request::ResolveProtectedContentCreatorMint {
+            creator: creator.to_string(),
+            token_uri: "ipfs://protected-content".to_string(),
+            content_access_id: format!("0x{}", encode_hex(&access_id)),
+            copies: "0x0".to_string(),
+            price: "0x0".to_string(),
+            royalties: Vec::new(),
+            op_type_code: 0,
+            reseller_cut: None,
+            ledger: Some(CONFIGURED_TEST_LEDGER.to_string()),
+            pay_token: Some("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string()),
+        }),
+    );
+    assert_eq!(unoffered["pay_token"], EVM_ZERO_ADDRESS);
+    assert_eq!(unoffered["pay_token_decimals"], 18);
     assert_eq!(
         data["data"],
         encode_protected_content_creator_mint_call(
@@ -4181,32 +4316,36 @@ fn resolve_protected_content_creator_mint_encodes_a_free_mint_as_the_content_id_
 fn resolve_protected_content_creator_mint_refuses_paid_terms_on_a_free_mint() {
     let creator = "0x0000000000000000000000000000000000000011";
     let access_id = [0x41; 16];
-    let free =
-        |royalties: Vec<ProtectedContentRoyaltyShare>, price: &str, reseller_cut: Option<u16>| {
-            Request::ResolveProtectedContentCreatorMint {
-                creator: creator.to_string(),
-                token_uri: "ipfs://protected-content".to_string(),
-                content_access_id: format!("0x{}", encode_hex(&access_id)),
-                copies: "0x0".to_string(),
-                price: price.to_string(),
-                royalties,
-                op_type_code: 0,
-                reseller_cut,
-                ledger: Some(CONFIGURED_TEST_LEDGER.to_string()),
-                pay_token: None,
-            }
-        };
+    let free = |royalties: Vec<ProtectedContentRoyaltyShare>,
+                copies: &str,
+                price: &str,
+                reseller_cut: Option<u16>| {
+        Request::ResolveProtectedContentCreatorMint {
+            creator: creator.to_string(),
+            token_uri: "ipfs://protected-content".to_string(),
+            content_access_id: format!("0x{}", encode_hex(&access_id)),
+            copies: copies.to_string(),
+            price: price.to_string(),
+            royalties,
+            op_type_code: 0,
+            reseller_cut,
+            ledger: Some(CONFIGURED_TEST_LEDGER.to_string()),
+            pay_token: None,
+        }
+    };
     for request in [
-        free(Vec::new(), "0x5", None),
+        free(Vec::new(), "0x2", "0x0", None),
+        free(Vec::new(), "0x0", "0x5", None),
         free(
             vec![ProtectedContentRoyaltyShare {
                 address: creator.to_string(),
                 units: 950,
             }],
             "0x0",
+            "0x0",
             None,
         ),
-        free(Vec::new(), "0x0", Some(900)),
+        free(Vec::new(), "0x0", "0x0", Some(900)),
     ] {
         let mut provider = provider_with_creator_mint_rpc("http://127.0.0.1:9".to_string());
         assert_eq!(
@@ -6109,7 +6248,7 @@ fn resolve_protected_content_verified_listing_returns_common_finalized_tuple() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6206,7 +6345,7 @@ fn resolve_protected_content_verified_listing_rejects_conflicting_sources() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6267,7 +6406,7 @@ fn resolve_protected_content_verified_listing_rejects_conflicting_sources() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6356,7 +6495,7 @@ fn resolve_protected_content_verified_listing_rejects_noncanonical_address_word(
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6412,7 +6551,7 @@ fn resolve_protected_content_item_reads_operative_and_token_uri() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6456,7 +6595,7 @@ fn resolve_protected_content_item_rejects_an_unbound_item() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6498,7 +6637,7 @@ fn resolve_protected_content_item_rejects_conflicting_sources() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6522,7 +6661,7 @@ fn resolve_protected_content_item_rejects_conflicting_sources() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6573,7 +6712,7 @@ fn resolve_protected_content_kid_binding_reads_ip_reference() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6626,7 +6765,7 @@ fn resolve_protected_content_kid_binding_rejects_an_unbound_kid() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6679,7 +6818,7 @@ fn resolve_protected_content_item_offers_reads_every_seller() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6779,7 +6918,7 @@ fn resolve_protected_content_item_offers_truncates_beyond_the_cap() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6848,7 +6987,7 @@ fn resolve_protected_content_item_offers_rejects_conflicting_sources() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6885,7 +7024,7 @@ fn resolve_protected_content_item_offers_rejects_conflicting_sources() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -6971,7 +7110,7 @@ fn resolve_protected_content_item_pins_lagging_sources_to_the_lowest_finalized_b
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2b", newer_hash),
         ),
         (
@@ -7006,7 +7145,7 @@ fn resolve_protected_content_item_pins_lagging_sources_to_the_lowest_finalized_b
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2a", older_hash),
         ),
         (
@@ -7077,7 +7216,7 @@ fn resolve_protected_content_item_rejects_conflicting_data_at_the_pinned_block()
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2b", newer_hash),
         ),
         (
@@ -7111,7 +7250,7 @@ fn resolve_protected_content_item_rejects_conflicting_data_at_the_pinned_block()
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2a", older_hash),
         ),
         (
@@ -7188,7 +7327,7 @@ fn resolve_protected_content_kid_binding_pins_lagging_sources_to_the_lowest_fina
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2b", newer_hash),
         ),
         ("eth_call", cstore_call(newer_hash), cstore_word.clone()),
@@ -7213,7 +7352,7 @@ fn resolve_protected_content_kid_binding_pins_lagging_sources_to_the_lowest_fina
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2a", older_hash),
         ),
         ("eth_call", cstore_call(older_hash), cstore_word.clone()),
@@ -7287,7 +7426,7 @@ fn resolve_protected_content_item_offers_pins_lagging_sources_to_the_lowest_fina
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2b", newer_hash),
         ),
         (
@@ -7314,7 +7453,7 @@ fn resolve_protected_content_item_offers_pins_lagging_sources_to_the_lowest_fina
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2a", older_hash),
         ),
         (
@@ -7369,7 +7508,7 @@ fn resolve_protected_content_item_offers_skips_payment_processor_for_a_sold_out_
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -7434,7 +7573,7 @@ fn resolve_protected_content_kid_binding_rejects_a_zero_cstore() {
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2c", finalized_hash),
         ),
         (
@@ -7485,7 +7624,7 @@ fn chain_market_ops_writes_the_server_fixture() {
             ("eth_chainId", json!([]), json!("0x14")),
             (
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
                 finalized_block_json("0x2c", finalized_hash),
             ),
             (
@@ -7526,7 +7665,7 @@ fn chain_market_ops_writes_the_server_fixture() {
             ("eth_chainId", json!([]), json!("0x14")),
             (
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
                 finalized_block_json("0x2c", finalized_hash),
             ),
             (
@@ -7574,7 +7713,7 @@ fn chain_market_ops_writes_the_server_fixture() {
             ("eth_chainId", json!([]), json!("0x14")),
             (
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
                 finalized_block_json("0x2c", finalized_hash),
             ),
             (
@@ -7657,7 +7796,7 @@ fn chain_market_ops_writes_the_server_fixture() {
             ("eth_chainId", json!([]), json!("0x14")),
             (
                 "eth_getBlockByNumber",
-                json!(["finalized", false]),
+                json!(["latest", false]),
                 finalized_block_json("0x2c", finalized_hash),
             ),
             (
@@ -7733,7 +7872,7 @@ fn resolve_protected_content_purchase_returns_exact_network_target_value_and_dat
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2b", finalized_hash),
         ),
         (
@@ -7855,7 +7994,7 @@ fn resolve_protected_content_purchase_returns_exact_network_target_value_and_dat
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2b", finalized_hash),
         ),
         (
@@ -7944,7 +8083,7 @@ fn resolve_protected_content_purchase_returns_exact_network_target_value_and_dat
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2b", finalized_hash),
         ),
         (
@@ -8239,6 +8378,35 @@ fn resolve_protected_content_purchase_access_block_defaults_to_the_head_on_the_w
         panic!("expected a purchase access request");
     };
     assert_eq!(block, ProtectedContentAccessBlock::Latest);
+}
+
+#[test]
+fn key_release_finalized_age_boundary_is_closed_and_configurable() {
+    assert!(validate_finalized_observation_freshness(6_400, 10_000, 3_600, 30).is_ok());
+    assert_eq!(
+        validate_finalized_observation_freshness(6_399, 10_000, 3_600, 30).unwrap_err(),
+        "finalized observation is too stale"
+    );
+
+    let mut provider = ChainProvider::new();
+    assert_eq!(
+        provider.protected_content_max_finalized_block_age_secs,
+        super::PROTECTED_CONTENT_KEY_RELEASE_MAX_FINALIZED_AGE_SECS
+    );
+    let response = provider.handle(Request::Init {
+        config: json!({
+            "extra": { "protected_content_max_finalized_block_age_secs": 17 }
+        }),
+    });
+    assert!(matches!(response, Response::Ok { .. }));
+    assert_eq!(provider.protected_content_max_finalized_block_age_secs, 17);
+
+    let response = provider.handle(Request::Init {
+        config: json!({
+            "extra": { "protected_content_max_finalized_block_age_secs": 0 }
+        }),
+    });
+    assert_eq!(error_code(response), "invalid_config");
 }
 
 #[test]
@@ -9304,7 +9472,7 @@ fn protected_content_rights_evidence_pins_lagging_sources_to_the_lowest_finalize
         ("eth_chainId", json!([]), RpcReply::Result(json!("0x14"))),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             RpcReply::Result(finalized_block_json("0x2b", newer_hash)),
         ),
         (
@@ -9329,7 +9497,7 @@ fn protected_content_rights_evidence_pins_lagging_sources_to_the_lowest_finalize
         ("eth_chainId", json!([]), RpcReply::Result(json!("0x14"))),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             RpcReply::Result(finalized_block_json("0x2a", older_hash)),
         ),
         (
@@ -9520,7 +9688,7 @@ fn resolve_protected_content_verified_listing_pins_lagging_sources_to_the_lowest
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2b", newer_hash),
         ),
         (
@@ -9545,7 +9713,7 @@ fn resolve_protected_content_verified_listing_pins_lagging_sources_to_the_lowest
         ("eth_chainId", json!([]), json!("0x14")),
         (
             "eth_getBlockByNumber",
-            json!(["finalized", false]),
+            json!(["latest", false]),
             finalized_block_json("0x2a", older_hash),
         ),
         (

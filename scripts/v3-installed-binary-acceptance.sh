@@ -80,10 +80,11 @@ else
   bin="$(mktemp -d "$target/v3-programs-XXXXXX")"
 fi
 if [[ -n "$handed" ]]; then
-  rm -rf "$target/v3-later-$kind"
+  rm -rf "$target/v3-later-$kind" "$target/v3-earlier"
   V3_BUILT=1 V3_BUILD="$kind" V3_TREE="$tree" python3 "$root/scripts/v3-acceptance/run.py" --take "$handed" "$sha256" \
-    "$bin" "$target/v3-later-$kind" || { rm -rf "$bin" "$target/v3-later-$kind"; exit 2; }
+    "$bin" "$target/v3-later-$kind" "$target/v3-earlier" || { rm -rf "$bin" "$target/v3-later-$kind" "$target/v3-earlier"; exit 2; }
   built=1
+  [[ ! -f "$target/v3-earlier/release.tar" ]] || export V3_EARLIER="$target/v3-earlier"
 elif [[ "$kind" != given ]]; then
   compile() {
     (cd "$1" && CARGO_TARGET_DIR="$target" cargo build --locked --release \
@@ -111,6 +112,16 @@ elif [[ "$kind" != given ]]; then
         ELASTOS_RELEASE_VERSION="$next" compile "$folder" "$made/work/$name" "$@" -p elastos-server --bin elastos \
           && cp "$made/work/$name/elastos" "$made/$name" || return 1
       done && rm -rf "$made/work" && echo "$V3_COMMIT" > "$made/commit"
+  }
+  # Path 10 also starts from an earlier release that it compiles from that release's own source. That source never changes,
+  # so a machine keeps what it made once, beside path 10's other inputs. Without it one half of UPG-1 has no result.
+  earlier() {
+    [[ -z "$perf" ]] || return 0
+    [[ ${#paths[@]} == 0 || " ${paths[*]} " == *" 10 "* ]] || return 0
+    local inputs="${RUNNER_TEMP:-$HOME/.cache}/elastos-v3-acceptance/inputs" folder
+    folder="$(python3 "$tree/scripts/update-hop-compare.py" keep-source-release "$inputs/source-release" "$target/v3-earlier-work" \
+      --kubo-cache "$inputs/kubo" | python3 -c 'import json, sys; told = sys.stdin.read(); print(json.loads(told)["folder"]) if told else sys.exit(1)')" \
+      && export V3_EARLIER="$folder" || echo "the earlier release of path 10 was not built" >&2
   }
   later_too() { later "$@" || { rm -rf "$target/v3-later-$kind"; echo "the two later releases of path 10 were not built" >&2; }; }
   build elastos -p elastos-bundle-identity --bin bundle-cid
@@ -177,6 +188,7 @@ print(*(name for name, entry in json.load(open(sys.argv[1]))["external"].items()
       if [[ -f "$tree/capsules/$provider/Cargo.toml" ]]; then build "capsules/$provider"; fi
     done
   }
+  earlier
   ("$kind")
   built=1
 fi

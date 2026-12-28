@@ -993,6 +993,7 @@ function homeLaunchHarness() {
     V2_LAUNCH_DEADLINE_MS: numericConstant(homeShellHostSource, "V2_LAUNCH_DEADLINE_MS"),
     HOME_GUI_REQUEST_TIMEOUT_MS: numericConstant(homeGuiShellSource, "HOME_GUI_REQUEST_TIMEOUT_MS"),
     pendingRequests: new Map(), pendingWindowLaunches: new Map(), windowHooks: {},
+    CATALOG_GATED_TARGETS: ["custody"], catalogListsTarget: () => false,
     HOME_AGENT_TARGET_ID: "assistant", shellState: { currentSummary: {} }, currentSummary: {},
     targetTitle: () => "Documents", canonicalTargetTitle: () => "Documents",
     isSingleWindowTarget: () => false, targetById: () => null,
@@ -2039,7 +2040,7 @@ function browserReuseHarness({ windows = [], route = "/apps/browser/?browser_ins
     pendingWindowLaunches: new Map(),
     isSingleWindowTarget: () => false,
     targetById: () => ({ window_policy: "hybrid" }),
-    focusWindow: (id) => evidence.focused.push(id),
+    activateWindowEntry: ({ id }) => evidence.focused.push(id),
     // Deferred like the real Runtime launch: the window exists only once the
     // test settles the launch.
     createBrowserTargetWindow: (targetId, options) => {
@@ -2146,6 +2147,29 @@ test("sequential reopen after close still creates a Browser window", async () =>
   harness.launches[1].succeed("browser--b");
   assert.equal((await second).id, "browser--b");
   assert.equal(harness.evidence.creates.length, 2);
+});
+
+test("an address opened while Browser closes waits for the end of the close and opens then", async () => {
+  const harness = browserReuseHarness({ windows: [["browser--old", 1]] });
+  let closed;
+  harness.shellState.windows.get("browser--old").browserCloseRequest = { promise: new Promise((resolve) => { closed = resolve; }) };
+  const first = harness.launch("browser", { query: { url: "https://example.org/" } });
+  const second = harness.launch("browser", { query: { url: "https://example.net/" } });
+  await tick();
+  assert.deepEqual(harness.evidence.posted, [], "the window that closes gets no address");
+  harness.shellState.windows.delete("browser--old");
+  closed(true);
+  await tick();
+  assert.deepEqual(harness.evidence.creates.map(({ query }) => query.url), ["https://example.org/"]);
+  harness.launches[0].succeed("browser--new");
+  assert.deepEqual([(await first).id, (await second).id], ["browser--new", "browser--new"]);
+  assert.deepEqual(harness.evidence.posted.map(({ id, message }) => [id, message.url]), [["browser--new", "https://example.net/"]]);
+
+  // A close that failed leaves the window, and that one takes the address.
+  const stays = browserReuseHarness({ windows: [["browser--old", 1]] });
+  stays.shellState.windows.get("browser--old").browserCloseRequest = { promise: Promise.resolve(false) };
+  assert.equal((await stays.launch("browser", { query: { url: "https://example.org/" } })).id, "browser--old");
+  assert.equal(stays.evidence.posted[0].message.url, "https://example.org/");
 });
 
 test("an unreachable live Browser window explains the one-window limit", async () => {

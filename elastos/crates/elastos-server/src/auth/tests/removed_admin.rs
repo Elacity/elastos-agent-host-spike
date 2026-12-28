@@ -18,7 +18,8 @@ fn recovered_root_reassignment_leaves_a_removed_admins_role_behind() {
     let home_admin = import_admin(data_dir.path());
     revoke_passkey_binding(data_dir.path(), &removed.proof_binding_id, now_ts()).unwrap();
 
-    let recovered = commit_recovered_root_reassignment(data_dir.path(), reassignment).unwrap();
+    let recovered =
+        commit_recovered_root_reassignment_for_test(data_dir.path(), reassignment).unwrap();
 
     assert_eq!(recovered.proof_binding_id, current.proof_binding_id);
     assert_eq!(recovered.principal_id, removed.principal_id);
@@ -49,7 +50,7 @@ fn recovered_root_reassignment_recovers_a_home_without_an_active_admin() {
         )
         .unwrap();
         revoke_passkey_binding(data_dir.path(), &removed.proof_binding_id, now_ts()).unwrap();
-        match commit_recovered_root_reassignment(data_dir.path(), reassignment) {
+        match commit_recovered_root_reassignment_for_test(data_dir.path(), reassignment) {
             Ok(recovered) => {
                 assert_eq!(role, RuntimePrincipalRole::Admin);
                 assert_eq!(recovered.role, role);
@@ -83,7 +84,7 @@ fn a_plain_file_of_an_account_left_by_an_import_gets_protected() {
     let path = |name: &str| rooted_localhost_fs_path(&dir, &uri(name)).unwrap();
     let (kept, plain) = ("kept.md", ".DS_Store");
     write_principal_root_object(&dir, id, root, &uri(kept), &path(kept), b"kept").unwrap();
-    commit_recovered_root_reassignment(&dir, reassignment).unwrap();
+    commit_recovered_root_reassignment_for_test(&dir, reassignment).unwrap();
     assert!(stored_principal_record(&dir, id).unwrap().is_none());
     start(&dir).unwrap();
 

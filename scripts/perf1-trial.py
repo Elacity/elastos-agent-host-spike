@@ -56,6 +56,8 @@ SKIP_LAZY = "lazy: not running during sample"
 START_FAILURE = "unresolved: runtime reported a start failure"
 PROFILE_SKIPS = frozenset((SKIP_CONTROL_PLANE, SKIP_PLATFORM, SKIP_BROWSER_CONFIG,
                            SKIP_WALLETCONNECT_CONFIG, SKIP_PROFILE))
+# Home starts these only when its owner turned paid content on. The trial's Home is new.
+PAID_CONTENT = frozenset(("media-provider", "protected-content-protect-provider", "protected-content-decrypt-provider"))
 
 Process = collections.namedtuple("Process", "parent group birth rss hwm name")
 
@@ -664,7 +666,7 @@ def provider_skip(role, home, arch, browser_config, walletconnect_config):
         return "not_started_by_profile", SKIP_BROWSER_CONFIG
     if role == "walletconnect-local-exit" and not walletconnect_config:
         return "not_started_by_profile", SKIP_WALLETCONNECT_CONFIG
-    if role not in home and role not in PROVIDERS:
+    if role in PAID_CONTENT or (role not in home and role not in PROVIDERS):
         return "not_started_by_profile", SKIP_PROFILE
     if role == "kubo":
         # The isolated profile starts Kubo on demand.

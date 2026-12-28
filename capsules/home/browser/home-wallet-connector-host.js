@@ -5,6 +5,8 @@ export const WALLET_CONNECTOR_EFFECT_SCHEMA = "elastos.home.wallet-connector-eff
 const WALLET_CONNECTOR_EFFECT_RESULT_TYPE = "home:wallet-connector-effect-result";
 const WALLET_CONNECTOR_EFFECT_RESULT_SCHEMA =
   "elastos.home.wallet-connector-effect-result/v1";
+// The person pressed Cancel, or their time to connect ran out.
+export const WALLET_CONNECTOR_STOP_TYPE = "home:wallet-connector-stop";
 const RUNTIME_REQUEST_SCHEMA = "elastos.home.wallet-connector.effect.request/v1";
 const RUNTIME_RESULT_SCHEMA = "elastos.home.wallet-connector.effect.result/v1";
 const METAMASK_CONNECTOR_ID = "wallet-metamask";
@@ -83,7 +85,13 @@ export function notifyOpenWallets(context, broadcast) {
   broadcast([{kind:"wallet.accounts.changed",scope:"wallet",at:Math.floor(Date.now()/1000)}]);
 }
 
-export function handleHomeWalletConnectorEffect(event, context, data) {
+// `saved` runs when Home has written something down for a wallet, also when the
+// window that asked is gone: an open Wallet follows what is saved.
+export function handleHomeWalletConnectorEffect(event, context, data, saved = () => {}) {
+  if (data?.type === WALLET_CONNECTOR_STOP_TYPE) {
+    stopConnecting(event, context, data);
+    return true;
+  }
   if (data?.type !== WALLET_CONNECTOR_EFFECT_TYPE) {
     return false;
   }
@@ -110,6 +118,8 @@ export function handleHomeWalletConnectorEffect(event, context, data) {
     || !validRequestId(requestId)
     || !validAction(action)
     || connectorId === UNISAT_CONNECTOR_ID && (action.walletChoiceId || action.linkedAddress)
+    || action.known && !action.known.every(address => connectorId === METAMASK_CONNECTOR_ID
+      ? /^0x[0-9a-fA-F]{40}$/.test(address) : supportedBitcoinAddress(address))
     || connectorId === METAMASK_CONNECTOR_ID && action.kind === "approve" && !/^0x[0-9a-fA-F]{40}$/.test(action.linkedAddress)
     || !state
   ) {
@@ -132,12 +142,21 @@ export function handleHomeWalletConnectorEffect(event, context, data) {
   rememberWalletEventRecipient(event, context);
   walletEventProviders.delete(connectorId);
   state.requestIds.add(requestId);
-  state.inFlight = true;
-  performConnectorEffect(connectorId, context.homeToken, action, context)
+  const work = { requestId, link: action.kind === "link", stopped: false, saving: false };
+  state.inFlight = work;
+  const lifetime = context.clipboardState, generation = lifetime?.generation;
+  // A yes counts only for a window that is still there and still waits for it.
+  const asked = {
+    current: () => !work.stopped && !event.source?.closed && !lifetime?.retired && lifetime?.generation === generation,
+    saving: () => { work.saving = true; },
+  };
+  performConnectorEffect(connectorId, context.homeToken, action, context, asked)
     .then((result) => {
+      if (action.kind !== "check-access") saved();
       replyToConnector(event, requestId, connectorId, result);
     })
     .catch((error) => {
+      if (work.stopped) return; // The window has this answer already.
       replyToConnector(
         event,
         requestId,
@@ -151,10 +170,71 @@ export function handleHomeWalletConnectorEffect(event, context, data) {
       );
     })
     .finally(() => {
-      state.inFlight = false;
+      if (state.inFlight === work) state.inFlight = false;
     });
   return true;
 }
+
+// Only connecting can be stopped, and only until Home saves the address. A
+// payment that a wallet has in hand is never called stopped.
+function stopConnecting(event, context, data) {
+  const work = context?.walletEffectState?.inFlight;
+  if (context?.kind !== "app-frame" || !CONNECTOR_IDS.has(context.targetId)
+    || !hasExactKeys(data, ["type", "requestId", "connectorId", "connectorToken"])
+    || data.connectorId !== context.targetId || data.connectorToken !== context.homeToken
+    || !work?.link || work.requestId !== data.requestId || work.stopped || work.saving) return;
+  work.stopped = true;
+  context.walletEffectState.inFlight = false;
+  replyToConnector(event, work.requestId, context.targetId, null, CONNECTION_CANCELLED);
+}
+
+const CONNECTION_CANCELLED = "Connection cancelled.";
+
+function requireStillAsked(asked) {
+  if (!asked.current()) throw new Error(CONNECTION_CANCELLED);
+}
+
+// A wallet shows its question once and refuses a second one beside it. Who
+// cancels and connects again answers the question that is still open. Every
+// question ends in a list of addresses, so any attempt can take its answer.
+const openAccountQuestions = new WeakMap();
+function askForAccounts(provider, ask) {
+  let question = openAccountQuestions.get(provider);
+  if (!question) {
+    question = Promise.resolve(ask());
+    openAccountQuestions.set(provider, question);
+    const over = () => openAccountQuestions.delete(provider);
+    question.then(over, over);
+  }
+  return question;
+}
+
+// A no to the first question is no to connecting. No signature was asked for yet.
+const answered = question => question.catch(error => {
+  throw Number(error?.code) === 4001 ? new Error("Your wallet declined to connect.") : error;
+});
+
+const isKnown = (known, address) => known.some(value => normalizeAddress(value) === normalizeAddress(address));
+
+// "Add address": the wallet asks which addresses this Home may see, and the
+// first one that Wallet does not have yet is the new one.
+async function askForNewEvmAccount(provider, known) {
+  const accounts = await askForAccounts(provider, async () => {
+    try {
+      await provider.request({ method: "wallet_requestPermissions", params: [{ eth_accounts: {} }] });
+    } catch (error) {
+      // 4200, -32601: a wallet without that question offers the address it has selected.
+      if (![4200, -32601].includes(Number(error?.code))) throw error;
+      await provider.request({ method: "eth_requestAccounts" });
+    }
+    return provider.request({ method: "eth_accounts" });
+  });
+  const address = (Array.isArray(accounts) ? accounts.slice(0, 100) : []).find(value => !isKnown(known, value));
+  if (!address) throw new Error(ALREADY_CONNECTED);
+  return address;
+}
+
+const ALREADY_CONNECTED = "This address is already connected.";
 
 function boundedWalletName(value) {
   const name = readText(value);
@@ -267,20 +347,20 @@ async function walletForAccount(address) {
   return selected;
 }
 
-async function performConnectorEffect(connectorId, connectorToken, action, context) {
+async function performConnectorEffect(connectorId, connectorToken, action, context, asked) {
   if (connectorId === METAMASK_CONNECTOR_ID && action.kind === "check-access") {
     const selected = await walletForAccount(action.linkedAddress);
     ensureWalletPresent(selected);
     return Object.freeze({status:"available"});
   }
   if (connectorId === METAMASK_CONNECTOR_ID && action.kind === "link") {
-    return linkEvmWallet(connectorToken, action.walletChoiceId ?? null, context);
+    return linkEvmWallet(connectorToken, action.walletChoiceId ?? null, context, asked, action.known);
   }
   if (connectorId === UNISAT_CONNECTOR_ID && action.kind === "link") {
-    return linkBitcoinWallet(connectorToken);
+    return linkBitcoinWallet(connectorToken, asked, action.known);
   }
   if (action.kind === "approve") {
-    return completeApproval(connectorId, connectorToken, action.approvalRequestId, action.linkedAddress);
+    return completeApproval(connectorId, connectorToken, action.approvalRequestId, action.linkedAddress, asked);
   }
   throw new Error("Unsupported wallet request.");
 }
@@ -298,16 +378,17 @@ export async function connectInventoryWallet(entry, context, current) {
   } finally {context.walletEffectState.inFlight = false;}
 }
 
-async function linkEvmWallet(connectorToken, walletChoiceId, context, expected) {
+async function linkEvmWallet(connectorToken, walletChoiceId, context, asked, known = null) {
   const selected = selectMetaMaskCompatibleProvider(context, walletChoiceId);
   ensureWalletPresent(selected);
   const provider = selected.provider;
   observeWalletProvider(provider, METAMASK_CONNECTOR_ID);
-  const accounts = await provider.request({ method: "eth_requestAccounts" });
-  const address = requireEvmAddress(firstProviderAccount(accounts));
+  const address = requireEvmAddress(await answered(known ? askForNewEvmAccount(provider, known)
+    : askForAccounts(provider, () => provider.request({ method: "eth_requestAccounts" })).then(firstProviderAccount)));
+  requireStillAsked(asked);
   const chainId = requireEvmChainId(await provider.request({ method: "eth_chainId" }));
-  if (expected && (!expected.current() || address.toLowerCase() !== expected.entry.address.toLowerCase()
-    || `eip155:${chainId}` !== expected.entry.chain_namespace)) throw new Error('Select this wallet address and network, then try again.');
+  if (asked.entry && (address.toLowerCase() !== asked.entry.address.toLowerCase()
+    || `eip155:${chainId}` !== asked.entry.chain_namespace)) throw new Error('Select this wallet address and chain, then try again.');
   const challengeResult = await runtimePost(
     "/api/apps/home/wallet-connector/evm/link/challenge",
     connectorBody(METAMASK_CONNECTOR_ID, connectorToken, {
@@ -316,14 +397,19 @@ async function linkEvmWallet(connectorToken, walletChoiceId, context, expected) 
     }),
   );
   const challenge = requireEvmChallenge(challengeResult);
-  const signer = requireEvmAddress(await currentEvmAccount(provider));
+  // A wallet names the address it has selected first. A new one can stand further down.
+  const seen = await provider.request({ method: "eth_accounts" });
+  const signer = requireEvmAddress(known && Array.isArray(seen) ? seen.find(value => normalizeAddress(value) === normalizeAddress(address))
+    : firstProviderAccount(seen));
   ensureSameAddress(signer, address, "Wallet account changed before signing.");
   ensureWalletPresent(selected);
+  requireStillAsked(asked);
   const signature = requireProviderResult(await provider.request({
     method: "personal_sign",
     params: [challenge.message, signer],
   }), 16 * 1024, "Wallet returned an invalid signature.");
-  if (expected && !expected.current()) throw new Error('Connection cancelled.');
+  requireStillAsked(asked);
+  asked.saving?.();
   const verified = await runtimePost(
     "/api/apps/home/wallet-connector/evm/link/verify",
     connectorBody(METAMASK_CONNECTOR_ID, connectorToken, {
@@ -336,12 +422,15 @@ async function linkEvmWallet(connectorToken, walletChoiceId, context, expected) 
   return Object.freeze({ status: "linked", ...(wallet ? { wallet } : {}) });
 }
 
-async function linkBitcoinWallet(connectorToken, expected) {
+async function linkBitcoinWallet(connectorToken, asked, known = null) {
   const provider = requireUniSatProvider();
   observeWalletProvider(provider, UNISAT_CONNECTOR_ID);
-  const account = await requestUniSatAccount(provider);
-  if (expected && (!expected.current() || account.address !== expected.entry.address
-    || expected.entry.chain_namespace !== 'bip122:000000000019d6689c085ae165831e93')) throw new Error('Select this wallet address and network, then try again.');
+  const account = await answered(requestUniSatAccount(provider));
+  requireStillAsked(asked);
+  // UniSat offers one address, the one it has selected.
+  if (known && isKnown(known, account.address)) throw new Error(ALREADY_CONNECTED);
+  if (asked.entry && (account.address !== asked.entry.address
+    || asked.entry.chain_namespace !== 'bip122:000000000019d6689c085ae165831e93')) throw new Error('Select this wallet address and chain, then try again.');
   const challengeResult = await runtimePost(
     "/api/apps/home/wallet-connector/bitcoin/link/challenge",
     connectorBody(UNISAT_CONNECTOR_ID, connectorToken, {
@@ -352,8 +441,10 @@ async function linkBitcoinWallet(connectorToken, expected) {
   const challenge = requireBitcoinChallenge(challengeResult, account.address);
   const signer = await currentUniSatAccount(provider);
   ensureSameAddress(signer.address, account.address, "UniSat account changed before signing.");
+  requireStillAsked(asked);
   const proof = await signBitcoinMessage(provider, signer, challenge.message, challenge.proof_type);
-  if (expected && !expected.current()) throw new Error('Connection cancelled.');
+  requireStillAsked(asked);
+  asked.saving?.();
   const verified = await runtimePost(
     "/api/apps/home/wallet-connector/bitcoin/link/verify",
     connectorBody(UNISAT_CONNECTOR_ID, connectorToken, {
@@ -367,12 +458,22 @@ async function linkBitcoinWallet(connectorToken, expected) {
   return Object.freeze({ status: "linked" });
 }
 
-async function completeApproval(connectorId, connectorToken, approvalRequestId, linkedAddress) {
+// The handover uses the request up, and only the wallet knows what comes after
+// its question. So the wallet and its address are looked for before the
+// handover, and a stop between the handover and the question is told to Home:
+// then surely nothing was signed, and the same can be asked for again at once.
+// What the wallet did not answer stays not known.
+async function completeApproval(connectorId, connectorToken, approvalRequestId, linkedAddress, asked) {
   const bitcoin = connectorId === UNISAT_CONNECTOR_ID ? requireUniSatProvider() : null;
-  const check = !bitcoin && await runtimePost(`/api/apps/home/wallet-connector/approvals/${encodeURIComponent(approvalRequestId)}/check`, connectorBody(connectorId,connectorToken));
-  let selected = check?.intent && check.intent !== "transaction_intent" ? await walletForAccount(linkedAddress) : null;
-  if (selected) ensureWalletPresent(selected);
   const encodedRequestId = encodeURIComponent(approvalRequestId);
+  let selected = null;
+  if (!bitcoin) {
+    const check = await runtimePost(`/api/apps/home/wallet-connector/approvals/${encodedRequestId}/check`, connectorBody(connectorId, connectorToken));
+    if (check?.intent === "transaction_intent" && check.confirmed === false) throw new Error("Confirm in Home first");
+    selected = await walletForAccount(linkedAddress);
+    ensureWalletPresent(selected);
+  }
+  requireStillAsked(asked);
   const response = await runtimePost(
     `/api/apps/home/wallet-connector/approvals/${encodedRequestId}/handoff`,
     connectorBody(connectorId, connectorToken),
@@ -382,28 +483,46 @@ async function completeApproval(connectorId, connectorToken, approvalRequestId, 
     connectorId,
     approvalRequestId,
   );
-  if (!bitcoin && !selected) {
-    ensureSameAddress(linkedAddress,handoff.signer,"Switch to the connected account before approving.");
-    try { selected = await walletForAccount(handoff.signer); ensureWalletPresent(selected); }
-    catch { throw new Error("Switch to the connected account before approving."); }
-  }
   const provider = bitcoin || selected.provider;
   observeWalletProvider(provider, connectorId);
+  // The wallet is asked once, and only while the window still waits for it.
+  let question = "not asked";
+  const askWallet = async ask => {
+    requireStillAsked(asked);
+    question = "open";
+    const answer = await Promise.resolve().then(ask).catch(error => {
+      if (Number(error?.code) === 4001) question = "declined";
+      throw error;
+    });
+    question = "answered";
+    return answer;
+  };
   try {
     if (connectorId === METAMASK_CONNECTOR_ID) {
-      return await completeEvmApproval(provider, connectorToken, handoff, evmChains, selected);
+      return await completeEvmApproval(provider, connectorToken, handoff, evmChains, selected, askWallet);
     }
-    return await completeBitcoinApproval(provider, connectorToken, handoff);
+    return await completeBitcoinApproval(provider, connectorToken, handoff, askWallet);
   } catch (error) {
-    if (Number(error?.code) === 4001) {
+    // A no to a question before that one, for example for another chain, is the wallet's no too.
+    const declined = question === "declined" || question === "not asked" && Number(error?.code) === 4001;
+    if (declined || question === "not asked") {
       await runtimePost(`/api/apps/home/wallet-connector/approvals/${encodedRequestId}/complete`,
-        connectorBody(connectorId, connectorToken, {payload_hash:handoff.payload_hash,signer:handoff.signer,declined:true}));
+        connectorBody(connectorId, connectorToken, {payload_hash:handoff.payload_hash,signer:handoff.signer,declined:true,...(declined ? {} : {not_asked:true})}));
+      // The window knows what to do about these. Of the others it only has to say that nothing left.
+      if (!declined && !STOPPED_FOR_A_REASON.includes(error?.message)) throw new Error("Your wallet was not asked.");
     }
     throw error;
   }
 }
 
-async function completeEvmApproval(provider, connectorToken, handoff, evmChains, selected = null) {
+const STOPPED_FOR_A_REASON = [
+  "Switch to the connected account before approving.",
+  "Switch to the connected Bitcoin account before signing.",
+  "Switch UniSat to Bitcoin mainnet.",
+  "Wallet did not switch to the Runtime-selected chain.",
+];
+
+async function completeEvmApproval(provider, connectorToken, handoff, evmChains, selected, askWallet) {
   const signer = requireEvmAddress(await currentEvmAccount(provider));
   ensureSameAddress(signer, handoff.signer, "Switch to the connected account before approving.");
   const path = `/api/apps/home/wallet-connector/approvals/${encodeURIComponent(handoff.request_id)}/complete`;
@@ -415,10 +534,10 @@ async function completeEvmApproval(provider, connectorToken, handoff, evmChains,
       handoff.signer,
       "Switch to the connected account before approving.",
     );
-    const transactionHash = requireProviderResult(await provider.request({
+    const transactionHash = requireProviderResult(await askWallet(() => provider.request({
       method: "eth_sendTransaction",
       params: [handoff.transaction],
-    }), 66, "Wallet returned an invalid transaction hash.");
+    })), 66, "Wallet returned an invalid transaction hash.");
     if (!/^0x[0-9a-fA-F]{64}$/.test(transactionHash)) throw new Error('Wallet returned an invalid transaction hash. Check your wallet before sending again.');
     const completed = await runtimePost(path, connectorBody(METAMASK_CONNECTOR_ID, connectorToken, {
       payload_hash: handoff.payload_hash,
@@ -435,7 +554,7 @@ async function completeEvmApproval(provider, connectorToken, handoff, evmChains,
   const params = method === "eth_signTypedData_v4"
     ? [signer, handoff.message]
     : [handoff.message, signer];
-  const signature = requireProviderResult(await provider.request({ method, params }), 16 * 1024,
+  const signature = requireProviderResult(await askWallet(() => provider.request({ method, params })), 16 * 1024,
     "Wallet returned an invalid signature.");
   const completed = await runtimePost(path, connectorBody(METAMASK_CONNECTOR_ID, connectorToken, {
     payload_hash: handoff.payload_hash,
@@ -448,7 +567,7 @@ async function completeEvmApproval(provider, connectorToken, handoff, evmChains,
   return Object.freeze({ status: "completed", effect: "signature", ...(wallet ? { wallet } : {}) });
 }
 
-async function completeBitcoinApproval(provider, connectorToken, handoff) {
+async function completeBitcoinApproval(provider, connectorToken, handoff, askWallet) {
   const account = await currentUniSatAccount(provider);
   ensureSameAddress(
     account.address,
@@ -460,6 +579,7 @@ async function completeBitcoinApproval(provider, connectorToken, handoff) {
     account,
     handoff.message,
     handoff.signature_type,
+    askWallet,
   );
   const path = `/api/apps/home/wallet-connector/approvals/${encodeURIComponent(handoff.request_id)}/complete`;
   const completed = await runtimePost(path, connectorBody(UNISAT_CONNECTOR_ID, connectorToken, {
@@ -713,7 +833,7 @@ function requireUniSatProvider() {
 }
 
 async function requestUniSatAccount(provider) {
-  const account = accountFromProvider(await provider.requestAccounts());
+  const account = accountFromProvider(await askForAccounts(provider, () => provider.requestAccounts()));
   await requireUniSatMainnet(provider);
   return account;
 }
@@ -744,14 +864,14 @@ function accountFromProvider(accounts) {
   return { address, type };
 }
 
-async function signBitcoinMessage(provider, account, message, signatureType) {
+async function signBitcoinMessage(provider, account, message, signatureType, askWallet = ask => ask()) {
   if (signatureType === "bip322_simple") {
     if (!["native-segwit", "taproot"].includes(account.type)) {
       throw new Error("Runtime challenge does not match the selected Bitcoin address.");
     }
     return {
       signature: requireProviderResult(
-        await provider.signMessage(message, "bip322-simple"),
+        await askWallet(() => provider.signMessage(message, "bip322-simple")),
         16 * 1024,
         "UniSat returned an invalid signature.",
       ),
@@ -768,7 +888,7 @@ async function signBitcoinMessage(provider, account, message, signatureType) {
     }
     return {
       signature: requireProviderResult(
-        await provider.signMessage(message, "ecdsa"),
+        await askWallet(() => provider.signMessage(message, "ecdsa")),
         16 * 1024,
         "UniSat returned an invalid signature.",
       ),
@@ -848,10 +968,11 @@ function validAction(action) {
     return false;
   }
   if (action.kind === "link") {
-    if (hasExactKeys(action, ["kind"])) {
-      return true;
-    }
-    return hasExactKeys(action, ["kind", "walletChoiceId"]) && validWalletChoiceId(action.walletChoiceId);
+    // `known`: the addresses that Wallet has already, when one more is asked for.
+    return hasExactKeys(action, ["kind", ...["walletChoiceId", "known"].filter(key => Object.hasOwn(action, key))])
+      && (!Object.hasOwn(action, "walletChoiceId") || validWalletChoiceId(action.walletChoiceId))
+      && (!Object.hasOwn(action, "known") || Array.isArray(action.known) && action.known.length <= 100
+        && action.known.every(address => typeof address === "string" && address.length <= 128));
   }
   if (action.kind === "check-access") {
     return hasExactKeys(action, ["kind", "linkedAddress"])

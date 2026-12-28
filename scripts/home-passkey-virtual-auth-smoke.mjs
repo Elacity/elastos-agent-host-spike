@@ -4531,9 +4531,16 @@ async function checkSystemUpdate(page, passkey) {
     writeFileSync(path + ".tmp", `${JSON.stringify(value)}\n`, { mode: 0o600 });
     renameSync(path + ".tmp", path);
   };
+  // An offer can come only when the runner has published its release. Until then the runner does work of its own, so Home's
+  // time begins after it. The runner has as long as for a start of Home, see reopen.
+  const publicationOut = (publication) => waitForJourneyEvidence(() => {
+    const told = join(SYSTEM_UPDATE_DIR, "published.json");
+    return existsSync(told) && JSON.parse(readFileSync(told, "utf8")).publication;
+  }, (told) => told === publication, `publish ${publication}`, 600_000);
   // System polls every 5 s, Runtime caches a Carrier check for 30 s, and an
   // approved update restarts Home.
   const observe = async (name, predicate, message, seconds = 150, sample = read) => {
+    if (predicate.publication) await publicationOut(predicate.publication);
     const deadline = performance.now() + seconds * 1_000;
     let state = await sample();
     while (!predicate(state) && performance.now() < deadline) {
@@ -4553,12 +4560,12 @@ async function checkSystemUpdate(page, passkey) {
   };
   // The fixture signs each release with the change note "Fixture <publication>",
   // so System can tell the offers apart.
-  const offered = (publication, current, next) => (state) => state.shown && state.offer && state.can_apply
+  const offered = (publication, current, next) => Object.assign((state) => state.shown && state.offer && state.can_apply
     && state.current_version === current && state.new_version === next
-    && state.changes === `Fixture ${publication}`;
+    && state.changes === `Fixture ${publication}`, { publication });
   // This source's System says that the update is there, and not why an earlier one of the same version did not work.
-  const offeredNext = (publication) => (state) => offered(publication, SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT)(state)
-    && state.status === AVAILABLE;
+  const offeredNext = (publication) => Object.assign((state) => offered(publication, SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT)(state)
+    && state.status === AVAILABLE, { publication });
   const upToDate = (version) => (state) => state.shown && !state.offer
     && state.status === "Home is up to date." && state.installed_version === version;
   // System reloaded by its own update says the Home page above it still runs the old code.
@@ -4705,17 +4712,22 @@ async function checkSystemUpdate(page, passkey) {
     assert(signed, message);
     return sameAccount(message);
   };
-  // The account made on the published release is the only one of Home's own, at every stage. Beside it is only the wallet
-  // of another program that the person linked; `made` compares that one.
+  // The accounts made on the published release are the only ones of Home's own, at every stage. Beside them is only the
+  // wallet of another program that the person linked; `made` compares that one. 2.0.2 makes one account, when System asks
+  // for it. Since 2.1.0-rc.4 a new owner has one key for two chains at sign-up, and each chain has a row of its own.
+  const ownChains = SYSTEM_UPDATE_CURRENT.startsWith("2.0.") ? ["eip155:20"] : ["eip155:20", "eip155:8453"];
   const checkWallet = async (name, frame) => {
     const token = await frame.evaluate(() => new URLSearchParams(location.hash.slice(1)).get("home_token"));
     const { status, body } = await systemWallet(token);
     const linked = (row) => row.connector_id === "wallet-metamask" && row.address?.toLowerCase() === made.walletAddress;
-    const [account, ...others] = (body?.accounts || []).filter((row) => !linked(row));
-    assert(status === 200 && body.available === true && account?.address && !others.length,
-      `Home did not show its one wallet account at ${name}`, { status });
+    const own = (body?.accounts || []).filter((row) => !linked(row))
+      .sort((one, other) => String(one.chain_namespace).localeCompare(String(other.chain_namespace)));
+    const chains = own.map((row) => row.chain_namespace), addresses = new Set(own.map((row) => row.address)).size;
+    // Only the chains and the counts are told, never an address.
+    assert(status === 200 && body.available === true && chains.join() === ownChains.join() && own[0].address && addresses === 1,
+      `Home did not show its own wallet accounts at ${name}, seen ` + JSON.stringify({ status, available: body?.available, chains, addresses }));
     const found = createHash("sha256").update(JSON.stringify(
-      [account.account_id, account.chain_namespace, account.address, account.linked_at])).digest("hex");
+      own.map((row) => [row.account_id, row.chain_namespace, row.address, row.linked_at]))).digest("hex");
     wallet_account_sha256 ??= found;
     assert(found === wallet_account_sha256, `Home changed the wallet account at ${name}`);
     return token;
@@ -4723,12 +4735,18 @@ async function checkSystemUpdate(page, passkey) {
   // A permission that only the owner gives: other people may make an account on this Home.
   // It is off in a new Home. The owner turns it on once, on the published release.
   const checkGuests = async (name, token, turnOn) => {
+    // An answer without a summary says nothing about the permission.
+    const allowed = async () => {
+      const { status, allowed } = await systemGuests(token);
+      assert(status === 200, `Home gave System no summary at ${name}, seen ` + JSON.stringify({ status }));
+      return allowed;
+    };
     if (turnOn) {
-      assert((await systemGuests(token)).allowed === false, "A new Home already lets other people make an account");
+      assert(await allowed() === false, "A new Home already lets other people make an account");
       const saved = await systemGuests(token, true);
       assert(saved.allowed === true, "Home did not save the owner's permission for guests", { status: saved.status });
     }
-    guests_allowed = (await systemGuests(token)).allowed === true;
+    guests_allowed = await allowed() === true;
     assert(guests_allowed, `Home lost the owner's permission for guests at ${name}`);
   };
   const launchApp = (token, target) => browserApi(page, token, "/api/apps/home/launch",
@@ -4832,6 +4850,9 @@ async function checkSystemUpdate(page, passkey) {
     };
     if (!initial) await protectedRoot();
     const system = await openDesktopAppWindow(page, "system");
+    // The person sees System's page first too. Home looks through all its programs after an update that stopped, and on a
+    // slow disk these questions came before the end of that look.
+    await systemHasLoaded(system);
     // Before the export, so that the first Recovery Kit is newer than the account.
     const systemToken = await checkWallet(name, system);
     await checkGuests(name, systemToken, initial);
@@ -4872,9 +4893,9 @@ async function checkSystemUpdate(page, passkey) {
   };
   // A signed release whose Home never becomes ready. The owner approves it and then does nothing:
   // Home comes back on the release before, and System says so. A Home with a passphrase comes back
-  // locked, as after any start; its owner unlocks it and opens System.
-  const neverReady = async (name, current) => {
-    const sentence = process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY;
+  // locked, as after any start; its owner unlocks it and opens System. Each release has its own sentence for it.
+  const [olderSays, says = olderSays] = (process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY || "").split("\n");
+  const neverReady = async (name, current, sentence) => {
     if (!sentence) return;
     await reach(name + "-offer", offered("never-ready", current, SYSTEM_UPDATE_NEXT),
       "System did not offer the release that never becomes ready", 420);
@@ -4924,7 +4945,7 @@ async function checkSystemUpdate(page, passkey) {
           "Home did not offer the same upgrade after " + name);
       }
     }
-    await neverReady("never-ready-first", SYSTEM_UPDATE_CURRENT);
+    await neverReady("never-ready-first", SYSTEM_UPDATE_CURRENT, olderSays);
     if (process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY) {
       await reach("never-ready-first-again", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
         "Home did not offer the good update after the broken one", 240);
@@ -5013,7 +5034,7 @@ async function checkSystemUpdate(page, passkey) {
   await seen.photo("undo", ["desk"], true);
   const undone = { theme: after.body.appearance.theme, revision: after.body.appearance.revision, same_account: true };
   record("undone", undone);
-  await neverReady("never-ready", SYSTEM_UPDATE_NEW);
+  await neverReady("never-ready", SYSTEM_UPDATE_NEW, says);
   if (process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1") {
     await reach("crash-offer", offered("next", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
       "System did not offer the next release after Undo", 420);
@@ -5118,15 +5139,20 @@ async function readRecoveryExportDownload(download, expected, checkBinding) {
 }
 // #endregion system-update-journey
 
-async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBinding) {
-  markStage("recovery-export:system-ui");
-  assert(passkey?.principal_id, "Recovery Kit export requires the recorded signed-in principal");
-  // Static HTML is visible before System binds navigation and loads state.
-  // Wait for the recovery note to be populated even while its tab is hidden.
+// Static HTML is visible before System binds navigation and loads state. The recovery note is populated, even while
+// its tab is hidden, when Home has given System its summary. While an update ends Home has none yet: System says so,
+// keeps asking and loads its page again by itself.
+async function systemHasLoaded(systemFrame) {
   await systemFrame.waitForFunction(() => {
     const note = document.querySelector('[data-field="recovery-note"]');
     return note && !note.hidden && note.textContent.trim().length > 0;
   }, null, { timeout: 30_000 });
+}
+
+async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBinding) {
+  markStage("recovery-export:system-ui");
+  assert(passkey?.principal_id, "Recovery Kit export requires the recorded signed-in principal");
+  await systemHasLoaded(systemFrame);
   // Restored windows can finish opening after the menu launch. Interact with
   // the foreground System window, rather than a covered earlier instance.
   const desktop = await homeGuiFrameForPage(page);
@@ -5135,10 +5161,7 @@ async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBindin
   const activeHandle = await activeSystem.elementHandle();
   systemFrame = await activeHandle.contentFrame();
   assert(systemFrame, "Foreground System window has no frame");
-  await systemFrame.waitForFunction(() => {
-    const note = document.querySelector('[data-field="recovery-note"]');
-    return note && !note.hidden && note.textContent.trim().length > 0;
-  }, null, { timeout: 30_000 });
+  await systemHasLoaded(systemFrame);
   await systemFrame.locator('.settings-sidebar-item[data-settings="security"]').click();
   await systemFrame.locator('[data-field="recovery-note"]').waitFor({ state: "visible", timeout: 10_000 });
   await systemFrame.locator('#recovery-password').fill("");

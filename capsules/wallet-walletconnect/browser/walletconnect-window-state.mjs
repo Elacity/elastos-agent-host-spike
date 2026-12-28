@@ -111,7 +111,7 @@ export function errorStage(error, action, phase) {
   const transaction = action?.intent === 'transaction_intent';
   if (error?.walletRemoved === true && phase === 'signature') return 'request-sent-wallet-removed';
   if (message === messages.unapprovedNetwork('Ethereum') || error?.freshConnection) return 'request-new-connection';
-  if (message.startsWith('WalletConnect in this Home does not offer network ')) return phase === 'starting' ? 'request-unsendable' : 'request-unavailable';
+  if (message.startsWith('WalletConnect in this Home does not offer chain ')) return phase === 'starting' ? 'request-unsendable' : 'request-unavailable';
   if (message === messages.signatureDeclined) return 'request-declined';
   if (message === messages.signatureTimeout) return 'request-timeout';
   if (message === messages.consumed) return transaction ? 'transaction-wallet-error' : 'request-unavailable';

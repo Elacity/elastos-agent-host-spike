@@ -396,7 +396,7 @@ import { createTransferProgress, announceTransferProgress } from "./transfer-pro
             restoreFocus();
             return;
           }
-          if (!loading && !message) root.append(fact("No verified model is available. Ask your administrator to configure a trusted catalog."));
+          if (!loading && !message) root.append(fact("No verified model is available. This version of Home offers none for this computer."));
           restoreFocus();
           return;
         }

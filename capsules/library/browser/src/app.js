@@ -1,4 +1,3 @@
-import { sharedFileMarkup, sharedFileName } from "./shared-file.js?v=shared-size-20261122";
 import {
   canPublishObject,
   escapeHtml,
@@ -122,56 +121,15 @@ import {
     // Set by every change in this window; the next folder load re-reads the
     // roots' item state (Public's and Trash's emptiness).
     let rootStateStale = false;
-    let renderContent = () => {};
-    let renderFooter = () => {};
-    let revealObject = () => {};
-    let scheduleContentRender = () => {};
-    let syncContentViewMode = () => {};
-    let syncViewButtons = () => {};
-    let previewObject = async () => {};
-    let revokePreviewUrl = () => {};
-    let startCreateObject = () => {};
-    let startRename = () => {};
-    let scheduleLibraryEventRefresh = () => {};
-    let startLibraryEventStream = () => {};
-    let stopLibraryEventStream = () => {};
-    let canPasteInto = () => false;
-    let checkMyAccess = async () => {};
-    let compressObjectToZip = async () => {};
-    let compressSelectedObjectsToZip = async () => {};
-    let copySelectedObjectsTo = async () => {};
-    let copyPublishedLink = async () => {};
-    let copyText = async () => {};
-    let createFolder = async () => {};
-    let createTextDocument = async () => {};
-    let deleteObject = async () => {};
-    let deleteSelectedObjects = async () => {};
-    let downloadObject = async () => {};
-    let downloadObjectAsZip = async () => {};
-    let downloadSelectedObjects = async () => {};
-    let downloadSelectedObjectsAsZip = async () => {};
-    let downloadSharedFile = async () => {};
-    let emptyTrash = async () => {};
-    let extractArchiveObject = async () => {};
-    let moveSelectedObjectsTo = async () => {};
-    let openObject = async () => {};
-    let openWithViewer = () => false;
-    let pasteClipboardTo = async () => {};
-    let protectAndListObject = async () => {};
-    let publishObject = async () => {};
-    let publishSelectedObjects = async () => {};
-    let repairObject = async () => {};
-    let restoreObject = async () => {};
-    let restoreSelectedObjects = async () => {};
-    let setClipboard = () => {};
-    let shareAgain = async () => {};
-    let showStatusObject = async () => {};
-    let trashObject = async () => {};
-    let trashSelectedObjects = async () => {};
-    let unpublishDocument = async () => {};
-    let unpublishObject = async () => {};
-    let unpublishSelectedObjects = async () => {};
-    let uploadFiles = async () => {};
+    let renderContent, renderFooter, revealObject, scheduleContentRender, syncContentViewMode, syncViewButtons, leaveFolder, previewObject,
+      revokePreviewUrl, whileAwaited, startCreateObject, startRename, scheduleLibraryEventRefresh, startLibraryEventStream, stopLibraryEventStream;
+    let canPasteInto, checkMyAccess, compressObjectToZip, compressSelectedObjectsToZip, copySelectedObjectsTo,
+      copyPublishedLink, copyText, createFolder, createTextDocument, deleteObject, deleteSelectedObjects,
+      documentsOf, downloadObject, downloadObjectAsZip, downloadSelectedObjects, downloadSelectedObjectsAsZip,
+      downloadSharedFile, emptyTrash, extractArchiveObject, moveSelectedObjectsTo, openObject, openWithViewer,
+      pasteClipboardTo, protectAndListObject, publishObject, publishSelectedObjects, repairObject, restoreObject,
+      restoreSelectedObjects, setClipboard, shareAgain, showArchiveSupport, showStatusObject, trashObject,
+      trashSelectedObjects, unpublishDocument, unpublishObject, unpublishSelectedObjects, uploadFiles;
     const {
       allVisible,
       clearSelection,
@@ -183,7 +141,6 @@ import {
       selectedObjects,
       selectOnly,
       selectRangeTo,
-      syncSelectionDom,
       toggleSelected,
     } = createLibrarySelection({
       content: elements.content,
@@ -253,8 +210,10 @@ import {
       roots: () => state.roots,
     });
     ({
+      leaveFolder,
       previewObject,
       revokePreviewUrl,
+      whileAwaited,
     } = createLibraryPreview({
       dialog: elements.dialog,
       downloadObjectRaw,
@@ -318,6 +277,7 @@ import {
       createTextDocument,
       deleteObject,
       deleteSelectedObjects,
+      documentsOf,
       downloadObject,
       downloadObjectAsZip,
       downloadSelectedObjects,
@@ -337,6 +297,7 @@ import {
       restoreSelectedObjects,
       setClipboard,
       shareAgain,
+      showArchiveSupport,
       showStatusObject,
       trashObject,
       trashSelectedObjects,
@@ -365,7 +326,6 @@ import {
       selectedObjects,
       setStatus,
       setUploadProgress,
-      showMenuForObject,
       showObjectStatus,
       showProtectAndListDialog,
       showProperties,
@@ -377,6 +337,7 @@ import {
         rootStateStale = true;
         return uploadObject(...args);
       },
+      whileAwaited,
       writeResourceIdentifier: (identifier) =>
         homeClipboard.writeText(identifier, {
           purpose: "resource.identifier",
@@ -449,7 +410,9 @@ import {
       );
     }
 
+    // Only over `text`, when it is given: what was said meanwhile is news.
     function setFolderStatus(text) {
+      if (text && elements.statusText.textContent !== text) return;
       if (isAttachMode()) {
         setStatus(attachStatusText());
         return;
@@ -633,8 +596,6 @@ import {
       renderPlaces();
     }
 
-    // Updates each root's item state in place and re-applies which places
-    // show, without rebuilding the sidebar.
     async function refreshRootState() {
       rootStateStale = false;
       const data = await providerApi("roots");
@@ -681,7 +642,7 @@ import {
       viewPreferenceStore.setItem("library.sidebarOrder", JSON.stringify(state.sidebarOrder));
       renderPlaces({ animateFrom: previousTops });
       syncPlacesActive();
-      setStatus("Sidebar order saved.");
+      setStatus("Sidebar order changed in this window.");
     }
 
     async function listFolder(payload) {
@@ -715,7 +676,7 @@ import {
       state.folderCache.delete(state.currentUri);
       perf.folderCacheSize = state.folderCache.size;
       setObjects(objects);
-      setFolderStatus(`${objects.length} item${objects.length === 1 ? "" : "s"}.`);
+      setFolderStatus();
       renderAll({ keepName: true });
       showPublishedDocuments(state.currentUri, state.loadSeq);
       return true;
@@ -747,7 +708,7 @@ import {
         state.listedUri = uri;
         setObjects(cached.objects);
         state.selectedUris.clear();
-        setFolderStatus(`${state.objects.length} item${state.objects.length === 1 ? "" : "s"}.`);
+        setFolderStatus();
         renderAll();
         await runInitialObjectAction();
         renderedCached = true;
@@ -771,7 +732,6 @@ import {
         }
         if (renderedCached && cached.signature === nextCache.signature) {
           renderAfterFetch = false;
-          setFolderStatus(`${state.objects.length} item${state.objects.length === 1 ? "" : "s"}.`);
           return;
         }
         state.listedUri = uri;
@@ -779,7 +739,10 @@ import {
         // A folder that opens at last does not go on saying that it did not.
         if (options.quiet && sameFolder) return;
         state.selectedUris.clear();
-        setFolderStatus(`${state.objects.length} item${state.objects.length === 1 ? "" : "s"}.`);
+        setFolderStatus(options.quiet ? "" : "Loading...");
+      } catch (error) {
+        // The listing that was asked for last speaks for itself.
+        if (loadSeq === state.loadSeq) throw error;
       } finally {
         if (loadSeq === state.loadSeq && uri === state.currentUri) {
           state.loading = false;
@@ -790,13 +753,10 @@ import {
       }
     }
 
-    // Documents only reads, so Library shows what an earlier release published
-    // from it and takes it back. Those files are directly in Documents.
     async function showPublishedDocuments(uri, loadSeq) {
-      if (state.mode !== "browse" || uri !== state.roots.find((root) => root.id === "documents")?.uri) return;
-      if (state.objects.every(isDirectory)) return;
+      if (state.mode !== "browse") return;
       try {
-        const { documents } = await documentsApi("summary");
+        const documents = await documentsOf(uri, state.objects);
         if (loadSeq === state.loadSeq && markPublishedDocuments(state.objects, documents)) renderAll({ keepName: true });
       } catch {
         // What Library said about the last action stays, when the folder is only read again.
@@ -807,7 +767,7 @@ import {
     }
 
     async function runInitialObjectAction() {
-      if (state.initialActionHandled || !state.initialObjectUri || !state.initialAction) {
+      if (state.initialActionHandled || !state.initialObjectUri) {
         return;
       }
       const object = objectByUri(state.initialObjectUri)
@@ -816,9 +776,12 @@ import {
         return;
       }
       state.initialActionHandled = true;
-      selectOnly(object.uri);
+      if (!state.selectedUris.size) selectOnly(object.uri);
+      if (!state.initialAction) {
+        return;
+      }
       if (state.initialAction === "properties") {
-        showProperties(object);
+        whileAwaited("", () => "opens", true).then((yes) => yes && showProperties(object)).catch(showError);
         return;
       }
       if (state.initialAction === "empty-trash" && isTrashRootUri(object.uri)) {
@@ -950,6 +913,7 @@ import {
     }
 
     function syncRouteChrome() {
+      leaveFolder();
       syncPlacesActive();
       renderBreadcrumbs();
       renderFooter();
@@ -1113,15 +1077,6 @@ import {
       return object?.metadata?.archive_support?.status === "policy_gated_unsupported_archive_family";
     }
 
-    function showArchiveSupport(object) {
-      const archiveViewer = viewerOptions(object).find((viewer) => viewer?.id === "archive-manager");
-      if (archiveViewer && openWithViewer(object, archiveViewer.id)) {
-        setStatus(`Opening ${object.name || "archive"} in Archive.`);
-        return;
-      }
-      showProperties(object);
-    }
-
     function showPlaceMenu(uri, x, y) {
       const root = state.roots.find((entry) => entry.uri === uri);
       if (!root) {
@@ -1217,9 +1172,9 @@ import {
 
     async function showFolderProperties() {
       const uri = state.currentUri;
-      const { object } = await providerApi("stat", { uri });
+      const object = (await whileAwaited("", () => providerApi("stat", { uri })))?.object;
       const root = state.roots.find((entry) => entry.uri === uri);
-      showProperties(root ? { ...object, name: root.label } : object);
+      if (object) showProperties(root ? { ...object, name: root.label } : object);
     }
 
     function setSort(sort) {
@@ -1344,30 +1299,39 @@ import {
       syncModeChrome();
       bindEvents();
       announceHomeChrome();
-      try {
-        await loadRoots();
-        installBrowserHistory();
-        await loadCurrentFolder();
-        scheduleRootPrefetch();
-        startLibraryEventStream();
-      } catch (error) {
-        showError(error);
-        elements.content.innerHTML = '<div class="empty"><div><h2>Library could not open</h2><p>Close Library and try again.</p></div></div>';
-      } finally {
-        const sharedCid = queryParams.get("cid");
-        const sharedName = sharedFileName(queryParams.get("name"));
-        if (state.mode === "browse" && sharedCid) {
-          elements.dialog.innerHTML = sharedFileMarkup(sharedCid, queryParams.get("size"));
-          elements.dialog.classList.remove("hidden");
-          elements.dialog.querySelector("[data-shared-download]").addEventListener("click", () => {
-            setStatus("Downloading shared file...");
-            downloadSharedFile(sharedCid, sharedName)
-              .then(() => setStatus("Downloaded the shared file."))
-              .catch(showError);
-          });
-          setStatus("Shared file is ready to download.");
+      const sharedCid = state.mode === "browse" && queryParams.get("cid");
+      // Only a link to a shared file needs this view.
+      const sharedView = sharedCid ? import("./shared-file.js?v=shared-size-20261122") : null;
+      sharedView?.catch(() => {});
+      const open = async () => {
+        try {
+          await loadRoots();
+          installBrowserHistory();
+          await loadCurrentFolder();
+          scheduleRootPrefetch();
+          startLibraryEventStream();
+        } catch (error) {
+          showError(error);
+          elements.content.innerHTML = '<div class="empty"><div><h2>Library could not open</h2><p>Close Library and try again.</p></div></div>';
         }
+        return sharedView;
+      };
+      if (!sharedCid) return open();
+      const view = await whileAwaited("", open, true);
+      if (!view) {
+        setStatus("The shared file did not open, because you went on. Open its link again.");
+        return;
       }
+      const sharedName = view.sharedFileName(queryParams.get("name"));
+      elements.dialog.innerHTML = view.sharedFileMarkup(sharedCid, queryParams.get("size"));
+      elements.dialog.classList.remove("hidden");
+      elements.dialog.querySelector("[data-shared-download]").addEventListener("click", () => {
+        setStatus("Downloading shared file...");
+        downloadSharedFile(sharedCid, sharedName)
+          .then(() => setStatus("Downloaded the shared file."))
+          .catch(showError);
+      });
+      setStatus("Shared file is ready to download.");
     }
 
-    boot();
+    boot().catch(showError);

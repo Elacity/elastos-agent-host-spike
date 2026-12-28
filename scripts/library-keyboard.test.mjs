@@ -24,6 +24,8 @@ test("Tab to a folder and Enter opens it, once", async () => {
   assert.equal(opened(calls, "Beta Folder"), 0);
   await page.keyboard.press("Enter");
   await page.locator(".crumb-current").filter({ hasText: "Beta Folder" }).waitFor({ timeout: 5000 });
+  // Its name stands there before Home has been asked for it.
+  await page.getByText("Bring in your photos and files").waitFor({ timeout: 5000 });
   assert.equal(opened(calls, "Beta Folder"), 1);
   await context.close();
 });
@@ -61,6 +63,7 @@ test("Enter opens the item that has the keyboard, not one selected elsewhere, an
   assert.deepEqual(await selectedNames(page), ["Beta Folder"]);
   await page.keyboard.press("Enter");
   await page.locator(".crumb-current").filter({ hasText: "Beta Folder" }).waitFor({ timeout: 5000 });
+  await page.getByText("Bring in your photos and files").waitFor({ timeout: 5000 });
   assert.equal(opened(calls, "Beta Folder"), 1);
 
   await page.locator("#back-button").click();

@@ -123,9 +123,10 @@ class LocalChain:
 
 
 def new_wallets(home, count):
-    """Every wallet the signed-in person has after `count` more are made."""
-    for _ in range(count):
-        made = home.app("/api/apps/system/wallet/managed", {"chain_namespace": "eip155:8453", "create_new": True})
+    """Every wallet the signed-in person has after `count` more are made. With none, the one that Home makes for an owner by
+    itself, and for anybody else when it is asked."""
+    for _ in range(count or 1):
+        made = home.app("/api/apps/system/wallet/managed", dict({"chain_namespace": "eip155:8453"}, **({"create_new": True} if count else {})))
         assert made.status == 200, f"no new wallet: {made}"
     return sorted({address.lower() for address in re.findall(r'"(0x[0-9a-fA-F]{40})"', made.text)})
 
@@ -138,7 +139,7 @@ class Person:
         with self:
             self.passkey_id = home.enrol(name)["proof_binding_id"]
             self.kept = home.passkey, home.token, home.system_token, home.principal
-            self.wallet, = new_wallets(home, 1)
+            self.wallet, = new_wallets(home, 0)
 
     def __enter__(self):
         home = self.home
@@ -798,7 +799,7 @@ def one_payment(home, chain):
 
 def pay(home, chain, page):
     wallet, coins = "/api/apps/wallet/wallet/", lambda units: f"{units // 10 ** 18}.{units % 10 ** 18:018}".rstrip("0") + " ETH"
-    made = home.app(wallet + "managed", {"chain_namespace": "eip155:8453", "create_new": True}, token=page)
+    made = home.app(wallet + "managed", {"chain_namespace": "eip155:8453"}, token=page)
     assert made.status == 200, f"Wallet makes no account: {made}"
     account, = [row for row in made.json["accounts"] if row["chain_namespace"] == "eip155:8453"]
     asked = {"account_id": account["account_id"], "chain_namespace": "eip155:8453", "to": "0x" + "5e" * 20,

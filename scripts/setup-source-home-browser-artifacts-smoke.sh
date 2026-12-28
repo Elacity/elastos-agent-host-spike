@@ -162,6 +162,30 @@ with tempfile.TemporaryDirectory(prefix="browser-image-ownership-") as temp:
     source = root / "darwin-arm64"
     manifest = source / "browser-vm/browser-vm-rootfs-manifest.json"
     original_manifest = manifest.read_bytes()
+    # An image from another source says so with the command that repairs it; one
+    # from this source says nothing; a look that failed is neither.
+    inputs = runpy.run_path(str(repo / "scripts/browser-vm-image-inputs.py"))
+    for options, identity, fits in [
+            (inputs["DEFAULT_OPTIONS"], "a" * 64, False), (None, None, False),
+            (inputs["DEFAULT_OPTIONS"], inputs["identity"]()["sha256"], True)]:
+        manifest.write_text(json.dumps({**json.loads(original_manifest), "recipe_options": options,
+                                        "inputs_sha256": identity}))
+        result = run(f"image built from this source: {fits}", root / f"fits-{fits}-{identity}", source)
+        assert result["image_set_verified"] and result["image_built_from_this_source"] is fits, result
+        assert ("scripts/build/build-browser-vm-rootfs.sh" in result.get("detail", "")) is not fits, result
+    elsewhere = root / "elsewhere/scripts"
+    elsewhere.mkdir(parents=True)
+    for entry in (repo / "scripts").iterdir():
+        if entry.name != "browser-vm-image-inputs.py":
+            (elsewhere / entry.name).symlink_to(entry)
+    unknown = subprocess.run([str(elsewhere / "setup-source-home-browser-artifacts.sh"), "--data-dir",
+                              str(root / f"fits-True-{identity}"), "--platform", "darwin-arm64"],
+                             env=env, capture_output=True, text=True, timeout=20)
+    assert unknown.returncode == 0, (unknown.stdout, unknown.stderr)
+    assert json.loads(unknown.stdout)["image_built_from_this_source"] is None, unknown.stdout
+    assert "It is not known" in unknown.stderr, unknown.stderr
+    checks.append("an unreadable source is not taken for an answer")
+    manifest.write_bytes(original_manifest)
     partial = root / "partial"
     manifest.unlink()
     run("missing manifest creates zero links", partial, source, ok=False,

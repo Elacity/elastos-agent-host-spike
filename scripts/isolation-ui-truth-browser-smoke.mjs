@@ -221,7 +221,9 @@ try {
   assert.deepEqual(await frame().locator('#desktop-context-menu [role="menuitem"]').allTextContents(),
     ["Open System", "Rename", "Remove from Desktop", "Remove from Shelf"]);
   await frame().getByRole("menuitem", { name: "Rename", exact: true }).click();
-  const rename = frame().locator(".desktop-shortcut-rename"); await rename.fill("Fixture shortcut"); await rename.press("Enter");
+  // The keys of a new name are for the name: neither its space nor Enter opens the app.
+  const rename = frame().locator(".desktop-shortcut-rename"); await rename.fill(""); await rename.pressSequentially("Fixture shortcut"); await rename.press("Enter");
+  assert.equal(await page.evaluate(() => window.calls.some(m => m.type === "home:launch-target" && m.target === "system")), false);
   assert.equal(await frame().locator("#desktop-shortcut-system .desktop-shortcut-title").textContent(), "Fixture shortcut");
   await frame().locator("#desktop-shortcut-system").press("Enter");
   await page.waitForFunction(() => window.calls.some(m => m.type === "home:launch-target" && m.target === "system"));

@@ -112,18 +112,19 @@ pub use component::{
 pub mod app_library;
 pub mod content;
 pub mod crypto;
+pub mod custody_cmd;
 pub(crate) mod custody_consent;
 pub(crate) mod custody_consent_protocol;
 pub(crate) mod custody_node_card;
 pub(crate) mod custody_owner_requests;
 pub(crate) mod custody_pool_descriptor;
+pub use custody_pool_descriptor::finish_in_progress_rollover as finish_in_progress_custody_rollover;
 pub(crate) mod custody_pool_notices;
 pub(crate) mod custody_pool_resolver;
 pub mod custody_pool_seal;
 pub(crate) mod custody_pool_service;
 pub mod custody_pool_setup;
 pub(crate) mod custody_release_limits;
-pub mod custody_seal_completion;
 pub(crate) mod custody_surface;
 pub mod dev_host;
 pub mod dev_loader;
@@ -146,6 +147,8 @@ pub use home_key_custody::{
 pub(crate) mod wallet_key_custody;
 #[cfg(unix)]
 pub use wallet_key_custody::{deliver_unlocked_home_key, lock_home_wallet, remember_wallet_bridge};
+#[cfg(all(test, unix))]
+pub(crate) mod home_of_2_1_fixture;
 pub mod host_lock;
 pub(crate) mod host_trust;
 pub mod remote_seal_source;
@@ -173,7 +176,6 @@ pub mod library;
 pub mod local_apps;
 pub mod local_http;
 pub(crate) mod model_budget;
-pub mod newer_formats;
 pub mod notifications;
 pub mod object_authority;
 pub(crate) mod object_store;
@@ -199,6 +201,12 @@ pub(crate) mod public_metadata_car;
 pub(crate) mod public_metadata_consent;
 pub(crate) mod public_metadata_publisher;
 pub mod publisher_key;
+#[cfg(unix)]
+pub mod recovery_kit_transfer;
+#[cfg(windows)]
+#[path = "recovery_kit_transfer_windows.rs"]
+pub(crate) mod recovery_kit_transfer;
+pub(crate) mod release_left_out;
 #[cfg(unix)]
 pub mod release_publication;
 #[cfg(windows)]

@@ -654,6 +654,21 @@ pub(crate) fn write_secret_json_atomic(path: &Path, value: &impl Serialize) -> a
     write_secret_bytes_atomic(path, &serde_json::to_vec_pretty(value)?).map(|_| ())
 }
 
+/// Removes what a stopped write left beside this file, by its name. The caller
+/// holds the lock that every writer of the folder takes.
+#[cfg(unix)]
+pub(crate) fn remove_files(beside: &Path, left: impl Fn(&str) -> bool) -> anyhow::Result<()> {
+    let folder = beside.parent().context("missing secret state directory")?;
+    for entry in std::fs::read_dir(folder)? {
+        let name = entry?.file_name();
+        if name.to_str().is_some_and(&left) {
+            std::fs::remove_file(folder.join(name))?;
+            sync_parent_directory(beside)?;
+        }
+    }
+    Ok(())
+}
+
 #[rustfmt::skip]
 pub(crate) fn write_secret_bytes_atomic(
     path: &Path,

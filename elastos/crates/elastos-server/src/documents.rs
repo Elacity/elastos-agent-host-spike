@@ -1011,53 +1011,30 @@ fn documents_validate_import_file_name(file_name: &str) -> anyhow::Result<String
     }
 }
 
-fn documents_reserve_file_name(
-    docs_root: &Path,
-    requested: &str,
-    exclude_name: Option<&str>,
-) -> anyhow::Result<String> {
+fn documents_reserve_file_name(docs_root: &Path, requested: &str) -> anyhow::Result<String> {
     let requested = documents_validate_file_name(requested)?;
-    let stem = requested
-        .strip_suffix(".md")
-        .unwrap_or(requested.as_str())
-        .to_string();
-    let mut counter = 1usize;
-    let mut candidate = requested;
-    loop {
-        let is_same = exclude_name
-            .map(|value| value.eq_ignore_ascii_case(&candidate))
-            .unwrap_or(false);
-        if is_same || !docs_root.join(&candidate).exists() {
-            return Ok(candidate);
-        }
-        counter += 1;
-        candidate = format!("{stem}-{counter}.md");
-    }
+    let stem = requested.strip_suffix(".md").unwrap_or(&requested);
+    Ok(documents_free_name(docs_root, &requested, stem, ".md"))
 }
 
-fn documents_reserve_import_file_name(
-    docs_root: &Path,
-    requested: &str,
-    exclude_name: Option<&str>,
-) -> anyhow::Result<String> {
+fn documents_reserve_import_file_name(docs_root: &Path, requested: &str) -> anyhow::Result<String> {
     let requested = documents_validate_import_file_name(requested)?;
     let (stem, suffix) = requested
         .rsplit_once('.')
         .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
-        .map(|(stem, ext)| (stem.to_string(), format!(".{ext}")))
-        .unwrap_or_else(|| (requested.clone(), String::new()));
+        .map(|(stem, ext)| (stem, format!(".{ext}")))
+        .unwrap_or_else(|| (requested.as_str(), String::new()));
+    Ok(documents_free_name(docs_root, &requested, stem, &suffix))
+}
+
+fn documents_free_name(docs_root: &Path, requested: &str, stem: &str, suffix: &str) -> String {
     let mut counter = 1usize;
-    let mut candidate = requested;
-    loop {
-        let is_same = exclude_name
-            .map(|value| value.eq_ignore_ascii_case(&candidate))
-            .unwrap_or(false);
-        if is_same || !docs_root.join(&candidate).exists() {
-            return Ok(candidate);
-        }
+    let mut candidate = requested.to_string();
+    while docs_root.join(&candidate).exists() {
         counter += 1;
         candidate = format!("{stem}-{counter}{suffix}");
     }
+    candidate
 }
 
 fn documents_generate_did() -> String {
@@ -1148,6 +1125,29 @@ fn documents_write_body(
         &documents_body_path(data_dir, principal_id, file_name)?,
         body.as_bytes(),
     )
+}
+
+/// The text of a new document. Library can save a file with this name since it
+/// was looked for, and that file stays.
+fn documents_create_body(
+    objects: &crate::auth::PrincipalRootObjectMutation<'_>,
+    principal_id: &str,
+    name: &str,
+    body: &str,
+) -> anyhow::Result<()> {
+    let data_dir = objects.data_dir();
+    let created = objects.create(
+        principal_id,
+        &documents_principal_root_uri(data_dir, principal_id)?,
+        &documents_working_copy_uri(data_dir, principal_id, name)?,
+        &documents_body_path(data_dir, principal_id, name)?,
+        body.as_bytes(),
+    );
+    let taken = |io: &std::io::Error| io.kind() == ErrorKind::AlreadyExists;
+    if matches!(&created, Err(error) if error.downcast_ref().is_some_and(taken)) {
+        bail!("Another file got the name {name} meanwhile. Nothing was saved. Try again.");
+    }
+    created
 }
 
 fn documents_view(metadata: &DocumentsMetadata, body: String) -> DocumentsDocumentView {
@@ -1476,10 +1476,9 @@ fn documents_create_local(
     std::fs::create_dir_all(&docs_root)?;
     let owner_did = elastos_identity::load_or_create_did(data_dir)?.1;
     let title = documents_normalize_title(requested_title, DOCUMENTS_DEFAULT_TITLE);
-    let file_name =
-        documents_reserve_file_name(&docs_root, &documents_slugify_file_name(&title), None)?;
+    let file_name = documents_reserve_file_name(&docs_root, &documents_slugify_file_name(&title))?;
     let body = String::new();
-    documents_write_body(&objects, principal_id, &file_name, &body)?;
+    documents_create_body(&objects, principal_id, &file_name, &body)?;
     let ts = now_ts();
     let metadata = DocumentsMetadata {
         schema: DOCUMENTS_SCHEMA.to_string(),
@@ -1566,8 +1565,8 @@ pub fn documents_save_as_local(
         Some(name) if !name.trim().is_empty() => name.trim().to_string(),
         _ => documents_slugify_file_name(&title),
     };
-    let file_name = documents_reserve_file_name(&docs_root, &desired_name, None)?;
-    documents_write_body(&objects, principal_id, &file_name, body)?;
+    let file_name = documents_reserve_file_name(&docs_root, &desired_name)?;
+    documents_create_body(&objects, principal_id, &file_name, body)?;
     let ts = now_ts();
     let metadata = DocumentsMetadata {
         schema: DOCUMENTS_SCHEMA.to_string(),
@@ -1617,8 +1616,8 @@ pub fn documents_import_chat_attachment_local(
     let title = documents_normalize_title(Some(&request.file_name), "Chat attachment");
     let desired_name = documents_validate_import_file_name(&request.file_name)
         .unwrap_or_else(|_| documents_slugify_file_name(&title));
-    let file_name = documents_reserve_import_file_name(&docs_root, &desired_name, None)?;
-    documents_write_body(&objects, principal_id, &file_name, &request.body)?;
+    let file_name = documents_reserve_import_file_name(&docs_root, &desired_name)?;
+    documents_create_body(&objects, principal_id, &file_name, &request.body)?;
     let ts = now_ts();
     let metadata = DocumentsMetadata {
         schema: DOCUMENTS_SCHEMA.to_string(),
@@ -2061,6 +2060,53 @@ mod tests {
             .is_err());
         }
         assert!(crate::auth::principal_root_object_opens(dir.path()).is_empty());
+    }
+
+    /// Library saves a file under the free name just before the new document gets
+    /// it. That file stays, and the person is told.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_document_takes_no_name_that_a_file_got_meanwhile() {
+        let dir = test_home();
+        let source = documents_create_local(dir.path(), TEST_PRINCIPAL, Some("Source")).unwrap();
+        let root = documents_principal_root_uri(dir.path(), TEST_PRINCIPAL).unwrap();
+        let folder = rooted_localhost_fs_path(dir.path(), &format!("{root}/Documents")).unwrap();
+        for (name, new) in [("note.md", 0), ("copy.md", 1), ("chat.txt", 2)] {
+            let theirs = folder.join(name);
+            crate::auth::before_the_next_object_commit(move |path| {
+                std::fs::write(path, b"theirs").unwrap()
+            });
+            let refused = match new {
+                0 => documents_create_local(dir.path(), TEST_PRINCIPAL, Some("Note")),
+                1 => documents_save_as_local(
+                    dir.path(),
+                    TEST_PRINCIPAL,
+                    &source.doc_did,
+                    None,
+                    Some("copy.md"),
+                    "ours",
+                ),
+                _ => documents_import_chat_attachment_local(
+                    dir.path(),
+                    TEST_PRINCIPAL,
+                    DocumentsImportChatAttachmentRequest {
+                        attachment_id: "one".into(),
+                        file_name: "chat.txt".into(),
+                        body: "ours".into(),
+                        mime: None,
+                    },
+                ),
+            };
+            assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs", "{name}");
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!(
+                    "Another file got the name {name} meanwhile. Nothing was saved. Try again."
+                )
+            );
+        }
+        let listed = documents_load_summary(dir.path(), TEST_PRINCIPAL).unwrap();
+        assert_eq!(listed.documents.len(), 1, "only the source is a document");
     }
 
     #[cfg(unix)]

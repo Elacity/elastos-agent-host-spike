@@ -373,6 +373,7 @@ test("an open Assistant follows download through activation before selecting the
     assert.equal(reads, i + 2, "activation keeps polling without an advertised offer, even beyond catalog join retries");
     assert.equal(live.selectedLiveOffer(), null, "admitted content is not yet ready to use");
     assert.equal(live.getLiveInferenceState().live, false);
+    assert.equal(live.modelUnknownWord(), "Getting the model ready…", "a model that is here is not called missing");
   }
   runtime = { admitted: true, dispatch_ready: true, offer_id: localId,
     preparation: { state: "admitted", activation_pending: false, cancel_requested: false } };
@@ -400,6 +401,7 @@ test("an open Assistant follows download through activation before selecting the
   runtime.preparation = { ...runtime.preparation, activation_pending: false, failure_class: "activation_unavailable" };
   t.mock.timers.tick(3000);
   await live.probeLiveInference();
+  assert.equal(live.modelUnknownWord(), "", "nobody gets a model ready any more");
   const failedReads = reads;
   t.mock.timers.tick(60000);
   assert.equal(reads, failedReads, "a settled activation failure stops polling");
@@ -426,6 +428,8 @@ test("Assistant says that it checks only as long as it looks again by itself", a
     await live.probeLiveInference({ force: true });
     for (let more = true; more;) {
       assert.equal(live.modelUnknownWord(), live.CHECKING_MODELS_STATUS, `${name}, look ${reads}`);
+      assert.equal(live.selectedLiveOffer(), null, `${name}: the menu does not list it, so nothing goes to it`);
+      assert.equal(live.getLiveInferenceState().live, false, name);
       const before = reads;
       t.mock.timers.tick(3000);
       await live.probeLiveInference();
@@ -436,11 +440,16 @@ test("Assistant says that it checks only as long as it looks again by itself", a
     t.mock.timers.tick(60000);
     assert.equal(reads, last, name);
     assert.equal(live.modelUnknownWord(), live.MODEL_NOT_READY_STATUS, `${name}: both lists were read`);
+    // A saved choice of that offer without its content is no way around the catalog.
+    live.selectLiveOffer(localId);
+    assert.equal(live.selectedLiveOffer(), null, name);
+    live.selectLiveOffer("");
     offers = [offer];
     runtime = { admitted: true, dispatch_ready: true, offer_id: localId };
     await live.probeLiveInference({ force: true });
     assert.equal(live.modelUnknownWord(), "", name);
     assert.equal(live.selectedModelName(), "Local", name);
+    assert.equal(live.getLiveInferenceState().live, true, name);
   }
 });
 
@@ -1681,6 +1690,30 @@ const oneRequest = async (t, offer, answer) => {
   } };
 };
 
+test("what a resumed run reports stands with its own model, not with the chosen one", async t => {
+  t.after(() => { live.selectLiveOffer(""); live.clearBackendReports(); });
+  const report = { resolved_model: { status: "reported", value: "vendor/answered" } };
+  let answer = {};
+  globalThis.fetch = async url => {
+    const op = new URL(url).pathname.split("/").pop();
+    if (op === "offers_list") return { ok: true, json: async () => ({ offers: ["asked", "chosen"].map(id =>
+      listed({ id, hosted: { placement: "hosted", backend_provider_label: "OpenRouter" } })) }) };
+    if (op === "catalog") return { ok: false };
+    return { ok: true, json: async () => op === "runs_get" ? { run_id: "kept-run", offer_id: "asked", status: "running", ...answer }
+      : { events: [{ sequence: 1, kind: "completed", terminal: true, data: {}, backend_report: report }], next_cursor: 1, has_more: false } };
+  };
+  live.selectLiveOffer("chosen");
+  await live.probeLiveInference({ force: true });
+  const reported = () => live.getLiveInferenceState().models.map(m => [m.offerId, JSON.stringify(m.selectionFacts).includes("vendor/answered")]);
+  for (const kept of [{}, { status: "completed", terminal: { status: "completed", backend_report: report } }]) {
+    live.clearBackendReports();
+    answer = kept;
+    const result = await live.streamChatViaContract([], { turnManifest: { turnId: "kept", providerRunId: "kept-run", state: "settlement_unknown", model: "asked" } });
+    assert.equal(result.turnManifest.model, "asked");
+    assert.deepEqual(reported(), [["asked", true], ["chosen", false]]);
+  }
+});
+
 test("a guest reads why Home does not send to an online model, and the chat goes on", async t => {
   const sentence = "Hosted AI on this Home is for admins. Local models are still available.";
   for (const [status, refused] of [[403, true], [400, false], [200, false]]) {
@@ -2078,6 +2111,20 @@ test("with no model the empty Assistant names the one step and opens Marketplace
   controller.showEmptyState();
   click();
   assert.deepEqual(messages.at(-1), { type: "home:open-target", homeToken: "fixture", target: "marketplace", query: { category: "models" } });
+  // A Home whose release offers no models that run on it leads to the online ones, once Home has said so.
+  const withModels = globalThis.fetch;
+  let catalog = { ok: false };
+  globalThis.fetch = async url => new URL(url).pathname === "/api/capsules/catalog" ? catalog : withModels(url);
+  await live.probeLiveInference({ force: true });
+  assert.equal(hint(), controller.NO_MODEL_STATUS, "a catalog that was not read says nothing about this Home's models");
+  catalog = { ok: true, json: async () => ({ schema: "elastos.capsules.catalog/v1", model_catalog_state: "unconfigured", capsules: [] }) };
+  await live.probeLiveInference({ force: true });
+  assert.equal(hint(), "Get a model to start. Online models work with a key of your own.");
+  click();
+  assert.deepEqual(messages.at(-1), { type: "home:open-target", homeToken: "fixture", target: "system", query: { settings: "models" } });
+  globalThis.fetch = withModels;
+  await live.probeLiveInference({ force: true });
+  assert.equal(hint(), controller.NO_MODEL_STATUS);
   const send = { dataset: {}, setAttribute() {} };
   const priorQuery = document.querySelector;
   document.querySelector = selector => selector === "#agent-composer-send" ? send

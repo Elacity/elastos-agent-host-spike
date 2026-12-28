@@ -613,9 +613,8 @@ def providers_of_the_second_process(home, app):
     both_start("after the files were put back")
 
 
-# Two programs whose refusal has other words.
-PROGRAM_REFUSALS = {"media-provider": "Skipping media-provider due to verification failure",
-                    "kubo": KUBO_REFUSALS["bin/kubo"]}
+# A program whose refusal has other words.
+PROGRAM_REFUSALS = {"kubo": KUBO_REFUSALS["bin/kubo"]}
 
 
 def an_app_from_the_launcher(home):

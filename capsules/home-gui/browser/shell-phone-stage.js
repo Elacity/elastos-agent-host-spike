@@ -43,6 +43,7 @@ import {
   LAYER_STATE,
   cancelStageGestures,
   registerStageGesture,
+  registerStageLayer,
   registeredStageLayers,
 } from "./shell-popovers.js?v=home-20261101d";
 import { isDismissing } from "./shell-motion.js?v=home-20261101d";
@@ -189,6 +190,26 @@ export function openStageLayers(doc = document) {
     .map((layer) => ({ layer, node: layerNode(layer, doc) }))
     .sort((a, b) => compareStacking(a.node, b.node, view))
     .map(({ layer }) => layer);
+}
+
+/* An app that Home draws itself lies in Home's own page, above this one. The
+   marker stands for it here, so that Back closes it first and not Home. */
+export function markHomePanel(open, close, doc = document) {
+  let marker = doc.querySelector("#home-panel-open");
+  if (!marker) {
+    marker = doc.createElement("div");
+    marker.id = "home-panel-open";
+    marker.hidden = true;
+    marker.style.cssText = "position:fixed;z-index:2147483647";
+    doc.body.append(marker);
+    registerStageLayer("home-panel", {
+      selector: "#home-panel-open",
+      state: () => (marker.hidden ? LAYER_STATE.closed : LAYER_STATE.open),
+      close,
+      staysOnReset: true,
+    });
+  }
+  marker.hidden = !open;
 }
 
 export function openSheetCount(doc = document) {

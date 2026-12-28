@@ -174,6 +174,16 @@ print('{"step":"opened","visible_ms":7,"launch_answer_ms":3}', flush=True)
         rows = GATE["judge"](at, LIMITS, ["round 4: localhost-provider"])
         self.assertEqual([name for name, row in rows.items() if not row["holds"]], ["idle"])
 
+    def test_a_new_home_runs_every_helper_but_those_for_paid_content(self):
+        profile = json.loads((GATE["ROOT"] / "components.json").read_text())["profiles"]["home"]["components"]
+        helpers = {name for name in profile if name.endswith("-provider")}
+        self.assertLess(GATE["PAID_CONTENT"], helpers)
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "bin").mkdir()
+            for name in helpers:
+                (Path(folder) / "bin" / name).touch()
+            self.assertEqual(GATE["installed_providers"](Path(folder)), helpers - GATE["PAID_CONTENT"])
+
     def test_only_the_shipped_build_and_a_person_s_start_are_measured(self):
         ways = {"V3_BUILT": "1", "V3_BUILD": "shipped", "V3_START": "home"}
         for name, other in (("V3_BUILT", "0"), ("V3_BUILD", "quick"), ("V3_START", "gateway")):

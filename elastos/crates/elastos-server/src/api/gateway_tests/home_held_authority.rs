@@ -214,7 +214,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
-        "recovery_kit_import_inner",
+        "recovery_kit_import_inner_with_creator_recovery_wraps",
         "issue_home_launch_token_for_verified_grant",
         2,
         mark("delegated", "Home and System tokens", "recovered person", "Recovery mints Home and System tokens for the verified grant"),
@@ -249,7 +249,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
-        "full_recovery_bundle_import_inner",
+        "full_recovery_bundle_import_approved",
         "require_carried_home_launch_token",
         1,
         mark("delegated", "recovered Home token", "person", "Recovery reads which session it just made from that session's own token, to bind it to the restored Profile"),
@@ -894,6 +894,20 @@ fn rows() -> Vec<HeldRow> {
         mark("delegated", "caller grant", "calling app", "The model proxy builds a create binding from the caller's grant"),
     ),
     row(
+        "elastos-server/src/api/gateway_home_token.rs",
+        "runtime_wallet_authority_for_system_grant",
+        "issue_home_launch_token_for_auth_grant",
+        1,
+        mark("delegated", "owner's session grant", "person", "The new owner's own session makes the default wallet at sign-up"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_token.rs",
+        "runtime_wallet_authority_for_system_grant",
+        "require_carried_home_launch_token",
+        1,
+        mark("delegated", "owner's session grant", "person", "The default wallet at sign-up is checked like any System request"),
+    ),
+    row(
         "elastos-server/src/api/gateway_tests/browser_vm_joined_launch.rs",
         "app_token",
         "issue_home_launch_token_for_auth_grant",
@@ -906,6 +920,13 @@ fn rows() -> Vec<HeldRow> {
         "require_runtime_wallet_authority",
         1,
         mark("delegated", "browser launch token", "browser", "The joined launch fixture requires the Browser launch token to open a page"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_transaction_effects/reconcile.rs",
+        "scoped_transaction_chain_provider_call",
+        "HomeLaunchTokenContext::resolved",
+        1,
+        mark("delegated", "browser launch context", "browser", "A later look at a site's payment keeps the browser launch that requested it"),
     ),
     row(
         "elastos-server/src/api/gateway_transaction_effects.rs",
@@ -1126,7 +1147,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/auth.rs",
-        "commit_recovered_root_reassignment",
+        "commit_recovered_root_reassignment_inner",
         "load_or_create_did",
         1,
         mark("home-own", "device DID", "recovered person", "A recovered root is signed by this device"),
@@ -1216,6 +1237,27 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "device DID", "Home owner", "The owner's publish command names this device as the holder of the published app. The publisher's own key signs it"),
     ),
     row(
+        "elastos-server/src/carrier/mint_replica.rs",
+        "open",
+        "load_existing_device_signing_key",
+        1,
+        mark("dkm", "mint copy offer", "protected content", "The minting Home signs which pool member may fetch its fresh copy, and until when"),
+    ),
+    row(
+        "elastos-server/src/carrier/mint_replica.rs",
+        "attach_ack",
+        "load_existing_device_signing_key",
+        1,
+        mark("dkm", "mint copy receipt", "protected content", "A pool member signs that it keeps the copy of exactly this offer"),
+    ),
+    row(
+        "elastos-server/src/protected_content_runtime.rs",
+        "record_runtime_pool_mint",
+        "load_existing_device_signing_key",
+        1,
+        mark("dkm", "mint share signer", "protected content", "The minting Home signs the share that its pool stores"),
+    ),
+    row(
         "elastos-server/src/carrier_exit.rs",
         "sign_service_message",
         "load_existing_device_signing_key",
@@ -1279,7 +1321,7 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "holder settlement receipt", "Home", "Home signs a holder settlement with this device"),
     ),
     row(
-        "elastos-server/src/content.rs",
+        "elastos-server/src/content/admission_receipt.rs",
         "sign_admission_receipt",
         "load_or_create_did",
         1,
@@ -1398,7 +1440,7 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "device DID", "Home", "The operator stream signs as this device"),
     ),
     row(
-        "elastos-server/src/operator_control.rs",
+        "elastos-server/src/operator_control/client.rs",
         "exchange",
         "load_or_create_did",
         1,
@@ -1510,8 +1552,8 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "content receipt", "Home", "Home reads this device signer to verify a stored play receipt"),
     ),
     row(
-        "elastos-server/src/protected_content_runtime/library_publish.rs",
-        "publish_runtime_custody_library_object",
+        "elastos-server/src/protected_content_runtime/publish_engine.rs",
+        "publish_runtime_custody_protected_artifact",
         "load_existing_device_signing_key",
         1,
         mark("dkm", "publish signer", "protected content", "Publishing protected content is signed by this device key"),
@@ -1795,6 +1837,20 @@ fn rows() -> Vec<HeldRow> {
     // Upstream 2.0.2 sites (wallet sign-in, WalletConnect, custody pools,
     // the split protected-content runtime, Community status).
     row(
+        "elastos-server/src/api/gateway_public_web_viewer_backend.rs",
+        "load_device_key",
+        "load_existing_device_signing_key",
+        1,
+        mark("dkm", "open signer", "public viewer", "The public viewer opens a purchased item with this device key; it is off until the owner turns it on"),
+    ),
+    row(
+        "elastos-server/src/operator_control.rs",
+        "probe_local_custody_share",
+        "bearer_auth",
+        2,
+        mark("home-own", "Home shell session", "elastos custody", "A custody command asks this Home whether its own share is served, and ends the session it asked with"),
+    ),
+    row(
         "elastos-server/src/api/gateway_marketplace_listing.rs",
         "market_listing_access_subject_key",
         "load_existing_device_signing_key",
@@ -1872,27 +1928,6 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "device DID", "Home", "Fellow members' content holders leave out this device's DID"),
     ),
     row(
-        "elastos-server/src/custody_pool_seal.rs",
-        "deliver_shares",
-        "load_existing_did",
-        1,
-        mark("dkm", "share delivery signer", "custody pool", "A remote seal's share delivery is signed by this device key"),
-    ),
-    row(
-        "elastos-server/src/custody_pool_seal.rs",
-        "prepare_remote_seal_open",
-        "load_existing_did",
-        1,
-        mark("dkm", "remote seal signer", "custody pool", "Opening a remote seal is signed by this device key"),
-    ),
-    row(
-        "elastos-server/src/custody_pool_seal.rs",
-        "publish",
-        "load_existing_did",
-        1,
-        mark("home-own", "device DID", "Home", "A seal's publication names this device as its receipt signer"),
-    ),
-    row(
         "elastos-server/src/custody_pool_service.rs",
         "invoke",
         "invoke_decrypt_provider",
@@ -1961,13 +1996,6 @@ fn rows() -> Vec<HeldRow> {
         "load_existing_device_signing_key",
         1,
         mark("dkm", "mint signer", "protected content", "Finishing a remote mint is signed by this device key"),
-    ),
-    row(
-        "elastos-server/src/protected_content_runtime/creator.rs",
-        "publish_runtime_custody_library_object_content",
-        "load_existing_device_signing_key",
-        1,
-        mark("dkm", "publish signer", "protected content", "Publishing protected content is signed by this device key"),
     ),
     row(
         "elastos-server/src/protected_content_runtime/custody.rs",
@@ -2649,7 +2677,11 @@ fn localhost_object_and_chain_start_on_the_path_allow_list() {
         "the chain plane has an unconfined spawn"
     );
     assert!(setup[0].contains("ProviderBridge::spawn_content_block_graph("));
-    assert!(setup[0].contains("ProviderBridge::spawn_media("));
+    // The media helper starts from a function of its own.
+    let media = function_raw_bodies(raw, "register_installed_home_media");
+    assert_eq!(media.len(), 1);
+    assert!(media[0].contains("ProviderBridge::spawn_media("));
+    assert!(!media[0].contains("ProviderBridge::spawn("));
     assert!(
         !setup[0].contains("ProviderBridge::spawn("),
         "setup starts each provider with its plan"
@@ -2791,13 +2823,7 @@ fn function_raw_bodies<'a>(raw: &'a str, function: &str) -> Vec<&'a str> {
 const DKM_KEY_SYMBOLS: &[(&str, &str, &str)] = &[
     // The v2.0.2 sync: the viewer rows moved to protected_content_runtime/viewer.rs,
     // whose open no longer names KeyReleaseRequestV1 and names upstream's
-    // RuntimeReleaseCoordinatorError; upstream's remote seal delivery names
-    // RemoteShareAdmissionV1.
-    (
-        "elastos-server/src/custody_pool_seal.rs",
-        "deliver_shares",
-        "RemoteShareAdmissionV1",
-    ),
+    // RuntimeReleaseCoordinatorError.
     (
         "elastos-server/src/protected_content_runtime/viewer.rs",
         "assemble_protected_content_runtime_release_operation",
@@ -2807,6 +2833,21 @@ const DKM_KEY_SYMBOLS: &[(&str, &str, &str)] = &[
         "elastos-server/src/protected_content_runtime/viewer.rs",
         "assemble_protected_content_runtime_release_operation",
         "SignedRuntimeReleaseOperationV1",
+    ),
+    (
+        "elastos-server/src/protected_content_runtime.rs",
+        "record_runtime_pool_mint",
+        "PoolMintShareStatementV1",
+    ),
+    (
+        "elastos-server/src/protected_content_runtime.rs",
+        "record_runtime_pool_mint",
+        "SignedPoolMintShareAnyV1",
+    ),
+    (
+        "elastos-server/src/protected_content_runtime.rs",
+        "record_runtime_pool_mint",
+        "SignedPoolMintShareV1",
     ),
     (
         "elastos-server/src/protected_content_runtime/viewer.rs",

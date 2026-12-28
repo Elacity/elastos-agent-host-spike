@@ -287,7 +287,7 @@ export function createWalletSigninFlow({api,select,approve,render,onComplete=()=
       } catch(error) {
         if(!live(current))return;
         if(error?.code==='expired')fail(current,error);
-        else show('approval',{message:'Home could not confirm your passkey; select Use passkey or Cancel.'});
+        else show('approval',{message:'Home could not confirm your passkey. Try again or cancel.'});
       }
     },
     async retry() { if(run && state.stage==='unknown')try{run.cancelRequested=false;if(state.action==='signin')await complete(run);else await reconcile(run);}catch(error){fail(run,error);} },

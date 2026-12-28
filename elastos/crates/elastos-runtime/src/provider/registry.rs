@@ -716,6 +716,10 @@ pub trait ProviderCarrierInvoker: Send + Sync {
         invocation: &ProviderInvocation,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError>;
+
+    /// Clear cached remote Carrier peer connections (for example after a
+    /// network-change rebuild) so the next provider call dials fresh routes.
+    async fn reset_cached_peers(&self) {}
 }
 
 impl std::fmt::Display for ProviderError {
@@ -900,7 +904,7 @@ enum SubProviderRegistration {
     Settling {
         provider: Arc<dyn Provider>,
         visibility: ProviderTargetVisibility,
-        shutdown_in_progress: bool,
+        shutdown_lease: std::sync::Weak<()>,
     },
 }
 
@@ -914,6 +918,15 @@ enum ProviderTargetVisibility {
 struct LocalModelSocketPool {
     assigned: std::collections::BTreeMap<String, String>,
     vacant: Vec<String>,
+}
+
+impl ProviderTargetVisibility {
+    fn label(self) -> &'static str {
+        match self {
+            Self::CapsuleResource => "sub-provider",
+            Self::RuntimeOnly => "runtime provider target",
+        }
+    }
 }
 
 impl SubProviderRegistration {
@@ -1055,6 +1068,14 @@ impl ProviderRegistry {
     /// Register the Runtime-owned Carrier provider-plane invoker.
     pub async fn set_carrier_invoker(&self, invoker: Arc<dyn ProviderCarrierInvoker>) {
         *self.carrier_invoker.write().await = Some(invoker);
+    }
+
+    /// Drop cached remote Carrier peer connections on the registered invoker.
+    pub async fn reset_carrier_peer_cache(&self) {
+        let invoker = self.carrier_invoker.read().await.clone();
+        if let Some(invoker) = invoker {
+            invoker.reset_cached_peers().await;
+        }
     }
 
     pub async fn remember_carrier_peer_ticket(
@@ -1243,27 +1264,16 @@ impl ProviderRegistry {
         };
         let mut sub_providers = self.sub_providers.write().await;
         if sub_providers.contains_key(&name) {
-            let label = match visibility {
-                ProviderTargetVisibility::CapsuleResource => "sub-provider",
-                ProviderTargetVisibility::RuntimeOnly => "runtime provider target",
-            };
             return Err(ProviderError::Provider(format!(
-                "{} '{}' is already registered",
-                label, name
+                "{} '{name}' is already registered",
+                visibility.label()
             )));
         }
-        match visibility {
-            ProviderTargetVisibility::CapsuleResource => tracing::info!(
-                "Registered sub-provider '{}' for elastos://{}/...",
-                provider.name(),
-                name
-            ),
-            ProviderTargetVisibility::RuntimeOnly => tracing::info!(
-                "Registered Runtime-only provider '{}' for target '{}'",
-                provider.name(),
-                name
-            ),
-        }
+        tracing::info!(
+            "Registered provider '{}' as {} '{name}'",
+            provider.name(),
+            visibility.label()
+        );
         sub_providers.insert(
             name,
             SubProviderRegistration::Ready {
@@ -1314,6 +1324,8 @@ impl ProviderRegistry {
         } else {
             None
         };
+        // Whoever holds it is settling. A caller that goes away lets it go too.
+        let lease = Arc::new(());
         let (provider, visibility) = {
             let mut sub_providers = self.sub_providers.write().await;
             let Some(entry) = sub_providers.get_mut(&key) else {
@@ -1333,81 +1345,48 @@ impl ProviderRegistry {
                     *entry = SubProviderRegistration::Settling {
                         provider: provider.clone(),
                         visibility,
-                        shutdown_in_progress: true,
+                        shutdown_lease: Arc::downgrade(&lease),
                     };
                     (provider, visibility)
                 }
                 SubProviderRegistration::Settling {
                     provider,
                     visibility,
-                    shutdown_in_progress,
-                    ..
+                    shutdown_lease,
                 } => {
-                    if *shutdown_in_progress {
-                        let label = match visibility {
-                            ProviderTargetVisibility::CapsuleResource => "sub-provider",
-                            ProviderTargetVisibility::RuntimeOnly => "runtime provider target",
-                        };
+                    if shutdown_lease.strong_count() > 0 {
                         return Err(ProviderError::Unavailable(format!(
-                            "{} '{}' shutdown is already settling",
-                            label, key
+                            "{} '{key}' shutdown is already settling",
+                            visibility.label()
                         )));
                     }
-                    *shutdown_in_progress = true;
+                    *shutdown_lease = Arc::downgrade(&lease);
                     (provider.clone(), *visibility)
                 }
             }
         };
-        match provider.shutdown().await {
-            Ok(()) => {
-                let mut sub_providers = self.sub_providers.write().await;
-                let remove = sub_providers
-                    .get(&key)
-                    .map(|entry| {
-                        matches!(
-                            entry,
-                            SubProviderRegistration::Settling { provider: current, .. }
-                                if Arc::ptr_eq(current, &provider)
-                        )
-                    })
-                    .unwrap_or(false);
-                if remove {
-                    sub_providers.remove(&key);
-                }
-                drop(sub_providers);
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if remove && key == "model" {
-                    self.clear_local_model_ownership().await;
-                }
-                match visibility {
-                    ProviderTargetVisibility::CapsuleResource => tracing::info!(
-                        "Unregistered sub-provider '{}' for elastos://{}/...",
-                        provider.name(),
-                        key
-                    ),
-                    ProviderTargetVisibility::RuntimeOnly => tracing::info!(
-                        "Unregistered Runtime-only provider '{}' from target '{}'",
-                        provider.name(),
-                        key
-                    ),
-                }
-                Ok(())
-            }
-            Err(error) => {
-                let mut sub_providers = self.sub_providers.write().await;
-                if let Some(SubProviderRegistration::Settling {
-                    provider: current,
-                    shutdown_in_progress,
-                    ..
-                }) = sub_providers.get_mut(&key)
-                {
-                    if Arc::ptr_eq(current, &provider) {
-                        *shutdown_in_progress = false;
-                    }
-                }
-                Err(error)
-            }
+        provider.shutdown().await?;
+        let mut sub_providers = self.sub_providers.write().await;
+        let remove = matches!(
+            sub_providers.get(&key),
+            Some(SubProviderRegistration::Settling { provider: current, .. })
+                if Arc::ptr_eq(current, &provider)
+        );
+        if remove {
+            sub_providers.remove(&key);
         }
+        drop(sub_providers);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if remove && key == "model" {
+            self.clear_local_model_ownership().await;
+        }
+        tracing::info!(
+            "Unregistered provider '{}' from {} '{key}'",
+            provider.name(),
+            visibility.label()
+        );
+        drop(lease);
+        Ok(())
     }
 
     /// Get a sub-provider by name (case-insensitive).
@@ -6854,6 +6833,158 @@ mod tests {
         registry
             .register_sub_provider("storage", Arc::new(MockProvider::new()))
             .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_unregister_provider_target_retries_cleanly() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let provider = Arc::new(BlockingShutdownProvider::new());
+        registry
+            .register_sub_provider("storage", provider.clone())
+            .await
+            .unwrap();
+
+        let unregister_registry = registry.clone();
+        let first =
+            tokio::spawn(
+                async move { unregister_registry.unregister_sub_provider("storage").await },
+            );
+        provider.entered_shutdown.notified().await;
+
+        // While the first shutdown lease is live, a concurrent unregister sees it is settling.
+        let concurrent = registry
+            .unregister_sub_provider("storage")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(concurrent, ProviderError::Unavailable(_)),
+            "{concurrent}"
+        );
+
+        // Cancel the in-flight unregister task; its Weak<()> lease drops automatically.
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+
+        // Retry immediately: must NOT wedge on a stale boolean flag.
+        let retry_registry = registry.clone();
+        let retry =
+            tokio::spawn(async move { retry_registry.unregister_sub_provider("storage").await });
+        provider.entered_shutdown.notified().await;
+        provider.release_shutdown.notify_waiters();
+        retry.await.unwrap().unwrap();
+        assert!(registry.get_sub_provider("storage").await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_local_model_configuration_does_not_stall_sub_providers_write() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let model_provider = Arc::new(PrivateIpfsMock::default());
+        model_provider.hold.store(true, Ordering::Release);
+        *model_provider.response.lock().await = Some(serde_json::json!({
+            "status": "ok",
+            "data": {
+                "provider": "model-provider",
+                "protocol_version": "elastos.model-provider/v1",
+                "offers_ready": 0
+            }
+        }));
+        registry
+            .register_sub_provider("model", model_provider.clone())
+            .await
+            .unwrap();
+
+        let refresh_registry = registry.clone();
+        let refresh = tokio::spawn(async move {
+            refresh_registry
+                .refresh_local_model_configuration(
+                    &super::super::BridgeProviderConfig::default(),
+                    false,
+                )
+                .await
+        });
+        model_provider.entered.notified().await;
+
+        // Unregistering the "model" target itself must serialize behind the in-flight refresh,
+        // without blocking unrelated sub_providers.write() calls while it waits.
+        let unreg_registry = registry.clone();
+        let unreg =
+            tokio::spawn(async move { unreg_registry.unregister_sub_provider("model").await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !unreg.is_finished(),
+            "model unregister must wait on in-flight refresh slot lock"
+        );
+
+        // Registering another sub-provider requires sub_providers.write() and must succeed
+        // immediately even while both refresh and model unregister are pending.
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            registry.register_sub_provider("storage", Arc::new(MockProvider::new())),
+        )
+        .await
+        .expect(
+            "sub_providers.write() must not stall behind model refresh or queued model unregister",
+        )
+        .unwrap();
+
+        model_provider.release.notify_one();
+        refresh.await.unwrap().unwrap();
+        unreg.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_refresh_holds_slot_until_inflight_init_completes() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let model_provider = Arc::new(PrivateIpfsMock::default());
+        model_provider.hold.store(true, Ordering::Release);
+        *model_provider.response.lock().await = Some(serde_json::json!({
+            "status": "ok",
+            "data": {
+                "provider": "model-provider",
+                "protocol_version": "elastos.model-provider/v1",
+                "offers_ready": 0
+            }
+        }));
+        registry
+            .register_sub_provider("model", model_provider.clone())
+            .await
+            .unwrap();
+
+        {
+            let config = super::super::BridgeProviderConfig::default();
+            let entered = model_provider.entered.notified();
+            tokio::pin!(entered);
+            let refresh_fut = registry.refresh_local_model_configuration(&config, false);
+            tokio::pin!(refresh_fut);
+            tokio::select! {
+                _ = &mut entered => {}
+                res = &mut refresh_fut => panic!("Init must remain held until released: {res:?}"),
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), &mut refresh_fut)
+                    .await
+                    .is_err(),
+                "outer caller timeout must drop refresh caller"
+            );
+        }
+
+        // Because the in-flight Init spawned task owns the refresh slot mutex until Init
+        // completes or hits its deadline, unregister_sub_provider("model") must wait.
+        let unreg_registry = registry.clone();
+        let unreg =
+            tokio::spawn(async move { unreg_registry.unregister_sub_provider("model").await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !unreg.is_finished(),
+            "cancelled refresh caller must keep refresh slot serialized until in-flight Init finishes"
+        );
+
+        model_provider.release.notify_one();
+        tokio::time::timeout(Duration::from_millis(200), unreg)
+            .await
+            .expect("unregister must finish promptly once held Init finishes")
+            .unwrap()
             .unwrap();
     }
 

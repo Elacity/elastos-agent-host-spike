@@ -139,6 +139,24 @@ test("side panel: a card that is drawn again in its place takes the press at onc
   assert.deepEqual(home.decided, ["capability-approve-request:notes"]);
 });
 
+test("side panel: a newer message in the same card takes neither the press nor the focus of the one before", async (t) => {
+  const notes = request("notes", 10);
+  const { home, page, inbox, approve, change, hover, press, settled, moment } = await openInbox(t, "rail", [notes]);
+  await moment();
+  await hover(approve("notes"));
+  await approve("notes").focus();
+  await change([{ ...notes, created_at: 11 }]);
+  await press();
+  await page.keyboard.press("Enter");
+  await settled();
+  assert.deepEqual(home.decided, []);
+  assert.equal(await inbox.locator(".entry-action:focus").count(), 0);
+  await moment();
+  await press();
+  await settled();
+  assert.deepEqual(home.decided, ["capability-approve-request:notes"]);
+});
+
 test("window: the second press of a double click does not approve the next request", async (t) => {
   const { home, inbox, approve, hover, press, moment, settled, shown } =
     await openInbox(t, "window", [request("notes", 20), request("stranger", 10)]);

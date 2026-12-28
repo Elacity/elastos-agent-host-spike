@@ -7,6 +7,11 @@ use std::path::Path;
 pub(super) const NAME: &str = "browser-vm-image";
 pub(super) const INSTALL_PATH: &str = "browser-vm/image-set";
 
+/// The image comes when Browser asks for it, not with each release.
+pub(crate) fn excluded_from_update(name: &str) -> bool {
+    name == NAME
+}
+
 fn unsupported() -> anyhow::Error {
     super::windows_unsupported("Browser local Engine image admission")
 }

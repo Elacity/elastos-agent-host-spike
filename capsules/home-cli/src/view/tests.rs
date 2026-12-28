@@ -205,3 +205,45 @@ fn people_beyond_the_screen_are_counted() {
         "{page}"
     );
 }
+
+#[test]
+fn a_home_without_people_offers_no_contacts() {
+    let alone = || told(|home| home["people"] = serde_json::json!([]));
+    let options = |terminal: &Terminal| {
+        let page = terminal.screen().unwrap();
+        let found = page.blocks().iter().find_map(|block| match block {
+            Block::Choice {
+                state: Choice::Select { options, .. },
+                ..
+            } => Some(options.clone()),
+            _ => None,
+        });
+        found.unwrap()
+    };
+    let mut terminal = terminal();
+    assert!(options(&terminal).contains(&"people".to_string()));
+    assert!(type_in(&mut terminal, "help").contains("Your contacts"));
+    type_in(&mut terminal, "people");
+    // The page was open when Home told that it has no People.
+    tell(&mut terminal, alone());
+    assert!(shown(&terminal).contains("Hello, Ada"));
+    assert_eq!(
+        options(&terminal),
+        ["home", "apps", "inbox", "system", "help"]
+    );
+    assert!(!type_in(&mut terminal, "help").contains("Your contacts"));
+    for line in ["people", "contacts"] {
+        let page = type_in(&mut terminal, line);
+        assert!(page.contains("Nothing here is called") && !page.contains("contacts yet"));
+    }
+    // A new Home of the official release has People, and no contacts yet.
+    let people = serde_json::json!({ "id": "people", "title": "People", "about": "Contacts" });
+    tell(
+        &mut terminal,
+        told(|home| {
+            home["people"] = serde_json::json!([]);
+            home["apps"].as_array_mut().unwrap().push(people);
+        }),
+    );
+    assert!(type_in(&mut terminal, "people").contains("You have no contacts yet"));
+}

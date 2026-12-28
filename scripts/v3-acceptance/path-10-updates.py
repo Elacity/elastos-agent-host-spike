@@ -1,11 +1,17 @@
 """Path 10: signed updates and rollback (UPG-1), and the update as the person sees it (E2E-5).
 
-A person has the published release with a passkey, a wallet, a document, a preference, a recovery kit, the permission
+The way is walked twice. UPG-1 starts from the published 2.0.2, fetched and checked by its signed hashes
+(scripts/update-hop-stable-release.json). UPG-1/RC4, its second half, starts from 2.1.0-rc.4, compiled from its own source
+(V3_EARLIER): that release has the paid content, the kits and the permission store of the 2.1 line. Only that this program's
+own updater comes back from a broken release is not tried a second time. GitHub's own update job
+starts from whatever the public seed serves (scripts/update-hop-previous-release.json).
+
+A person has the first release with a passkey, a wallet, a document, a preference, a recovery kit, the permission
 for guests and messages of their own; a talk with Assistant, a document that they published, a file over 16 MiB, a
 photo, and a wallet of another program that opens their account; a contact, who has a Home of the published release
 beside this one; and answers to the apps, yes to some of what they asked and no to the rest. A signed release brings the program under test, and
 System installs it. The release after it never lets Home become ready: Home comes back by itself, with everything as
-it was. That is done twice, once by the published release's own updater and once by this program's, with a passphrase
+it was. From 2.0.2 that is done twice, once by that release's own updater and once by this program's, with a passphrase
 set and after a fresh start. Then come a good release after this one, a crash, refused offers and Undo.
 
 scripts/update-hop-compare.py does all of it, in a real browser, for CI too. This file gives it the programs of this
@@ -28,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -41,6 +48,7 @@ SAFE, WORK = Path(os.environ["V3_SAFE"]), Path(os.environ["V3_WORK"])
 REAL = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
 HOP = script("update-hop-compare")
 IN_CI = os.environ.get("CI") == "true"
+STABLE = ROOT / "scripts/update-hop-stable-release.json"
 
 
 @contextlib.contextmanager
@@ -58,10 +66,11 @@ def programs():
     built = Path(os.environ["V3_BIN"]) / "elastos"
     told = subprocess.run([str(built), "--version"], capture_output=True, text=True, timeout=60,
                           env={"HOME": str(WORK), "PATH": "/usr/bin:/bin"}).stdout.strip()
-    published, version = HOP.cli_previous_pin()["version"], told.removeprefix("elastos ")
-    if version.split("-")[0] == published:
-        raise NoResult(f"the program still calls itself {version}, as the published release does. Only a later release "
-                       "can be an update of it")
+    version = told.removeprefix("elastos ")
+    for published in (HOP.cli_previous_pin(STABLE)["version"], HOP.CLI_SOURCE_RELEASE["version"]):
+        if published in (version.split("-")[0], version.removesuffix("-dev")):
+            raise NoResult(f"the program still calls itself {version}, as an earlier release does. Only a later release "
+                           "can be an update of it")
     later = os.environ.get("V3_LATER")
     if not later:
         raise NoResult("the build step made no later releases; it does that for a clean commit, not for given programs")
@@ -91,7 +100,7 @@ def environment():
         raise Outside("tool", "this machine has no browser for tests")
     if not own.exists():
         module = WORK / "modules/playwright"
-        module.mkdir(parents=True)
+        module.mkdir(parents=True, exist_ok=True)
         folder = given if Path(given).is_dir() else Path(given).parent
         (module / "index.js").write_text(f"module.exports = require({json.dumps(str(folder))});\n")
         env["NODE_PATH"] = str(module.parent)
@@ -109,6 +118,27 @@ def without_machines():
     if no_root() or not all(map(shutil.which, ("sudo", "setpriv"))):
         raise Outside("tool", "this user may start virtual machines, and nothing here can take that right away for a test")
     return words
+
+
+def published(env):
+    """The published 2.0.2, by its signed hashes, and the file that names it."""
+    previous = WORK / "previous"
+    outside("service", "the published release is not in this machine's cache and could not be fetched",
+            [sys.executable, ROOT / "scripts/update-hop-compare.py", "fetch-previous-release",
+             SAFE / "inputs/published-release", previous], dict(env, **{HOP.CLI_PIN_ENV: str(STABLE)}))
+    return previous, STABLE
+
+
+def from_source(_env):
+    """2.1.0-rc.4 as the build step compiled and packed it, and the file that names it."""
+    if not os.environ.get("V3_EARLIER"):
+        raise NoResult("the build step made no 2.1.0-rc.4 from its source")
+    previous = WORK / "earlier"
+    with tarfile.open(Path(os.environ["V3_EARLIER"]) / "release.tar") as packed:
+        packed.extractall(previous)
+    built = json.loads((previous / "previous.json").read_text())
+    print(f"2.1.0-rc.4 was compiled by {built['compiler']} for {built['target']}", file=sys.stderr)
+    return previous, previous / "pin.json"
 
 
 def support(case, env):
@@ -185,7 +215,10 @@ def page_test_said(results):
     return "".join(f"; {sentence}" for sentence in told)
 
 
-RESULTS = WORK / "hop/package/results"
+BESIDE = []  # what support() made, for both starts
+# Where the journey from each start has its files. Names stay short: a socket's path has little room.
+PLACES = {"UPG-1": WORK / "hop", "UPG-1/RC4": WORK / "hop4"}
+RESULTS = PLACES["UPG-1"] / "package/results"
 # The looks of update-hop-seen.mjs, by the steps of run.JOURNEYS.
 LOOKS = {"offer": "System offers the update in plain words and says what is new",
          "done": "one yes with the passkey brings it, and Home says that it is done",
@@ -193,14 +226,22 @@ LOOKS = {"offer": "System offers the update in plain words and says what is new"
          "screens": "the talk with Assistant, the contact and the linked wallet are on their screens"}
 
 
-def used(case, made):
+def used(case, made, results=RESULTS):
     """Record the programs of the journey, which must be the ones that were built. Its result."""
-    result = json.loads((RESULTS / "result.json").read_text())
+    result = json.loads((results / "result.json").read_text())
     for name, path in made.items():
         if result.get("build", {}).get(name, {}).get("sha256") != sha(path):
             raise NoResult(f"the {name} program of the journey is not the one that was built")
         case.used(sha(path), f"update journey, {name}")
     return result
+
+
+def looked(results, sizes):
+    """(what the page test saw, what of it was wrong, what it never looked at)."""
+    file = results / "home-system/looks.json"
+    looks = json.loads(file.read_text()) if file.is_file() else {}
+    return (looks, [f"{look} on a {size}: {how}" for look, found in looks.items() for size, how in found.items() if how is not True],
+            [f"{look} on a {size}" for look in LOOKS for size in sizes if size not in looks.get(look, {})])
 
 
 def seen(case, made):
@@ -214,9 +255,7 @@ def seen(case, made):
     way, folder = Journey(case, "E2E-5", sizes=("desk", "phone")), RESULTS / "home-system"
     for picture in folder.glob("seen-*.png"):
         shutil.copy2(picture, way.screens)
-    looks = json.loads((folder / "looks.json").read_text()) if (folder / "looks.json").is_file() else {}
-    wrong = [f"{look} on a {size}: {how}" for look, sizes in looks.items() for size, how in sizes.items() if how is not True]
-    late = [f"{look} on a {size}" for look in LOOKS for size in way.sizes if size not in looks.get(look, {})]
+    looks, wrong, late = looked(RESULTS, way.sizes)
     if outside and (wrong or late):
         raise Outside(*outside.groups())
     for look, step in LOOKS.items():
@@ -228,19 +267,22 @@ def seen(case, made):
     return way
 
 
-def journey(case, version, made, env):
-    """The harness's own steps, as CI runs them. The result it checked, and where it lies."""
-    root = WORK / "hop"
+def journey(case, version, made, env, start=published, check="UPG-1"):
+    """The harness's own steps from one start, as CI runs them. The result it checked."""
+    root = PLACES[check]
     root.mkdir(mode=0o700)
     tool = [sys.executable, ROOT / "scripts/update-hop-compare.py"]
     local = [] if IN_CI else ["--local-rehearsal", f"local-rehearsal:{os.environ['V3_COMMIT']}:v3-path-10"]
     env = dict(env, ELASTOS_UPDATE_HOP_TARGET_VERSION=version)
-    previous, inputs = WORK / "previous", root / "inputs"
-    with timed("the published release"):
-        outside("service", "the published release is not in this machine's cache and could not be fetched",
-                [*tool, "fetch-previous-release", SAFE / "inputs/published-release", previous], env)
+    inputs = root / "inputs"
+    with timed("the release to start from"):
+        previous, pin = start(env)
+    env[HOP.CLI_PIN_ENV] = str(pin)
+    if check != "UPG-1":
+        env[HOP.CLI_BROKEN_ONCE_ENV] = "old"
     with timed("the helpers and pages of the new one"):
-        beside = support(case, env)
+        if not BESIDE:  # the same programs and pages from both starts
+            BESIDE.append(support(case, env))
 
     def step(*words):
         with timed(words[0]):
@@ -255,10 +297,10 @@ def journey(case, version, made, env):
          *(["--shipped"] if os.environ.get("V3_BUILD") == "shipped" else []))
     fixture = step("generate-ci-hop", root / "package", "--runtime", inputs / "elastos-old", "--next-runtime", inputs / "elastos-new",
                    "--system-runtime", inputs / "elastos-system", "--never-ready-runtime", inputs / "elastos-never-ready",
-                   "--build-receipt", inputs / "build.json", "--support-home", beside, "--previous", previous,
+                   "--build-receipt", inputs / "build.json", "--support-home", BESIDE[0], "--previous", previous,
                    # Built with the programs: a machine that was handed them has no crates to build it from.
                    "--bundle-cid", Path(os.environ["V3_BIN"]) / "bundle-cid", *local)
-    results = RESULTS
+    results = root / "package/results"
     env.update(ELASTOS_CI_FIXTURE_MANIFEST_SHA256=fixture["manifest_sha256"], ELASTOS_CI_REQUIRE_REAL_RUNTIME="1",
                ELASTOS_CI_FIXTURE_SCOPE="ci-rehearsal" if IN_CI else "local-rehearsal")
     before = [word.format(**env) for word in without_machines()]
@@ -266,10 +308,11 @@ def journey(case, version, made, env):
     with the_port(), tempfile.TemporaryDirectory(prefix="upg1-") as own, timed("the journey itself"):
         env["ELASTOS_UPDATE_HOP_TMPDIR"] = own
         with (WORK / "starts").open("a") as starts:
-            starts.write(f"UPG-1\t{'home' if PERSON else 'gateway'}\thop\tevery Home of this path is started as a person does, but the contact's\n")
-            starts.write("UPG-1\tsecond\tcontact\tthe contact's Home, beside the person's: that start has one port\n")
-            starts.write(f"E2E-5\t{'home' if PERSON else 'gateway'}\thop\tthe same Homes as UPG-1's\nE2E-5\tsecond\tcontact\tthe same\n")
-        with (WORK / "hop.log").open("wb") as log:
+            starts.write(f"{check}\t{'home' if PERSON else 'gateway'}\thop\tevery Home of this path is started as a person does, but the contact's\n")
+            starts.write(f"{check}\tsecond\tcontact\tthe contact's Home, beside the person's: that start has one port\n")
+            if check == "UPG-1":
+                starts.write(f"E2E-5\t{'home' if PERSON else 'gateway'}\thop\tthe same Homes as UPG-1's\nE2E-5\tsecond\tcontact\tthe same\n")
+        with (root / "hop.log").open("wb") as log:
             run = subprocess.Popen([*before, *map(str, tool), "run", str(root / "package/fixture.json"), str(results), *local],
                                    cwd=ROOT, env=env, stdout=log, stderr=log)
             strangers = Strangers(run.pid)
@@ -288,13 +331,13 @@ def journey(case, version, made, env):
         told = [line for line in log.read_text(errors="replace").splitlines() if "app page" in line]
         print(f"{log.relative_to(results / 'homes').parts[0]}: {len(told)} page checks met a change", *map(one_line, told[-20:]),
               sep="\n", file=sys.stderr)
-    lines = (WORK / "hop.log").read_text(errors="replace").splitlines()
+    lines = (root / "hop.log").read_text(errors="replace").splitlines()
     said_last = one_line("\n".join([line for line in lines if line.startswith("update hop failed")] or lines[-10:]), 1500)
     said_last += page_test_said(results)
     print(said_last, file=sys.stderr)
     if not (results / "result.json").is_file():
         raise NoResult(f"the update journey did not start: {said_last}")
-    result = used(case, made)
+    result = used(case, made, results)
     if run.returncode and strangers.seen:
         raise Outside("port", f"other programs used port {PERSON_PORT} during the journey: {sorted(strangers.seen)}. {said_last}")
     assert run.returncode == 0, f"the update journey: {said_last}"
@@ -304,21 +347,34 @@ def journey(case, version, made, env):
     return result
 
 
-with Case("UPG-1", "E2E-5") as case:
+def nothing_lost(result, version, broken=("never_ready_first", "never_ready")):
+    """What the journey from this start proved, in words. `broken`: whose updaters met a release that never becomes ready."""
+    home = result["paths"]["m1-install"]["checks"]["initial-home"]
+    kept = home["user_data_zero_loss"]
+    assert {"rollback", "cutover", "next", "undo"} <= set(kept), f"the data was compared only at {sorted(kept)}"
+    assert all(home[name] for name in broken), "Home did not come back by itself from each broken release"
+    assert home["contact_message"] == {"delivered": True, "answered": True, "document_received": True}, \
+        "no message went to the contact and back, or the published document did not arrive"
+    return (f"{result['old']['version']} to {version} to {result['build']['next']['version']} and Undo "
+            "with the person's data, talk with Assistant, published document, file over 16 MiB, linked wallet, contact and "
+            "answers to apps equal; a message to the contact and back, and the published document reached them; "
+            f"Home came back by itself from a release that never became ready{', twice' if len(broken) == 2 else ''}; the way back to the first release is "
+            "refused before anything changes")
+
+
+with Case("UPG-1", "UPG-1/RC4", "E2E-5") as case:
     made = None
     with case.check("UPG-1") as proven:
         version, made = programs()
-        result = journey(case, version, made, environment())
-        home = result["paths"]["m1-install"]["checks"]["initial-home"]
-        kept = home["user_data_zero_loss"]
-        assert {"rollback", "cutover", "next", "undo"} <= set(kept), f"the data was compared only at {sorted(kept)}"
-        assert home["never_ready_first"] and home["never_ready"], "Home did not come back by itself from both broken releases"
-        assert home["contact_message"] == {"delivered": True, "answered": True, "document_received": True}, \
-            "no message went to the contact and back, or the published document did not arrive"
-        proven(f"{result['old']['version']} to {version} to {result['build']['next']['version']} and Undo "
-               "with the person's data, talk with Assistant, published document, file over 16 MiB, linked wallet, contact and "
-               "answers to apps equal; a message to the contact and back, and the published document reached them; "
-               "Home came back by itself from a release that never became ready, twice")
+        proven(nothing_lost(journey(case, version, made, environment()), version))
     with case.check("E2E-5") as proven:
         seen(case, made).end(proven, "the person read the offers, updated once at a desk and once with a phone, and found "
                                      "their photo, talk, contact and linked wallet on the screens at both sizes")
+    with case.check("UPG-1/RC4") as proven:  # its second half, see HALVES in run.py
+        version, made = programs()
+        told = nothing_lost(journey(case, version, made, environment(), from_source, "UPG-1/RC4"), version, ("never_ready_first",))
+        _, wrong, late = looked(PLACES["UPG-1/RC4"] / "package/results", ("desk", "phone"))
+        assert not wrong, f"the person did not see what they should: {'; '.join(wrong)}"
+        if late:
+            raise NoResult(f"the update journey ended before these looks: {', '.join(late)}")
+        proven(told)

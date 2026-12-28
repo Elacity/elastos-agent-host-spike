@@ -238,25 +238,26 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
     button.focus();
   };
   // Home is open. Whoever does not save the kit now is reminded of it (shell-setup-sheet.js).
-  const keepKit = async () => {
+  const keepKit = async (without = "") => {
     onlySay("Your fingerprint, face or PIN saves the kit.");
     button.disabled = true;
     later.hidden = true;
-    let given = null;
+    let given = null, refused = {};
     try {
-      given = await saveKit(kitPassword.disabled ? "" : kitPassword.value.trim());
+      given = await saveKit(kitPassword.disabled ? "" : kitPassword.value.trim(), without);
     } catch (error) {
+      refused = error;
       console.warn("home did not save the recovery kit", error);
     }
     if (!shown.live()) return;
     if (given) return askForTheFile(given);
-    info.textContent = "Your passphrase is set. The kit is not saved yet.";
-    orLater("Save the kit");
-    form.onsubmit = event => { event.preventDefault(); void keepKit(); };
+    info.textContent = `Your passphrase is set. ${refused.why || "The kit is not saved yet."}`;
+    orLater(refused.without ? "Save without them" : "Save the kit");
+    form.onsubmit = event => { event.preventDefault(); void keepKit(refused.without); };
   };
   // A page never learns if the browser kept the file, so it asks. The kit counts when the owner has it.
   const askForTheFile = given => {
-    info.textContent = `Your browser is saving ${given.name}. Do you have the file?`;
+    info.textContent = `Home asked your browser to save ${given.name}.${given.missing ? ` It does not have your ${given.missing}.` : ""} Do you have the file?`;
     orLater("I have the file");
     form.onsubmit = async event => {
       event.preventDefault();
@@ -290,9 +291,11 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
     button.disabled = true;
     if (setup) info.textContent = "One moment.";
     changes += 1;
+    let asked;
     try {
       let result = null;
       for (const action of actions) {
+        asked = action;
         if (!current()) return void (shown.live() && dialog.close());
         result = await ask(action, action === "wrap-keys" && accept.checked ? { ...key, ...answer } : key);
       }
@@ -334,6 +337,13 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
           button.disabled = false;
           return notIt();
         }
+        if (asked === "wrap-keys" && error.status === 422 && !setup) {
+          info.textContent = "Another window has set the passphrase of this Home. That one counts, not this one.";
+          if (status.locked) return;
+          button.textContent = "Open Home";
+          later.hidden = finished = opened = elsewhere = true;
+          return void (form.onsubmit = event => { event.preventDefault(); finish(); });
+        }
         const why = status?.lock_unfinished || error.message;
         info.textContent = error.status ? elastosSheet.clean(why) : SILENT;
         // What Cancel means, now that it is there.
@@ -369,6 +379,14 @@ export async function manageHomeKeys(done, closed = () => {}, { saveKit = null, 
   // What somebody typed is nowhere but in its field, and goes with the page.
   const leave = new AbortController();
   addEventListener("pagehide", () => form.reset(), { signal: leave.signal });
+  // The desktop behind gets ready meanwhile and takes the keyboard for its own first question. This one keeps it.
+  let at = button;
+  dialog.addEventListener("focusin", event => { at = event.target; }, { signal: leave.signal });
+  addEventListener("blur", () => setTimeout(() => {
+    if (!dialog.open || document.activeElement?.tagName !== "IFRAME") return;
+    at.focus();
+    if (document.activeElement !== at) button.focus();
+  }), { signal: leave.signal });
   dialog.onclose = () => {
     if (dialog.open) return;
     dialog.onclose = null;

@@ -160,11 +160,24 @@ export function renderImage({ stage, bytes, contentType, urlObject = URL }) {
   const image = addElement(frame, "img", "image-sheet");
   image.alt = "";
   image.decoding = "async";
+  let released = false;
+  image.addEventListener("error", () => {
+    if (released) return;
+    released = true;
+    image.removeAttribute("src");
+    urlObject.revokeObjectURL(url);
+    clear(stage);
+    addMessage(stage, "view view-empty", [
+      "This picture could not be displayed.",
+      "Open it again to retry.",
+    ]);
+  }, { once: true });
   image.src = url;
   return {
     release() {
       image.removeAttribute("src");
-      urlObject.revokeObjectURL(url);
+      if (!released) urlObject.revokeObjectURL(url);
+      released = true;
     },
   };
 }
@@ -286,8 +299,12 @@ export async function renderComic({ stage, bytes, urlObject = URL }) {
   image.decoding = "async";
   let url = "";
 
+  let settle = null;
+
   function drop() {
     if (!url) return;
+    // A page that is given up while it loads must not hold up the next one.
+    settle?.();
     image.removeAttribute("src");
     urlObject.revokeObjectURL(url);
     url = "";
@@ -299,7 +316,14 @@ export async function renderComic({ stage, bytes, urlObject = URL }) {
     url = urlObject.createObjectURL(
       new Blob([bytesOfPage], { type: comic.pages[index].contentType }),
     );
-    image.src = url;
+    // A page that is no picture is refused like a damaged one: the reader says
+    // so in its place, and the pages around it stay.
+    await new Promise((resolve, reject) => {
+      settle = resolve;
+      image.onload = resolve;
+      image.onerror = () => reject(new Error("This comic page could not be displayed."));
+      image.src = url;
+    });
   }
 
   return {

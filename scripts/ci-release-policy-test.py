@@ -110,7 +110,7 @@ POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'sch
 # source-gate and its two parts that have a clock of their own.
 GATES = ("source-gate", "release-proofs", "production-callers")
 # Every job the required check sums up: all but itself and cancel-on-failure.
-REQUIRED_NEEDS = ("source-gate", "release-proofs", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "test-behaviour-both", "cargo-audit", "core-size", "engine-llama-amd64",
+REQUIRED_NEEDS = ("source-gate", "release-proofs", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "test-behaviour-both", "cargo-audit-diff", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
                   "lint", "windows-check", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-elastos-agents", "test-capsules", "page-layouts", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-inputs", "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
@@ -2532,6 +2532,25 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertLess(setup_source.index('"${checksum[@]}" -c'), setup_source.index("tar -xzf"))
         self.assertLess(setup_source.index("tar -xzf"), setup_source.index('echo "RUSTC_WRAPPER=sccache"'))
 
+    def test_release_preflight_gates_all_builds(self):
+        source = (WORKFLOW.parent / "release-package.yml").read_text()
+        release = jobs(source)
+        self.assertIn("default: true", source.split("      seed_package:\n", 1)[1].split("\n\n", 1)[0])
+        self.assertEqual(field(release["attest-platform"], "if"), "github.repository == 'elastos/elastos-runtime' && !inputs.build_only")
+        for name in ("seed", "attest-seed"):
+            self.assertEqual(field(release[name], "if"), "github.repository == 'elastos/elastos-runtime' && inputs.seed_package")
+        for job, block in release.items():
+            if job == "admit":
+                continue
+            self.assertIn("admit", re.findall(r"[\w-]+", field(block, "needs")), job)
+            self.assertNotRegex(block, r"(?m)^    if:.*(?:always|failure|cancelled)\(")
+        gate, = [step for step in steps("admit", release) if step.startswith("name: check release inputs before builds\n")]
+        self.assertNotIn("if:", gate)
+        self.assertNotIn("continue-on-error:", gate)
+        for value in ("inputs.seed_package", "inputs.build_only", "steps.admit.outputs.source_tree",
+                      "release-platform-input.py preflight", "https://elastos.elacitylabs.com/release-head.json"):
+            self.assertIn(value, gate)
+
     def test_walletconnect_project_is_scoped_to_capsule_build_jobs(self):
         source = (WORKFLOW.parent / "release-package.yml").read_text()
         release_jobs = jobs(source)
@@ -2752,6 +2771,14 @@ class ReleasePolicyTests(unittest.TestCase):
             # The trusted registry cache restores and saves the action's local objects.
             self.assertLess(setup, registry, job)
             self.assertEqual(field(job_steps[registry], "cache-directories"), "${{ env.SCCACHE_DIR }}", job)
+
+    def test_sccache_sizes_are_ones_the_action_accepts(self):
+        default = re.search(r"(?m)^    default: '([^']*)'", CACHE_ACTION.read_text())[1]
+        for job in JOBS:
+            for step in steps(job):
+                if LOCAL_CACHE_ACTION in step:
+                    size = field(step, "sccache-cache-size") if "sccache-cache-size:" in step else default
+                    self.assertRegex(size, r"^[1-9][0-9]*[MG]$", f"{job} invalid sccache-cache-size: {size}")
 
     def test_sccache_failures_leave_normal_builds_enabled(self):
         source = CACHE_ACTION.read_text()
@@ -3943,6 +3970,7 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
+            "cargo-audit-diff": ("cargo-audit-diff", "ubuntu-24.04"),
             "source-gate": ("source-gate", "ubuntu-24.04"),
             "release-proofs": ("release-proofs", "ubuntu-24.04"),
             "production-callers": ("production-callers", "ubuntu-24.04"),
@@ -4001,6 +4029,15 @@ class ReleasePolicyTests(unittest.TestCase):
                       JOBS["source-home-linux-arm64"])
         self.assertIn("  tests scripts/ci-release-policy-test.py\n", SOURCE_GATE)
 
+    def test_every_run_audits_and_a_change_is_compared_with_its_base(self):
+        # Our nightly run is the whole proof, so it is not cut down to the audit here.
+        for event, ref, ref_type, override, _ in CASES:
+            context = event_context(event, ref, ref_type, override)
+            self.assertTrue(job_runs("cargo-audit", context), event)
+            self.assertEqual(job_runs("cargo-audit-diff", context), event in ("pull_request", "merge_group"), event)
+        self.assertNotRegex(JOBS["cargo-audit"], r"(?m)^    (?:if|needs):")
+        self.assertNotRegex(JOBS["cargo-audit-diff"], r"(?m)^    needs:")
+
     def run_cancel_watcher(self, polls):
         """Run the watcher shell against successive job lists; return (status, cancels, polls used)."""
         step, = steps("cancel-on-failure")
@@ -4038,7 +4075,7 @@ class ReleasePolicyTests(unittest.TestCase):
         # of their own, release-proofs and production-callers: it has no cancel-on-failure to stop it.
         # The other long jobs wait for fork-gate, which holds them only on a fork pull request.
         expected = {
-            "source-gate": None, "release-proofs": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
+            "source-gate": None, "release-proofs": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit-diff": None, "cargo-audit": None, "core-size": None,
             "test-behaviour": "fork-gate", "test-behaviour-both": "test-behaviour",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate", "windows-check": "fork-gate",
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-elastos-agents": "fork-gate", "test-capsules": "fork-gate", "page-layouts": "fork-gate",
@@ -4054,7 +4091,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
             "engine-box-static": "[engine-llama-amd64, engine-llama-arm64]",
             "cancel-on-failure": None,
-            "required": "[source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, test-behaviour-both, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
+            "required": "[source-gate, release-proofs, production-callers, fork-gate, pr-substance, test-behaviour, test-behaviour-both, cargo-audit-diff, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, page-layouts, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-inputs, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
                         "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]",
@@ -4249,7 +4286,7 @@ class ReleasePolicyTests(unittest.TestCase):
         cc2 is the cc2-macos-paths output; None leaves that output out."""
         step, = steps("required")
         env = {name: str(evaluate(field(step, name), context)).lower()
-               for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "STATIC_BOX_EVENT", "PULL_REQUEST", "CUSTODY_EVENT")}
+               for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "STATIC_BOX_EVENT", "PULL_REQUEST", "AUDIT_DIFF_EVENT", "CUSTODY_EVENT")}
         needs = {job: {"result": "success", "outputs": {}} for job in REQUIRED_NEEDS}
         needs["release-upstream-paths"]["outputs"]["run"] = upstream
         if installed is not None:
@@ -4411,10 +4448,12 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertNotIn(command, SOURCE)
         release_jobs = jobs((WORKFLOW.parent / "release-package.yml").read_text())
         admit = steps("admit", release_jobs)
-        checkout, = [i for i, step in enumerate(admit) if "actions/checkout@" in step]
+        checkout, = [i for i, step in enumerate(admit)
+                     if "actions/checkout@" in step and field(step, "path") == "source"]
         check, = [i for i, step in enumerate(admit) if command in step]
         self.assertLess(checkout, check)
         self.assertEqual(field(admit[checkout], "ref"), "${{ inputs.source_commit }}")
+        self.assertEqual(field(admit[check], "working-directory"), "source")
         self.assertFalse(step_guard(admit[check]))
         self.assertNotIn("continue-on-error:", admit[check])
         # Every other release job waits for admit, so none of them starts without the check.

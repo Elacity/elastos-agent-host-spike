@@ -23,6 +23,7 @@ from on_disk import Disk, holds, made_of, windows
 from v3home import LIMIT, ROOT, Case, NoResult, Outside, Passkey, one_line, said, script
 
 PHRASE = b"a long home passphrase\n"
+NEXT = b"another passphrase for it\n"
 KEY_FILES = ("recovery-archive.key", "wallet-key.hex")
 WRAPPED = ("recovery-archive.key.enc", "wallet-key.enc")
 NOTE = b"only for the owner"  # what the private file holds from first to last
@@ -321,7 +322,7 @@ with Case("SEC-NSU") as case:
                     hashlib.sha256(key).hexdigest() for key in keys}, str(sorted(marks)))
             found = disk.find("keys", holds(*keys) if keys else windows(made_of(marks.values())))
             expect(f"no copy of a key under any name or in another form {when}", not found, str(found))
-            found = disk.find("passphrase", holds(PHRASE.strip()))
+            found = disk.find("passphrase", holds(PHRASE.strip(), NEXT.strip()))
             expect(f"the passphrase is in no file {when}", not found, str(found))
 
         def find(value, tail):
@@ -588,8 +589,57 @@ with Case("SEC-NSU") as case:
             again = home.app(f"{agents}/launch", {"agent_id": agent})
             expect("no agent starts while locked", again.status == 423, f"it answered {again.status}")
 
+        def patient(ask, told):
+            """Home takes four tries with a passphrase in a minute, and says how long to wait."""
+            for _ in range(3):
+                answer = ask()
+                wait = re.search(r"Too many Home unlock attempts\. Try again in (\d+) seconds", told(answer))
+                if not wait:
+                    break
+                time.sleep(int(wait[1]) + 1)
+            return answer
+
+        def another_passphrase(home, read, account):
+            """The owner changes the passphrase while Home is open. Nothing closes, and only the new one opens Home."""
+            def change(old, new, yes):
+                return patient(lambda: home.post("/api/auth/home/change-passphrase", {
+                    "passphrase": old.decode().strip(), "new_passphrase": new.decode().strip(), "step_up_token": yes}),
+                    lambda answer: answer.text)
+
+            def files():
+                return {path.name: path.read_bytes() for path in home.data.rglob("*.enc") if path.name.startswith(
+                    ("recovery-archive.key", "wallet-key"))}
+
+            kept, live = files(), Stream(home, "/api/apps/home/events/stream", home.token)
+            expect("live updates are open before the change", live.open())
+            yes = home.step_up("home.passphrase.change", {})
+            for what, reply, status in (("without the passkey", change(PHRASE, NEXT, ""), 428),
+                                        ("with a wrong passphrase", change(b"not the passphrase", NEXT, yes), 401)):
+                expect(f"no other passphrase {what}", reply.status == status and files() == kept, str(reply))
+            reply = change(PHRASE, NEXT, yes)
+            expect("the owner changes the passphrase", reply.status == 200 and reply.json == {"note": None}, str(reply))
+            now = files()
+            expect("both key files are new and nothing lies beside them", set(now) == set(WRAPPED) and not any(
+                now[name] == kept[name] for name in WRAPPED), str(sorted(now)))
+            state = home.get("/api/apps/home/state")
+            expect("Home stays open", state.status == 200 and not live.ended.wait(3), f"Home state answers {state.status}")
+            expect("the open page still reads its file", note_in(read()) == NOTE)
+            again = wallet(home)
+            expect("the open page still has its account", again.status == 200 and address(again) == account)
+            code, _, err = approved_command(home, "security", "lock")
+            assert code == 0, f"Home did not lock: {said(err)}"
+            for what, phrase, opens in (("the old passphrase opens Home no more", PHRASE, False),
+                                        ("the new passphrase opens Home", NEXT, True)):
+                code, _, err = patient(lambda phrase=phrase: approved_command(
+                    home, "security", "unlock", stdin=phrase), lambda answer: answer[2])
+                expect(what, (code == 0) == opens and "Too many" not in err, said(err))
+            again = wallet(home)
+            expect("the account is the same after the change", again.status == 200 and address(again) == account)
+            expect("the file is the same after the change", note_in(read(again=True)) == NOTE)
+
         def recovered(home, read, account):
-            """The owner lost every passkey: a saved Recovery Kit, a new passkey, then the same passphrase."""
+            """The owner lost every passkey: a Recovery Kit, saved before the passphrase changed, a new passkey, then the
+            passphrase that Home has now."""
             wanted = {"principal_id": home.principal, "localhost_root": home.root, "label": "Owner",
                       "download_password": None}
             system = home.open_app("system")
@@ -598,6 +648,7 @@ with Case("SEC-NSU") as case:
                 wanted, schema="elastos.full-recovery-bundle.export.request/v1", step_up_token=approval), token=system)
             assert kit.status == 200, f"no Recovery Kit: it answered {kit.status}"
             expect("the file is right before the recovery", note_in(read(again=True)) == NOTE)
+            another_passphrase(home, read, account)
             code, _, err = approved_command(home, "security", "lock")
             assert code == 0, f"Home did not lock: {said(err)}"
             lost = home.passkey
@@ -613,7 +664,8 @@ with Case("SEC-NSU") as case:
             expect("a lost owner registers a new passkey on a locked Home", done.status == 200, f"it answered {done.status}")
             home.token, home.system_token = done.json["home_token"], done.json["system_token"]
             expect("recovery alone does not unlock Home", home.get("/api/apps/home/state").status == 423)
-            code, _, err = approved_command(home, "security", "unlock", stdin=PHRASE)
+            code, _, err = patient(lambda: approved_command(home, "security", "unlock", stdin=NEXT),
+                                   lambda answer: answer[2])
             expect("the new passkey and the passphrase unlock Home", code == 0, said(err))
             restored = home.import_kit({
                 "principal_id": done.json["principal_id"], "localhost_root": home.root,
@@ -805,7 +857,8 @@ with Case("SEC-NSU") as case:
             disk.older()
             page.start()
             used, words = on_the_page(page)
-            expect("the owner sets, locks and unlocks on Home's own page, and signing out locks Home", used, words)
+            expect("the owner sets, locks, unlocks and changes the passphrase on Home's own page, and signing out locks "
+                   "Home", used, words)
             nothing_readable(page, disk, "after all this on Home's own page")
         except Exception as error:  # noqa: BLE001
             last = case.homes[-1]

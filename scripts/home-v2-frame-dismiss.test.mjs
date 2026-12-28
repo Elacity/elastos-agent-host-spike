@@ -57,8 +57,10 @@ function host(frame = control("section")) {
   close.textContent = "Close";
   frame.appendChild(close);
   const windowListeners = new Map();
+  const told = [];
   const context = vm.createContext({
     topQuestion,
+    postToActiveShell: ({ command, covered }) => told.push([command, covered]),
     homeV2Frame: frame,
     homeV2FrameStatus: { textContent: "" },
     window: {
@@ -79,7 +81,7 @@ function host(frame = control("section")) {
     context,
   );
   context.bindHomeV2FrameDismiss();
-  return { context, frame, close, windowListeners };
+  return { context, frame, close, windowListeners, told };
 }
 
 function openDocuments(hostFrame) {
@@ -98,6 +100,8 @@ test("Home's Close button on the Documents frame calls showV2App(\"\")", () => {
   assert.equal(vm.runInContext("shownV2App", opened.context), "");
   assert.equal(opened.frame.hidden, true);
   assert.equal(opened.frame.dataset.app, undefined);
+  // The desktop below cannot see the panel. Chat there calls nothing read meanwhile.
+  assert.deepEqual(opened.told, [["covered", true], ["covered", false]]);
 });
 
 test("Escape from Desktop dismisses the frame and leaves the resident running", () => {

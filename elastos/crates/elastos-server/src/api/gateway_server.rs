@@ -380,6 +380,7 @@ pub(crate) async fn serve_gateway(
     let key_tasks = crate::api::home_lock_gateway::KeyTasks::default();
     #[cfg(unix)]
     let people = state.clone();
+    let finality_state = state.clone();
     let app = gateway_routes(
         state,
         gateway_api_url,
@@ -435,6 +436,12 @@ pub(crate) async fn serve_gateway(
             }
         }
     }
+    let creator_finality_watcher = crate::protected_content_runtime::start_creator_finality_watcher(
+        finality_state,
+        |state, watch| async move {
+            super::advance_runtime_custody_creator_finality_watch(&state, &watch).await
+        },
+    );
     // Every Home start, local or public and whoever launched it, publishes its
     // coordinates here. Cleanup then proves this Home ready before removing files.
     let backup_cleanup = gateway_local_control.as_ref().map(|_| {
@@ -582,6 +589,7 @@ pub(crate) async fn serve_gateway(
         (gateway_local_control, drained)
     };
     let cleanup = |gateway_local_control| async move {
+        creator_finality_watcher.shutdown().await;
         update_notice.shutdown().await;
         browser_lifecycle_reconciler.cancel();
         let reconciliation_result = browser_lifecycle_reconciler.join().await;

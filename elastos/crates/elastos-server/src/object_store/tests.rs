@@ -220,7 +220,7 @@ fn row_b_symlinks_and_noncanonical_paths_preserve_bytes() {
             .is_err());
         assert!(store
             .prepare_write(Some(&fixture.key), b"create")
-            .and_then(|write| write.create())
+            .and_then(|write| write.create(&|_| Ok(())))
             .is_err());
     };
     assert_refused();
@@ -256,13 +256,13 @@ fn row_c_two_creates_keep_the_first_file() {
     store
         .prepare_write(Some(&fixture.key), b"first")
         .unwrap()
-        .create()
+        .create(&|_| Ok(()))
         .unwrap();
     let first = fs::read(&fixture.path).unwrap();
     assert!(store
         .prepare_write(Some(&fixture.key), b"second")
         .unwrap()
-        .create()
+        .create(&|_| Ok(()))
         .is_err());
     assert_eq!(fs::read(&fixture.path).unwrap(), first);
     assert_eq!(
@@ -330,13 +330,13 @@ fn unprotected_bytes_stay_plaintext_and_create_stays_exclusive() {
     store
         .prepare_write(None, b"plain")
         .unwrap()
-        .create()
+        .create(&|_| Ok(()))
         .unwrap();
     assert_eq!(store.read_plaintext().unwrap(), b"plain");
     assert!(store
         .prepare_write(None, b"collision")
         .unwrap()
-        .create()
+        .create(&|_| Ok(()))
         .is_err());
     assert_eq!(fs::read(&fixture.path).unwrap(), b"plain");
     store
@@ -459,7 +459,7 @@ fn row_reads_open_a_noncanonical_file_and_writes_refuse_it() {
         store
             .prepare_write(Some(&fixture.key), b"create")
             .unwrap()
-            .create(),
+            .create(&|_| Ok(())),
         "principal-root object path does not match its canonical URI path",
     );
     assert_eq!(fs::read(&outside).unwrap(), bytes);
@@ -584,7 +584,7 @@ fn row_canonical_path_outside_principal_root_is_refused() {
         store
             .prepare_write(Some(&fixture.key), b"create")
             .unwrap()
-            .create(),
+            .create(&|_| Ok(())),
         "outside the principal root",
     );
     assert_eq!(fs::read(&path).unwrap(), bytes);

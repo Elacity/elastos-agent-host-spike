@@ -4,7 +4,11 @@
 #   test-behaviour.sh inputs  installs the pinned Browser and wallet test inputs (network)
 #   test-behaviour.sh         runs the suite offline; the spec reporter ends
 #                             with the failing tests by name
-#   test-behaviour.sh 1/2     runs every second file, and 2/2 runs the others: CI's two rows
+#   test-behaviour.sh 1/2     runs every second file, and 2/2 runs the others: CI's two rows.
+#                             From three parts on, the slowest file has the first one alone
+#   test-behaviour.sh --shard=1/2  the same; the suite is divided once, so only one of the two
+#   --bail (or ELASTOS_TEST_BAIL=1) stops after the first failed file
+#   --list                    only names the files that would run
 # The completion supervisor prints "Node test guard:" messages for missing
 # results, early exits and timeouts, with the file and first unfinished test.
 # Its closing PASS means exit 0: every file completed and every test reported.
@@ -56,11 +60,117 @@ if [ "${1:-}" = inputs ]; then
   exit 0
 fi
 
+shard=""
+list_only=0
+bail=""
+[[ "${ELASTOS_TEST_BAIL:-}" != 1 ]] || bail=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    [0-9]*/[0-9]* | --shard=*)
+      if [ -n "$shard" ]; then
+        echo "the suite is divided once: $1 comes after $shard" >&2
+        exit 2
+      fi
+      shard="${1#--shard=}"
+      # An empty part is a wrong one, not the whole suite.
+      shard="${shard:-none}"
+      ;;
+    --list) list_only=1 ;;
+    --bail) bail=1 ;;
+    *)
+      echo "usage: $0 [inputs | [--list] [--bail] [K/N | --shard=K/N]]" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+all_files=(
+  elastos/esp/projections.test.mjs
+  scripts/*.test.mjs
+  scripts/build/*.test.mjs
+  scripts/lib/*.test.mjs
+  capsules/*/browser/*.test.mjs
+  capsules/*/browser/src/*.test.mjs
+  scripts/home-frame-choice-headless-smoke.mjs
+  scripts/home-fixture-contracts-smoke.mjs
+  scripts/home-owner-enrollment-smoke.mjs
+  scripts/gba-save-conflict-smoke.mjs
+  scripts/assistant-shell-smoke.mjs
+  scripts/model-preparation-failure-smoke.mjs
+  scripts/model-management-browser-smoke.mjs
+  scripts/assistant-message-copy-browser-smoke.mjs
+  scripts/assistant-reply-layout-browser-smoke.mjs
+  scripts/assistant-follow-input-browser-smoke.mjs
+  scripts/home-update-reload-browser-smoke.mjs
+  scripts/browser-text-select-smoke.mjs
+  scripts/wallet-product-layout-smoke.mjs
+  scripts/wallet-connectors-uiux-layout-smoke.mjs
+  scripts/wallet-inbox-account-consent-smoke.mjs
+  scripts/wallet-connector-transaction-smoke.mjs
+  scripts/home-single-selection-smoke.mjs
+  scripts/home-library-picker-smoke.mjs
+  scripts/browser-library-picker-smoke.mjs
+  scripts/home-recovery-save-smoke.mjs
+  scripts/recovery-profile-setup-smoke.mjs
+  scripts/home-shell-unavailable-shell-fallback-smoke.mjs
+  scripts/assistant-convergence-browser-smoke.mjs
+  scripts/model-selection-browser-smoke.mjs
+  scripts/chat-room-layout-smoke.mjs
+  scripts/home-browser-context-smoke.mjs
+  scripts/home-clipboard-headless-smoke.mjs
+  scripts/system-uiux-behavior-smoke.mjs
+  scripts/wallet-product-behavior-smoke.mjs
+)
+
+selected_files=()
+if [ -n "$shard" ]; then
+  if [[ ! "$shard" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+    echo "invalid part: $shard (expected K/N with 1 <= K <= N)" >&2
+    exit 2
+  fi
+  shard_index="${shard%/*}"
+  shard_total="${shard#*/}"
+  if [ "$shard_index" -lt 1 ] || [ "$shard_index" -gt "$shard_total" ]; then
+    echo "invalid part: $shard (expected K/N with 1 <= K <= N)" >&2
+    exit 2
+  fi
+  # release-publish.test.mjs (~9.6m) dominates serial wall time. When running 3+
+  # shards, dedicate shard 1 to it and round-robin every other file across 2..N.
+  heavy_file="scripts/release-publish.test.mjs"
+  rest_idx=0
+  for file in "${all_files[@]}"; do
+    if [ "$shard_total" -ge 3 ]; then
+      if [ "$file" = "$heavy_file" ]; then
+        [ "$shard_index" -eq 1 ] && selected_files+=("$file")
+      else
+        target_shard=$(( (rest_idx % (shard_total - 1)) + 2 ))
+        [ "$shard_index" -eq "$target_shard" ] && selected_files+=("$file")
+        rest_idx=$((rest_idx + 1))
+      fi
+    else
+      target_shard=$(( (rest_idx % shard_total) + 1 ))
+      [ "$shard_index" -eq "$target_shard" ] && selected_files+=("$file")
+      rest_idx=$((rest_idx + 1))
+    fi
+  done
+  if [ "${#selected_files[@]}" -eq 0 ]; then
+    echo "shard $shard selected zero test files" >&2
+    exit 1
+  fi
+else
+  selected_files=("${all_files[@]}")
+fi
+
+if [ "$list_only" = 1 ]; then
+  printf '%s\n' "${selected_files[@]}"
+  exit 0
+fi
+
 if ! installed "$browser" playwright 1.60.0 || ! installed "$core" playwright-core 1.59.1; then
   echo "Browser test inputs are missing: run \`just test-behaviour-inputs\` first." >&2
   exit 1
 fi
 export NODE_PATH="${browser}/node_modules"
 export BROWSER_OPERATOR_PLAYWRIGHT_CORE="${core}/node_modules/playwright-core"
-part="${1:-}"
-exec node scripts/run-node-tests.mjs ${part:+"--part=$part"} elastos/esp/projections.test.mjs scripts/*.test.mjs scripts/build/*.test.mjs scripts/lib/*.test.mjs capsules/*/browser/*.test.mjs capsules/*/browser/src/*.test.mjs scripts/home-frame-choice-headless-smoke.mjs scripts/home-fixture-contracts-smoke.mjs scripts/home-owner-enrollment-smoke.mjs scripts/gba-save-conflict-smoke.mjs scripts/assistant-shell-smoke.mjs scripts/model-preparation-failure-smoke.mjs scripts/model-management-browser-smoke.mjs scripts/assistant-message-copy-browser-smoke.mjs scripts/assistant-reply-layout-browser-smoke.mjs scripts/assistant-follow-input-browser-smoke.mjs scripts/home-update-reload-browser-smoke.mjs scripts/browser-text-select-smoke.mjs scripts/wallet-product-layout-smoke.mjs scripts/wallet-connectors-uiux-layout-smoke.mjs scripts/wallet-inbox-account-consent-smoke.mjs scripts/wallet-connector-transaction-smoke.mjs scripts/home-single-selection-smoke.mjs scripts/home-library-picker-smoke.mjs scripts/browser-library-picker-smoke.mjs scripts/home-recovery-save-smoke.mjs scripts/recovery-profile-setup-smoke.mjs scripts/home-shell-unavailable-shell-fallback-smoke.mjs scripts/assistant-convergence-browser-smoke.mjs scripts/model-selection-browser-smoke.mjs scripts/chat-room-layout-smoke.mjs scripts/home-browser-context-smoke.mjs scripts/home-clipboard-headless-smoke.mjs scripts/system-uiux-behavior-smoke.mjs scripts/wallet-product-behavior-smoke.mjs
+exec node scripts/run-node-tests.mjs ${bail:+--bail} "${selected_files[@]}"

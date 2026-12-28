@@ -1,9 +1,7 @@
 import {
   base64ToBlob,
-  escapeHtml,
-  formatBytes,
+  isTaken,
   previewKind,
-  shortUri,
 } from "./model.js?v=home-sixth-1";
 
 const PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
@@ -17,7 +15,26 @@ export function createLibraryPreview({
   showProperties,
   state,
 }) {
+  // What waits for Home, by the number of its press, and the last press that opened.
+  const waits = new Map();
+  let presses = 0, opened = 0, said = 0, left = 0;
+  // The window comes with its first press. After a load that failed the next one asks anew.
+  let tries = 0;
+  const loadWindow = () => import(tries ? `./preview-window.js?try=${tries}` : "./preview-window.js").catch((error) => {
+    tries += 1;
+    throw error;
+  });
+
+  const line = () => dialog.ownerDocument.querySelector("#status-text")?.textContent;
+
+  // Library calls this whenever it shows another folder.
+  function leaveFolder() {
+    left += 1;
+  }
+
+  // Library calls this whenever a question or a window of it closes.
   function revokePreviewUrl() {
+    left += 1;
     if (state.previewUrl) {
       URL.revokeObjectURL(state.previewUrl);
       state.previewUrl = "";
@@ -34,6 +51,28 @@ export function createLibraryPreview({
     return base64ToBlob(data.data, data.object?.mime || object.mime);
   }
 
+  // Does what a window waits for. Null when the person has left it, or something else
+  // stands there or was asked for since: nothing opens, and a failure says nothing.
+  // Work that answers `true` opens nothing here, so it takes no older one away.
+  // `first` is what Library was opened with: older than any press.
+  async function whileAwaited(saying, work, first) {
+    const mine = first ? 0 : ++presses, seen = first ? 0 : left;
+    if (saying) {
+      said = mine;
+      setStatus(saying);
+    }
+    const doing = (async () => work())();
+    const ended = doing.catch(() => {}).then((done) => {
+      waits.delete(mine);
+      if (done !== true) opened = Math.max(opened, mine);
+    });
+    waits.set(mine, ended);
+    for (let wait = ended; wait; wait = opened <= mine && [...waits].find(([press]) => press > mine)?.[1]) await wait;
+    if (opened <= mine && seen === left && !isTaken(dialog)) return doing;
+    if (said === mine && line() === saying) setStatus("");
+    return null;
+  }
+
   async function previewObject(object) {
     const kind = previewKind(object);
     if (!kind) {
@@ -46,49 +85,26 @@ export function createLibraryPreview({
       showProperties(object);
       return;
     }
-    setStatus(`Loading preview for ${object.name}...`);
-    const blob = await readObject(object, size);
+    const saying = `Loading preview for ${object.name}...`;
+    const read = await whileAwaited(saying, async () => {
+      const [blob, { previewMarkup }] = await Promise.all([readObject(object, size), loadWindow()]);
+      return { blob, markup: previewMarkup, text: kind === "text" ? await blob.text() : "" };
+    });
+    if (!read) return null;
+    const { blob, markup, text } = read;
     revokePreviewUrl();
-    let previewMarkup = "";
-    if (kind === "text") {
-      const text = await blob.text();
-      previewMarkup = `<pre class="preview-text">${escapeHtml(text)}</pre>`;
-    } else {
-      state.previewUrl = URL.createObjectURL(blob);
-      const url = escapeHtml(state.previewUrl);
-      if (kind === "image") {
-        previewMarkup = `<img src="${url}" alt="${escapeHtml(object.name)}">`;
-      } else if (kind === "video") {
-        previewMarkup = `<video src="${url}" controls playsinline></video>`;
-      } else if (kind === "audio") {
-        previewMarkup = `<audio src="${url}" controls></audio>`;
-      }
-    }
-    dialog.innerHTML = `
-      <div class="dialog-card">
-        <div>
-          <p class="eyebrow">Preview</p>
-          <h2>${escapeHtml(object.name)}</h2>
-        </div>
-        <div class="preview-frame">${previewMarkup}</div>
-        <div class="details">
-          <div><strong>Type</strong><br>${escapeHtml(object.mime || "application/octet-stream")}</div>
-          <div><strong>Size</strong><br>${escapeHtml(formatBytes(object.size))}</div>
-          <div><strong>Source</strong><br>${escapeHtml(shortUri(object.uri))}</div>
-        </div>
-        <div class="button-row">
-          <button class="btn" type="button" data-dialog-action="properties">Properties</button>
-          <button class="btn btn-primary" type="button" data-dialog-close>Close</button>
-        </div>
-      </div>
-    `;
+    if (kind !== "text") state.previewUrl = URL.createObjectURL(blob);
+    dialog.innerHTML = markup(object, kind, state.previewUrl, text);
     dialog.dataset.previewUri = object.uri;
     dialog.classList.remove("hidden");
-    setStatus(`Previewing ${object.name}.`);
+    // What was said meanwhile, of something that was given up, is news.
+    if (line() === saying) setStatus(`Previewing ${object.name}.`);
   }
 
   return {
+    leaveFolder,
     previewObject,
     revokePreviewUrl,
+    whileAwaited,
   };
 }

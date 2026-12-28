@@ -17400,6 +17400,12 @@ pub(crate) mod tests {
         };
         let ended = runtime.get_capsule(other).await.unwrap();
         assert!(ended.ended_at.is_some(), "{ended:?}");
+        // The window that showed this one says why it is gone.
+        assert_eq!(
+            crate::app_openers::why_it_ended(&ended).as_deref(),
+            Some("Home runs this app once. It was opened again, so it ended here.")
+        );
+        assert_eq!(crate::app_openers::why_it_ended(&live[0]), None);
         let frame = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(frame) = component.read_v2_frame(Some(principal), &survivor).await {

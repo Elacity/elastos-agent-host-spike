@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { openInstalledHomeKeys } from "./ci-installed-home-navigation.mjs";
+import { openInstalledHomeKeys, readyInstalledDesktop } from "./ci-installed-home-navigation.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const base = process.argv[2];
@@ -47,10 +47,7 @@ async function signIn() {
   await page.locator("#home-unlock-person").click();
   await page.waitForFunction(() => document.body?.dataset.homeStatus === "ready"
     && document.body.dataset.homeAuthority === "signed", null, wait);
-  const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
-  await shell.locator('body[data-home-status="ready"] #desktop').waitFor({ state: "visible", ...wait });
-  if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
-  return shell;
+  return readyInstalledDesktop(page);
 }
 
 async function system(shell) {
@@ -66,12 +63,17 @@ async function system(shell) {
 
 async function share(frame, size) {
   step = `share at ${size} size`;
-  // A wide window shows the menu, a narrow one the button that opens it.
-  const menu = frame.locator('[data-settings="sharing"]').first();
-  const toggle = frame.locator(".sidebar-toggle");
-  await menu.or(toggle).filter({ visible: true }).first().waitFor({ state: "visible", ...wait });
-  if (!(await menu.isVisible())) await toggle.click();
-  await menu.click();
+  // A wide window shows the menu, a narrow one the button that opens it. System's page can be there before its window has
+  // its size, so what stands there at first may be gone at the press. The size says which of the two comes.
+  const press = async (one) => {
+    await one.waitFor({ state: "visible", ...wait });
+    await one.click();
+  };
+  if (size === "phone") {
+    await frame.locator('#system-sidebar[data-el-drawer-state="closed"]').waitFor({ state: "attached", ...wait });
+    await press(frame.locator('[data-el-drawer-toggle="system-sidebar"]'));
+  }
+  await press(frame.locator('[data-settings="sharing"]').first());
   await frame.locator("#sharing-mine").click();
   const app = page.locator('#home-v2-frame[data-app="services"]');
   const button = (name) => app.getByRole("button", { name, exact: true });

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -10,6 +11,7 @@ import {
   CUSTODY_UNRESOLVED_LABEL,
   MARKET_CUSTODY_ROUTES,
   buyRefusalCopy,
+  fundsRefusalCopy,
   offerCompletionMessage,
   DOWNLOAD_CONFIRMING_COPY,
   DOWNLOAD_PROGRESS_COPY,
@@ -743,22 +745,20 @@ test("a completed purchase of an item whose pool cannot be reached says so as it
   assert.equal(answer.adoption, "custody_elsewhere");
 });
 
-test("unresolved_copy_points_to_custody", () => {
+test("unresolved copy names the hosting pool that is not connected", () => {
   const failure = Object.assign(new Error("Your items could not be loaded."), {
     answer: {
       status: "error",
       code: "custody_elsewhere",
-      message: "This item's pool cannot be reached from this Home yet. Add the pool in Custody.",
+      message: "Runtime custody open is denied",
     },
   });
   assert.equal(downloadRefusalCopy(failure), CUSTODY_ELSEWHERE_COPY);
-  assert.equal(CUSTODY_ELSEWHERE_COPY, "This item’s pool cannot be reached from this Home yet. Add the pool in Custody.");
-  // Every place the refusal shows names the one thing the person can do.
   for (const copy of [CUSTODY_ELSEWHERE_COPY, CUSTODY_ELSEWHERE_PURCHASE_COPY, CUSTODY_ELSEWHERE_REFUSAL_COPY]) {
-    assert.match(copy, /Add the pool in Custody\.$/u);
-    assert.doesNotMatch(copy, /another Home/u);
+    assert.match(copy, /hosting pool is not connected/i);
+    assert.doesNotMatch(copy, /temporarily unreachable/i);
   }
-  assert.equal(CUSTODY_UNRESOLVED_LABEL, "Pool not reachable");
+  assert.equal(CUSTODY_UNRESOLVED_LABEL, "Pool not connected");
 });
 
 // --- downloadControl ------------------------------------------------------
@@ -781,8 +781,8 @@ test("with no download in flight the control is Download copy and says nothing",
 
 test("a completed purchase of an item whose pool cannot be reached says it was bought and what to do", () => {
   assert.equal(offerCompletionMessage("custody_elsewhere"), CUSTODY_ELSEWHERE_PURCHASE_COPY);
-  assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /^Bought, but /);
-  assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /pool cannot be reached/);
+  assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /^Bought\./);
+  assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /hosting pool is not connected/i);
   assert.equal(offerCompletionMessage("adopted"), "Bought. The item is in your Library.");
   assert.equal(offerCompletionMessage("foreign"), "Bought. It opens on ela.city.");
   assert.equal(offerCompletionMessage("pending"), "Bought. Use Download copy to add it to your Library here.");
@@ -795,22 +795,114 @@ test("a buy refused because the item's pool cannot be reached says nothing was p
   assert.equal(buyRefusalCopy(null), null);
 });
 
-test("an expired external handoff stops both buy paths with the wallet check instruction", () => {
-  const answer = {
-    status: "error",
-    code: "library_error",
-    message: "This request expired. Your wallet may still have sent the transaction. Check your wallet before starting a new request.",
-    approval_closed: {
-      schema: "elastos.protected-content.approval-closed/v1",
-      reason: "handoff_expired",
-    },
-  };
-  assert.equal(parseBuyOfferAnswer(answer).kind, "failed");
-  assert.equal(buyRefusalCopy(answer), answer.message);
-  assert.equal(buyRefusalCopy({ ...answer, approval_closed: undefined }), null);
-  // The same for a payment that left Home's list although it was sent.
-  const message = "This transaction may already have been sent, so Home does not send it again. Check your wallet.";
-  const sent = { ...answer, message, approval_closed: { ...answer.approval_closed, reason: "maybe_sent" } };
-  assert.equal(parseBuyOfferAnswer(sent).kind, "failed");
-  assert.equal(buyRefusalCopy(sent), message);
+test("each reason why a wallet request is over is said on both buy paths", () => {
+  // The reasons are the server's own: a new one there without words here is red.
+  const server = readFileSync(new URL("../../../../elastos/crates/elastos-server/src/protected_content_runtime/viewer.rs", import.meta.url), "utf8");
+  const reasons = [...server.split("impl RuntimeCustodyApprovalClosedReason {")[1].split("\n}\n")[0].matchAll(/=> "(\w+)"/g)].map((row) => row[1]);
+  assert.deepEqual(reasons, ["approval_rejected", "approval_expired", "maybe_sent"]);
+  for (const reason of reasons) {
+    const answer = {
+      status: "error",
+      code: "library_error",
+      message: "The purchase cannot go on",
+      detail: `The sentence for ${reason}.`,
+      approval_closed: { schema: "elastos.protected-content.approval-closed/v1", reason },
+    };
+    assert.equal(parseBuyOfferAnswer(answer).kind, "failed");
+    assert.equal(buyRefusalCopy(answer), answer.detail);
+    assert.equal(buyRefusalCopy({ ...answer, detail: undefined }), answer.message);
+    assert.equal(buyRefusalCopy({ ...answer, approval_closed: undefined }), null);
+  }
+});
+
+test("reverted and unlandable purchase transactions parse as typed refusals, never unavailable", () => {
+  for (const [code, match] of [
+    ["transaction_reverted", /purchase transaction failed on chain/i],
+    ["allowance_reverted", /spending approval failed on chain/i],
+    ["transaction_cannot_land", /wallet nonce was already used/i],
+  ]) {
+    const answer = { status: "error", code, message: "Runtime custody purchase was denied" };
+    assert.equal(parseBuyOfferAnswer(answer).kind, code);
+    assert.match(buyRefusalCopy(answer) || "", match);
+  }
+});
+
+test("buyer balances parse to a pay-token map, and only in their exact shape", () => {
+  const token = addr(9);
+  const listed = parseMarketListing(listingFixture({
+    buyer_balances: [{ pay_token: token, balance: "0x186a0" }, { pay_token: addr(0), balance: "0x0" }],
+  }));
+  assert.equal(listed.ok, true);
+  assert.deepEqual(listed.listing.buyerBalances, { [token]: "0x186a0", [addr(0)]: "0x0" });
+
+  const absent = parseMarketListing(listingFixture());
+  assert.equal(Object.prototype.hasOwnProperty.call(absent.listing, "buyerBalances"), false);
+
+  for (const bad of [
+    { pay_token: token, balance: "0x00186a0" },
+    { pay_token: token, balance: 100000 },
+    { pay_token: token, balance: ["0x1"] },
+    { pay_token: [token], balance: "0x1" },
+    { pay_token: "0xABC", balance: "0x1" },
+    { pay_token: token, balance: "0x1", account: addr(1) },
+    { pay_token: token },
+  ]) {
+    assert.equal(parseMarketListing(listingFixture({ buyer_balances: [bad] })).ok, false, JSON.stringify(bad));
+  }
+  assert.equal(parseMarketListing(listingFixture({ buyer_balances: {} })).ok, false);
+  assert.equal(parseMarketListing(listingFixture({
+    buyer_balances: [{ pay_token: token, balance: "0x1" }, { pay_token: token, balance: "0x0" }],
+  })).ok, false);
+});
+
+test("funds refusals are typed answers with their own words, never the unreachable market", () => {
+  assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_balance" }).kind, "insufficient_balance");
+  assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_allowance" }).kind, "insufficient_allowance");
+  assert.equal(parseBuyOfferAnswer({ status: "error", code: "insufficient_gas" }).kind, "insufficient_gas");
+  assert.equal(
+    parseBuyOfferAnswer({
+      status: "error",
+      code: "library_error",
+      message: "Runtime custody purchase is unavailable",
+      detail: "EVM RPC request rejected: eth_sendRawTransaction: code -32000: insufficient funds for gas * price + value",
+    }).kind,
+    "insufficient_gas",
+  );
+  assert.equal(
+    parseBuyOfferAnswer({
+      status: "error",
+      code: "library_error",
+      message: "Runtime custody purchase is unavailable",
+      detail: "EVM RPC request rejected: eth_sendRawTransaction: code -32000: insufficient funds for transfer",
+    }).kind,
+    "unavailable",
+  );
+
+  assert.equal(
+    fundsRefusalCopy("insufficient_balance", "USDC"),
+    "Your wallet doesn’t hold enough USDC for this purchase. Add USDC, then press Buy again.",
+  );
+  assert.equal(
+    fundsRefusalCopy("insufficient_balance", ""),
+    "Your wallet doesn’t hold enough funds for this purchase. Add funds, then press Buy again.",
+  );
+  assert.equal(
+    fundsRefusalCopy("insufficient_allowance", "USDC"),
+    "The network refused this purchase because the USDC spending approval is below the price.",
+  );
+  assert.equal(
+    buyRefusalCopy({ code: "insufficient_gas" }, "USDC"),
+    "Your wallet needs a little ETH for the network fee. Add a small amount, then press Buy again.",
+  );
+  assert.doesNotMatch(buyRefusalCopy({ code: "insufficient_gas" }, "USDC"), /couldn.t be reached/);
+  assert.equal(fundsRefusalCopy("library_error", "USDC"), null);
+  // The listing-package path words the same refusal from its answer.
+  assert.equal(
+    buyRefusalCopy({ code: "insufficient_balance" }),
+    fundsRefusalCopy("insufficient_balance", ""),
+  );
+  for (const code of ["insufficient_balance", "insufficient_allowance"]) {
+    assert.equal(buyRefusalCopy({ code }, "USDC"), fundsRefusalCopy(code, "USDC"));
+    assert.doesNotMatch(fundsRefusalCopy(code, "USDC"), /couldn.t be reached|Try again/);
+  }
 });

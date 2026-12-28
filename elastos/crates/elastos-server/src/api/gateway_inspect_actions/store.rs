@@ -188,6 +188,10 @@ pub(super) fn claim_pending_inspect_action_record(
     if record.kind != INSPECT_ACTION_KIND {
         anyhow::bail!("Inspector action request has a different kind");
     }
+    if record.status == "approving" {
+        // It waits again when the passkey of that approval fails.
+        anyhow::bail!(crate::api::gateway::NO_ANSWER_NOW);
+    }
     if record.status != "pending" {
         anyhow::bail!("Inspector action request is not pending");
     }

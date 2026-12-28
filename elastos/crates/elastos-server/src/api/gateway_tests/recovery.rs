@@ -1,5 +1,9 @@
 use super::*;
 
+mod recovery_kit_roundtrip;
+#[cfg(unix)]
+mod what_a_kit_gave;
+
 fn decode_recorded_wallet_requests(requests: &[serde_json::Value]) -> Vec<WalletProviderRequestV2> {
     requests
         .iter()
@@ -49,23 +53,52 @@ async fn export_kit_with(
     principal: &crate::auth::PrincipalRecord,
     more: Value,
 ) -> Response {
-    let mut intent = json!({
-        "principal_id": authority.principal_id,
-        "localhost_root": principal.localhost_root,
-        "label": "Recovery test",
-        "download_password": null,
-    });
-    for (name, value) in more.as_object().unwrap() {
-        intent[name] = value.clone();
-    }
+    export_kit_approving(app, data_dir, authority, principal, &more, &more).await
+}
+
+async fn export_full_recovery_with_name(
+    app: &axum::Router,
+    data_dir: &std::path::Path,
+    authority: &TestPasskeyAuthority,
+    principal: &crate::auth::PrincipalRecord,
+    approved_name: Option<&str>,
+    submitted_name: Option<&str>,
+) -> Response {
+    let named =
+        |name: Option<&str>| name.map_or(json!({}), |name| json!({"profile_display_name": name}));
+    let (approved, submitted) = (named(approved_name), named(submitted_name));
+    export_kit_approving(app, data_dir, authority, principal, &approved, &submitted).await
+}
+
+/// `approved` goes into what the person approves, `submitted` into the request.
+async fn export_kit_approving(
+    app: &axum::Router,
+    data_dir: &std::path::Path,
+    authority: &TestPasskeyAuthority,
+    principal: &crate::auth::PrincipalRecord,
+    approved: &Value,
+    submitted: &Value,
+) -> Response {
+    let asked = |more: &Value| {
+        let mut body = json!({
+            "principal_id": authority.principal_id,
+            "localhost_root": principal.localhost_root,
+            "label": "Recovery test",
+            "download_password": null,
+        });
+        for (name, value) in more.as_object().unwrap() {
+            body[name] = value.clone();
+        }
+        body
+    };
     let step_up = step_up_token_for_app_context(
         data_dir,
         SYSTEM_CAPSULE_ID,
         &authority.system_token,
         "auth.full-recovery-bundle.export",
-        &intent,
+        &asked(approved),
     );
-    let mut request = intent.clone();
+    let mut request = asked(submitted);
     request["schema"] = json!("elastos.full-recovery-bundle.export.request/v1");
     request["step_up_token"] = json!(step_up);
     app.clone()
@@ -129,6 +162,57 @@ pub(super) async fn save_full_recovery_bundle_response(
         assert_eq!(said.0, StatusCode::OK, "{}", said.1);
     }
     Response::from_parts(head, Body::from(body))
+}
+
+#[tokio::test]
+async fn full_recovery_export_binds_optional_profile_and_exports_that_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
+            .unwrap();
+    elastos_identity::load_or_create_did(dir.path()).unwrap();
+    crate::auth::archive_custody::unlock_fixture(dir.path());
+    let app = gateway_router(wallet_test_state(dir.path()).await);
+    for (approved, submitted) in [
+        (None, Some("Alex")),
+        (Some("Alex"), None),
+        (Some("Alex"), Some("Other")),
+        (Some(" "), Some(" ")),
+    ] {
+        let response = export_full_recovery_with_name(
+            &app,
+            dir.path(),
+            &authority,
+            &principal,
+            approved,
+            submitted,
+        )
+        .await;
+        assert!(response.status().is_client_error());
+        assert!(crate::auth::load_principal_root_protection(
+            dir.path(),
+            &principal.principal_id,
+            &principal.localhost_root
+        )
+        .unwrap()
+        .is_none());
+    }
+    for name in [Some("Alex"), None, Some("Other")] {
+        let response =
+            export_full_recovery_with_name(&app, dir.path(), &authority, &principal, name, name)
+                .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let bundle: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            bundle["people_identity"]["profile_authority_bundle"]["signed_profile"]["payload"]
+                ["display_name"],
+            "Alex"
+        );
+    }
 }
 
 async fn create_and_export_raw_full_recovery_bundle(
@@ -703,10 +787,10 @@ async fn import_raw_full_recovery_bundle(
     reassign: bool,
 ) -> (StatusCode, Value) {
     import_raw_full_recovery_bundle_with_terminal_retry(
-        (app, data_dir),
+        app,
+        data_dir,
         token,
-        principal_id,
-        localhost_root,
+        (principal_id, localhost_root),
         bundle,
         reassign,
         None,
@@ -1212,14 +1296,14 @@ async fn recovery_refuses_an_unusable_profile_in_the_kit_beside_a_good_one() {
     }
 }
 
-/// A kit of 2.1 holds the keys of what its owner published. This version cannot
-/// use them, says so every time, and never records that import as a whole one: a
-/// later version then takes them from the same kit.
+/// A later version can give a kit a part that this one does not know. This version
+/// says so every time, and never records that import as a whole one: the later
+/// version then takes the part from the same kit.
 #[tokio::test]
-async fn a_kit_of_2_1_is_never_called_complete() {
+async fn a_kit_with_an_unknown_part_is_never_called_complete() {
     let mut home = HomeWithKit::new(true).await;
     let whole = home.kit.clone();
-    home.kit["creator_recovery_wraps"] = json!([{ "mint_id": "aa".repeat(32), "wrap": "AAAA" }]);
+    home.kit["of_tomorrow"] = json!([{ "id": "aa".repeat(32), "key": "AAAA" }]);
     let import = |kit: Value| {
         let home = &home;
         async move {
@@ -1253,7 +1337,7 @@ async fn a_kit_of_2_1_is_never_called_complete() {
             .expect("what stayed in the kit");
         assert!(
             left.starts_with("Not everything in this Recovery Kit came back.")
-                && left.contains("the keys of what you published in Creator. Keep this kit"),
+                && left.contains("a part that this version of Home does not know. Keep this kit"),
             "{left}"
         );
         assert_eq!(body["wallet_restore"]["status"], "complete", "{body}");
@@ -1264,7 +1348,8 @@ async fn a_kit_of_2_1_is_never_called_complete() {
         );
     }
 
-    // The empty list that 2.1 writes for everybody else is nothing to tell.
+    // The empty list that 2.1 writes for everybody else is nothing to tell, and
+    // such a kit is the same kit: its import is on record already.
     let mut empty = whole.clone();
     empty["creator_recovery_wraps"] = json!([]);
     for kit in [whole, empty] {
@@ -1273,7 +1358,7 @@ async fn a_kit_of_2_1_is_never_called_complete() {
     }
     assert_eq!(
         (outcomes("imported"), outcomes("import_incomplete")),
-        (2, 1)
+        (1, 1)
     );
 
     // Without the record of this import nothing asks for its end alone: the whole
@@ -1287,6 +1372,51 @@ async fn a_kit_of_2_1_is_never_called_complete() {
     let body = import(another).await;
     assert_eq!(body["runtime_audit"]["status"], "incomplete", "{body}");
     assert!(body["runtime_audit"].get("retry_token").is_none(), "{body}");
+}
+
+/// A Recovery Kit that 2.1.0-rc.4 saved brings the account and the keys of what its
+/// owner published into a new Home, whole, and a second time without a word.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kit_of_2_1_brings_creators_keys_back() {
+    let old = crate::home_of_2_1_fixture::HomeOf21::open("kit");
+    let kit: Value =
+        serde_json::from_slice(&std::fs::read(old.dir.join("the-kit.json")).unwrap()).unwrap();
+    let names = old.names("protected-content/creator-recovery-wraps");
+    let [name] = names.as_slice() else {
+        panic!("one key: {names:?}");
+    };
+    let wrap = format!("protected-content/creator-recovery-wraps/{name}");
+    let key = std::fs::read(old.dir.join(&wrap)).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let admin = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Anna"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "kit-of-2-1",
+    );
+    crate::auth::archive_custody::unlock_fixture(dir.path());
+    let here =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &admin.proof_binding_id).unwrap();
+    let app = gateway_router(wallet_test_state(dir.path()).await);
+    let (status, body) = import_raw_full_recovery_bundle(
+        &app,
+        dir.path(),
+        &admin.system_token,
+        &here.principal_id,
+        &here.localhost_root,
+        &kit,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["principal_id"], kit["principal_id"], "{body}");
+    assert_eq!(body["localhost_root"], kit["localhost_root"], "{body}");
+    assert_eq!(body["wallet_restore"]["status"], "complete", "{body}");
+    assert_eq!(body["runtime_audit"]["status"], "complete", "{body}");
+    assert!(body.get("left_in_kit").is_none(), "{body}");
+    assert_eq!(std::fs::read(dir.path().join(&wrap)).unwrap(), key);
 }
 
 /// What did not come back once may come back later from the same kit, also in the
@@ -1979,7 +2109,15 @@ async fn a_kit_without_a_part_is_saved_only_when_the_person_agrees() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{imported}");
-    out_of_date().await;
+    let (readiness, actions) = kit_answers(&home.app, &home.authority).await;
+    assert_eq!(readiness["reason"], "recovery_kit_outdated", "{readiness}");
+    assert_eq!(
+        actions,
+        [
+            "download_complete_recovery_kit",
+            "download_recovery_kit_with_profile"
+        ]
+    );
 
     // Everything can be read again: the next kit is whole, and the current one.
     std::fs::write(&contacts, whole).unwrap();
@@ -2019,13 +2157,13 @@ async fn import_kit_request(
 #[cfg(unix)]
 #[tokio::test]
 async fn a_kit_with_a_full_contact_file_is_saved_and_recovers() {
-    use crate::api::auth_gateway::MAX_RECOVERY_KIT_BYTES;
+    use crate::api::auth_gateway::MAX_RECOVERY_KIT_FILE_BYTES;
     use crate::collaboration_contact_store::{
         export_contact_store_state_for_recovery, MAX_CONTACT_STORE_STATE_BYTES,
     };
     // Both contact files at their limit, in the letters of a password's envelope.
     let largest = (2 * MAX_CONTACT_STORE_STATE_BYTES + 512 * 1024) * 4 / 3;
-    assert!(largest < MAX_RECOVERY_KIT_BYTES);
+    assert!(largest < MAX_RECOVERY_KIT_FILE_BYTES);
 
     let home = HomeWithKit::new(true).await;
     let dir = home.dir.path();
@@ -2051,7 +2189,7 @@ async fn a_kit_with_a_full_contact_file_is_saved_and_recovers() {
     assert_eq!(status, StatusCode::OK, "{package}");
     let size = serde_json::to_vec_pretty(&package).unwrap().len();
     assert!(
-        (2 * 1024 * 1024..MAX_RECOVERY_KIT_BYTES).contains(&size),
+        (2 * 1024 * 1024..MAX_RECOVERY_KIT_FILE_BYTES).contains(&size),
         "{size}"
     );
     std::fs::remove_file(&path).unwrap();
@@ -2077,7 +2215,7 @@ async fn a_kit_with_a_full_contact_file_is_saved_and_recovers() {
     // The limit itself still stands.
     let token = body["system_token"].as_str().unwrap();
     let mut larger = package;
-    larger["more"] = json!("x".repeat(MAX_RECOVERY_KIT_BYTES));
+    larger["more"] = json!("x".repeat(MAX_RECOVERY_KIT_FILE_BYTES));
     let (status, _) = import_kit_request(&home.app, dir, token, request(larger)).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
@@ -2382,10 +2520,10 @@ async fn a_passkey_removed_during_an_import_leaves_the_last_one_with_its_account
 
     let pause = crate::agents::arm_agent_writer_pause(dir, crate::agents::PAUSE_BEFORE_STORE);
     let (token, asking) = (anna.system_token.clone(), record.clone());
-    let here = dir.to_path_buf();
+    let folder = dir.to_path_buf();
     let import = tokio::spawn(async move {
         let (id, root) = (&asking.principal_id, &asking.localhost_root);
-        import_raw_full_recovery_bundle(&app, &here, &token, id, root, &old_kit, true).await
+        import_raw_full_recovery_bundle(&app, &folder, &token, id, root, &old_kit, true).await
     });
     while !crate::agents::agent_writer_pause_arrived(dir) {
         assert!(!import.is_finished(), "the import takes the writer");
@@ -2772,10 +2910,10 @@ async fn the_next_person_opens_apps_when_every_message_place_is_taken() {
 }
 
 async fn import_raw_full_recovery_bundle_with_terminal_retry(
-    (app, data_dir): (&axum::Router, &std::path::Path),
+    app: &axum::Router,
+    data_dir: &std::path::Path,
     token: &str,
-    principal_id: &str,
-    localhost_root: &str,
+    (principal_id, localhost_root): (&str, &str),
     bundle: &Value,
     reassign: bool,
     terminal_retry_token: Option<&str>,
@@ -3275,7 +3413,8 @@ async fn test_full_recovery_fresh_export_rejects_envelope_shaped_data_before_mut
         (StatusCode::FORBIDDEN, "already been used"),
     ] {
         let response =
-            post_full_recovery_export(&app, &authority, &export_intent, &fresh_token).await;
+            post_full_recovery_export(&app, &authority.system_token, &export_intent, &fresh_token)
+                .await;
         assert_eq!(response.status(), expected_status);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -3304,7 +3443,7 @@ async fn test_full_recovery_fresh_export_rejects_envelope_shaped_data_before_mut
 
 async fn post_full_recovery_export(
     app: &axum::Router,
-    authority: &TestPasskeyAuthority,
+    system_token: &str,
     intent: &Value,
     step_up_token: &str,
 ) -> Response {
@@ -3316,7 +3455,7 @@ async fn post_full_recovery_export(
             test_browser_request("localhost:61180", "null")
                 .method("POST")
                 .uri("/api/auth/recovery/full-export")
-                .header("x-elastos-home-token", authority.system_token.as_str())
+                .header("x-elastos-home-token", system_token)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(request.to_string()))
                 .unwrap(),
@@ -3365,7 +3504,7 @@ async fn export_consumes_approval_before_scan_and_survives_long_scan() {
             .unwrap()
             .join("recovery-archive.key");
 
-    let refused = post_full_recovery_export(&app, &authority, &intent, &token).await;
+    let refused = post_full_recovery_export(&app, &authority.system_token, &intent, &token).await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
         .await
@@ -3382,7 +3521,7 @@ async fn export_consumes_approval_before_scan_and_survives_long_scan() {
         "upload it again in Library. After that, select Download Recovery Kit again; you will \
          approve with your passkey again."
     ));
-    let replay = post_full_recovery_export(&app, &authority, &intent, &token).await;
+    let replay = post_full_recovery_export(&app, &authority.system_token, &intent, &token).await;
     assert_eq!(replay.status(), StatusCode::FORBIDDEN);
     let body = axum::body::to_bytes(replay.into_body(), usize::MAX)
         .await
@@ -3492,7 +3631,7 @@ async fn export_waits_for_library_with_one_approval() {
         "auth.full-recovery-bundle.export",
         &intent,
     );
-    let export = || post_full_recovery_export(&app, &authority, &intent, &approval);
+    let export = || post_full_recovery_export(&app, &authority.system_token, &intent, &approval);
     let reading = share_principal_root_lifecycle(dir.path(), true).unwrap();
 
     let _no_patience = watch(dir.path(), Some(std::time::Duration::ZERO));
@@ -3774,6 +3913,10 @@ async fn test_full_recovery_after_real_enrollment_preserves_single_profile() {
 }
 
 async fn enroll_recovering_device_with_current_flow(app: &axum::Router) -> Value {
+    enroll_owner_with_intent(app, json!({"purpose": "recover"})).await
+}
+
+async fn enroll_owner_with_intent(app: &axum::Router, intent: Value) -> Value {
     let request = |path: &str, cookie: &str, body: Value| {
         axum::http::Request::builder()
             .method("POST")
@@ -3793,7 +3936,7 @@ async fn enroll_recovering_device_with_current_flow(app: &axum::Router) -> Value
         .oneshot(request(
             "/api/auth/passkey/register/begin",
             "",
-            json!({"intent": {"purpose": "recover"}}),
+            json!({"intent": intent}),
         ))
         .await
         .unwrap();
@@ -3824,7 +3967,7 @@ async fn enroll_recovering_device_with_current_flow(app: &axum::Router) -> Value
             json!({
                 "ceremony_id": begin["ceremony_id"],
                 "response": attestation,
-                "intent": {"purpose": "recover"}
+                "intent": intent
             }),
         ))
         .await
@@ -3840,6 +3983,12 @@ async fn enroll_recovering_device_with_current_flow(app: &axum::Router) -> Value
 
 async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
     let original_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(original_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
     let (original_state, _original_provider) =
         wallet_chain_test_state_with_observer(original_dir.path()).await;
     let original_app = gateway_router(original_state);
@@ -4354,10 +4503,13 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
         for reassign in [false, true] {
             let (substitution_status, substitution_response) =
                 import_raw_full_recovery_bundle_with_terminal_retry(
-                    (&import_app, dir.path()),
+                    &import_app,
+                    dir.path(),
                     system_token,
-                    incomplete["principal_id"].as_str().unwrap(),
-                    incomplete["localhost_root"].as_str().unwrap(),
+                    (
+                        incomplete["principal_id"].as_str().unwrap(),
+                        incomplete["localhost_root"].as_str().unwrap(),
+                    ),
                     &substituted,
                     reassign,
                     Some(&terminal_retry_token),
@@ -4384,10 +4536,13 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
             .unwrap();
     let (other_root_status, other_root_response) =
         import_raw_full_recovery_bundle_with_terminal_retry(
-            (&import_app, dir.path()),
+            &import_app,
+            dir.path(),
             &other_root.system_token,
-            &other_root_principal.principal_id,
-            &other_root_principal.localhost_root,
+            (
+                &other_root_principal.principal_id,
+                &other_root_principal.localhost_root,
+            ),
             &bundle,
             true,
             Some(&terminal_retry_token),
@@ -4403,10 +4558,13 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
     // already this Kit's root, so the retry only completes the outcome record.
     let (reassign_retry_status, reassign_retry) =
         import_raw_full_recovery_bundle_with_terminal_retry(
-            (&import_app, dir.path()),
+            &import_app,
+            dir.path(),
             system_token,
-            incomplete["principal_id"].as_str().unwrap(),
-            incomplete["localhost_root"].as_str().unwrap(),
+            (
+                incomplete["principal_id"].as_str().unwrap(),
+                incomplete["localhost_root"].as_str().unwrap(),
+            ),
             &bundle,
             true,
             Some(&terminal_retry_token),
@@ -4446,10 +4604,13 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
             .unwrap();
     let (cross_session_status, cross_session_response) =
         import_raw_full_recovery_bundle_with_terminal_retry(
-            (&import_app, dir.path()),
+            &import_app,
+            dir.path(),
             &cross_session_token,
-            incomplete["principal_id"].as_str().unwrap(),
-            incomplete["localhost_root"].as_str().unwrap(),
+            (
+                incomplete["principal_id"].as_str().unwrap(),
+                incomplete["localhost_root"].as_str().unwrap(),
+            ),
             &bundle,
             false,
             Some(&terminal_retry_token),
@@ -4462,10 +4623,13 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
     );
 
     let (retry_status, complete) = import_raw_full_recovery_bundle_with_terminal_retry(
-        (&import_app, dir.path()),
+        &import_app,
+        dir.path(),
         system_token,
-        incomplete["principal_id"].as_str().unwrap(),
-        incomplete["localhost_root"].as_str().unwrap(),
+        (
+            incomplete["principal_id"].as_str().unwrap(),
+            incomplete["localhost_root"].as_str().unwrap(),
+        ),
         &bundle,
         false,
         Some(&terminal_retry_token),
@@ -4504,10 +4668,13 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
     assert_eq!(new_session_repeat["runtime_audit"]["status"], "complete");
 
     let (old_retry_status, _) = import_raw_full_recovery_bundle_with_terminal_retry(
-        (&import_app, dir.path()),
+        &import_app,
+        dir.path(),
         &cross_session_token,
-        incomplete["principal_id"].as_str().unwrap(),
-        incomplete["localhost_root"].as_str().unwrap(),
+        (
+            incomplete["principal_id"].as_str().unwrap(),
+            incomplete["localhost_root"].as_str().unwrap(),
+        ),
         &bundle,
         false,
         Some(&terminal_retry_token),
@@ -4651,13 +4818,17 @@ async fn test_full_recovery_repeat_import_honours_v1_completed_outcome() {
         crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).unwrap();
     let export =
         export_full_recovery_bundle_response(&app, dir.path(), &owner, &owner_principal).await;
-    assert_eq!(export.status(), StatusCode::OK);
-    let bundle: Value = serde_json::from_slice(
-        &axum::body::to_bytes(export.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let export_status = export.status();
+    let export_bytes = axum::body::to_bytes(export.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        export_status,
+        StatusCode::OK,
+        "full-export failed: {}",
+        String::from_utf8_lossy(&export_bytes)
+    );
+    let bundle: Value = serde_json::from_slice(&export_bytes).unwrap();
     let imported_outcomes = || {
         crate::auth::load_auth_state(dir.path())
             .unwrap()
@@ -4798,26 +4969,20 @@ async fn assert_owner_recovery_restores_same_home(
     crate::auth::archive_custody::unlock_fixture(dir.path());
     let owner_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).unwrap();
-    // A real Home keeps the owner's (now lost) passkey in its identity store.
-    let owner_passkey = owner_principal.proof_binding.passkey.as_ref().unwrap();
-    let mut store = elastos_identity::IdentityStore::new(dir.path()).unwrap();
-    store.load().unwrap();
-    store.add_credential(elastos_identity::StoredCredential {
-        credential_id: owner_passkey.credential_id.clone(),
-        public_key: owner_passkey.public_key.clone(),
-        sign_count: owner_passkey.sign_count,
-        rp_id: owner_passkey.rp_id.clone(),
-    });
-    store.save().unwrap();
+    store_owner_passkey(dir.path(), &owner_principal);
     let export =
         export_full_recovery_bundle_response(&app, dir.path(), &owner, &owner_principal).await;
-    assert_eq!(export.status(), StatusCode::OK);
-    let bundle: Value = serde_json::from_slice(
-        &axum::body::to_bytes(export.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let export_status = export.status();
+    let export_bytes = axum::body::to_bytes(export.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        export_status,
+        StatusCode::OK,
+        "full-export failed: {}",
+        String::from_utf8_lossy(&export_bytes)
+    );
+    let bundle: Value = serde_json::from_slice(&export_bytes).unwrap();
     assert!(!crate::auth::guest_registration_enabled(dir.path()).unwrap());
     if kit_imported_before {
         let (status, earlier) = import_raw_full_recovery_bundle(
@@ -5028,6 +5193,106 @@ async fn assert_owner_recovery_restores_same_home(
     assert_eq!(reused.status(), StatusCode::FORBIDDEN);
 }
 
+fn store_owner_passkey(data_dir: &std::path::Path, owner_principal: &crate::auth::PrincipalRecord) {
+    // A real Home keeps the owner's (now lost) passkey in its identity store.
+    let owner_passkey = owner_principal.proof_binding.passkey.as_ref().unwrap();
+    let mut store = elastos_identity::IdentityStore::new(data_dir).unwrap();
+    store.load().unwrap();
+    store.add_credential(elastos_identity::StoredCredential {
+        credential_id: owner_passkey.credential_id.clone(),
+        public_key: owner_passkey.public_key.clone(),
+        sign_count: owner_passkey.sign_count,
+        rp_id: owner_passkey.rp_id.clone(),
+    });
+    store.save().unwrap();
+}
+
+async fn replace_owner_passkey_from_kit(
+    app: &axum::Router,
+    data_dir: &std::path::Path,
+    previous: &crate::auth::PrincipalRecord,
+    file: &Value,
+    credential_id: &[u8],
+) -> (Value, axum::http::Request<Body>) {
+    let (request, replay) = owner_recovery_requests(app, data_dir, file, credential_id).await;
+    let complete = app.clone().oneshot(request).await.unwrap();
+    let status = complete.status();
+    let body = axum::body::to_bytes(complete.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let complete: Value = serde_json::from_slice(&body).unwrap();
+
+    let recovered = crate::auth::load_principal_for_proof_binding(
+        data_dir,
+        complete["proof_binding_id"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recovered.principal_id, previous.principal_id);
+    assert_eq!(recovered.localhost_root, previous.localhost_root);
+    assert_eq!(recovered.role, crate::auth::RuntimePrincipalRole::Admin);
+    assert!(
+        crate::auth::load_principal_for_proof_binding(data_dir, &previous.proof_binding_id)
+            .is_err()
+    );
+    assert_eq!(
+        crate::auth::active_admin_passkey_principal_count(data_dir).unwrap(),
+        1
+    );
+
+    (complete, replay)
+}
+
+async fn owner_recovery_requests(
+    app: &axum::Router,
+    data_dir: &std::path::Path,
+    file: &Value,
+    credential_id: &[u8],
+) -> (axum::http::Request<Body>, axum::http::Request<Body>) {
+    let code =
+        crate::auth::arm_owner_recovery(data_dir, "http://localhost:61180", "localhost", 300)
+            .unwrap();
+    let request = |path: &str, body: Value| {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "localhost:61180")
+            .header("origin", "http://localhost:61180")
+            .header("x-elastos-owner-recovery", code.as_str())
+            .header(CONTENT_TYPE, "application/json")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let begin = app
+        .clone()
+        .oneshot(request("/api/auth/owner-recovery/begin", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(begin.status(), StatusCode::OK);
+    let begin: Value = serde_json::from_slice(
+        &axum::body::to_bytes(begin.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let attestation = crate::auth::passkey_attestation_with_id_for_test(
+        begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
+        "localhost",
+        "http://localhost:61180",
+        credential_id,
+    );
+    let mut input = file.clone();
+    input["ceremony_id"] = begin["ceremony_id"].clone();
+    input["response"] = serde_json::to_value(attestation).unwrap();
+    (
+        request("/api/auth/owner-recovery/complete", input),
+        request("/api/auth/owner-recovery/begin", json!({})),
+    )
+}
+
 fn write_protected_test_object(
     data_dir: &std::path::Path,
     principal_id: &str,
@@ -5204,6 +5469,399 @@ fn recovery_status_reports_pending_journal_and_damage() {
         .required_actions
         .iter()
         .any(|action| action == "finish_interrupted_principal_root_migration"));
+}
+
+/// A new Home sets its passphrase after the passkey, so Wallet is closed while
+/// the owner signs up. The default wallet comes with the first unlock, once,
+/// and never in a Home that is being restored.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_default_wallet_of_a_new_home_waits_for_its_passphrase() {
+    use std::sync::atomic::Ordering;
+    for (intent, expected) in [
+        (
+            json!({"purpose": "create", "public_name": "Fresh Owner"}),
+            2,
+        ),
+        (json!({"purpose": "recover"}), 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(dir.path(), mode).unwrap();
+        let (state, wallet) = wallet_chain_test_state_with_observer(dir.path()).await;
+        let app = gateway_router(state.clone());
+        wallet.provider.closed.store(true, Ordering::Relaxed);
+        let owner = enroll_owner_with_intent(&app, intent).await;
+        let session = owner["session_id"].as_str().unwrap();
+        let accounts = async || wallet.provider.accounts.lock().await.len();
+        assert_eq!(accounts().await, 0, "Wallet is closed");
+        // An unlock that did not open Wallet leaves the note for the next one.
+        provision_deferred_default_evm_wallet(&state, session).await;
+        assert_eq!(accounts().await, 0);
+        wallet.provider.closed.store(false, Ordering::Relaxed);
+        for _ in 0..2 {
+            provision_deferred_default_evm_wallet(&state, session).await;
+            assert_eq!(accounts().await, expected);
+        }
+        let asked = wallet.requests.lock().await.len();
+        provision_deferred_default_evm_wallet(&state, session).await;
+        assert_eq!(
+            wallet.requests.lock().await.len(),
+            asked,
+            "it is asked once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_initial_owner_enrollment_provisions_default_evm_wallet_for_recovery_kit() {
+    let request = |path: &str, cookie: &str, body: Value| {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "localhost:61180")
+            .header("origin", "http://localhost:61180")
+            .header("cookie", cookie)
+            .header(CONTENT_TYPE, "application/json")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let original_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(original_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    let (original_state, wallet_provider) =
+        wallet_chain_test_state_with_observer(original_dir.path()).await;
+    let original_app = gateway_router(original_state);
+
+    let begin = original_app
+        .clone()
+        .oneshot(request(
+            "/api/auth/passkey/register/begin",
+            "",
+            json!({"intent": {"purpose": "create", "public_name": "Fresh Owner"}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(begin.status(), StatusCode::OK);
+    let cookie = begin.headers()[axum::http::header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let begin: Value = serde_json::from_slice(
+        &axum::body::to_bytes(begin.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let attestation = crate::auth::owner_attestation_for_test(
+        begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
+        "localhost",
+        "http://localhost:61180",
+    );
+    let complete_payload = json!({
+        "ceremony_id": begin["ceremony_id"],
+        "response": attestation,
+        "intent": {"purpose": "create", "public_name": "Fresh Owner"}
+    });
+    let complete = original_app
+        .clone()
+        .oneshot(request(
+            "/api/auth/passkey/register/complete",
+            &cookie,
+            complete_payload.clone(),
+        ))
+        .await
+        .unwrap();
+    let complete_status = complete.status();
+    let complete_bytes = axum::body::to_bytes(complete.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(
+        complete_status,
+        StatusCode::OK,
+        "register/complete failed: {}",
+        String::from_utf8_lossy(&complete_bytes)
+    );
+    let enrolled: Value = serde_json::from_slice(&complete_bytes).unwrap();
+    // One address on two chains has one name, whichever chain is the default.
+    let made = wallet_provider.provider.accounts.lock().await.clone();
+    let named: Vec<_> = made
+        .iter()
+        .map(|account| (&account["chain_namespace"], &account["label"]))
+        .collect();
+    let name = json!("ELA Wallet");
+    assert_eq!(
+        named,
+        [(&json!("eip155:20"), &name), (&json!("eip155:8453"), &name)]
+    );
+    // A finished setup is not repeated: it is refused, and never touches wallet-provider.
+    let requests_before_replay = wallet_provider.requests.lock().await.len();
+    let replay = original_app
+        .clone()
+        .oneshot(request(
+            "/api/auth/passkey/register/complete",
+            &cookie,
+            complete_payload,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        wallet_provider.requests.lock().await.len(),
+        requests_before_replay,
+        "enrollment replay must make zero wallet-provider calls"
+    );
+    let system_token = enrolled["system_token"].as_str().unwrap().to_string();
+    let principal_id = enrolled["principal_id"].as_str().unwrap().to_string();
+    let proof_binding_id = enrolled["proof_binding_id"].as_str().unwrap().to_string();
+    let principal =
+        crate::auth::load_principal_for_proof_binding(original_dir.path(), &proof_binding_id)
+            .unwrap();
+
+    // Default EVM wallet accounts (ESC + Base) are present immediately after fresh enrollment.
+    let accounts_resp = original_app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri("/api/apps/system/summary")
+                .header("x-elastos-home-token", system_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let accounts_status = accounts_resp.status();
+    let accounts_bytes = axum::body::to_bytes(accounts_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        accounts_status,
+        StatusCode::OK,
+        "system summary failed: {}",
+        String::from_utf8_lossy(&accounts_bytes)
+    );
+    let accounts_json: Value = serde_json::from_slice(&accounts_bytes).unwrap();
+    let accounts = accounts_json["wallet_accounts"]["accounts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        accounts.len(),
+        2,
+        "expected ESC + Base default accounts: {accounts_json}"
+    );
+    let esc_addr = accounts
+        .iter()
+        .find(|a| a["chain_namespace"] == "eip155:20")
+        .and_then(|a| a["address"].as_str())
+        .unwrap()
+        .to_string();
+    let base_addr = accounts
+        .iter()
+        .find(|a| a["chain_namespace"] == "eip155:8453")
+        .and_then(|a| a["address"].as_str())
+        .unwrap()
+        .to_string();
+    assert!(esc_addr.starts_with("0x"));
+    assert_eq!(
+        esc_addr.to_ascii_lowercase(),
+        base_addr.to_ascii_lowercase()
+    );
+
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(original_dir.path());
+    // The very first Recovery Kit download already carries the auto-generated wallet key.
+    let export_intent = json!({
+        "principal_id": principal_id,
+        "localhost_root": principal.localhost_root,
+        "label": "Initial Kit",
+        "download_password": Value::Null,
+    });
+    let fresh_token = step_up_token_for_app_context(
+        original_dir.path(),
+        SYSTEM_CAPSULE_ID,
+        &system_token,
+        "auth.full-recovery-bundle.export",
+        &export_intent,
+    );
+    let export = original_app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/auth/recovery/full-export")
+                .header("x-elastos-home-token", system_token.as_str())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "schema": "elastos.full-recovery-bundle.export.request/v1",
+                        "principal_id": export_intent["principal_id"],
+                        "localhost_root": export_intent["localhost_root"],
+                        "label": export_intent["label"],
+                        "step_up_token": fresh_token
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let export_status = export.status();
+    let export_bytes = axum::body::to_bytes(export.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        export_status,
+        StatusCode::OK,
+        "full-export failed: {}",
+        String::from_utf8_lossy(&export_bytes)
+    );
+    let bundle: Value = serde_json::from_slice(&export_bytes).unwrap();
+    assert_eq!(
+        bundle["included"]["wallet_recovery_key_count"]
+            .as_u64()
+            .unwrap_or(0),
+        2,
+        "initial recovery kit must include both auto-created EVM accounts: {bundle}"
+    );
+
+    // Enrolling with `purpose: "recover"` must NOT create an unrelated default wallet before restore.
+    let recover_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(recover_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    let (recover_state, _recover_provider) =
+        wallet_chain_test_state_with_observer(recover_dir.path()).await;
+    let recover_app = gateway_router(recover_state);
+    let recovered_enrollment = enroll_recovering_device_with_current_flow(&recover_app).await;
+    let recover_system_token = recovered_enrollment["system_token"].as_str().unwrap();
+    let recover_principal_id = recovered_enrollment["principal_id"].as_str().unwrap();
+    let recover_principal = crate::auth::load_principal_for_proof_binding(
+        recover_dir.path(),
+        recovered_enrollment["proof_binding_id"].as_str().unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(recover_dir.path());
+    let recover_accounts_resp = recover_app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri("/api/apps/system/summary")
+                .header("x-elastos-home-token", recover_system_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let recover_accounts_status = recover_accounts_resp.status();
+    let recover_accounts_bytes =
+        axum::body::to_bytes(recover_accounts_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+    assert_eq!(
+        recover_accounts_status,
+        StatusCode::OK,
+        "recover summary failed: {}",
+        String::from_utf8_lossy(&recover_accounts_bytes)
+    );
+    let recover_accounts_json: Value = serde_json::from_slice(&recover_accounts_bytes).unwrap();
+    assert_eq!(
+        recover_accounts_json["wallet_accounts"]["accounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "recover enrollment must start with zero local wallets before importing the Recovery Kit: {recover_accounts_json}"
+    );
+
+    // Importing that first Recovery Kit restores the auto-generated EVM wallet address.
+    let import = post_full_recovery_bundle_import(
+        &recover_app,
+        recover_dir.path(),
+        recover_system_token,
+        json!({
+            "schema": "elastos.full-recovery-bundle.import.request/v1",
+            "principal_id": recover_principal_id,
+            "localhost_root": recover_principal.localhost_root,
+            "bundle": bundle,
+            "reassign_to_current_principal": true
+        }),
+        None,
+    )
+    .await;
+    let import_status = import.status();
+    let import_bytes = axum::body::to_bytes(import.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        import_status,
+        StatusCode::OK,
+        "full-import failed: {}",
+        String::from_utf8_lossy(&import_bytes)
+    );
+    let restored_json: Value = serde_json::from_slice(&import_bytes).unwrap();
+    let restored_system_token = restored_json["system_token"].as_str().unwrap();
+    let restored_accounts_resp = recover_app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("GET")
+                .uri("/api/apps/system/summary")
+                .header("x-elastos-home-token", restored_system_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let restored_accounts_status = restored_accounts_resp.status();
+    let restored_accounts_bytes =
+        axum::body::to_bytes(restored_accounts_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+    assert_eq!(
+        restored_accounts_status,
+        StatusCode::OK,
+        "restored summary failed: {}",
+        String::from_utf8_lossy(&restored_accounts_bytes)
+    );
+    let restored_accounts: Value = serde_json::from_slice(&restored_accounts_bytes).unwrap();
+    let restored_list = restored_accounts["wallet_accounts"]["accounts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        restored_list.len(),
+        2,
+        "restored accounts must recover both eip155:20 and eip155:8453: {restored_accounts}"
+    );
+    for namespace in ["eip155:20", "eip155:8453"] {
+        let addr = restored_list
+            .iter()
+            .find(|a| a["chain_namespace"] == namespace)
+            .and_then(|a| a["address"].as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert_eq!(
+            addr,
+            esc_addr.to_ascii_lowercase(),
+            "restored accounts must recover {namespace} -> {esc_addr}: {restored_accounts}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -5383,9 +6041,9 @@ async fn kit_reassignment_drops_every_ended_persons_frame_shell() {
     );
 }
 
-/// The reassignment's auth file is written, then its save fails. The sessions
-/// the written file revoked have ended, so every ended person's frame shell
-/// goes even though the import answers an error.
+/// The reassignment's auth file is written, then its save fails. Home finds the
+/// written change and finishes it. The sessions that it revoked have ended, so
+/// every ended person's frame shell goes.
 #[cfg(unix)]
 #[tokio::test]
 async fn kit_reassignment_drops_frame_shells_when_its_save_fails_after_writing() {
@@ -5415,13 +6073,11 @@ async fn kit_reassignment_drops_frame_shells_when_its_save_fails_after_writing()
         crate::auth::RecoveryReassignmentTestFault::AfterAuthStateWrite,
     );
 
-    let error = import_kit_as(&state, &importer, kit, true)
+    let response = import_kit_as(&state, &importer, kit, true)
         .await
-        .expect_err("the save fails after the auth file is written");
-    assert!(
-        error.to_string().contains("injected recovery reassignment"),
-        "{error}"
-    );
+        .expect("Home finishes the change that it wrote");
+    assert_eq!(response.status, "reassigned");
+    assert_eq!(response.principal_id, other.principal_id);
     let keys = super::super::gateway_home_system::frame_shell_keys().await;
     assert!(
         !keys.contains(&importer_shell),

@@ -10,14 +10,14 @@ import {
 } from "../capsules/home-gui/browser/shell-capsule-layout.js";
 
 class FakeFrame {
-  constructor() {
+  constructor(left = 0) {
     this.messages = [];
     this.isConnected = true;
     this.parentElement = null;
     this.dataset = {};
     this.style = {};
     this.hidden = false;
-    this.getBoundingClientRect = () => ({ width: 200, height: 200, top: 0, left: 0, bottom: 200, right: 200 });
+    this.getBoundingClientRect = () => ({ width: 200, height: 200, top: 0, left, bottom: 200, right: left + 200 });
     this.contains = (node) => node === this;
     this.contentWindow = {
       postMessage: (message, targetOrigin) => this.messages.push({ message, targetOrigin }),
@@ -31,6 +31,8 @@ function fakeView({ width = 390, height = 844, coarse = true } = {}) {
     innerWidth: width,
     innerHeight: height,
     HTMLIFrameElement: FakeFrame,
+    setTimeout: (look) => listeners.set("look", look),
+    clearTimeout: () => listeners.delete("look"),
     getComputedStyle: (node) => ({ display: "block", visibility: "visible", opacity: "1", ...node.style }),
     MutationObserver: class {
       constructor(callback) { this.callback = callback; }
@@ -54,6 +56,11 @@ function fakeDocument(frames) {
   return {
     hidden: false,
     documentElement: {},
+    // The later one lies over the earlier ones.
+    elementFromPoint: (x, y) => frames.findLast((frame) => {
+      const { left, right, top, bottom } = frame.getBoundingClientRect();
+      return x >= left && x < right && y >= top && y < bottom;
+    }) ?? null,
     querySelectorAll: (selector) => (selector === "iframe" ? frames : []),
     addEventListener: (type, listener, capture) => listeners.set(`${type}:${capture === true}`, listener),
     removeEventListener: (type, _listener, capture) => listeners.delete(`${type}:${capture === true}`),
@@ -88,7 +95,7 @@ test("bindCapsuleLayout posts to existing frames, to each frame as it loads, and
   assert.equal(existing.messages.length, 1, "a frame that loaded before binding gets the layout");
   assert.ok(doc.listeners.has("load:true"), "load does not bubble, so the listener must capture");
 
-  const late = new FakeFrame();
+  const late = new FakeFrame(200);
   frames.push(late);
   doc.load(late);
   assert.deepEqual(late.messages.map((entry) => entry.message.layout), [{ formFactor: "phone", pointer: "coarse", visible: true }]);
@@ -111,6 +118,30 @@ test("bindCapsuleLayout posts to existing frames, to each frame as it loads, and
   assert.equal(view.listeners.size, 0);
 });
 
+
+test("A frame counts as seen while other windows lie over less than half of it", () => {
+  const under = new FakeFrame();
+  const frames = [under];
+  const view = fakeView();
+  const doc = fakeDocument(frames);
+  const unbind = bindCapsuleLayout(doc, view);
+  const elsewhere = { contains: () => false };
+  const look = () => { view.listeners.get("mutation")([{ target: elsewhere }]); view.listeners.get("look")(); };
+  const visible = () => under.messages.at(-1).message.layout.visible;
+  for (const [left, seen] of [[0, false], [90, false], [110, true], [0, false], [200, true]]) {
+    frames.splice(1, 1, new FakeFrame(left));
+    look();
+    assert.equal(visible(), seen, `another window at ${left}`);
+  }
+  // Something of its own lies over the page: it is still this window that is seen.
+  const body = { dataset: {}, style: {}, parentElement: null, contains: (node) => node === frames[1] || node === under };
+  under.parentElement = body;
+  frames.splice(1, 1, new FakeFrame(0));
+  look();
+  assert.equal(visible(), true);
+  unbind();
+  assert.equal(view.listeners.size, 0);
+});
 
 test("Home presentation changes own frame visibility and teardown stops observations", () => {
   const frame = new FakeFrame();
