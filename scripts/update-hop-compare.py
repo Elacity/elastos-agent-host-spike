@@ -4857,6 +4857,17 @@ def cli_check_v3_migration(home):
          == sorted(("before", "rollback", "cutover", "next", "undo")), message + "apps")
 
 
+def cli_publish_and_tell(publish, stages):
+    """Publish, and then tell the page test in `stages` which release can be had. Before it the runner reads the whole
+    installation and starts the publisher anew, which took more than two minutes on a busy machine. That is no time of Home's."""
+    def published(phase):
+        publish(phase)
+        told = stages / "published.json"
+        write(told.with_suffix(".tmp"), {"publication": phase})
+        os.replace(told.with_suffix(".tmp"), told)
+    return published
+
+
 def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None, recover=None, *, cli_only=False):
     """Run the installed entrypoint; Runtime alone admits and owns its child. A real-runtime
     fixture then runs the supported update path through the pages (cli_home_system_journey)
@@ -4894,6 +4905,8 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
     binary = home_path / ".local/bin/elastos"
     label = "cli-crash-home" if cli_only else "initial-home-start"
     stages = processes.output / ("cli-system" if cli_only else "home-system") if hasattr(processes, "output") else None
+    if publish is not None and stages is not None:
+        publish = cli_publish_and_tell(publish, stages)
 
     def head(release):
         return manifest["files"][manifest["publications"][release]["head"]]["cid"]

@@ -5261,6 +5261,24 @@ echo '{"ready":true}'
                 self.assertEqual(set(json.loads(raw)["authority"]), {"reason", "capabilities", "audit_events"},
                                  f"v2.0.2 rejects {name} authority before cutover")
 
+    def test_the_page_is_told_of_a_release_when_it_can_be_had(self):
+        """The time in which System has to offer a release begins with this file."""
+        told, seen = self.root / "published.json", []
+
+        def publish(phase):
+            seen.append((phase, observer.cli_json(told)["publication"] if told.exists() else "nothing yet"))
+            if phase == "broken":
+                raise ValueError("the publisher did not start")
+
+        published = observer.cli_publish_and_tell(publish, self.root)
+        for phase in ("new", None, "next"):
+            published(phase)
+            self.assertEqual(observer.cli_json(told), {"publication": phase})
+        with self.assertRaisesRegex(ValueError, "did not start"):
+            published("broken")
+        self.assertEqual(observer.cli_json(told), {"publication": "next"})
+        self.assertEqual(seen, [("new", "nothing yet"), (None, "new"), ("next", None), ("broken", "next")])
+
     def test_system_reads_the_original_document_after_each_restart(self):
         source = Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs").read_text()
         # The smoke helper keeps details on the error. Node 26 appends extra arguments to the message.
@@ -5323,8 +5341,21 @@ const refreshCurrentHomeToken = () => {
   check(!(missing() && ["signed_out", "locked"].includes(corrupt)), "refreshed before signed Home");
   return { ok: !(missing() && corrupt === "refresh_failed"), homeToken: "home" };
 };
-const markers = [], waitForJourneyEvidence = async (read, predicate) => check(predicate(await read()));
+const markers = [], waitForJourneyEvidence = async (read, predicate, label, limit) => {
+  for (const end = now + limit; label.startsWith("publish ") && !predicate(await read()) && now < end;) await delay(200);
+  check(predicate(await read()), label);
+};
+// The runner needs longer for each release than System has to offer it: until then only the one before can be had.
+const RUNNER_WORKS = 200_000;
+let slowRunner = false, publication, publishes;
+const runner = () => {
+  const next = states[0]?.changes?.replace("Fixture ", "");
+  if (!next || next === publication) return publishes = undefined;
+  publishes ??= now + (slowRunner ? RUNNER_WORKS : 0);
+  if (now >= publishes) publication = next;
+};
 const existsSync = name => {
+  if (name === "published.json") return true;
   // Home has restarted when the runner says so, and is locked if it has a passphrase.
   if (name.startsWith("restart-") && phrase) [locked, reloaded] = [corrupt !== "stays_open", false];
   if (name.startsWith("controller-never-ready")) {
@@ -5355,7 +5386,7 @@ const homeUrl = "http://localhost:8090/home/#home_token=fixture";
 const otherUrl = "http://localhost:8090/home/#home_token=changed";
 const page = { url: () => moved() ? otherUrl : homeUrl,
   screenshot: async () => {}, reload: async () => {
-    reloaded = true; newPage ||= "updated.json" in files;
+    reloaded = finishing = true; newPage ||= "updated.json" in files;
     if (!aborted) return;
     aborted = false;
     throw new Error("page.reload: net::ERR_ABORTED; maybe frame was detached?");
@@ -5417,10 +5448,12 @@ function journeyStates() {
 // Home keeps the update from the published updater once it has a passphrase.
 const updaterStates = () => [offer("tampered-binary"), {...kept, status: "Stop Home and start it again, then select Update."}];
 let navigated, loading = false, cutLook = false, cutOff = false, uncounted = 0, aborted = false;
-let locked = false, wallets = 0, late = 0, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
+let locked = false, wallets = 0, late = 0, finishing = false, newPage = false, reloaded = false, nextLocked = false, later = 0, refusals = 0;
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks, guests = false, returned = false, messages = [];
 const readSystemUpdateState = () => {
   check(!locked, "read System of a locked Home");
+  runner();
+  if (publishes !== undefined && now < publishes) return shownState;
   return shownState = states.length === 1 ? states[0] : states.shift();
 };
 // A page that loads again has lost its windows before its load is counted.
@@ -5470,6 +5503,10 @@ let looked = [], shownState;
 process.env.HOME_VIRTUAL_AUTH_UPDATE_CONTACT = "contact";
 let trusted = [];
 const readFileSync = name => {
+  if (name === "published.json") {
+    runner();
+    return JSON.stringify({publication});
+  }
   check.equal(name, "publisher-request.json");
   return JSON.stringify({fingerprint: "87cb-1b77"});
 };
@@ -5503,6 +5540,9 @@ function browserApi(_, token, path, opts) {
     protection_configured: true, root_encrypted: !(corrupt === "encryption" && rows.before),
     recovery_configured: true, recovery_download_available: true, required_actions: actions}};
 }
+// A Home that starts after an update first looks through its programs. System gets no summary before the end of that look,
+// shows that, and loads its page when it is over. Until then every question for the summary is too early.
+const systemHasLoaded = async () => { finishing = false; };
 async function checkSystemRecoveryExport(_, frame, user, bind) {
   recoveryExports += 1;
   const expected = {principal_id: user.principal_id, localhost_root: root};
@@ -5573,6 +5613,7 @@ async function fetch(path, options) {
     return Response.json(path.endsWith("/poll") ? {objects: changed.slice(lost)} : {});
   }
   if (path === "http://localhost:8090/api/apps/system/summary") {
+    if (finishing || rows.before && corrupt === "no_summary") return new Response("Home is finishing the update.", {status: 503});
     return Response.json({access: {guest_registration_enabled: guests && !(rows.before && corrupt === "guests_lost")}});
   }
   if (String(path).startsWith("http://localhost:8090/api/")) {
@@ -5623,7 +5664,8 @@ const twoRows = {...walletAtCutover(["eip155:20", "eip155:8453"]), wallet_base_n
 const failures = {...walletAtCutover(["eip155:20"]), app_refused: notOpened("failed", ["runtime launch failed (400", "app_not_prepared"]),
   app_unanswered: notOpened("unconfirmed", ["launch_unconfirmed"]),
   no_runtime: notOpened("failed", ["managed local runtime could not start"]), contact_lost: /^Home lost the contact at rollback$/, document_lost: /^Library lost the publication of the person's document at rollback$/, message_lost: /^Chat did not show the person's two messages at rollback$/,
-  message_changed: /^Chat changed the person's messages at rollback$/, guests_lost: /^Home lost the owner's permission for guests at rollback$/, wallet_changed: /^Home changed the wallet account at rollback$/,
+  message_changed: /^Chat changed the person's messages at rollback$/, guests_lost: /^Home lost the owner's permission for guests at rollback$/,
+  no_summary: 'Home gave System no summary at rollback, seen {"status":503}', wallet_changed: /^Home changed the wallet account at rollback$/,
   wallet_early: walletSeen("before", ["eip155:20", "eip155:8453"], 1, true),
   wallet_closed: walletSeen("rollback", ["eip155:20"], 1, false),
   wallet_late: walletSeen("rollback", ["eip155:20"], 1, true, 503), wallet_late_first: walletSeen("before", ["eip155:20"], 1, true, 503),
@@ -5646,7 +5688,7 @@ for ([SYSTEM_UPDATE_CURRENT, corrupt] of [...[null, 2, ...Object.keys(twoRows)].
   ...[null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)].map(name => ["2.0.2", name])]) {
   [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, 0];
   const retry = corrupt !== null;
-  late = 0;
+  [late, finishing, slowRunner, publication, publishes] = [0, false, !endless(), undefined, undefined];
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
   [phrase, approved, unlocks, locked, wallets, guests, messages] = [null, false, 0, false, 0, false, []];
@@ -5687,6 +5729,7 @@ for ([SYSTEM_UPDATE_CURRENT, corrupt] of [...[null, 2, ...Object.keys(twoRows)].
   }
 }
 process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = "0";
+slowRunner = false;
 // System may reload, be restored by the shell, or disappear before the first sample.
 for (const next of [false, true]) {
   dropAt = next ? 5 : 2;
@@ -5754,7 +5797,7 @@ const olderSays = "The update could not start. Your previous release is ready. C
 const comesBack = olderSays + "\nThe updated Home could not start. Your previous release is ready. Check the update again.";
 for (const [mode, neverReady] of [["cli", ""], ["system", ""], ["system", comesBack], ["system", "Another sentence."]]) {
   process.env.HOME_VIRTUAL_AUTH_UPDATE_NEVER_READY = neverReady;
-  returned = false;
+  [returned, slowRunner, publication, publishes] = [false, true, undefined, undefined];
   markers.length = 0;
   // Three crash retries come before the first cutover.
   [nextFrom, dropAt] = [neverReady ? 8 : 7, null];

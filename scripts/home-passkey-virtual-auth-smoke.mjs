@@ -4531,9 +4531,16 @@ async function checkSystemUpdate(page, passkey) {
     writeFileSync(path + ".tmp", `${JSON.stringify(value)}\n`, { mode: 0o600 });
     renameSync(path + ".tmp", path);
   };
+  // An offer can come only when the runner has published its release. Until then the runner does work of its own, so Home's
+  // time begins after it. The runner has as long as for a start of Home, see reopen.
+  const publicationOut = (publication) => waitForJourneyEvidence(() => {
+    const told = join(SYSTEM_UPDATE_DIR, "published.json");
+    return existsSync(told) && JSON.parse(readFileSync(told, "utf8")).publication;
+  }, (told) => told === publication, `publish ${publication}`, 600_000);
   // System polls every 5 s, Runtime caches a Carrier check for 30 s, and an
   // approved update restarts Home.
   const observe = async (name, predicate, message, seconds = 150, sample = read) => {
+    if (predicate.publication) await publicationOut(predicate.publication);
     const deadline = performance.now() + seconds * 1_000;
     let state = await sample();
     while (!predicate(state) && performance.now() < deadline) {
@@ -4553,12 +4560,12 @@ async function checkSystemUpdate(page, passkey) {
   };
   // The fixture signs each release with the change note "Fixture <publication>",
   // so System can tell the offers apart.
-  const offered = (publication, current, next) => (state) => state.shown && state.offer && state.can_apply
+  const offered = (publication, current, next) => Object.assign((state) => state.shown && state.offer && state.can_apply
     && state.current_version === current && state.new_version === next
-    && state.changes === `Fixture ${publication}`;
+    && state.changes === `Fixture ${publication}`, { publication });
   // This source's System says that the update is there, and not why an earlier one of the same version did not work.
-  const offeredNext = (publication) => (state) => offered(publication, SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT)(state)
-    && state.status === AVAILABLE;
+  const offeredNext = (publication) => Object.assign((state) => offered(publication, SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT)(state)
+    && state.status === AVAILABLE, { publication });
   const upToDate = (version) => (state) => state.shown && !state.offer
     && state.status === "Home is up to date." && state.installed_version === version;
   // System reloaded by its own update says the Home page above it still runs the old code.
@@ -4728,12 +4735,18 @@ async function checkSystemUpdate(page, passkey) {
   // A permission that only the owner gives: other people may make an account on this Home.
   // It is off in a new Home. The owner turns it on once, on the published release.
   const checkGuests = async (name, token, turnOn) => {
+    // An answer without a summary says nothing about the permission.
+    const allowed = async () => {
+      const { status, allowed } = await systemGuests(token);
+      assert(status === 200, `Home gave System no summary at ${name}, seen ` + JSON.stringify({ status }));
+      return allowed;
+    };
     if (turnOn) {
-      assert((await systemGuests(token)).allowed === false, "A new Home already lets other people make an account");
+      assert(await allowed() === false, "A new Home already lets other people make an account");
       const saved = await systemGuests(token, true);
       assert(saved.allowed === true, "Home did not save the owner's permission for guests", { status: saved.status });
     }
-    guests_allowed = (await systemGuests(token)).allowed === true;
+    guests_allowed = await allowed() === true;
     assert(guests_allowed, `Home lost the owner's permission for guests at ${name}`);
   };
   const launchApp = (token, target) => browserApi(page, token, "/api/apps/home/launch",
@@ -4837,6 +4850,9 @@ async function checkSystemUpdate(page, passkey) {
     };
     if (!initial) await protectedRoot();
     const system = await openDesktopAppWindow(page, "system");
+    // The person sees System's page first too. Home looks through all its programs after an update that stopped, and on a
+    // slow disk these questions came before the end of that look.
+    await systemHasLoaded(system);
     // Before the export, so that the first Recovery Kit is newer than the account.
     const systemToken = await checkWallet(name, system);
     await checkGuests(name, systemToken, initial);
@@ -5123,15 +5139,20 @@ async function readRecoveryExportDownload(download, expected, checkBinding) {
 }
 // #endregion system-update-journey
 
-async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBinding) {
-  markStage("recovery-export:system-ui");
-  assert(passkey?.principal_id, "Recovery Kit export requires the recorded signed-in principal");
-  // Static HTML is visible before System binds navigation and loads state.
-  // Wait for the recovery note to be populated even while its tab is hidden.
+// Static HTML is visible before System binds navigation and loads state. The recovery note is populated, even while
+// its tab is hidden, when Home has given System its summary. While an update ends Home has none yet: System says so,
+// keeps asking and loads its page again by itself.
+async function systemHasLoaded(systemFrame) {
   await systemFrame.waitForFunction(() => {
     const note = document.querySelector('[data-field="recovery-note"]');
     return note && !note.hidden && note.textContent.trim().length > 0;
   }, null, { timeout: 30_000 });
+}
+
+async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBinding) {
+  markStage("recovery-export:system-ui");
+  assert(passkey?.principal_id, "Recovery Kit export requires the recorded signed-in principal");
+  await systemHasLoaded(systemFrame);
   // Restored windows can finish opening after the menu launch. Interact with
   // the foreground System window, rather than a covered earlier instance.
   const desktop = await homeGuiFrameForPage(page);
@@ -5140,10 +5161,7 @@ async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBindin
   const activeHandle = await activeSystem.elementHandle();
   systemFrame = await activeHandle.contentFrame();
   assert(systemFrame, "Foreground System window has no frame");
-  await systemFrame.waitForFunction(() => {
-    const note = document.querySelector('[data-field="recovery-note"]');
-    return note && !note.hidden && note.textContent.trim().length > 0;
-  }, null, { timeout: 30_000 });
+  await systemHasLoaded(systemFrame);
   await systemFrame.locator('.settings-sidebar-item[data-settings="security"]').click();
   await systemFrame.locator('[data-field="recovery-note"]').waitFor({ state: "visible", timeout: 10_000 });
   await systemFrame.locator('#recovery-password').fill("");

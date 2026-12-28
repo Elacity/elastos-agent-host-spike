@@ -78,6 +78,9 @@ const menu = (item) => steady(async () => {
   await shell.locator(item).click(wait);
   return shell;
 });
+// An open Home greets the person and then loads its page again. What is pressed before that is gone with the old page.
+const markPage = () => page.evaluate(() => { window.pageBefore = true; });
+const loadedAgain = () => steady(() => page.waitForFunction(() => document.body && !window.pageBefore, null, wait));
 const card = async () => {
   await keys.waitFor({ state: "visible", ...wait });
   await main.filter({ hasText: "Unlock Home" }).waitFor(wait);
@@ -96,6 +99,7 @@ const mistype = async () => {
 };
 const unlock = async () => {
   await card();
+  await markPage();
   await fields.first().fill(phrase);
   await main.click();
   // Home takes four tries in a minute, and the card says how long to wait. This test is faster than a person.
@@ -113,6 +117,7 @@ const unlock = async () => {
     await main.click();
   }
   await becomes(false, "after the passphrase");
+  await loadedAgain();
   await keys.waitFor({ state: "hidden", ...wait });
 };
 
@@ -144,8 +149,10 @@ try {
   const kit = page.waitForEvent("download", wait);
   await main.click();
   assert.match((await kit).suggestedFilename(), /^Home Recovery Kit \d{1,2} [A-Z][a-z]+ \d{4}\.json$/);
+  await markPage();
   await keys.getByRole("button", { name: "I have the file", exact: true }).click(wait);
   await becomes(false, "after the passphrase was set");
+  await loadedAgain();
   await keys.waitFor({ state: "hidden", ...wait });
 
   step = "lock Home from its menu";
